@@ -4,7 +4,7 @@
 # /etc/eyeofhorus-agent/config.json (server/key) and systemctl enable --now.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.1.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.2.0)"
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"
 STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/DEBIAN" "$STAGE/opt/eyeofhorus-agent/yara" "$STAGE/etc/eyeofhorus-agent" \

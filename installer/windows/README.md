@@ -54,7 +54,7 @@ environment; they are not taken from the command line):
 ```powershell
 $env:EYEOFHORUS_ADMIN_EMAIL = 'admin@example.com'
 $env:EYEOFHORUS_ADMIN_PASSWORD = '<at least 12 characters>'
-.\eyeofhorus-0.1.0-windows-x64-setup.exe /S
+.\eyeofhorus-0.2.0-windows-x64-setup.exe /S
 ```
 
 ## Layout
