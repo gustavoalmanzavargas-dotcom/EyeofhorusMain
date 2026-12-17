@@ -610,73 +610,10 @@ export const HorusOracleView: React.FC = () => {
 };
 
 // =========================================================================
-// 5. HORUS COMPLIANCE (NIST, CIS, SOC 2, HIPAA MAPPING)
+// 5. HORUS COMPLIANCE — built-in compliance automation (framework select,
+//    host scan, gap list, one-click remediation, documentation generation).
+//    Implemented in HorusComplianceView.tsx; re-exported here so existing
+//    imports/design stay unchanged. The old hardcoded NOT ASSESSED cards
+//    and CSV export are gone: all data comes from the real scan API.
 // =========================================================================
-export const HorusComplianceView: React.FC = () => {
-  return (
-    <div className="p-8 space-y-6">
-      <PageHeader title="HORUS COMPLIANCE — Security Framework Audit Dashboard">
-        <button
-          onClick={() => {
-            const csv = 'framework,score,controls,status\nNIST CSF v2.0,,,NOT ASSESSED\nCIS Controls v8,,,NOT ASSESSED\nSOC 2 Type II,,,NOT ASSESSED\nHIPAA Security Rule,,,NOT ASSESSED\n';
-            const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = 'compliance-audit-report.csv';
-            a.click();
-            URL.revokeObjectURL(url);
-          }}
-          className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 px-4 rounded-xl flex items-center text-xs shadow-md shadow-emerald-600/30 transition-all hover:scale-[1.01]"
-        >
-          <Download size={15} className="mr-1.5" /> Export Audit Report
-        </button>
-      </PageHeader>
-
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
-        {[
-          { name: 'NIST CSF v2.0', score: 'No data yet', controls: 'No controls assessed yet', status: 'NOT ASSESSED' },
-          { name: 'CIS Controls v8', score: 'No data yet', controls: 'No controls assessed yet', status: 'NOT ASSESSED' },
-          { name: 'SOC 2 Type II', score: 'No data yet', controls: 'No controls assessed yet', status: 'NOT ASSESSED' },
-          { name: 'HIPAA Security Rule', score: 'No data yet', controls: 'No controls assessed yet', status: 'NOT ASSESSED' }
-        ].map((f, i) => (
-          <div key={i} className="p-6 bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 shadow-xl space-y-3 text-center">
-            <span className="text-xs font-bold text-slate-500 dark:text-gray-400 uppercase tracking-wider block">{f.name}</span>
-            <p className="text-4xl font-black text-emerald-500 dark:text-emerald-400">{f.score}</p>
-            <span className="text-[11px] font-mono text-slate-500 dark:text-gray-400 block">{f.controls}</span>
-            <span className="inline-block px-3 py-1 rounded-full text-[10px] font-black bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800">
-              {f.status}
-            </span>
-          </div>
-        ))}
-      </div>
-
-      <div className="bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 p-6 shadow-xl space-y-4">
-        <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
-          <ShieldCheck size={18} className="mr-2 text-indigo-500" /> Compliance Evidence Mapping
-        </h3>
-
-        <div className="space-y-3">
-          {[
-            { id: 'NIST-PR.AC-1', title: 'Identities & Credentials Managed', status: 'NOT ASSESSED', detail: 'No evidence collected yet — configure integration' },
-            { id: 'CIS-v8-1.1', title: 'Enterprise Asset Inventory Maintained', status: 'NOT ASSESSED', detail: 'No evidence collected yet — connect an agent' },
-            { id: 'SOC2-CC6.8', title: 'Malicious Software Prevention', status: 'NOT ASSESSED', detail: 'No evidence collected yet — connect an agent' },
-            { id: 'HIPAA-164.312', title: 'Audit Controls & Log Management', status: 'NOT ASSESSED', detail: 'No evidence collected yet — configure integration' }
-          ].map((item, idx) => (
-            <div key={idx} className="p-4 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 flex items-center justify-between text-xs">
-              <div className="space-y-0.5">
-                <div className="flex items-center space-x-2">
-                  <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400">{item.id}</span>
-                  <span className="font-bold text-slate-900 dark:text-white">{item.title}</span>
-                </div>
-                <p className="text-slate-500 dark:text-gray-400 text-[11px]">{item.detail}</p>
-              </div>
-              <span className="px-2.5 py-1 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 font-extrabold text-[10px] border border-emerald-300 dark:border-emerald-800 shrink-0">
-                {item.status}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-};
+export { HorusComplianceView } from './HorusComplianceView';
