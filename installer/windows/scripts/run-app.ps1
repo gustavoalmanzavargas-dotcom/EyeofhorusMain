@@ -1,0 +1,29 @@
+<#
+.SYNOPSIS
+  Service entry point for the Eyeofhorus app (launched by WinSW as the
+  EyeofhorusSvc account). Loads %ProgramData%\Eyeofhorus\config\eyeofhorus.env
+  into the environment, then runs the bundled Node.js server in the
+  foreground, appending output to logs\app.log. Exits with Node's exit
+  code so WinSW can restart on failure.
+#>
+$ErrorActionPreference = 'Stop'
+$InstallDir = Split-Path -Parent $PSScriptRoot
+$DataRoot = if ($env:EYEOFHORUS_DATA_ROOT) { $env:EYEOFHORUS_DATA_ROOT }
+            else { Join-Path $env:ProgramData 'Eyeofhorus' }
+$ConfigFile = Join-Path $DataRoot 'config\eyeofhorus.env'
+$LogFile = Join-Path $DataRoot 'logs\app.log'
+$NodeExe = Join-Path $InstallDir 'runtime\node\node.exe'
+
+foreach ($line in Get-Content -LiteralPath $ConfigFile) {
+  if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+    [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+  }
+}
+Set-Location (Join-Path $InstallDir 'app')
+"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') starting Eyeofhorus (node dist\server.cjs)" |
+  Add-Content -LiteralPath $LogFile -Encoding UTF8
+# cmd.exe redirection keeps Node's stdout/stderr byte-exact in the log
+# (PowerShell pipelines would re-encode and wrap it).
+$cmd = '"{0}" dist\server.cjs >> "{1}" 2>&1' -f $NodeExe, $LogFile
+& "$env:SystemRoot\System32\cmd.exe" /c $cmd
+exit $LASTEXITCODE

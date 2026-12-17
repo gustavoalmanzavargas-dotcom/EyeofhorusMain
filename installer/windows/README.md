@@ -1,0 +1,109 @@
+# Eyeofhorus — Windows one-click installer
+
+A single self-contained `eyeofhorus-<version>-windows-x64-setup.exe`.
+Everything is bundled inside — no prerequisites and no downloads at
+install time:
+
+- **Node.js 24.22.1** runtime (official nodejs.org win-x64 zip, SHA-256
+  verified against the official `SHASUMS256.txt` at build time)
+- **PostgreSQL 17.6-1** server binaries (EnterpriseDB official Windows
+  x64 binaries zip, SHA-256 pinned in `build.sh`) — always installed
+  with the app, localhost-only
+- **WinSW 2.12.0** service wrapper (MIT licence, `WinSW-LICENSE.txt`) —
+  runs the Node app as a real Windows service; `node.exe` alone cannot
+  talk to the Service Control Manager
+- The built Eyeofhorus app + production dependencies (PostgreSQL driver
+  only; the argon2 native module is the official Windows x64 prebuild)
+
+Requires 64-bit Windows 10 / Windows Server 2019 or newer and an
+administrator account (the installer elevates via UAC). No Node,
+PostgreSQL, Docker, or network access needed on the target.
+
+## Install
+
+Double-click the setup `.exe` and follow the wizard. It asks for the
+first admin email/password (minimum 12 characters), then:
+
+1. Installs program files to `C:\Program Files\Eyeofhorus`.
+2. Creates `C:\ProgramData\Eyeofhorus\{config,data,logs}` with ACLs
+   restricted to Administrators, SYSTEM and the service account.
+3. Generates a per-install database password and JWT secret into
+   `config\eyeofhorus.env` (never shipped, never shared between installs).
+4. Creates the unprivileged local service account `EyeofhorusSvc`
+   (PostgreSQL refuses to run as an administrator), hidden from the
+   sign-in screen, with the "Log on as a service" right. Its password is
+   generated at install time, handed only to the Service Control
+   Manager, and reset on every installer run — it is stored in no file.
+5. Initialises the bundled PostgreSQL cluster on `127.0.0.1:55432`
+   (localhost only, `scram-sha-256` password auth).
+6. Registers two auto-start Windows services and starts them:
+   `EyeofhorusPostgres` (via `pg_ctl register`) and `Eyeofhorus`
+   (WinSW, depends on the PostgreSQL service, restarts on failure).
+7. Seeds the admin account on first boot, then removes the plaintext
+   seed credentials from the config file and restarts the app once
+   without them. The account lives in the database, argon2-hashed.
+8. Adds Desktop and Start Menu shortcuts to <http://localhost:3000>.
+
+Re-running the installer upgrades in place: services are stopped,
+program files replaced, and existing data, secrets and the admin
+account are kept (the admin wizard page is skipped).
+
+Silent install (first install needs the admin credentials in the
+environment; they are not taken from the command line):
+
+```powershell
+$env:EYEOFHORUS_ADMIN_EMAIL = 'admin@example.com'
+$env:EYEOFHORUS_ADMIN_PASSWORD = '<at least 12 characters>'
+.\eyeofhorus-0.1.0-windows-x64-setup.exe /S
+```
+
+## Layout
+
+| | |
+|---|---|
+| Program | `C:\Program Files\Eyeofhorus` (`app\`, `runtime\node`, `runtime\postgres`, `service\`, `scripts\`) |
+| Data (PostgreSQL) | `C:\ProgramData\Eyeofhorus\data\postgres` |
+| Config + secrets | `C:\ProgramData\Eyeofhorus\config\eyeofhorus.env` (ACL-restricted) |
+| Logs | `C:\ProgramData\Eyeofhorus\logs` (`install.log`, `app.log`, `postgresql.log`, WinSW logs) |
+| Web UI | <http://localhost:3000> |
+| PostgreSQL | `127.0.0.1:55432`, database/user `eyeofhorus` (password in the config file) |
+
+## Control
+
+```powershell
+Get-Service Eyeofhorus, EyeofhorusPostgres
+Restart-Service Eyeofhorus
+Get-Content C:\ProgramData\Eyeofhorus\logs\app.log -Tail 50
+```
+
+Both services auto-start on boot; the app service depends on the
+PostgreSQL service and restarts on failure.
+
+## Uninstall
+
+Settings → Apps → Eyeofhorus, or `C:\Program Files\Eyeofhorus\Uninstall.exe`.
+The uninstaller stops and deletes both services and the program files,
+then asks whether to keep or permanently delete the data, config and
+logs in `C:\ProgramData\Eyeofhorus` (deleting also removes the
+`EyeofhorusSvc` account). Silent uninstall (`/S`) keeps the data.
+
+## Building the installer
+
+On a Linux build host with Node.js, npm, curl, unzip and NSIS
+(`sudo apt install nsis`):
+
+```bash
+installer/windows/build.sh [output-dir]   # default: dist-installer/
+```
+
+Downloads the pinned Node/PostgreSQL/WinSW artifacts (SHA-256 verified;
+the cache directory can be set with `BUILD_CACHE`), builds the app
+(`npm ci && npm run build`), installs production dependencies resolved
+for Windows x64 (`npm ci --omit=dev --os=win32 --cpu=x64
+--ignore-scripts`), prunes the non-PostgreSQL dialect drivers, verifies
+every remaining native module is a Windows x64 PE binary, and produces
+`eyeofhorus-<version>-windows-x64-setup.exe` plus a `.sha256` file.
+Binaries are never committed to git.
+
+Note: the installer is unsigned, so Windows SmartScreen will warn on
+first run ("More info" → "Run anyway") until it is code-signed.
