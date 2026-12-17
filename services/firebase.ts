@@ -22,55 +22,61 @@ import {
   User as FirebaseUser
 } from 'firebase/auth';
 
-// Declare globals injected by the environment
-declare global {
-  interface Window {
-    __app_id: string;
-    __firebase_config: string;
-    __initial_auth_token: string;
-  }
-}
-
-// Access globals with fallbacks
-const appIdRaw = typeof window !== 'undefined' && window.__app_id ? window.__app_id : 'default-app-id';
-
-// Default config to prevent crash if environment variable is missing or empty
-const fallbackConfig = {
-  apiKey: "AIzaSyDiHsvN-wyffaAGuFUCm7_qDnnkyzSa6Pc",
-  authDomain: "notional-emblem-vf6jr.firebaseapp.com",
-  projectId: "notional-emblem-vf6jr",
-  storageBucket: "notional-emblem-vf6jr.firebasestorage.app",
-  messagingSenderId: "959027045623",
-  appId: "1:959027045623:web:57041ff6387a8a67dc1ff2",
-  firestoreDatabaseId: "ai-studio-eyeofhorus-28c3128a-df3a-48be-9e9d-9e2053cf1a4f"
+// Firebase web config comes from VITE_FIREBASE_* environment variables
+// (see .env.example). There is intentionally no hardcoded fallback project:
+// each deployment must supply its own config. Note the Firebase web apiKey
+// is an identifier, not a true secret -- access is controlled by Firestore
+// rules / Auth -- but config should still be env-driven, not committed.
+const envConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || undefined,
 };
 
-let firebaseConfigRaw: any = fallbackConfig;
-let isConfigValid = false;
+const requiredEnv: Array<[string, string | undefined]> = [
+  ['VITE_FIREBASE_API_KEY', envConfig.apiKey],
+  ['VITE_FIREBASE_AUTH_DOMAIN', envConfig.authDomain],
+  ['VITE_FIREBASE_PROJECT_ID', envConfig.projectId],
+  ['VITE_FIREBASE_APP_ID', envConfig.appId],
+];
+const missingEnv = requiredEnv.filter(([, v]) => !v).map(([k]) => k);
 
-try {
-  if (typeof window !== 'undefined' && window.__firebase_config) {
-    const parsedConfig = JSON.parse(window.__firebase_config);
-    if (parsedConfig && parsedConfig.projectId) {
-      firebaseConfigRaw = parsedConfig;
-      isConfigValid = true;
-    }
-  } else {
-    isConfigValid = true;
-  }
-} catch (error) {
-  console.warn('Failed to parse window.__firebase_config, using fallback:', error);
+export const isValidConfig = missingEnv.length === 0;
+export const appId = envConfig.appId ?? 'default-app-id';
+
+if (!isValidConfig) {
+  console.error(
+    `[Eyeofhorus] Firebase is not configured: missing ${missingEnv.join(', ')}. ` +
+    'Copy .env.example to .env and set the VITE_FIREBASE_* values from your ' +
+    'Firebase console. The app will boot, but Auth/Firestore will not work ' +
+    'until this is set.'
+  );
 }
 
-export const appId = appIdRaw;
-export const isValidConfig = isConfigValid;
+// Inert placeholders for any missing field, solely so the Firebase SDK
+// constructors do not throw and the UI still boots when unconfigured.
+// These do not point at any real project.
+const firebaseConfig = {
+  apiKey: envConfig.apiKey || 'unconfigured',
+  authDomain: envConfig.authDomain || 'unconfigured.firebaseapp.com',
+  projectId: envConfig.projectId || 'unconfigured',
+  storageBucket: envConfig.storageBucket || undefined,
+  messagingSenderId: envConfig.messagingSenderId || undefined,
+  appId: envConfig.appId || '1:0:web:unconfigured',
+  measurementId: envConfig.measurementId,
+};
+const firestoreDatabaseId = import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || undefined;
 
 // Initialize Firebase
-const app = firebaseApp.initializeApp(firebaseConfigRaw);
+const app = firebaseApp.initializeApp(firebaseConfig);
 
 // Handle named database ID if present
-export const db = firebaseConfigRaw.firestoreDatabaseId 
-  ? getFirestore(app, firebaseConfigRaw.firestoreDatabaseId)
+export const db = firestoreDatabaseId
+  ? getFirestore(app, firestoreDatabaseId)
   : getFirestore(app);
 
 export const auth = getAuth(app);
@@ -133,7 +139,7 @@ export async function testConnection() {
     }
   }
 }
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && isValidConfig) {
   testConnection();
 }
 

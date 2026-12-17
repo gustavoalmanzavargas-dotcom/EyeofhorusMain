@@ -8,6 +8,11 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
+
+# Environment / secrets (keep .env.example committed, placeholders only)
+.env
+.env.*
+!.env.example
 dist
 dist-ssr
 *.local
