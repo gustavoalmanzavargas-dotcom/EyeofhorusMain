@@ -19,7 +19,10 @@ The current builds are for authorized development and testing. Production, comme
 > compliance automation, Cyverax suites/licensing, MDM, email
 > archiving, Tier 3 backup, penetration-testing module, and the
 > endpoint agent daemon/command channel with AV scanning and tamper
-> lock work today on Linux (live-tested). Windows/macOS agent and
+> lock, master licensing/client-bound distribution, neural severity
+> triage, and the advanced-protection additions work today on Linux
+> (live-tested). Cyverax Nova integrations are connection-ready and
+> report not-configured until their endpoints/keys are provided. Windows/macOS agent and
 > installer builds are produced and inspected but still need test
 > runs on real Windows/macOS machines, and installers/agents are
 > unsigned until signing/notarization certificates are in place.
@@ -37,8 +40,10 @@ The current builds are for authorized development and testing. Production, comme
 - **SIEM + SOC**: REST/syslog ingestion with normalization, CDB lists, suppression/exception enforcement, rule engine and scheduled detection evaluation, correlation, alert acknowledge/notes, cases, and webhook/email/Slack/Teams/PagerDuty/Jira alerting when configured.
 - **Horus Search (HQL)**: Query parser and Discover explorer over the HSC dataset populated by ingestion, with saved queries.
 - **Endpoint agent**: Pre-register and deploy with one command from the console (direct download or install script, bound to the instance/license); the persistent agent daemon heartbeats with offline tracking, ships inventory/telemetry, executes console commands (scan, quarantine, isolate, kill process, live query, uninstall), scans with ClamAV/freshclam signatures + YARA/hash IOCs, and is tamper-locked — local uninstall is refused, uninstall happens from the web console (or a console-issued unlock token). Linux agent packages (tarball + .deb) are live-tested; the Windows agent installer is built/inspected and needs a real-Windows test; macOS packaging requires a Mac to build/test. The agent currently requires Node.js >= 18 on the endpoint (the deploy flow checks and explains).
-- **AI assistant (optional)**: Gemini-backed Oracle and log parser when `GEMINI_API_KEY` is set on the server; honest not-configured replies otherwise.
-- **Branding**: Server-persisted organization name, login subtitle, custom logo, and accent applied to the login screen and sidebar. Multi-instance access control with per-instance scoping exists; master-licensing hierarchy across instances is planned.
+- **Neural engine + AI triage**: Self-hosted ML (malware classification beyond signatures, behavioral anomaly detection) and severity 1–10 scoring wired into the alert pipeline — severity 1–6 is AI-triaged/suppressed (retained and searchable, every action audit-logged), 7+ escalates with full context. Bootstrap models train on a labeled synthetic seed corpus until real analyst labels accumulate; model cards say so. Gemini-backed Oracle/log parser remain optional (`GEMINI_API_KEY`).
+- **Advanced protection additions**: Ransomware canaries with snapshot rollback, identity monitoring (impossible travel, privilege escalation, dormant/MFA-off accounts), vulnerability + agent-verified patch management, dark-web credential monitoring (needs breach-API key), phishing simulation + training, shadow-IT discovery, monthly client reports, and cyber-insurance readiness scoring.
+- **Cyverax Nova integrations (connection-ready)**: Horus Support tickets inside the console with sync/webhook status return, Nexus RMM connector, LightNas Tier 3 backup preset, and NovaCloud deployment manifest/runbook. Each reports honest not-configured until its URL/keys are provided; see `docs/INTEGRATIONS.md`.
+- **Branding**: Server-persisted organization name, login subtitle, custom logo, and accent applied to the login screen and sidebar. Multi-instance access control with per-instance scoping, master licensing (signed license tokens, per-client device limits enforced at enrollment, overage per suite), client-bound agent distribution, agent health reporting, and an update-framework channel (signed manifests, staged rollout/rollback) for the separate update server.
 
 ---
 
@@ -53,10 +58,10 @@ The current builds are for authorized development and testing. Production, comme
 
 ## 📦 Getting Started
 
-### One-click installers (v0.2.0)
+### One-click installers (v0.3.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.2.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.2.0).
+[v0.3.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.3.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -66,7 +71,7 @@ and opens the web UI at <http://localhost:3000> (app port **3000**).
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.2.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.3.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt, create the first
 admin account when asked, and finish the wizard; program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -78,11 +83,11 @@ folder) and choose whether to keep or remove the data in
 `%ProgramData%\Eyeofhorus`.
 
 **Linux** (x86_64, glibc) — download
-`eyeofhorus-0.2.0-linux-x64.tar.gz`, extract it, and run the installer:
+`eyeofhorus-0.3.0-linux-x64.tar.gz`, extract it, and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.2.0-linux-x64.tar.gz
-cd eyeofhorus-0.2.0-linux-x64
+tar -xzf eyeofhorus-0.3.0-linux-x64.tar.gz
+cd eyeofhorus-0.3.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -107,8 +112,8 @@ installer upgrades in place and keeps existing data and secrets. See
 > still needs a test run on a real Windows machine — please report any
 > issues you hit.
 
-Agent packages (`eyeofhorus-agent-0.2.0-linux.tar.gz`,
-`eyeofhorus-agent_0.2.0_all.deb`, `eyeofhorus-agent-0.2.0-windows-setup.exe`)
+Agent packages (`eyeofhorus-agent-0.3.0-linux.tar.gz`,
+`eyeofhorus-agent_0.3.0_all.deb`, `eyeofhorus-agent-0.3.0-windows-setup.exe`)
 are attached to the same release; normally you deploy agents from the
 console's Deploy Agent flow, which binds each agent to its instance and
 license. See [`docs/AGENT.md`](docs/AGENT.md).
