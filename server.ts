@@ -60,6 +60,7 @@ import {
   registerComplianceRoutes, getComplianceState, setComplianceState,
   clearComplianceState, getPasswordMinLength,
 } from './server/compliance';
+import { registerSuitesModules } from './server/suitesRegister';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -880,6 +881,9 @@ async function startServer() {
   app.use('/api', async (req: any, res: any, next: any) => {
     if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready')) return next();
     if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
+    // MDM device endpoints and the email-archive journaling webhook carry
+    // their own token/secret authentication inside their modules.
+    if (req.path.startsWith('/mdm/device/') || req.path === '/archive/ingest/webhook') return next();
 
     const agentKey = req.get('x-agent-key') || '';
     const isAgentRoute =
@@ -2950,6 +2954,10 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     const limit = Math.min(1000, Number(req.query.limit) || 200);
     res.json(auditLog.slice(0, limit));
   });
+  // Cyverax suites: licensing, MDM, email archiving, Tier 3 backup,
+  // penetration testing (server/suites*.ts, mdm.ts, archive.ts, backup.ts,
+  // pentest.ts). Operator-authenticated by the middleware above.
+  registerSuitesModules(app, () => agents);
 
   // Unknown API routes get a JSON 404, not the SPA shell.
   app.use('/api', apiNotFound);
