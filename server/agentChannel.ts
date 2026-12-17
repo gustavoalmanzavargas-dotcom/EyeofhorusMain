@@ -10,6 +10,8 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { checkEnrollmentGate, getAutoIsolatePolicySync, verifyBindingTokenSync } from './masterLicensing';
+import { updateDirectiveFor } from './agentUpdates';
 
 export interface AgentChannelContext {
   getAgents: () => any[];
@@ -33,6 +35,7 @@ export const COMMAND_TYPES = [
   'kill_process', 'isolate', 'release_isolation', 'block_ip', 'flush_dns',
   'live_query', 'collect_inventory', 'update_signatures', 'uninstall',
   'canary_deploy', 'canary_check', 'snapshot_create', 'rollback_restore', 'patch_package',
+  'check_update', 'apply_update', 'rollback_update',
 ] as const;
 
 let commands: any[] = [];
@@ -102,6 +105,27 @@ export function handleDetections(ctx: AgentChannelContext, agent: any, detection
     });
     created++;
   }
+  // Auto-isolate policy (Workstream A): a qualifying critical detection
+  // queues host isolation automatically; audited here, released only
+  // from the console. Honest limit: if the agent cannot apply firewall
+  // rules (no nft/pf/netsh, unprivileged), the command fails visibly and
+  // the host is NOT marked isolated.
+  const policy = getAutoIsolatePolicySync();
+  const qualifying = (detections || []).filter((d: any) =>
+    d.severity === 'critical' || (policy.minSeverity === 'high' && d.severity === 'high'));
+  if (created > 0 && policy.enabled && qualifying.length && !agent.isolated && !agent.autoIsolatePending) {
+    const cmd = queueCommand(ctx, agent, 'isolate',
+      { isolate: true, auto: true, reason: `auto-isolate policy: ${qualifying.map((d: any) => d.signature).join(', ')}` },
+      'auto-isolate-policy');
+    agent.autoIsolatePending = { at: nowIso(), commandId: cmd.id,
+      signatures: qualifying.map((d: any) => d.signature) };
+    pushAlert(ctx, {
+      agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
+      tactic: 'XDR Active Response',
+      description: `AUTO-ISOLATE triggered on "${agent.name}" by critical detection (${qualifying.map((d: any) => `${d.signature} at ${d.path}`).join('; ')}). Isolation command ${cmd.id} queued; release from the console.`,
+      level: 14, ruleId: '90210', rule: 'Auto-Isolate On Critical Detection',
+    });
+  }
   if (created > 0) {
     pushCase(ctx,
       `Malware detection on ${agent.name}`,
@@ -120,6 +144,7 @@ function applyTelemetry(agent: any, t: any) {
   if (t.protection) agent.protection = t.protection;
   if (t.lastScan) agent.lastScan = t.lastScan;
   if (typeof t.quarantineCount === 'number') agent.quarantineCount = t.quarantineCount;
+  if (t.update && typeof t.update === 'object') agent.updateStatus = { ...(agent.updateStatus || {}), ...t.update };
   agent.telemetry = {
     uptimeSec: t.uptimeSec ?? agent.telemetry?.uptimeSec ?? null,
     loadAvg: t.loadAvg ?? agent.telemetry?.loadAvg ?? null,
@@ -297,6 +322,9 @@ cat > "$CONFIG_DIR/config.json" <<EOF
 {
   "server": "$SERVER_URL",
   "key": "$REG_KEY",
+  "instanceId": "\${EOH_INSTANCE_ID:-}",
+  "licenseId": "\${EOH_LICENSE_ID:-}",
+  "updateServerUrl": "\${EOH_UPDATE_SERVER:-}",
   "installDir": "$INSTALL_DIR",
   "stateDir": "$CONFIG_DIR/state"
 }
@@ -395,7 +423,7 @@ if (-not (Get-Command clamscan -ErrorAction SilentlyContinue)) {
     try { winget install --id Cisco.ClamAV --silent --accept-package-agreements --accept-source-agreements }
     catch { Write-Warning "ClamAV install failed; agent will report it missing. Install manually per docs/AGENT.md." }
 }
-$config = @{ server = $Server; key = $RegistrationKey; installDir = $installDir; stateDir = "$configDir\\state" } | ConvertTo-Json
+$config = @{ server = $Server; key = $RegistrationKey; instanceId = "$env:EOH_INSTANCE_ID"; licenseId = "$env:EOH_LICENSE_ID"; updateServerUrl = "$env:EOH_UPDATE_SERVER"; installDir = $installDir; stateDir = "$configDir\\state" } | ConvertTo-Json
 Set-Content -Path "$configDir\\config.json" -Value $config
 # Restrict config (contains the agent key) to SYSTEM + Administrators.
 icacls $configDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
@@ -441,11 +469,16 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   };
 
   // --- Enrollment / auto-promotion ---
-  const enroll = (req: any, res: any) => {
+  const enroll = async (req: any, res: any) => {
     const { name, hostname, ip, os, key, hardware, version, machineId, telemetry } = req.body || {};
     const resolvedName = name || hostname || '';
     if (!resolvedName) return res.status(400).json({ error: 'name or hostname is required for enrollment.' });
-    const presentedKey = req.auth?.viaGlobalKey ? '' : (key || req.get('x-agent-key') || '');
+    const rawKey = key || req.get('x-agent-key') || '';
+    // Client-bound distribution: a signed binding token (presented as the
+    // key or as bindingToken/licenseToken) pins enrollment to its tenant
+    // + license, whatever instanceId the host claims.
+    const bound = verifyBindingTokenSync(req.body?.bindingToken || req.body?.licenseToken || rawKey);
+    const presentedKey = (req.auth?.viaGlobalKey || bound) ? '' : rawKey;
     const agents = ctx.getAgents();
     // Match by per-agent key first, then machineId (reinstall). Never match
     // by hostname alone: a different host with the same name must not
@@ -453,18 +486,35 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     let agent = presentedKey ? agents.find((a) => a.key && a.key === presentedKey) : undefined;
     if (!agent && machineId) agent = agents.find((a) => a.machineId && a.machineId === machineId);
     const isNew = !agent;
+    const targetInstance = bound?.instanceId
+      || (agent ? (agent.instanceId || 'default')
+        : (ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
+          ? req.body.instanceId : 'default');
+    if (agent && bound && (agent.instanceId || 'default') !== bound.instanceId) {
+      return res.status(403).json({ error: 'This device is already enrolled to a different client; the binding token does not match its tenant.' });
+    }
+    // Master licensing: a device that has never connected consumes a
+    // license seat; re-enrollment of a known device does not.
+    let gate: any = null;
+    if (!agent || !agent.lastSeen) {
+      gate = await checkEnrollmentGate(agents, targetInstance);
+      if (!gate.allowed) return res.status(gate.status).json({ error: gate.error, usage: gate.usage });
+    }
     if (!agent) {
       agent = {
         id: `ag-${crypto.randomBytes(6).toString('hex')}`,
         name: resolvedName, ip: '', os: '', version: '', status: 'Active',
         dateAdded: nowIso().split('T')[0], key: presentedKey || ctx.generateSecret('eoh_reg_'),
         lastSeen: null, machineId: machineId || '', isolated: false,
-        instanceId: (ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
-          ? req.body.instanceId : 'default',
+        instanceId: targetInstance,
       };
       agents.unshift(agent);
     }
-    if (!presentedKey && req.auth?.viaGlobalKey) agent.key = ctx.generateSecret('eoh_reg_');
+    // Mint a per-agent key only for a brand-new record; re-enrollment
+    // (incl. via binding/global key) must not rotate the stored key.
+    if (!agent.key) agent.key = ctx.generateSecret('eoh_reg_');
+    if (gate) { agent.licenseId = gate.licenseId || bound?.licenseId || agent.licenseId || null;
+      agent.licenseOverage = !!gate.overage; }
     agent.name = resolvedName;
     agent.hostname = hostname || resolvedName;
     if (ip || req.ip) agent.ip = ip || req.ip;
@@ -504,6 +554,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       // so the daemon can store its per-agent key.
       agentKey: agent.key,
       message: isNew ? 'Agent enrolled and auto-promoted' : 'Agent re-enrolled',
+      instanceId: agent.instanceId || 'default',
+      licenseOverage: !!agent.licenseOverage,
+      updateDirective: updateDirectiveFor(agent),
       scanResult: null,
     });
   };
@@ -515,7 +568,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     agent.lastSeen = nowIso();
     agent.status = agent.isolated ? 'Isolated' : 'Active';
     ctx.saveState();
-    return res.json({ success: true, status: agent.status, lastSeen: agent.lastSeen, online: true });
+    return res.json({ success: true, status: agent.status, lastSeen: agent.lastSeen, online: true, updateDirective: updateDirectiveFor(agent) });
   };
 
   const createAgent = (req: any, res: any) => {
@@ -789,6 +842,12 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const cmd = commands.find((c) => c.id === req.params.commandId && c.agentId === agent.id);
     if (!cmd) return res.status(404).json({ error: 'Command not found' });
     cmd.status = req.body?.status === 'failed' ? 'failed' : 'completed';
+    if (cmd.status === 'failed' && cmd.type === 'isolate' && agent.autoIsolatePending) {
+      pushAlert(ctx, { agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
+        tactic: 'XDR Active Response', level: 14, ruleId: '90211', rule: 'Auto-Isolate Failed',
+        description: `Auto-isolate FAILED on "${agent.name}": ${req.body?.error || 'agent could not apply isolation'}. Host is NOT isolated; intervene from the console.` });
+      delete agent.autoIsolatePending;
+    }
     cmd.result = req.body?.result ?? null;
     cmd.error = req.body?.error || null;
     cmd.completedAt = nowIso();
@@ -797,8 +856,18 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     if (cmd.status === 'completed') {
       if (cmd.type === 'scan') applyScanResult(ctx, agent, cmd.result);
       if (cmd.type === 'update_signatures' && cmd.result?.signatures) agent.signatures = cmd.result.signatures;
-      if (cmd.type === 'isolate') { agent.isolated = true; agent.status = 'Isolated'; }
-      if (cmd.type === 'release_isolation') { agent.isolated = false; agent.status = 'Active'; }
+      if (cmd.type === 'isolate') { agent.isolated = true; agent.status = 'Isolated';
+        if (agent.autoIsolatePending) { agent.autoIsolated = { ...agent.autoIsolatePending, isolatedAt: nowIso() }; delete agent.autoIsolatePending; } }
+      if (cmd.type === 'release_isolation') { agent.isolated = false; agent.status = 'Active';
+        delete agent.autoIsolated; delete agent.autoIsolatePending; }
+      if (['check_update', 'apply_update', 'rollback_update'].includes(cmd.type) && cmd.result) {
+        agent.updateStatus = { state: cmd.result.state || cmd.type, fromVersion: cmd.result.fromVersion || null,
+          toVersion: cmd.result.toVersion || cmd.result.version || null,
+          signatureValid: typeof cmd.result.signatureValid === 'boolean' ? cmd.result.signatureValid : null,
+          detail: cmd.result.detail || '', at: nowIso() };
+        if ((cmd.result.state === 'applied' || cmd.result.state === 'rolled-back') && agent.updateStatus.toVersion)
+          agent.version = agent.updateStatus.toVersion;
+      }
       if (cmd.type === 'quarantine_file' && cmd.result?.id) {
         agent.quarantine = [cmd.result, ...(agent.quarantine || []).filter((q: any) => q.id !== cmd.result.id)];
         agent.quarantineCount = agent.quarantine.length;

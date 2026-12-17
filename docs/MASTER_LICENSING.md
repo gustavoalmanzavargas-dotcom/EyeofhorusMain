@@ -1,0 +1,125 @@
+# Master licensing, client-bound agents, auto-isolate, updates, health
+
+Gustavo's main Horus instance is the **master**. Clients are instances
+(tenants). The super-admin is the existing unscoped `admin` role;
+client admins are operator/viewer accounts assigned to one instance and
+only ever see their own license, usage, downloads, and agent health
+(enforced server-side in `server/masterLicensing.ts`).
+
+## Licenses
+
+- `POST /api/master/licenses` (super-admin) — issue a signed license for a
+  client: `{instanceId, clientName, suiteId: business|enterprise,
+  deviceLimit?, overagePolicy: refuse|allow_overage, overageRateUsd?,
+  termMonths?}`. Defaults come from the suite (Business: 10 devices,
+  $75/extra; Enterprise: 50, $55/extra). Returns the license including
+  its signed token (shown in full only here).
+- `GET /api/master/licenses` — scoped list with status + live usage.
+- `POST /api/master/licenses/:id/revoke` (super-admin) — new enrollments
+  for that client are refused; enrolled agents keep reporting until
+  removed from the console.
+- `POST /api/master/licenses/validate` `{token}` — signature + expiry +
+  revocation + usage check.
+- `GET /api/master/public-key` — Ed25519 public key. Tokens verify
+  **offline**: signature over `eoh1.<kind>.<payload-base64url>`, payload
+  carries licenseId/instanceId/suite/limit/policy/expiry. The private
+  key is generated on first boot and stored in the database, or pinned
+  via `MASTER_LICENSE_PRIVATE_KEY_PEM` (recommended for the master
+  instance; back it up — losing it invalidates issued tokens).
+- `GET /api/master/usage` / `GET /api/master/clients/:id/usage` — usage
+  checks/reporting: enrolled vs limit, remaining, overage devices, and
+  monthly base + overage + total USD.
+- `GET /api/master/audit` (super-admin) — issue/revoke/overage/refusal/
+  policy audit trail.
+
+**Enrollment enforcement:** a device that has never connected consumes a
+seat. At the limit, `refuse` licenses reject enrollment with 403 and the
+usage numbers; `allow_overage` licenses admit the device, flag it
+`licenseOverage`, audit it, and bill it at the license rate. Re-enrolling
+a known device never consumes a second seat. An instance with **no**
+license is explicitly `unconfigured` (evaluation / Gustavo's own
+instance) and is not gated — issue a license to gate it. Expired/revoked
+licenses refuse new devices.
+
+## Client-bound agent distribution
+
+`POST /api/master/clients/:instanceId/agent-download` `{ttlDays?, label?}`
+returns per-OS direct download URLs (linux/macos/windows) and one-line
+scripts:
+
+```bash
+curl -fsSL "https://<console>/api/master/agent-download/linux?token=eoh_bind_…" | sudo bash
+```
+```powershell
+irm "https://<console>/api/master/agent-download/windows?token=eoh_bind_…" | iex
+```
+
+The binding token is signed, tenant+license pinned, expiring, and
+revocable (`POST /api/master/bindings/:jti/revoke`, super-admin). It is
+embedded in the downloaded installer, doubles as the enrollment
+credential for the installer/bundle routes, and the host auto-enrolls
+into the right client whatever instance it claims. Treat it like a
+credential until it expires. `PUBLIC_URL` sets the console base URL in
+generated scripts (else the request host is used).
+
+## Auto-isolate
+
+`GET/PUT /api/master/auto-isolate-policy` (PUT super-admin):
+`{enabled, minSeverity: critical|high}` — **on by default for critical
+detections**. A qualifying detection queues the existing `isolate`
+command, raises a level-14 audit alert + case, and marks the agent
+`autoIsolatePending`/`autoIsolated`. Release is from the console
+(Agents → release isolation). Honest limit: if the agent cannot apply
+firewall rules (no nft/pf/netsh, unprivileged), the command fails, an
+`Auto-Isolate Failed` alert fires, and the host is **not** marked
+isolated.
+
+## Agent health
+
+`GET /api/master/agent-health` (scoped) and `…/:id` — per-agent score
+0–100 from real reported data only: heartbeat age (40), signature
+freshness (25), version compliance vs target (20), protection state
+(15: tamper lock, ClamAV, hash-IOC/YARA). Unknown data scores 0 with
+the reason in `components[]`; nothing is invented. Summary includes
+online/isolated/stale counts and healthy/degraded/critical bands. The
+Agents view shows the fleet summary strip.
+
+## Update framework connection
+
+The update server is a **separate system** (not in this instance). The
+connection is ready on both sides:
+
+- Console: `GET/PUT /api/agent-updates/config` (PUT super-admin) —
+  `updateServerUrl`, `channel`, `targetVersion`, `rolloutPercent`,
+  `rollbackVersion`, `signingPublicKeyPem`, `checkIntervalHours`
+  (or env `UPDATE_SERVER_URL`, `UPDATE_CHANNEL`,
+  `UPDATE_TARGET_VERSION`, `UPDATE_SIGNING_PUBLIC_KEY_PEM`).
+- `POST /api/agent-updates/rollout {version, percent}` — staged rollout;
+  bucketing is deterministic per agent+version.
+- `POST /api/agent-updates/rollback {version}` — agents newer than that
+  are directed to restore their backed-up previous build.
+- `POST /api/agent-updates/push {action: check|apply|rollback, agentIds?}`
+  — push now over the command channel (scoped to your clients).
+- `GET /api/agent-updates/status` — per-agent version compliance.
+- `POST /api/agent-updates/check-manifest` — console fetches the update
+  server's manifest and Ed25519-verifies it, catching a bad signer early.
+- Agents get the directive (URL + pinned public key + rollout action) on
+  heartbeat/enroll, poll `GET <updateServer>/manifest?channel=…`, verify
+  the **signed manifest** and artifact **SHA-256** before staging,
+  syntax-check the staged build, back up the running build, swap,
+  report to `POST /api/agents/:id/update-report`, and restart. Bad
+  signature/hash = refused + reported, never applied. CLI:
+  `eyeofhorus-agent check-update [--apply]`, `rollback-update`.
+
+Manifest format the separate update server must serve:
+
+```json
+{ "version": "1.1.0", "channel": "stable",
+  "url": "https://updates.example/artifact/eyeofhorus-agent.mjs",
+  "sha256": "<hex>", "releasedAt": "<iso>",
+  "signature": "<base64 Ed25519 over canonical JSON of the 5 fields above, in that order>" }
+```
+
+Local proof server (dev only, not production):
+`node scripts/update-test-server.mjs` — see its header. `BAD_SIGNATURE=1`
+proves refusal.
