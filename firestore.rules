@@ -1,8 +1,35 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function validAgent(agentId) {
+      let d = request.resource.data;
+      return d.keys().hasAll(['id','name','ip','os','version','status',
+                              'dateAdded','key','lastSeen','hostname','updatedAt'])
+        && d.id == agentId
+        && d.name is string && d.ip is string && d.os is string
+        && d.version is string && d.status is string
+        && d.dateAdded is string && d.key is string
+        && d.lastSeen is string && d.hostname is string
+        && d.updatedAt is string;
+    }
+
+    // Shared operator agent registry (no owner/tenant field in the app).
+    match /agents/{agentId} {
+      allow read, delete: if signedIn();
+      allow create, update: if signedIn() && validAgent(agentId);
+    }
+
+    // Boot connectivity probe: read-only, signed-in only.
+    match /test/connection {
+      allow get: if signedIn();
+    }
+
+    // Everything else denied by default.
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
   }
 }
