@@ -105,6 +105,19 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
     }
   };
 
+  const handleSaveQuery = async () => {
+    const name = window.prompt('Name for this saved query:');
+    if (!name) return;
+    try {
+      await api.saveHqlQuery({ name, description: '', query: queryInput, category: 'Custom' });
+      await loadSavedQueries();
+      setActionSuccess(`Saved query "${name}".`);
+      setTimeout(() => setActionSuccess(null), 4000);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
   const handleExportJson = () => {
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(hqlResult?.rows || eventsList, null, 2));
     const downloadAnchor = document.createElement('a');
@@ -230,6 +243,13 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                   </div>
                   <div className="flex items-center gap-3">
                     <span className="text-[11px] text-gray-500">Schema: HSC</span>
+                    <button
+                      onClick={handleSaveQuery}
+                      className="px-3.5 py-1.5 bg-slate-700 hover:bg-slate-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-all"
+                    >
+                      <Bookmark size={13} />
+                      <span>Save Query</span>
+                    </button>
                     <button
                       onClick={() => executeHql()}
                       disabled={isExecuting}

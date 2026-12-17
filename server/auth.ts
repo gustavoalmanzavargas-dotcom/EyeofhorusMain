@@ -27,6 +27,8 @@ export interface AuthUser {
   role: string;
   disabled: boolean;
   createdAt: string;
+  mfaEnabled?: boolean;
+  instanceIds?: string[];
 }
 
 function toAuthUser(row: any): AuthUser {
@@ -37,6 +39,8 @@ function toAuthUser(row: any): AuthUser {
     role: row.role || 'operator',
     disabled: !!row.disabled,
     createdAt: row.created_at,
+    mfaEnabled: !!row.mfa_enabled,
+    instanceIds: (() => { try { return row.instance_ids ? JSON.parse(row.instance_ids) : []; } catch { return []; } })(),
   };
 }
 
@@ -62,6 +66,7 @@ export async function createAuthUser(input: {
   password: string;
   name?: string;
   role?: string;
+  instanceIds?: string[];
 }): Promise<AuthUser> {
   const email = input.email.trim().toLowerCase();
   const now = new Date().toISOString();
@@ -72,6 +77,7 @@ export async function createAuthUser(input: {
     password_hash: await argon2.hash(input.password),
     role: input.role || 'operator',
     disabled: 0,
+    instance_ids: input.instanceIds ? JSON.stringify(input.instanceIds) : null,
     created_at: now,
     updated_at: now,
   };
@@ -191,4 +197,39 @@ export async function seedAdminFromEnv(): Promise<AuthUser | null> {
   });
   console.log(`[Eyeofhorus] Seeded admin account ${email} from ADMIN_EMAIL/ADMIN_PASSWORD.`);
   return admin;
+}
+
+
+// --- User management / MFA (RBAC workstream) ---
+export async function listAuthUsers(): Promise<AuthUser[]> {
+  const rows = await getDb()('auth_users').orderBy('created_at').select('*');
+  return rows.map(toAuthUser);
+}
+export async function updateAuthUser(id: string, patch: {
+  name?: string; role?: string; disabled?: boolean; instanceIds?: string[];
+}): Promise<AuthUser | null> {
+  const update: any = { updated_at: new Date().toISOString() };
+  if (patch.name !== undefined) update.name = patch.name;
+  if (patch.role !== undefined) update.role = patch.role;
+  if (patch.disabled !== undefined) update.disabled = patch.disabled ? 1 : 0;
+  if (patch.instanceIds !== undefined) update.instance_ids = JSON.stringify(patch.instanceIds);
+  await getDb()('auth_users').where({ id }).update(update);
+  return findAuthUserById(id);
+}
+export async function deleteAuthUser(id: string): Promise<boolean> {
+  return (await getDb()('auth_users').where({ id }).delete()) > 0;
+}
+export async function setAuthUserPasswordById(id: string, password: string): Promise<boolean> {
+  return (await getDb()('auth_users').where({ id }).update({
+    password_hash: await argon2.hash(password), updated_at: new Date().toISOString(),
+  })) > 0;
+}
+export async function getMfaState(id: string): Promise<{ secret: string | null; enabled: boolean }> {
+  const row = await getDb()('auth_users').where({ id }).first();
+  return { secret: row?.mfa_secret || null, enabled: !!row?.mfa_enabled };
+}
+export async function setMfaSecret(id: string, secret: string | null, enabled: boolean): Promise<void> {
+  await getDb()('auth_users').where({ id }).update({
+    mfa_secret: secret, mfa_enabled: enabled ? 1 : 0, updated_at: new Date().toISOString(),
+  });
 }

@@ -68,6 +68,24 @@ export const migrations: Migration[] = [
       await knex.schema.dropTableIfExists('auth_users');
     },
   },
+  {
+    // MFA (TOTP) + multi-instance membership for operator accounts.
+    name: '002_mfa_instances',
+    async up(knex) {
+      if (!(await knex.schema.hasColumn('auth_users', 'mfa_secret'))) {
+        await knex.schema.alterTable('auth_users', (t) => {
+          t.text('mfa_secret', 'longtext').nullable();
+          t.integer('mfa_enabled').notNullable().defaultTo(0);
+          t.text('instance_ids', 'longtext').nullable();
+        });
+      }
+    },
+    async down(knex) {
+      await knex.schema.alterTable('auth_users', (t) => {
+        t.dropColumn('mfa_secret'); t.dropColumn('mfa_enabled'); t.dropColumn('instance_ids');
+      });
+    },
+  },
 ];
 
 /** Knex custom migration source backed by the in-code list above. */

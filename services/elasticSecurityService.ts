@@ -32,112 +32,152 @@ export let hqlSavedQueries: HqlSavedQuery[] = [];
 // =========================================================================
 // HQL QUERY EVALUATOR (Original Cyverax Query Parser & Execution Engine)
 // =========================================================================
-export function evaluateHqlQuery(queryString: string): HqlQueryResult {
+export function evaluateHqlQuery(queryString: string, sourceEvents?: any[]): HqlQueryResult {
   const startTime = Date.now();
-  let results = [...hscEvents];
-
-  const lines = queryString
-    .split('\n')
-    .map(l => l.trim())
+  let results = [...(sourceEvents ?? hscEvents)];
+  const lines = String(queryString || '').split('\n').map(l => l.trim())
     .filter(l => l.length > 0 && !l.startsWith('#'));
-
-  let limit = 100;
-  let sortField = 'timestamp';
-  let sortDir = 'DESC';
+  let limit = 100, sortField = 'timestamp', sortDir = 'DESC';
   let groupByFields: string[] = [];
+  let statsField: string | null = null;
+  let correlateField: string | null = null;
+
+  const fieldVal = (e: any, field: string): any => {
+    const aliases: Record<string,string> = { user:'user.name', host:'host.name', srcip:'source_ip',
+      ip:'source_ip', process:'process.name', category:'event.category', action:'event.action',
+      outcome:'event.outcome', dataset:'event.dataset', technique:'threat.technique',
+      tactic:'threat.tactic', severity:'risk.severity', level:'event.severity' };
+    const v = getNestedValue(e, aliases[field] || field);
+    return v !== undefined ? v : e.fields?.[field];
+  };
+  const evalCondition = (e: any, condition: string): boolean => {
+    // Split on top-level OR first, then AND (AND binds tighter).
+    const splitTop = (text: string, kw: string) => {
+      const parts: string[] = []; let depth = 0, quote = '', cur = '';
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quote) { cur += ch; if (ch === quote) quote = ''; continue; }
+        if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+        if (ch === '(') depth++; if (ch === ')') depth--;
+        if (depth === 0 && text.slice(i, i + kw.length + 2).toUpperCase() === ` ${kw} `) {
+          parts.push(cur); cur = ''; i += kw.length + 1; continue;
+        }
+        cur += ch;
+      }
+      parts.push(cur); return parts;
+    };
+    const orParts = splitTop(condition, 'OR');
+    if (orParts.length > 1) return orParts.some(p => evalCondition(e, p.trim()));
+    const andParts = splitTop(condition, 'AND');
+    if (andParts.length > 1) return andParts.every(p => evalCondition(e, p.trim()));
+    let cond = condition.trim();
+    if (cond.startsWith('(') && cond.endsWith(')')) cond = cond.slice(1, -1).trim();
+    const m = /^([\w.]+)\s*(==|!=|>=|<=|>|<|CONTAINS)\s*(.+)$/i.exec(cond);
+    if (!m) return false;
+    const [, field, opRaw, rawRight] = m;
+    const right = rawRight.trim().replace(/^["']|["']$/g, '');
+    const val = fieldVal(e, field);
+    const op = opRaw.toUpperCase();
+    if (op === 'CONTAINS') return String(val ?? '').toLowerCase().includes(right.toLowerCase());
+    if (op === '==') return String(val ?? '').toLowerCase() === right.toLowerCase();
+    if (op === '!=') return String(val ?? '').toLowerCase() !== right.toLowerCase();
+    // Numeric or date comparison (timestamps compare as dates).
+    const dateVal = field === 'timestamp' ? Date.parse(String(val)) : NaN;
+    const dateRight = Date.parse(right);
+    const a = !isNaN(dateVal) && !isNaN(dateRight) ? dateVal : Number(val);
+    const b = !isNaN(dateVal) && !isNaN(dateRight) ? dateRight : Number(right);
+    if (isNaN(a) || isNaN(b)) return false;
+    return op === '>=' ? a >= b : op === '<=' ? a <= b : op === '>' ? a > b : a < b;
+  };
 
   for (const line of lines) {
     const cleanLine = line.startsWith('|') ? line.substring(1).trim() : line;
-
-    if (cleanLine.toUpperCase().startsWith('FROM')) {
+    const upper = cleanLine.toUpperCase();
+    if (upper.startsWith('FROM')) {
       const dataset = cleanLine.substring(4).trim().toLowerCase();
       if (dataset !== '*' && dataset !== 'all') {
         results = results.filter(e => e.event.dataset.toLowerCase().includes(dataset) || dataset.includes(e.event.dataset.toLowerCase()));
       }
-    } else if (cleanLine.toUpperCase().startsWith('WHERE')) {
+    } else if (upper.startsWith('WHERE')) {
       const condition = cleanLine.substring(5).trim();
-      
-      // Simple condition parsers
-      if (condition.includes('==')) {
-        const [left, right] = condition.split('==').map(s => s.trim().replace(/^["']|["']$/g, ''));
-        results = results.filter(e => {
-          const val = getNestedValue(e, left);
-          return String(val).toLowerCase() === right.toLowerCase();
-        });
-      } else if (condition.toUpperCase().includes('CONTAINS')) {
-        const parts = condition.split(/CONTAINS/i).map(s => s.trim().replace(/^["']|["']$/g, ''));
-        const [left, right] = parts;
-        results = results.filter(e => {
-          const val = getNestedValue(e, left);
-          return String(val || '').toLowerCase().includes(right.toLowerCase());
-        });
-      } else if (condition.includes('>=')) {
-        const [left, right] = condition.split('>=').map(s => s.trim());
-        const num = parseFloat(right);
-        results = results.filter(e => {
-          const val = getNestedValue(e, left);
-          return typeof val === 'number' && val >= num;
-        });
-      } else if (condition.includes('>')) {
-        const [left, right] = condition.split('>').map(s => s.trim());
-        const num = parseFloat(right);
-        results = results.filter(e => {
-          const val = getNestedValue(e, left);
-          return typeof val === 'number' && val > num;
+      results = results.filter(e => evalCondition(e, condition));
+    } else if (upper.startsWith('TIMERANGE') || upper.startsWith('TIME RANGE')) {
+      // | TIMERANGE last 24h   | TIMERANGE 2026-01-01 TO 2026-01-02
+      const spec = cleanLine.replace(/^time\s?range/i, '').trim();
+      const last = /^last\s+(\d+(?:\.\d+)?)\s*(m|min|h|hr|d|day)/i.exec(spec);
+      if (last) {
+        const mult: any = { m: 6e4, min: 6e4, h: 36e5, hr: 36e5, d: 864e5, day: 864e5 };
+        const cutoff = Date.now() - Number(last[1]) * mult[last[2].toLowerCase()];
+        results = results.filter(e => Date.parse(e.timestamp) >= cutoff);
+      } else {
+        const range = /^(\S+)\s+TO\s+(\S+)$/i.exec(spec);
+        if (range) results = results.filter(e => {
+          const t = Date.parse(e.timestamp);
+          return t >= Date.parse(range[1]) && t <= Date.parse(range[2]);
         });
       }
-    } else if (cleanLine.toUpperCase().startsWith('GROUP BY')) {
-      const fields = cleanLine.substring(8).trim().split(',').map(s => s.trim());
-      groupByFields = fields;
-    } else if (cleanLine.toUpperCase().startsWith('SORT')) {
-      const parts = cleanLine.substring(4).trim().split(' ');
-      sortField = parts[0] || 'timestamp';
-      sortDir = (parts[1] || 'DESC').toUpperCase();
-    } else if (cleanLine.toUpperCase().startsWith('LIMIT')) {
+    } else if (upper.startsWith('GROUP BY')) {
+      groupByFields = cleanLine.substring(8).trim().split(',').map(s => s.trim()).filter(Boolean);
+    } else if (upper.startsWith('STATS')) {
+      const by = /count\s*\(\s*\)\s*(?:by\s+([\w.]+))?/i.exec(cleanLine);
+      statsField = by?.[1] || groupByFields[0] || 'event.category';
+    } else if (upper.startsWith('CORRELATE')) {
+      correlateField = cleanLine.substring(9).trim().split(/\s+/)[0] || 'host';
+    } else if (upper.startsWith('SORT')) {
+      const parts = cleanLine.substring(4).trim().split(/\s+/);
+      sortField = parts[0] || 'timestamp'; sortDir = (parts[1] || 'DESC').toUpperCase();
+    } else if (upper.startsWith('LIMIT')) {
       const lim = parseInt(cleanLine.substring(5).trim(), 10);
       if (!isNaN(lim)) limit = lim;
     }
   }
 
-  // Sort
   results.sort((a, b) => {
-    const valA = getNestedValue(a, sortField);
-    const valB = getNestedValue(b, sortField);
+    const valA = fieldVal(a, sortField), valB = fieldVal(b, sortField);
     if (valA === valB) return 0;
-    if (sortDir === 'ASC') {
-      return valA > valB ? 1 : -1;
-    }
-    return valA < valB ? 1 : -1;
+    return sortDir === 'ASC' ? (valA > valB ? 1 : -1) : (valA < valB ? 1 : -1);
   });
-
   const totalHits = results.length;
-  const sliced = results.slice(0, limit);
 
-  // Flatten for table display
-  const rows = sliced.map(e => ({
-    timestamp: e.timestamp,
-    category: e.event.category,
-    action: e.event.action,
-    outcome: e.event.outcome,
-    host: e.host?.name || '',
-    user: e.user?.name || '',
-    process: e.process?.name || '',
-    threat: e.threat?.indicator || '',
-    technique: e.threat?.technique || '',
-    riskScore: e.risk?.score ?? null,
-    severity: e.risk?.severity || '',
-    raw: e
-  }));
-
-  const columns = ['timestamp', 'category', 'action', 'outcome', 'host', 'user', 'process', 'threat', 'technique', 'riskScore', 'severity'];
-  const executionTimeMs = Date.now() - startTime;
-
-  return {
-    columns,
-    rows,
-    totalHits,
-    executionTimeMs
+  const aggregate = (field: string) => {
+    const buckets = new Map<string, number>();
+    for (const e of results) {
+      const key = String(fieldVal(e, field) ?? '(none)');
+      buckets.set(key, (buckets.get(key) || 0) + 1);
+    }
+    return { field, buckets: [...buckets].map(([key, count]) => ({ key, count }))
+      .sort((a, b) => b.count - a.count) };
   };
+  const aggregations: any[] = [];
+  for (const f of groupByFields) aggregations.push(aggregate(f));
+  if (statsField && !groupByFields.includes(statsField)) aggregations.push(aggregate(statsField));
+  if (correlateField) {
+    const agg = aggregate(correlateField);
+    agg.buckets = agg.buckets.filter(b => b.count >= 2);
+    aggregations.push({ ...agg, correlated: true });
+  }
+
+  // STATS/GROUP BY/CORRELATE return aggregation rows, not raw events.
+  const aggField = statsField || groupByFields[0] || correlateField;
+  if (aggField) {
+    const agg = aggregations.find(a => a.field === aggField) || aggregate(aggField);
+    const rows = agg.buckets.slice(0, limit).map(b => ({ [aggField]: b.key, count: b.count }));
+    return { columns: [aggField, 'count'], rows, totalHits,
+      executionTimeMs: Date.now() - startTime, aggregations } as HqlQueryResult;
+  }
+
+  const rows = results.slice(0, limit).map(e => ({
+    timestamp: e.timestamp, category: e.event.category, action: e.event.action,
+    outcome: e.event.outcome, host: e.host?.name || '', user: e.user?.name || '',
+    process: e.process?.name || '', threat: e.threat?.indicator || '',
+    technique: e.threat?.technique || '', riskScore: e.risk?.score ?? null,
+    severity: e.risk?.severity || '', raw: e,
+  }));
+  return {
+    columns: ['timestamp','category','action','outcome','host','user','process','threat','technique','riskScore','severity'],
+    rows, totalHits, executionTimeMs: Date.now() - startTime,
+    ...(aggregations.length ? { aggregations } : {}),
+  } as HqlQueryResult;
 }
 
 function getNestedValue(obj: any, path: string): any {

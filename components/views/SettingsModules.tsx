@@ -221,6 +221,7 @@ export const ApiView: React.FC = () => {
         <div className="bg-slate-900 p-4 rounded-xl font-mono text-xs text-emerald-400 border border-slate-800 overflow-x-auto shadow-inner">
           {`curl -X POST "${window.location.origin}/api/security-events" \\
   -H "Content-Type: application/json" \\
+  -H "x-api-key: <your-ingestion-api-key>" \\
   -d '{
     "agentName": "<agent-name>",
     "ruleId": "1005",
