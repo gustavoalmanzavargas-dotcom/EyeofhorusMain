@@ -26,6 +26,13 @@
 //   eyeofhorus-agent.mjs run [--config path]
 //   eyeofhorus-agent.mjs enroll --server URL --key KEY [--config path]
 //   eyeofhorus-agent.mjs status|scan [paths...]|update-signatures
+//   eyeofhorus-agent.mjs check-update [--apply]|rollback-update
+// Update framework: the agent polls a SEPARATE update server
+// (config updateServerUrl, pushed by the console on heartbeat), verifies
+// the Ed25519-signed manifest against the pinned public key and the
+// artifact SHA-256 before staging/applying, keeps the previous build
+// for rollback, and reports the outcome to the console. A bad signature
+// or hash is refused and reported -- never applied.
 //   eyeofhorus-agent.mjs uninstall --unlock-token TOKEN   (console-issued)
 //   eyeofhorus-agent.mjs stop                            (refused: tamper lock)
 import fs from 'node:fs';
@@ -82,13 +89,21 @@ function loadConfig(args) {
     scanPaths: Array.isArray(cfg.scanPaths) && cfg.scanPaths.length ? cfg.scanPaths : defaultScanPaths(),
     statusPort: Number(cfg.statusPort ?? 8917),
     abuseChAuthKey: cfg.abuseChAuthKey || process.env.ABUSE_CH_AUTH_KEY || '',
+    // Client binding (pre-bound installer) + update-framework connection.
+    instanceId: args.instance || cfg.instanceId || process.env.EOH_INSTANCE_ID || '',
+    licenseId: cfg.licenseId || process.env.EOH_LICENSE_ID || '',
+    bindingToken: cfg.bindingToken || (String(cfg.key || '').startsWith('eoh_bind_') ? cfg.key : ''),
+    updateServerUrl: (args['update-server'] || cfg.updateServerUrl || process.env.EOH_UPDATE_SERVER || '').replace(/\/+$/, ''),
+    updateChannel: cfg.updateChannel || 'stable',
+    updatePublicKeyPem: cfg.updatePublicKeyPem || process.env.EOH_UPDATE_PUBLIC_KEY_PEM || '',
+    updateCheckHours: Number(cfg.updateCheckHours ?? 6),
     configPath: cfg.configPath || configPath,
   };
   return cfg;
 }
 function saveConfig(cfg) {
   fs.mkdirSync(path.dirname(cfg.configPath), { recursive: true });
-  const { configPath, ...persist } = cfg;
+  const { configPath, _daemon, ...persist } = cfg;
   fs.writeFileSync(configPath, JSON.stringify(persist, null, 2), { mode: 0o600 });
   try { fs.chmodSync(configPath, 0o600); } catch { /* windows */ }
 }
@@ -309,6 +324,11 @@ function telemetry(cfg) {
     },
     lastScan: lastScan ? { finishedAt: lastScan.finishedAt, detections: lastScan.detections?.length ?? 0, filesScanned: lastScan.filesScanned } : null,
     quarantineCount: Array.isArray(vault) ? vault.length : 0,
+    update: (() => { const u = readJson(stateFile(cfg, 'update.json'), null);
+      return { version: AGENT_VERSION, channel: cfg.updateChannel,
+        updateServerConfigured: !!cfg.updateServerUrl,
+        lastCheckAt: u?.lastCheckAt || null, state: u?.state || 'never-checked',
+        toVersion: u?.toVersion || null, detail: u?.detail || '' }; })(),
   };
 }
 
@@ -333,12 +353,16 @@ async function enroll(cfg) {
   const res = await api(cfg, 'POST', '/api/agents/enroll', {
     name: os.hostname(), hostname: os.hostname(), ip: primaryIp(), os: osPretty(),
     key: cfg.key, version: AGENT_VERSION, machineId: cfg.machineId,
+    instanceId: cfg.instanceId || undefined,
+    bindingToken: cfg.bindingToken || undefined,
     hardware: { cpuName: os.cpus()[0]?.model || '', cores: String(os.cpus().length), ram: `${(os.totalmem() / 1073741824).toFixed(1)} GB` },
     packages: inv?.packages || [], processes: inv?.processes || [],
     telemetry: telemetry(cfg),
   });
   cfg.agentId = res.agentId || res.agent?.id || cfg.agentId;
-  if (res.agentKey) cfg.key = res.agentKey; // per-agent key minted from shared enrollment key
+  if (res.instanceId) cfg.instanceId = res.instanceId;
+  if (res.agentKey) cfg.key = res.agentKey; // per-agent key minted from shared/binding key
+  applyUpdateDirective(cfg, res.updateDirective);
   saveConfig(cfg);
   log(`enrolled as agent ${cfg.agentId} (${os.hostname()})`);
   return res;
@@ -1242,6 +1266,9 @@ async function executeCommand(cfg, cmd) {
     case 'snapshot_create': return snapshotCreate(cfg, p);
     case 'rollback_restore': return rollbackRestore(cfg, p);
     case 'patch_package': return patchPackage(p);
+    case 'check_update': return checkForUpdate(cfg, { apply: false });
+    case 'apply_update': return checkForUpdate(cfg, { apply: true, forceVersion: p.version || '' });
+    case 'rollback_update': return rollbackUpdate(cfg);
     case 'uninstall': {
       // Console-initiated only: this command can only arrive over the
       // authenticated command channel. Ack first, then remove ourselves.
@@ -1252,6 +1279,155 @@ async function executeCommand(cfg, cmd) {
     default: throw new Error(`unknown command type: ${cmd.type}`);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Update-framework client (separate update server; signed manifests)
+// ---------------------------------------------------------------------------
+function compareVersions(a, b) {
+  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) < (pb[i] || 0) ? -1 : 1;
+  }
+  return 0;
+}
+// Canonical signed bytes; keep in sync with server/agentUpdates.ts.
+function canonicalManifest(m) {
+  return JSON.stringify({ version: m.version, channel: m.channel, url: m.url,
+    sha256: m.sha256, releasedAt: m.releasedAt });
+}
+function verifyManifest(manifest, publicKeyPem) {
+  try {
+    if (!manifest?.signature || !publicKeyPem) return false;
+    return crypto.verify(null, Buffer.from(canonicalManifest(manifest)),
+      crypto.createPublicKey(publicKeyPem), Buffer.from(manifest.signature, 'base64'));
+  } catch { return false; }
+}
+function recordUpdate(cfg, patch) {
+  const prev = readJson(stateFile(cfg, 'update.json'), {}) || {};
+  const next = { ...prev, ...patch, at: new Date().toISOString() };
+  writeJson(stateFile(cfg, 'update.json'), next);
+  return next;
+}
+async function reportUpdate(cfg, report) {
+  recordUpdate(cfg, { state: report.state, toVersion: report.toVersion || null,
+    detail: report.detail || '', lastCheckAt: new Date().toISOString() });
+  if (cfg.agentId && cfg.key && !String(cfg.key).startsWith('eoh_bind_')) {
+    await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/update-report`,
+      { fromVersion: AGENT_VERSION, channel: cfg.updateChannel, ...report }).catch(() => {});
+  }
+  return report;
+}
+function applyUpdateDirective(cfg, directive) {
+  if (!directive?.configured) return;
+  let changed = false;
+  if (directive.updateServerUrl && directive.updateServerUrl !== cfg.updateServerUrl) {
+    cfg.updateServerUrl = directive.updateServerUrl; changed = true;
+  }
+  if (directive.channel && directive.channel !== cfg.updateChannel) {
+    cfg.updateChannel = directive.channel; changed = true;
+  }
+  if (directive.signingPublicKeyPem && directive.signingPublicKeyPem !== cfg.updatePublicKeyPem) {
+    cfg.updatePublicKeyPem = directive.signingPublicKeyPem; changed = true;
+  }
+  if (directive.checkIntervalHours) cfg.updateCheckHours = directive.checkIntervalHours;
+  if (changed) { try { saveConfig(cfg); } catch { /* read-only config */ } }
+  // Staged rollout / rollback directives act once per target version.
+  const seen = readJson(stateFile(cfg, 'update.json'), {}) || {};
+  if (directive.action === 'apply' && seen.directiveTarget !== directive.targetVersion) {
+    recordUpdate(cfg, { directiveTarget: directive.targetVersion });
+    checkForUpdate(cfg, { apply: true }).catch((e) => log(`directed update failed: ${e.message}`));
+  } else if (directive.action === 'rollback' && seen.directiveTarget !== `rollback:${directive.rollbackVersion}`) {
+    recordUpdate(cfg, { directiveTarget: `rollback:${directive.rollbackVersion}` });
+    rollbackUpdate(cfg).catch((e) => log(`directed rollback failed: ${e.message}`));
+  }
+}
+async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
+  if (!cfg.updateServerUrl)
+    return reportUpdate(cfg, { state: 'not-configured',
+      detail: 'No update server configured (separate system; console pushes UPDATE_SERVER_URL + signing key).' });
+  if (!cfg.updatePublicKeyPem)
+    return reportUpdate(cfg, { state: 'refused', signatureValid: false,
+      detail: 'No pinned update signing public key; refusing to trust any manifest.' });
+  const qs = new URLSearchParams({ channel: cfg.updateChannel, currentVersion: AGENT_VERSION,
+    agentId: cfg.agentId || '', instanceId: cfg.instanceId || '' });
+  const res = await fetch(`${cfg.updateServerUrl}/manifest?${qs}`,
+    { signal: AbortSignal.timeout(30000) });
+  if (res.status === 204 || res.status === 404)
+    return reportUpdate(cfg, { state: 'up-to-date', detail: `No manifest on channel ${cfg.updateChannel}.` });
+  if (!res.ok) throw new Error(`update server manifest HTTP ${res.status}`);
+  const manifest = await res.json();
+  const signatureValid = verifyManifest(manifest, cfg.updatePublicKeyPem);
+  if (!signatureValid)
+    return reportUpdate(cfg, { state: 'refused', signatureValid: false,
+      toVersion: manifest.version || null,
+      detail: 'Manifest Ed25519 signature INVALID; update refused, nothing downloaded or applied.' });
+  const isRollbackTarget = forceVersion && manifest.version === forceVersion;
+  if (!isRollbackTarget && compareVersions(manifest.version, AGENT_VERSION) <= 0)
+    return reportUpdate(cfg, { state: 'up-to-date', signatureValid: true,
+      toVersion: manifest.version, detail: `Manifest ${manifest.version} is not newer than ${AGENT_VERSION}.` });
+  if (!apply)
+    return reportUpdate(cfg, { state: 'update-available', signatureValid: true,
+      toVersion: manifest.version, detail: `Signed update ${manifest.version} available on ${manifest.channel}.` });
+  // Download + hash-verify + syntax-check the staged build before touching SELF.
+  const artifactUrl = new URL(manifest.url, `${cfg.updateServerUrl}/`).toString();
+  const dl = await fetch(artifactUrl, { signal: AbortSignal.timeout(120000) });
+  if (!dl.ok) throw new Error(`artifact download HTTP ${dl.status}`);
+  const bytes = Buffer.from(await dl.arrayBuffer());
+  const sha = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (sha !== String(manifest.sha256 || '').toLowerCase())
+    return reportUpdate(cfg, { state: 'refused', signatureValid: true, toVersion: manifest.version,
+      detail: `Artifact SHA-256 mismatch (got ${sha}); update refused.` });
+  const stageDir = path.join(cfg.stateDir, 'updates', String(manifest.version));
+  fs.mkdirSync(stageDir, { recursive: true });
+  const staged = path.join(stageDir, 'eyeofhorus-agent.mjs');
+  fs.writeFileSync(staged, bytes);
+  const check = spawnSync(process.execPath, ['--check', staged], { encoding: 'utf8', timeout: 30000 });
+  if (check.status !== 0)
+    return reportUpdate(cfg, { state: 'refused', signatureValid: true, toVersion: manifest.version,
+      detail: `Staged build failed syntax check; update refused. ${(check.stderr || '').slice(0, 200)}` });
+  // Back up the running build for rollback, then swap.
+  const backupDir = path.join(cfg.stateDir, 'updates', 'backup');
+  fs.mkdirSync(backupDir, { recursive: true });
+  fs.copyFileSync(SELF, path.join(backupDir, 'eyeofhorus-agent.mjs'));
+  writeJson(path.join(backupDir, 'backup.json'),
+    { version: AGENT_VERSION, backedUpAt: new Date().toISOString() });
+  fs.copyFileSync(staged, SELF);
+  const report = await reportUpdate(cfg, { state: 'applied', signatureValid: true,
+    toVersion: manifest.version,
+    detail: `Updated ${AGENT_VERSION} -> ${manifest.version} (signed manifest + SHA-256 verified); previous build backed up for rollback.` });
+  scheduleRestart(cfg, `update to ${manifest.version}`);
+  return report;
+}
+async function rollbackUpdate(cfg) {
+  const backupDir = path.join(cfg.stateDir, 'updates', 'backup');
+  const backupFile = path.join(backupDir, 'eyeofhorus-agent.mjs');
+  const meta = readJson(path.join(backupDir, 'backup.json'), null);
+  if (!fs.existsSync(backupFile) || !meta?.version)
+    return reportUpdate(cfg, { state: 'rollback-unavailable',
+      detail: 'No backed-up previous build on this host; nothing to roll back to.' });
+  const check = spawnSync(process.execPath, ['--check', backupFile], { encoding: 'utf8', timeout: 30000 });
+  if (check.status !== 0)
+    return reportUpdate(cfg, { state: 'refused', detail: 'Backed-up build failed syntax check; rollback refused.' });
+  fs.copyFileSync(backupFile, SELF);
+  const report = await reportUpdate(cfg, { state: 'rolled-back', toVersion: meta.version,
+    detail: `Rolled back ${AGENT_VERSION} -> ${meta.version} from local backup.` });
+  scheduleRestart(cfg, `rollback to ${meta.version}`);
+  return report;
+}
+function scheduleRestart(cfg, reason) {
+  if (process.env.EOH_UPDATE_NO_RESTART === '1' || !cfg._daemon) return;
+  // Ack first (command result / report), then restart into the new build.
+  setTimeout(() => {
+    writeJson(stateFile(cfg, 'authorized-shutdown.json'),
+      { at: new Date().toISOString(), reason });
+    const child = spawn(process.execPath, [SELF, 'run', '--config', cfg.configPath],
+      { detached: true, stdio: 'ignore' });
+    child.unref();
+    process.exit(0);
+  }, 2000);
+}
+
 async function pollCommands(cfg) {
   const res = await api(cfg, 'GET', `/api/agents/${encodeURIComponent(cfg.agentId)}/commands`);
   for (const cmd of res.commands || []) {
@@ -1271,6 +1447,7 @@ async function pollCommands(cfg) {
 async function heartbeat(cfg) {
   await flushTamperQueue(cfg).catch(() => {});
   const res = await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/heartbeat`, telemetry(cfg));
+  applyUpdateDirective(cfg, res.updateDirective);
   return res;
 }
 
@@ -1327,6 +1504,7 @@ function startStatusServer(cfg) {
 // Daemon + CLI
 // ---------------------------------------------------------------------------
 async function runDaemon(cfg) {
+  cfg._daemon = true;
   fs.mkdirSync(cfg.stateDir, { recursive: true });
   if (!cfg.key) throw new Error('no registration key: enroll first (eyeofhorus-agent enroll --server URL --key KEY)');
   // Tamper lock: a local stop signal without console authorization is
@@ -1360,7 +1538,7 @@ async function runDaemon(cfg) {
     .then((inventory) => api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/inventory`, { inventory }))
     .catch((e) => log(`inventory ship failed: ${e.message}`));
 
-  let lastHeartbeat = Date.now(), lastInventory = Date.now(), lastCanaryCheck = 0;
+  let lastHeartbeat = Date.now(), lastInventory = Date.now(), lastCanaryCheck = 0, lastUpdateCheck = Date.now();
   let lastSigUpdate = Date.now(), lastScan = Date.now();
   const scanState = readJson(stateFile(cfg, 'last-scan.json'), null);
   if (scanState?.finishedAt) lastScan = Date.parse(scanState.finishedAt) || lastScan;
@@ -1389,6 +1567,12 @@ async function runDaemon(cfg) {
       collectInventory()
         .then((inventory) => api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/inventory`, { inventory }))
         .catch((e) => log(`inventory ship failed: ${e.message}`));
+    }
+    if (cfg.updateServerUrl && cfg.updateCheckHours > 0 && now - lastUpdateCheck >= cfg.updateCheckHours * 3600 * 1000) {
+      lastUpdateCheck = now;
+      checkForUpdate(cfg, { apply: false })
+        .then((r) => log(`update check: ${r.state} ${r.detail || ''}`))
+        .catch((e) => log(`update check failed: ${e.message}`));
     }
     if (cfg.signatureIntervalHours > 0 && now - lastSigUpdate >= cfg.signatureIntervalHours * 3600 * 1000) {
       lastSigUpdate = now;
@@ -1432,6 +1616,12 @@ async function main() {
     case 'update-signatures':
       console.log(JSON.stringify(await updateSignatures(cfg), null, 2));
       return;
+    case 'check-update':
+      console.log(JSON.stringify(await checkForUpdate(cfg, { apply: !!args.apply }), null, 2));
+      return;
+    case 'rollback-update':
+      console.log(JSON.stringify(await rollbackUpdate(cfg), null, 2));
+      return;
     case 'stop':
       await reportTamper(cfg, 'stop-attempt', 'local "stop" command refused by tamper lock');
       console.error('Refused: the Eyeofhorus agent is tamper-locked. Stop/uninstall it from the web console, or use a console-issued unlock token. This attempt was reported.');
@@ -1471,7 +1661,7 @@ async function main() {
       return;
     }
     default:
-      console.error(`unknown command: ${command} (run|enroll|status|scan|update-signatures|uninstall|stop)`);
+      console.error(`unknown command: ${command} (run|enroll|status|scan|update-signatures|check-update|rollback-update|uninstall|stop)`);
       process.exit(2);
   }
 }

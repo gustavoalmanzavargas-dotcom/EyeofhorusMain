@@ -166,9 +166,14 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
     // not configured -- shown honestly, never invented.
     const [signatures, setSignatures] = useState<any | null>(null);
     const [signaturesChecked, setSignaturesChecked] = useState(false);
+    // Agent health + update-framework status (master licensing module).
+    const [fleet, setFleet] = useState<any | null>(null);
+    const [updates, setUpdates] = useState<any | null>(null);
 
     useEffect(() => {
         let cancelled = false;
+        api.probeOptional('/api/master/agent-health').then((d) => { if (!cancelled) setFleet(d); });
+        api.probeOptional('/api/agent-updates/status').then((d) => { if (!cancelled) setUpdates(d); });
         api.probeOptional('/api/signatures/status').then((data) => {
             if (cancelled) return;
             setSignatures(data);
@@ -257,6 +262,18 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                         : 'AV signature status: checking…'}</span>
                 )}
             </div>
+
+            {(fleet || updates) && (
+                <div className="p-4 bg-white dark:bg-gray-800/90 border border-slate-200 dark:border-gray-800 rounded-2xl flex items-center space-x-3 text-xs font-semibold text-slate-700 dark:text-gray-300">
+                    <ShieldCheck size={18} className="shrink-0 text-indigo-500" />
+                    <span>
+                        {fleet ? `Fleet health: ${fleet.summary.online}/${fleet.summary.total} online, average score ${fleet.summary.averageScore ?? '—'}/100 (${fleet.summary.bands.healthy} healthy, ${fleet.summary.bands.degraded} degraded, ${fleet.summary.bands.critical} critical), ${fleet.summary.signatureStale} stale signatures, ${fleet.summary.isolated} isolated. ` : ''}
+                        {updates ? (updates.configured
+                            ? `Updates: target ${updates.config.targetVersion || '—'} on ${updates.config.channel} at ${updates.config.rolloutPercent}% rollout (${Object.entries(updates.byCompliance || {}).map(([k, v]) => `${k}: ${v}`).join(', ') || 'no agents'}).`
+                            : 'Updates: no update server configured yet (separate system; set it via the agent-updates API).') : ''}
+                    </span>
+                </div>
+            )}
 
             {scanMessage && (
                 <div className="p-4 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-2xl flex items-center space-x-3 text-indigo-900 dark:text-indigo-200 text-xs font-semibold shadow-xs transition-all animate-fadeIn">

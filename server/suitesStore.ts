@@ -104,7 +104,8 @@ export class KvStore<T> {
   async save(): Promise<void> {
     if (this.cache === null) await this.load();
     const snapshot = JSON.parse(JSON.stringify(this.cache));
-    this.queue = this.queue.then(() => setStateValue(this.key, snapshot));
+    // A failed save must not poison every later save.
+    this.queue = this.queue.catch(() => undefined).then(() => setStateValue(this.key, snapshot));
     return this.queue;
   }
 

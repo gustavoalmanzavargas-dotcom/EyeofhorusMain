@@ -67,13 +67,14 @@ import {
 } from './server/additions';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
-  resetAgentChannel, enrichAgent,
+  resetAgentChannel, enrichAgent, queueCommand,
 } from './server/agentChannel';
 import {
   getNeuralState, setNeuralState, clearNeuralState, triageAlert, escalate,
   neuralEnabled, anomalyScan,
 } from './server/neural/engine';
 import { registerNeuralRoutes } from './server/neural/routes';
+import { registerMasterRoutes, verifyBindingTokenSync } from './server/masterLicensing';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -941,13 +942,16 @@ async function startServer() {
     // (per-target token) authenticate inside the additions module.
     if (req.path.startsWith('/additions/identity/webhook/') ||
         req.path.startsWith('/phishing/track/')) return next();
+    // Client-bound agent download: the signed binding token in the query
+    // is the credential (verified inside the master-licensing module).
+    if (req.method === 'GET' && req.path.startsWith('/master/agent-download/')) return next();
 
     const agentKey = req.get('x-agent-key') || '';
     const isAgentRoute =
       (req.method === 'POST' && req.path === '/agents/enroll') ||
       (req.method === 'POST' && /^\/agents\/[^/]+\/heartbeat$/.test(req.path)) ||
       (/^\/agents\/[^/]+\/inventory$/.test(req.path)) ||
-      (/^\/agents\/[^/]+\/(commands(\/[^/]+\/result)?|telemetry|tamper-event|canary-event|unlock\/verify)$/.test(req.path)) ||
+      (/^\/agents\/[^/]+\/(commands(\/[^/]+\/result)?|telemetry|tamper-event|canary-event|unlock\/verify|update-report)$/.test(req.path)) ||
       (req.method === 'GET' && (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1' ||
         req.path.startsWith('/agent-bundle/')));
 
@@ -958,8 +962,11 @@ async function startServer() {
       const matchesAgent = inventoryOrHeartbeatId
         ? agents.some((a) => (a.id === inventoryOrHeartbeatId || a.name === inventoryOrHeartbeatId) && timingSafeEqualStr(presented, a.key))
         : agents.some((a) => timingSafeEqualStr(presented, a.key));
-      if (matchesGlobal || matchesAgent) {
-        req.auth = { agent: true, viaGlobalKey: matchesGlobal && !matchesAgent };
+      // Client-bound binding token: signed, tenant+license pinned; valid
+      // as the enrollment/installer credential for that client only.
+      const bound = verifyBindingTokenSync(presented);
+      if (matchesGlobal || matchesAgent || bound) {
+        req.auth = { agent: true, viaGlobalKey: matchesGlobal && !matchesAgent, boundInstanceId: bound?.instanceId };
         return next();
       }
       // Fall through to Bearer auth so a signed-in operator (and the UI's
@@ -2692,6 +2699,18 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getVulns: () => vulnerabilities,
     getConfig: () => ({ systemConfig, integrationsConfig }),
     audit,
+  });
+
+  // Master licensing (Gustavo's main instance), client-bound agent
+  // distribution, auto-isolate policy, agent health, and the agent
+  // update-framework connection (server/masterLicensing.ts +
+  // server/agentUpdates.ts).
+  registerMasterRoutes(app, {
+    getAgents: () => agents,
+    getInstances: () => instances,
+    saveState,
+    queueCommand: (agent, type, params, createdBy) =>
+      queueCommand(agentChannelCtx, agent, type, params, createdBy),
   });
 
   // Unknown API routes get a JSON 404, not the SPA shell.
