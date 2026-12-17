@@ -14,9 +14,7 @@ export const HorusDataPlatformView: React.FC = () => {
   const [healthSummary, setHealthSummary] = useState<any>(null);
 
   // AI Parser state
-  const [rawLogInput, setRawLogInput] = useState<string>(
-    'Aug 14 14:16:12 win-dc-primary Microsoft-Windows-Security-Auditing[4625]: An account failed to log on. Subject: Security ID: S-1-0-0 Account Name: - Account Domain: - Logon ID: 0x0 Logon Type: 10 Account For Which Logon Failed: Security ID: S-1-0-0 Account Name: admin.root Account Domain: CYVERAX Failure Information: Failure Reason: Unknown user name or bad password. Status: 0xC000006D Sub Status: 0xC000006A Network Information: Workstation Name: WORKSTATION-01 Source Network Address: 185.220.101.45 Source Port: 51240'
-  );
+  const [rawLogInput, setRawLogInput] = useState<string>('');
   const [isParsing, setIsParsing] = useState(false);
   const [parsedHscJson, setParsedHscJson] = useState<any>(null);
 
@@ -30,9 +28,9 @@ export const HorusDataPlatformView: React.FC = () => {
         api.getDataHealth(),
         api.getDataLifecycles()
       ]);
-      setLogSources(healthData.sources);
+      setLogSources(healthData.sources || []);
       setHealthSummary(healthData.summary);
-      setLifecycles(lifecycleData);
+      setLifecycles(Array.isArray(lifecycleData) ? lifecycleData : []);
     } catch (e) {
       console.error(e);
     }
@@ -108,21 +106,21 @@ export const HorusDataPlatformView: React.FC = () => {
                 <div className="text-2xl font-black font-mono text-emerald-500">
                   {healthSummary.activeConnectors} Operational
                 </div>
-                <div className="text-[11px] text-slate-400">0 dropped buffers</div>
+                <div className="text-[11px] text-slate-400">As returned by the server</div>
               </Card>
               <Card className="p-4 space-y-1">
                 <div className="text-[10px] uppercase font-bold text-slate-400">Connector Health Status</div>
                 <div className="text-2xl font-black font-mono text-red-500">
                   {healthSummary.failingConnectors} Offline
                 </div>
-                <div className="text-[11px] text-red-400">Legacy Juniper VPN requires reconnection</div>
+                <div className="text-[11px] text-red-400">{healthSummary.failingConnectors > 0 ? 'See connector list below' : 'No offline connectors reported'}</div>
               </Card>
               <Card className="p-4 space-y-1">
                 <div className="text-[10px] uppercase font-bold text-slate-400">Average Parsing Latency</div>
                 <div className="text-2xl font-black font-mono text-indigo-600 dark:text-indigo-400">
                   {healthSummary.avgPipelineLatencyMs} ms
                 </div>
-                <div className="text-[11px] text-emerald-500 font-bold">Near-Zero Index Lag</div>
+                <div className="text-[11px] text-emerald-500 font-bold">As returned by the server</div>
               </Card>
             </div>
           )}
@@ -141,6 +139,9 @@ export const HorusDataPlatformView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-gray-800 font-medium">
+                {logSources.length === 0 && (
+                  <tr><td colSpan={7} className="py-8 px-4 text-center text-slate-400 italic">No data yet — configure integration to add a log source.</td></tr>
+                )}
                 {logSources.map((src) => (
                   <tr key={src.id} className="hover:bg-slate-50 dark:hover:bg-gray-800/50">
                     <td className="py-3 px-4">
@@ -173,6 +174,9 @@ export const HorusDataPlatformView: React.FC = () => {
         </div>
       ) : activeTab === 'lifecycle' ? (
         <div className="space-y-6">
+          {lifecycles.length === 0 && (
+            <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — no storage lifecycle policies returned by the server.</Card>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             {lifecycles.map((tier) => (
               <Card key={tier.tier} className="p-5 space-y-3">
@@ -263,10 +267,8 @@ export const HorusDataPlatformView: React.FC = () => {
                 Migrate smoothly from legacy SIEM platforms. Paste your Elasticsearch EQL/KQL, Splunk SPL, or Microsoft Sentinel KQL query to convert it directly into equivalent HQL.
               </p>
               <div className="p-3 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 text-xs font-mono space-y-2">
-                <div className="text-slate-400 text-[10px]">Sample Splunk SPL Conversion:</div>
-                <div className="text-slate-700 dark:text-gray-300">index=windows EventCode=4688 Image="*powershell.exe" | stats count by host</div>
-                <div className="text-indigo-500 font-bold">↳ Converted to HQL:</div>
-                <div className="text-emerald-400">FROM endpoint.events | WHERE process.name == "powershell.exe" | GROUP BY host.name</div>
+                <div className="text-slate-400 text-[10px]">No data yet</div>
+                <div className="text-slate-700 dark:text-gray-300">Query transpilation is not configured yet.</div>
               </div>
             </Card>
 
@@ -275,15 +277,13 @@ export const HorusDataPlatformView: React.FC = () => {
                 <Server size={14} className="text-emerald-500" /> Multi-Tenant & Federated Search Routing
               </h3>
               <p className="text-xs text-slate-500 dark:text-gray-400 leading-relaxed">
-                Execute cross-cluster queries across hybrid cloud, on-premises datacenters, MSSP client tenants, and remote agent caches with complete data sovereignty.
+                Federated search clusters appear here once configured.
               </p>
               <div className="space-y-2 text-xs font-mono">
-                {['Primary AWS US-East Region (Cluster-01)', 'Azure EU-West GDPR Tenant (Cluster-02)', 'On-Premises High-Security Datacenter (Cluster-03)'].map((cl, i) => (
-                  <div key={i} className="p-2.5 bg-slate-50 dark:bg-gray-950 rounded-lg border border-slate-200 dark:border-gray-800 flex items-center justify-between">
-                    <span className="text-slate-700 dark:text-gray-300">{cl}</span>
-                    <span className="text-emerald-500 font-bold">Connected</span>
-                  </div>
-                ))}
+                <div className="p-2.5 bg-slate-50 dark:bg-gray-950 rounded-lg border border-slate-200 dark:border-gray-800 flex items-center justify-between">
+                  <span className="text-slate-700 dark:text-gray-300">No clusters configured</span>
+                  <span className="text-slate-400 font-bold">Configure integration</span>
+                </div>
               </div>
             </Card>
           </div>

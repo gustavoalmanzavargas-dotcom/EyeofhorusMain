@@ -16,7 +16,7 @@ export const HorusTimelineView: React.FC = () => {
   const [newItem, setNewItem] = useState<Partial<TimelineItem>>({
     summary: '',
     source: 'endpoint',
-    entity: 'win-dc-primary',
+    entity: '',
     mitreTactic: 'Execution',
     mitreTechnique: 'T1059.001',
     severity: 'HIGH',
@@ -32,7 +32,7 @@ export const HorusTimelineView: React.FC = () => {
   const loadTimeline = async () => {
     try {
       const data = await api.getTimeline();
-      setItems(data);
+      setItems(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error(e);
     }
@@ -54,9 +54,9 @@ export const HorusTimelineView: React.FC = () => {
         timestamp: new Date().toTimeString().split(' ')[0],
         source: (newItem.source as any) || 'endpoint',
         summary: newItem.summary,
-        entity: newItem.entity || 'Host / User',
-        mitreTactic: newItem.mitreTactic || 'Execution',
-        mitreTechnique: newItem.mitreTechnique || 'T1059',
+        entity: newItem.entity || '',
+        mitreTactic: newItem.mitreTactic || '',
+        mitreTechnique: newItem.mitreTechnique || '',
         severity: (newItem.severity as any) || 'HIGH',
         pinned: newItem.pinned !== false,
         notes: newItem.notes || ''
@@ -65,7 +65,7 @@ export const HorusTimelineView: React.FC = () => {
       setNewItem({
         summary: '',
         source: 'endpoint',
-        entity: 'win-dc-primary',
+        entity: '',
         mitreTactic: 'Execution',
         mitreTechnique: 'T1059.001',
         severity: 'HIGH',

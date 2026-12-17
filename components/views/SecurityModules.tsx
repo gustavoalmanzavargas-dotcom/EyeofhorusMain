@@ -17,14 +17,14 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
         level: 10,
         technique: 'T1059',
         tactic: 'Execution',
-        agentName: 'ubuntu-web-prod'
+        agentName: ''
     });
 
     const handleCreateEvent = async (e: React.FormEvent) => {
         e.preventDefault();
         await api.createSecurityEvent(newEvent);
         setIsCreateModalOpen(false);
-        setNewEvent({ description: '', rule: 'Custom Security Incident', level: 10, technique: 'T1059', tactic: 'Execution', agentName: 'ubuntu-web-prod' });
+        setNewEvent({ description: '', rule: 'Custom Security Incident', level: 10, technique: 'T1059', tactic: 'Execution', agentName: '' });
         if (onRefresh) onRefresh();
     };
 
@@ -112,7 +112,7 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
                     <div className="space-y-4 text-xs font-sans">
                         <div className="bg-slate-50 dark:bg-gray-900 p-4 rounded-2xl border border-slate-200 dark:border-gray-800 space-y-2">
                             <div className="flex justify-between items-center border-b border-slate-200 dark:border-gray-800 pb-2">
-                                <span className="font-bold text-slate-900 dark:text-white text-sm">{selectedAlert.rule || 'Security Incident'}</span>
+                                <span className="font-bold text-slate-900 dark:text-white text-sm">{selectedAlert.rule || 'No data yet'}</span>
                                 <span className={`px-2 py-0.5 rounded-full font-bold ${getAlertLevelColor(selectedAlert.level)}`}>
                                     Level {selectedAlert.level}
                                 </span>
@@ -215,7 +215,7 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
 
 export const FimView: React.FC<{ data: FimEvent[]; onRefresh?: () => void }> = ({ data, onRefresh }) => {
     const [isModalOpen, setIsModalOpen] = useState(false);
-    const [newEvent, setNewEvent] = useState({ agent: 'ubuntu-web-prod', type: 'Modified', path: '/etc/nginx/nginx.conf' });
+    const [newEvent, setNewEvent] = useState({ agent: '', type: 'Modified', path: '' });
 
     const handleCreate = async (e: React.FormEvent) => {
         e.preventDefault();

@@ -216,12 +216,6 @@ export const api = {
     return handleResponse<RansomwareCanary[]>(await authFetch(`${API_BASE}/huntress/canaries`));
   },
 
-  async triggerCanaryTest(id: string): Promise<{ success: boolean; canary: RansomwareCanary; alert: Alert; agentIsolated: boolean }> {
-    return handleResponse<{ success: boolean; canary: RansomwareCanary; alert: Alert; agentIsolated: boolean }>(await authFetch(`${API_BASE}/huntress/canaries/${id}/trigger-test`, {
-      method: 'POST'
-    }));
-  },
-
   // Webroot Web Threat Shield, DNS & Threat Intel
   async getDnsLogs(): Promise<DnsQueryLog[]> {
     return handleResponse<DnsQueryLog[]>(await authFetch(`${API_BASE}/webroot/dns-logs`));
@@ -350,18 +344,12 @@ export const api = {
     }));
   },
 
-  // DevTools & Simulation
+  // DevTools
   async testLog(logLine: string) {
     return handleResponse<any>(await authFetch(`${API_BASE}/devtools/test-log`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ logLine })
-    }));
-  },
-
-  async simulateThreat() {
-    return handleResponse<any>(await authFetch(`${API_BASE}/devtools/simulate-threat`, {
-      method: 'POST'
     }));
   },
 

@@ -30,9 +30,9 @@ export const HorusSuppressionView: React.FC = () => {
         api.getSecurityExceptions(),
         api.getEventFilters()
       ]);
-      setSuppressions(sData);
-      setExceptions(eData);
-      setFilters(fData);
+      setSuppressions(Array.isArray(sData) ? sData : []);
+      setExceptions(Array.isArray(eData) ? eData : []);
+      setFilters(Array.isArray(fData) ? fData : []);
     } catch (e) {
       console.error(e);
     }
@@ -57,7 +57,7 @@ export const HorusSuppressionView: React.FC = () => {
     try {
       await api.createSecurityException({
         ...newExc,
-        owner: 'SecOps Officer'
+        owner: ''
       });
       setIsAddModalOpen(false);
       setNewExc({ title: '', scope: 'Trusted Hash', targetValue: '', reason: '', expiration: '2026-12-31' });
@@ -196,12 +196,12 @@ export const HorusSuppressionView: React.FC = () => {
               </div>
               <div>
                 <div className="text-sm font-black text-white">Ingestion Pre-Filtering Savings Engine</div>
-                <div className="text-xs text-emerald-300">Eliminating redundant benign log churn at the ingestion tier.</div>
+                <div className="text-xs text-emerald-300">Configured ingestion filters and their estimated reduction.</div>
               </div>
             </div>
             <div className="text-right">
               <div className="text-2xl font-black font-mono text-emerald-400">-{totalReductionGb} GB / Day</div>
-              <div className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">Estimated Storage Cost Savings: ~$3,200/mo</div>
+              <div className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">Estimated reduction from configured filters</div>
             </div>
           </div>
 

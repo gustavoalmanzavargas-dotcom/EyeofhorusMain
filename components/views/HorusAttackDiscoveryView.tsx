@@ -27,9 +27,9 @@ export const HorusAttackDiscoveryView: React.FC = () => {
         api.getAttackDiscoveryStories(),
         api.getMlAnomalies()
       ]);
-      setStories(storyData);
+      setStories(Array.isArray(storyData) ? storyData : []);
       if (storyData.length > 0) setSelectedStory(storyData[0]);
-      setMlAnomalies(mlData);
+      setMlAnomalies(Array.isArray(mlData) ? mlData : []);
     } catch (e) {
       console.error(e);
     }
@@ -38,7 +38,7 @@ export const HorusAttackDiscoveryView: React.FC = () => {
   const handleContainAttack = async (id: string) => {
     try {
       await api.containAttackStory(id);
-      setContainmentResult(`Emergency Active Containment triggered for Attack Story ${id}: Isolated hosts win-dc-primary, ubuntu-web-prod; Revoked active Okta & Kerberos tickets for compromised accounts.`);
+      setContainmentResult(`Containment request submitted for Attack Story ${id}.`);
       loadData();
     } catch (e) {
       console.error(e);
@@ -109,6 +109,9 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
               Coalesced Attack Stories
             </h3>
             <div className="space-y-3">
+              {stories.length === 0 && (
+                <p className="text-xs text-slate-400 dark:text-gray-500 italic py-8 text-center">No data yet — connect an agent.</p>
+              )}
               {stories.map((story) => (
                 <div
                   key={story.id}
@@ -279,6 +282,9 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
       ) : (
         /* MACHINE LEARNING ANOMALIES TAB */
         <div className="space-y-4">
+          {mlAnomalies.length === 0 && (
+            <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent.</Card>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {mlAnomalies.map((anom) => (
               <Card key={anom.id} className="p-4 space-y-3 border-amber-500/20">

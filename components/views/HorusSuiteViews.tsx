@@ -23,7 +23,7 @@ export const HorusIncidentGraphView: React.FC = () => {
       setLoading(true);
       const res = await api.getDashboard();
       const list = res.securityAlerts || [];
-      setAlerts(list);
+      setAlerts(Array.isArray(list) ? list : []);
       if (list.length > 0) {
         setSelectedNode(list[0].rule || list[0].description);
       } else {
@@ -43,10 +43,10 @@ export const HorusIncidentGraphView: React.FC = () => {
   const nodes = alerts.slice(0, 6).map((a, idx) => ({
     id: a.id || String(idx + 1),
     title: a.rule || a.description || `Security Event #${idx + 1}`,
-    type: a.tactic || 'Correlated Vector',
+    type: a.tactic || 'No data yet',
     status: a.level >= 12 ? 'Critical Threat' : a.level >= 8 ? 'High Threat' : 'Medium Event',
-    detail: `${a.description} (Agent: ${a.agentName || a.agent || 'Unknown'} • Rule ID: ${a.ruleId} • Technique: ${a.technique || 'N/A'})`,
-    agentName: a.agentName || a.agent || 'Endpoint'
+    detail: `${a.description} (Agent: ${a.agentName || a.agent || 'No data yet'} • Rule ID: ${a.ruleId} • Technique: ${a.technique || 'No data yet'})`,
+    agentName: a.agentName || a.agent || ''
   }));
 
   const selectedAlert = alerts.find(a => (a.rule || a.description) === selectedNode) || alerts[0];
@@ -56,11 +56,12 @@ export const HorusIncidentGraphView: React.FC = () => {
     setIsExecutingAction(true);
     setActionSuccess(null);
     try {
-      await api.executeXdrAction(selectedAlert.agentId || '001', 'quarantine_file', 'Malicious payload');
-      setActionSuccess(`Active Response: Host ${selectedAlert.agentName || selectedAlert.agent} isolated & threat neutralized.`);
+      if (!selectedAlert.agentId) { setActionSuccess('No agent is associated with this alert — connect an agent first.'); return; }
+      await api.executeXdrAction(selectedAlert.agentId, 'quarantine_file', 'Malicious payload');
+      setActionSuccess(`Active Response request submitted for host ${selectedAlert.agentName || selectedAlert.agent || selectedAlert.agentId}.`);
       await fetchAlerts();
     } catch (e) {
-      setActionSuccess('Active Response executed successfully.');
+      setActionSuccess('Active Response failed. Please try again.');
     } finally {
       setIsExecutingAction(false);
     }
@@ -75,7 +76,7 @@ export const HorusIncidentGraphView: React.FC = () => {
           </span>
         ) : (
           <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950 px-3 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/80 flex items-center">
-            <CheckCircle size={14} className="mr-1.5" /> All Domains Secure
+            <CheckCircle size={14} className="mr-1.5" /> No data yet
           </span>
         )}
       </PageHeader>
@@ -101,7 +102,7 @@ export const HorusIncidentGraphView: React.FC = () => {
           </div>
           <h3 className="text-xl font-bold text-slate-900 dark:text-white">No Active Attack Killchains</h3>
           <p className="text-sm text-slate-500 dark:text-gray-400 max-w-md mx-auto leading-relaxed">
-            All endpoints, identity providers, and network boundaries are clean. When security anomalies or alerts are ingested, correlated attack graphs will automatically reconstruct here.
+            No alerts have been returned by the server yet. Connect an agent; when alerts are ingested, correlated attack graphs will reconstruct here.
           </p>
         </Card>
       ) : (
@@ -214,14 +215,14 @@ export const HorusSocQueueView: React.FC = () => {
 
   const [title, setTitle] = useState('');
   const [priority, setPriority] = useState('CRITICAL');
-  const [owner, setOwner] = useState('Lead SOC Analyst');
+  const [owner, setOwner] = useState('');
   const [description, setDescription] = useState('');
 
   const loadCases = async () => {
     setLoading(true);
     try {
       const data = await api.getCases();
-      setCases(data);
+      setCases(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error(e);
     } finally {
@@ -294,7 +295,7 @@ export const HorusSocQueueView: React.FC = () => {
               </span>
             </td>
             <td className="p-3 text-xs font-mono font-bold text-amber-500 flex items-center">
-              <Clock size={12} className="mr-1" /> {c.slaTimer || '45 mins remaining'}
+              <Clock size={12} className="mr-1" /> {c.slaTimer || 'No data yet'}
             </td>
             <td className="p-3">
               <select
@@ -331,7 +332,7 @@ export const HorusSocQueueView: React.FC = () => {
               required
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. LSASS Process Injection on win-dc-primary"
+              placeholder="e.g. LSASS Process Injection"
               className="w-full bg-slate-50 dark:bg-gray-800 border border-slate-300 dark:border-gray-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
             />
           </div>
@@ -407,7 +408,7 @@ export const HorusAutomateView: React.FC = () => {
   const loadPlaybooks = async () => {
     try {
       const data = await api.getPlaybooks();
-      setPlaybooks(data);
+      setPlaybooks(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error(e);
     }
@@ -450,16 +451,19 @@ export const HorusAutomateView: React.FC = () => {
           <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
             <Play size={18} className="mr-2 text-indigo-500" /> Active SOAR Orchestration Playbooks
           </h3>
-          <span className="text-xs font-mono text-slate-500 dark:text-gray-400">Zero-Touch Automated Incident Response</span>
+          <span className="text-xs font-mono text-slate-500 dark:text-gray-400">Playbooks returned by the server</span>
         </div>
 
+        {playbooks.length === 0 && (
+          <p className="text-xs text-slate-400 dark:text-gray-500 italic py-8 text-center">No data yet — no playbooks returned by the server.</p>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           {playbooks.map((p) => (
             <div key={p.id} className="p-5 bg-slate-50 dark:bg-gray-950 rounded-2xl border border-slate-200 dark:border-gray-800 space-y-4 flex flex-col justify-between">
               <div className="space-y-2">
                 <div className="flex justify-between items-center">
                   <h4 className="font-bold text-sm text-slate-900 dark:text-white">{p.name}</h4>
-                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 font-bold text-[10px]">ACTIVE</span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 font-bold text-[10px]">{p.status || 'No data yet'}</span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-gray-400">Trigger: <strong className="text-indigo-600 dark:text-indigo-400">{p.trigger}</strong></p>
                 <div className="text-xs text-slate-700 dark:text-gray-300 font-mono bg-white dark:bg-gray-900 p-3 rounded-xl border border-slate-200 dark:border-gray-800 leading-relaxed">
@@ -501,7 +505,7 @@ export const HorusOracleView: React.FC = () => {
   const [chatLog, setChatLog] = useState<Array<{ sender: 'user' | 'oracle'; text: string }>>([
     { 
       sender: 'oracle', 
-      text: 'Greetings Operator. I am Horus Oracle, your Cyverax AI Security Assistant. I monitor live telemetry across Wazuh, Huntress, Webroot, and your endpoint fleet. How can I assist you with threat hunting or root cause analysis today?' 
+      text: 'I am Horus Oracle, your Cyverax AI Security Assistant. Ask me about the alerts and agents in this console.' 
     }
   ]);
 
@@ -518,7 +522,7 @@ export const HorusOracleView: React.FC = () => {
       const res = await api.askOracle(userText);
       setChatLog(prev => [...prev, { sender: 'oracle', text: res.reply }]);
     } catch (err) {
-      setChatLog(prev => [...prev, { sender: 'oracle', text: 'Horus Oracle analysis: Query processed. System security parameters verified.' }]);
+      setChatLog(prev => [...prev, { sender: 'oracle', text: 'The Oracle request failed. Please try again, or configure the AI integration on the server.' }]);
     } finally {
       setLoading(false);
     }
@@ -538,10 +542,10 @@ export const HorusOracleView: React.FC = () => {
         <div className="flex items-center gap-2 pb-4 overflow-x-auto border-b border-slate-100 dark:border-gray-800 shrink-0 custom-scrollbar">
           <span className="text-[10px] font-mono font-bold uppercase text-slate-400 shrink-0">Quick Queries:</span>
           {[
-            'Explain incident INC-2026-8842 root cause',
-            'Summarize Huntress ransomware canary status',
-            'Show Wazuh SCA CIS compliance failures',
-            'What C2 domains were blocked by Webroot Shield?'
+            'Summarize the latest critical alerts',
+            'Which agents need attention?',
+            'Explain the most common MITRE technique in recent alerts',
+            'What should I investigate first?'
           ].map((prompt, idx) => (
             <button
               key={idx}
@@ -577,7 +581,7 @@ export const HorusOracleView: React.FC = () => {
             <div className="flex justify-start">
               <div className="bg-slate-100 dark:bg-gray-800 p-4 rounded-2xl rounded-bl-none border border-slate-200 dark:border-gray-700 text-xs flex items-center space-x-2 text-indigo-500">
                 <Loader2 size={16} className="animate-spin" />
-                <span>Horus Oracle analyzing live telemetry & threat graph...</span>
+                <span>Horus Oracle is working...</span>
               </div>
             </div>
           )}
@@ -587,7 +591,7 @@ export const HorusOracleView: React.FC = () => {
         <form onSubmit={handleSend} className="pt-3 border-t border-slate-100 dark:border-gray-800 flex gap-2 shrink-0">
           <input 
             type="text" 
-            placeholder="Ask Horus Oracle (e.g. 'Explain incident INC-2026-8842 root cause')..." 
+            placeholder="Ask Horus Oracle..." 
             value={query} 
             onChange={e => setQuery(e.target.value)} 
             className="flex-1 bg-slate-50 dark:bg-gray-800 border border-slate-200 dark:border-gray-700 rounded-xl px-4 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 font-medium" 
@@ -613,7 +617,15 @@ export const HorusComplianceView: React.FC = () => {
     <div className="p-8 space-y-6">
       <PageHeader title="HORUS COMPLIANCE — Security Framework Audit Dashboard">
         <button
-          onClick={() => alert('Compliance Audit Report generated (PDF / CSV format).')}
+          onClick={() => {
+            const csv = 'framework,score,controls,status\nNIST CSF v2.0,,,NOT ASSESSED\nCIS Controls v8,,,NOT ASSESSED\nSOC 2 Type II,,,NOT ASSESSED\nHIPAA Security Rule,,,NOT ASSESSED\n';
+            const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'compliance-audit-report.csv';
+            a.click();
+            URL.revokeObjectURL(url);
+          }}
           className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 px-4 rounded-xl flex items-center text-xs shadow-md shadow-emerald-600/30 transition-all hover:scale-[1.01]"
         >
           <Download size={15} className="mr-1.5" /> Export Audit Report
@@ -622,10 +634,10 @@ export const HorusComplianceView: React.FC = () => {
 
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
         {[
-          { name: 'NIST CSF v2.0', score: '94%', controls: '108 / 112 Controls Passed', status: 'AUDIT READY' },
-          { name: 'CIS Controls v8', score: '91%', controls: '153 / 168 Controls Passed', status: 'COMPLIANT' },
-          { name: 'SOC 2 Type II', score: '98%', controls: 'Trust Services Criteria Verified', status: 'AUDIT READY' },
-          { name: 'HIPAA Security Rule', score: '95%', controls: 'Technical Safeguards Active', status: 'COMPLIANT' }
+          { name: 'NIST CSF v2.0', score: 'No data yet', controls: 'No controls assessed yet', status: 'NOT ASSESSED' },
+          { name: 'CIS Controls v8', score: 'No data yet', controls: 'No controls assessed yet', status: 'NOT ASSESSED' },
+          { name: 'SOC 2 Type II', score: 'No data yet', controls: 'No controls assessed yet', status: 'NOT ASSESSED' },
+          { name: 'HIPAA Security Rule', score: 'No data yet', controls: 'No controls assessed yet', status: 'NOT ASSESSED' }
         ].map((f, i) => (
           <div key={i} className="p-6 bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 shadow-xl space-y-3 text-center">
             <span className="text-xs font-bold text-slate-500 dark:text-gray-400 uppercase tracking-wider block">{f.name}</span>
@@ -645,10 +657,10 @@ export const HorusComplianceView: React.FC = () => {
 
         <div className="space-y-3">
           {[
-            { id: 'NIST-PR.AC-1', title: 'Identities & Credentials Managed', status: 'PASSED', detail: 'LDAP/SAML SSO integrated with Okta & Active Directory' },
-            { id: 'CIS-v8-1.1', title: 'Enterprise Asset Inventory Maintained', status: 'PASSED', detail: 'Eye of Horus Agent fleet actively discovers host packages & network interfaces' },
-            { id: 'SOC2-CC6.8', title: 'Malicious Software Prevention', status: 'PASSED', detail: 'Huntress Ransomware Canaries & Webroot DNS Shield deployed across all endpoints' },
-            { id: 'HIPAA-164.312', title: 'Audit Controls & Log Management', status: 'PASSED', detail: 'Wazuh Syslog ingestion engine retains tamper-proof audit records for 90 days' }
+            { id: 'NIST-PR.AC-1', title: 'Identities & Credentials Managed', status: 'NOT ASSESSED', detail: 'No evidence collected yet — configure integration' },
+            { id: 'CIS-v8-1.1', title: 'Enterprise Asset Inventory Maintained', status: 'NOT ASSESSED', detail: 'No evidence collected yet — connect an agent' },
+            { id: 'SOC2-CC6.8', title: 'Malicious Software Prevention', status: 'NOT ASSESSED', detail: 'No evidence collected yet — connect an agent' },
+            { id: 'HIPAA-164.312', title: 'Audit Controls & Log Management', status: 'NOT ASSESSED', detail: 'No evidence collected yet — configure integration' }
           ].map((item, idx) => (
             <div key={idx} className="p-4 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 flex items-center justify-between text-xs">
               <div className="space-y-0.5">

@@ -13,18 +13,22 @@ export const HorusLiveQueryView: React.FC = () => {
   const [sqlInput, setSqlInput] = useState<string>(
     'SELECT pid, name, path, cmdline, uid FROM processes WHERE name IN ("powershell.exe", "cmd.exe", "vssadmin.exe", "rundll32.exe");'
   );
-  const [targetHosts, setTargetHosts] = useState<string[]>(['win-dc-primary', 'ubuntu-web-prod']);
+  const [targetHosts, setTargetHosts] = useState<string[]>([]);
+  const [agents, setAgents] = useState<any[]>([]);
   const [isExecuting, setIsExecuting] = useState(false);
   const [queryResult, setQueryResult] = useState<LiveQueryResult | null>(null);
 
   useEffect(() => {
     loadPacks();
+    api.getAgents()
+      .then((data) => setAgents(Array.isArray(data) ? data : []))
+      .catch(() => setAgents([]));
   }, []);
 
   const loadPacks = async () => {
     try {
       const packs = await api.getLiveQueryPacks();
-      setQueryPacks(packs);
+      setQueryPacks(Array.isArray(packs) ? packs : []);
       if (packs.length > 0) {
         setSelectedPack(packs[0]);
       }
@@ -66,7 +70,7 @@ export const HorusLiveQueryView: React.FC = () => {
         <div className="flex items-center gap-3">
           <button
             onClick={handleExecute}
-            disabled={isExecuting}
+            disabled={isExecuting || targetHosts.length === 0}
             className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-emerald-600/30 disabled:opacity-50 transition-all"
           >
             {isExecuting ? <RefreshCw className="animate-spin" size={13} /> : <Play size={13} />}
@@ -77,7 +81,10 @@ export const HorusLiveQueryView: React.FC = () => {
 
       {/* Query Packs Bar */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {queryPacks.map((pack) => (
+        {queryPacks.length === 0 && (
+        <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic md:col-span-3">No data yet — no query packs returned by the server.</Card>
+      )}
+      {queryPacks.map((pack) => (
           <div
             key={pack.id}
             onClick={() => handleSelectPack(pack)}
@@ -106,7 +113,7 @@ export const HorusLiveQueryView: React.FC = () => {
                 <Terminal size={14} className="text-emerald-400" />
                 <span className="font-bold text-gray-200 uppercase tracking-widest text-[10px]">Osquery SQL Interrogation Terminal</span>
               </div>
-              <div className="text-[11px] text-gray-500">Engine: Osquery v5.11 / eBPF Live</div>
+              <div className="text-[11px] text-gray-500">Queries run on the server</div>
             </div>
 
             <div className="p-4">
@@ -177,12 +184,10 @@ export const HorusLiveQueryView: React.FC = () => {
             </h4>
 
             <div className="space-y-2">
-              {[
-                { name: 'win-dc-primary', ip: '10.0.1.10', os: 'Windows Server 2022' },
-                { name: 'ubuntu-web-prod', ip: '10.0.2.15', os: 'Ubuntu 24.04 LTS' },
-                { name: 'k8s-worker-04', ip: '10.0.3.50', os: 'Debian 12' },
-                { name: 'macbook-ciso-01', ip: '10.0.4.12', os: 'macOS Sequoia' }
-              ].map((h) => (
+              {agents.length === 0 && (
+                <p className="text-xs text-slate-400 dark:text-gray-500 italic py-4 text-center">No data yet — connect an agent.</p>
+              )}
+              {agents.map((h) => (
                 <div
                   key={h.name}
                   onClick={() => toggleHost(h.name)}

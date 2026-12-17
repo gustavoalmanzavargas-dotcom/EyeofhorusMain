@@ -78,7 +78,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
         setScanning(true);
         try {
             const res = await api.scanAgent(agent.id);
-            setScanMessage(`Passive system scan executed for ${agent.name}! Logged ${res.scanResult?.eventsCount || 4} security events, detected ${res.scanResult?.vulnsCount || 3} vulnerabilities, checked ${res.scanResult?.fimCount || 5} FIM system files, and updated MITRE ATT&CK telemetry.`);
+            setScanMessage(`Passive system scan executed for ${agent.name}! Logged ${res.scanResult?.eventsCount ?? 0} security events, detected ${res.scanResult?.vulnsCount ?? 0} vulnerabilities, checked ${res.scanResult?.fimCount ?? 0} FIM system files, and updated MITRE ATT&CK telemetry.`);
             await fetchInventory();
             setActiveTab('posture');
             setTimeout(() => setScanMessage(null), 8000);
@@ -96,13 +96,13 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
         if (activeTab === 'posture') return;
         let formattedItem: any = {};
         if (activeTab === 'packages') {
-            formattedItem = { name: newItem.name, version: newItem.detail1 || '1.0.0', vendor: newItem.vendorOrUser || 'Custom' };
+            formattedItem = { name: newItem.name, version: newItem.detail1 || '', vendor: newItem.vendorOrUser || '' };
         } else if (activeTab === 'processes') {
-            formattedItem = { pid: String(Math.floor(100 + Math.random() * 9000)), name: newItem.name, state: 'running', user: newItem.vendorOrUser || 'root', priority: '20' };
+            formattedItem = { pid: newItem.detail1 || '', name: newItem.name, state: '', user: newItem.vendorOrUser || '', priority: newItem.detail2 || '' };
         } else if (activeTab === 'hardware') {
-            formattedItem = { type: newItem.detail1 || 'Device', name: newItem.name, cores: '-', threads: '-', total: newItem.detail2 || '100%', used: '10%' };
+            formattedItem = { type: newItem.detail1 || '', name: newItem.name, cores: '-', threads: '-', total: newItem.detail2 || '', used: '' };
         } else {
-            formattedItem = { interface: newItem.name, type: 'ethernet', address: newItem.detail1 || '192.168.1.100', mac: newItem.detail2 || '00:11:22:33:44:55', gateway: '192.168.1.1' };
+            formattedItem = { interface: newItem.name, type: '', address: newItem.detail1 || '', mac: newItem.detail2 || '', gateway: '' };
         }
 
         await api.addInventoryItem(agent.id, activeTab, formattedItem);
@@ -132,8 +132,8 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                                 <ShieldCheck size={22} />
                                 <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">CIS Benchmark Score</span>
                             </div>
-                            <div className="text-2xl font-black text-slate-900 dark:text-white">{posture?.cisScore || '94% Compliant'}</div>
-                            <div className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold mt-1">✓ Hardening Policy Applied</div>
+                            <div className="text-2xl font-black text-slate-900 dark:text-white">{posture?.cisScore || 'No data yet'}</div>
+                            <div className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold mt-1">{posture?.cisScore ? 'From latest scan' : 'Connect an agent and run a scan'}</div>
                         </div>
 
                         <div className="p-5 bg-slate-50 dark:bg-gray-900/60 rounded-2xl border border-slate-200 dark:border-gray-700/60 shadow-xs">
@@ -141,8 +141,8 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                                 <Activity size={22} />
                                 <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">Last System Scan</span>
                             </div>
-                            <div className="text-sm font-mono font-bold text-slate-900 dark:text-white">{posture?.lastScanTime || new Date().toISOString().substring(0, 19)}</div>
-                            <div className="text-xs text-indigo-600 dark:text-indigo-300 font-semibold mt-1">Status: {posture?.status || 'Active & Monitored'}</div>
+                            <div className="text-sm font-mono font-bold text-slate-900 dark:text-white">{posture?.lastScanTime || 'No data yet'}</div>
+                            <div className="text-xs text-indigo-600 dark:text-indigo-300 font-semibold mt-1">Status: {posture?.status || 'No data yet'}</div>
                         </div>
 
                         <div className="p-5 bg-slate-50 dark:bg-gray-900/60 rounded-2xl border border-slate-200 dark:border-gray-700/60 shadow-xs">
@@ -151,13 +151,13 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                                 <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">Detected Findings</span>
                             </div>
                             <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center space-x-3">
-                                <span className="text-amber-600 dark:text-amber-400">{posture?.eventsCount || 4} Events</span>
+                                <span className="text-amber-600 dark:text-amber-400">{posture?.eventsCount ?? 0} Events</span>
                                 <span>•</span>
-                                <span className="text-red-600 dark:text-red-400">{posture?.vulnsCount || 3} CVEs</span>
+                                <span className="text-red-600 dark:text-red-400">{posture?.vulnsCount ?? 0} CVEs</span>
                                 <span>•</span>
-                                <span className="text-emerald-600 dark:text-emerald-400">{posture?.fimCount || 5} FIM</span>
+                                <span className="text-emerald-600 dark:text-emerald-400">{posture?.fimCount ?? 0} FIM</span>
                             </div>
-                            <div className="text-xs text-slate-500 dark:text-gray-400 mt-1">Full telemetry dispatched to SIEM</div>
+                            <div className="text-xs text-slate-500 dark:text-gray-400 mt-1">{posture ? 'From latest scan' : 'No data yet'}</div>
                         </div>
                     </div>
 
@@ -167,7 +167,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                                 <FileCheck size={18} className="mr-2 text-indigo-600 dark:text-indigo-400" /> Active Security Modules
                             </h3>
                             <div className="space-y-2">
-                                {(posture?.activeDefenses || ['FIM Sentinel Active', 'PAM Audit Engaged', 'Kernel Protection Active', 'CVE Scanner Synced']).map((def, idx) => (
+                                {(posture?.activeDefenses?.length ? posture.activeDefenses : ['No data yet — connect an agent']).map((def, idx) => (
                                     <div key={idx} className="p-2.5 bg-slate-50 dark:bg-gray-900/50 rounded-xl border border-slate-100 dark:border-gray-700/50 text-xs font-semibold text-slate-800 dark:text-gray-200 flex items-center">
                                         <span className="w-2 h-2 rounded-full bg-emerald-500 mr-2.5 shrink-0 animate-pulse"></span>
                                         {def}
@@ -181,7 +181,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                                 <Network size={18} className="mr-2 text-indigo-600 dark:text-indigo-400" /> Open System Ports & Services
                             </h3>
                             <div className="space-y-2">
-                                {(posture?.openPorts || ['22/tcp (SSH Daemon)', '80/tcp (HTTP Web Server)', '443/tcp (HTTPS TLS)', '514/udp (Syslog Ingest)']).map((port, idx) => (
+                                {(posture?.openPorts?.length ? posture.openPorts : ['No data yet — connect an agent']).map((port, idx) => (
                                     <div key={idx} className="p-2.5 bg-slate-50 dark:bg-gray-900/50 rounded-xl border border-slate-100 dark:border-gray-700/50 text-xs font-mono font-bold text-indigo-600 dark:text-indigo-300">
                                         • {port}
                                     </div>
@@ -214,13 +214,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                 return (
                     <Table 
                         headers={['Key Path / OS Config Path', 'Value Name / Directive', 'Value Data / Setting', 'Value Type', 'Security Status']} 
-                        data={inventoryData.registry || [
-                            { keyPath: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run', valueName: 'EyeOfHorusAgent', valueData: 'C:\\Program Files\\EyeOfHorus\\agent.exe', valueType: 'REG_SZ', status: 'Clean' },
-                            { keyPath: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce', valueName: 'WinUpdateAssist', valueData: 'C:\\Users\\Public\\svchost.exe --silent', valueType: 'REG_SZ', status: 'Suspicious Persistence (T1547.001)' },
-                            { keyPath: 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa', valueName: 'Security Packages', valueData: 'kerberos, msv1_0, schannel, wdigest', valueType: 'REG_MULTI_SZ', status: 'Modified' },
-                            { keyPath: '/etc/pam.d/common-auth', valueName: 'pam_unix.so', valueData: 'auth [success=1 default=ignore] pam_unix.so nullok', valueType: 'PAM Configuration', status: 'Clean' },
-                            { keyPath: '/etc/crontab', valueName: 'root_cron', valueData: '*/15 * * * * root /usr/local/bin/backup.sh', valueType: 'Cron Persistence', status: 'Audited' }
-                        ]} 
+                        data={inventoryData.registry || []} 
                         renderRow={(item: any, i) => (
                             <tr key={i} className="border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 text-slate-900 dark:text-white">
                                 <td className="p-3 font-mono text-xs font-bold text-indigo-600 dark:text-indigo-300 break-all">{item.keyPath}</td>
@@ -384,7 +378,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                 <form onSubmit={handleAddItem} className="space-y-4">
                     <div>
                         <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Item Name</label>
-                        <input type="text" placeholder={activeTab === 'packages' ? 'e.g. nginx' : activeTab === 'processes' ? 'e.g. wazuh-agent' : 'Item Name'} value={newItem.name} onChange={e => setNewItem({...newItem, name: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium" required />
+                        <input type="text" placeholder={activeTab === 'packages' ? 'e.g. nginx' : activeTab === 'processes' ? 'e.g. sshd' : 'Item Name'} value={newItem.name} onChange={e => setNewItem({...newItem, name: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium" required />
                     </div>
                     <div>
                         <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{activeTab === 'packages' ? 'Version' : activeTab === 'network' ? 'IP Address' : activeTab === 'hardware' ? 'Device Type' : 'User'}</label>

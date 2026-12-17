@@ -7,12 +7,12 @@ import { api } from '../../services/api';
 
 export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () => void }> = ({ data, roles, onRefresh }) => {
     const [isModalOpen, setIsModalOpen] = useState(false);
-    const [newUser, setNewUser] = useState({ name: '', email: '', roleId: roles[0]?.id || 'r2' });
+    const [newUser, setNewUser] = useState({ name: '', email: '', roleId: roles[0]?.id || '' });
 
     const handleAddUser = async () => {
         await api.createUser(newUser);
         setIsModalOpen(false);
-        setNewUser({ name: '', email: '', roleId: roles[0]?.id || 'r2' });
+        setNewUser({ name: '', email: '', roleId: roles[0]?.id || '' });
         if (onRefresh) onRefresh();
     };
 
@@ -21,7 +21,7 @@ export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () =
         if (onRefresh) onRefresh();
     };
 
-    const getRoleName = (roleId: string) => roles.find(r => r.id === roleId)?.name || 'Security Analyst';
+    const getRoleName = (roleId: string) => roles.find(r => r.id === roleId)?.name || 'No data yet';
 
     return (
         <div className="p-8 space-y-6">

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { PlusCircle, Loader2, HardDrive, Trash2, Radio, Copy, Check, Download, Terminal, ShieldCheck, ShieldAlert, Search, Lock, Unlock, Zap, Ban, ShieldOff, AlertOctagon } from 'lucide-react';
+import { PlusCircle, Loader2, HardDrive, Trash2, Copy, Check, Download, Terminal, ShieldCheck, ShieldAlert, Search, Lock, Unlock, Zap, Ban, ShieldOff, AlertOctagon } from 'lucide-react';
 import { PageHeader, Modal } from '../UI';
 import { Table } from '../Table';
 import { getAgentStatusColor } from '../../constants';
@@ -50,7 +50,7 @@ const AgentCreationModal: React.FC<{
     const getInstallCommand = () => {
         if (!createdAgent) return '';
         const origin = window.location.origin;
-        const key = createdAgent.key || 'eoh_reg_live';
+        const key = createdAgent.key || '';
 
         if (os.toLowerCase().includes('windows')) {
             return `Invoke-WebRequest -Uri "${origin}/api/agent-installer.ps1" -Headers @{"x-agent-key"="${key}"} -OutFile "eoh-agent.ps1"; .\\eoh-agent.ps1 -Server "${origin}" -RegistrationKey "${key}"`;
@@ -90,19 +90,17 @@ const AgentCreationModal: React.FC<{
     };
 
     return (
-        <Modal isOpen={isOpen} onClose={handleClose} title={createdAgent ? "Agent Registered & Passive Scan Triggered" : "Deploy New Security Agent"}>
+        <Modal isOpen={isOpen} onClose={handleClose} title={createdAgent ? "Agent Registered" : "Deploy New Security Agent"}>
             {createdAgent ? (
                 <div className="space-y-6">
                     <div className="p-4 bg-emerald-100 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/30 rounded-xl flex items-center space-x-3 text-emerald-900 dark:text-emerald-300">
                         <ShieldCheck size={28} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
                         <div>
-                            <div className="font-bold text-sm">Agent Registered & Initial System Scan Executed!</div>
+                            <div className="font-bold text-sm">Agent Registered</div>
                             <div className="text-xs text-emerald-800 dark:text-emerald-200/80 mt-0.5">
                                 Host: <span className="font-bold">{createdAgent.name}</span> • IP: <span className="font-mono font-bold">{createdAgent.ip}</span> • Key: <span className="font-mono font-bold">{createdAgent.key}</span>
                             </div>
-                            <div className="text-xs text-emerald-900 dark:text-emerald-300 mt-1 font-semibold">
-                                ✓ Populated Security Events, Vulnerabilities (CVEs), FIM File Monitoring, & MITRE ATT&CK Telemetry across Eye of Horus modules.
-                            </div>
+                            <div className="text-xs text-emerald-900 dark:text-emerald-300 mt-1 font-semibold">Run the install command on the host to connect the agent.</div>
                         </div>
                     </div>
 
@@ -150,7 +148,7 @@ const AgentCreationModal: React.FC<{
                         <button type="button" onClick={onClose} className="text-slate-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white px-4 py-2 text-sm font-medium">Cancel</button>
                         <button type="submit" disabled={isDeploying} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-xl flex items-center disabled:bg-indigo-600/50 transition-all text-sm shadow-md">
                             {isDeploying ? <Loader2 className="animate-spin mr-2" size={16} /> : <PlusCircle size={16} className="mr-2" />}
-                            {isDeploying ? 'Registering & Scanning...' : 'Register & Scan System'}
+                            {isDeploying ? 'Registering...' : 'Register Agent'}
                         </button>
                     </div>
                 </form>
@@ -174,7 +172,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh 
         setScanningAgentId(agent.id);
         try {
             const res = await api.scanAgent(agent.id);
-            setScanMessage(`Passive system scan complete for ${agent.name}: Logged ${res.scanResult?.eventsCount || 4} security events, detected ${res.scanResult?.vulnsCount || 3} CVE vulnerabilities, checked ${res.scanResult?.fimCount || 5} FIM system files, and updated MITRE ATT&CK telemetry.`);
+            setScanMessage(`Passive system scan complete for ${agent.name}: Logged ${res.scanResult?.eventsCount ?? 0} security events, detected ${res.scanResult?.vulnsCount ?? 0} CVE vulnerabilities, checked ${res.scanResult?.fimCount ?? 0} FIM system files, and updated MITRE ATT&CK telemetry.`);
             if (onRefresh) onRefresh();
             setTimeout(() => setScanMessage(null), 8000);
         } catch (error) {
@@ -200,12 +198,6 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh 
             setScanMessage("Failed to execute isolation command.");
             setTimeout(() => setScanMessage(null), 5000);
         }
-    };
-
-    const handlePingAgent = async (agent: Agent) => {
-        const nextStatus = agent.status === 'Active' ? 'Disconnected' : 'Active';
-        await api.updateAgent(agent.id, { status: nextStatus });
-        if (onRefresh) onRefresh();
     };
 
     const handleDeleteAgent = async (id: string) => {
@@ -267,13 +259,6 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh 
                                     title="View System Inventory & Security Posture"
                                 >
                                     <HardDrive size={15} />
-                                </button>
-                                <button 
-                                    onClick={() => handlePingAgent(agent)}
-                                    className="p-1.5 bg-slate-100 dark:bg-gray-700 hover:bg-slate-200 dark:hover:bg-gray-600 text-slate-700 dark:text-gray-200 rounded-lg transition-colors border border-slate-200 dark:border-gray-600" 
-                                    title="Toggle Connectivity Ping"
-                                >
-                                    <Radio size={15} />
                                 </button>
                                 <button 
                                     onClick={() => handleDeleteAgent(agent.id)}
