@@ -187,15 +187,15 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
         setScanningAgentId(agent.id);
         try {
             const res = await api.scanAgent(agent.id);
-            setScanMessage(`Passive system scan complete for ${agent.name}: Logged ${res.scanResult?.eventsCount ?? 0} security events, detected ${res.scanResult?.vulnsCount ?? 0} CVE vulnerabilities, checked ${res.scanResult?.fimCount ?? 0} FIM system files, and updated MITRE ATT&CK telemetry.`);
+            setScanMessage(res.scanResult
+                ? `Scan complete for ${agent.name}: ${res.scanResult.filesScanned ?? 0} files scanned (${(res.scanResult.enginesUsed || []).join(', ') || 'no engines'}), ${res.scanResult.detections?.length ?? 0} detection(s).${res.scanResult.errors?.length ? ' Notes: ' + res.scanResult.errors.join('; ') : ''}`
+                : (res.message || `Scan queued for ${agent.name}.`));
             if (onRefresh) onRefresh();
             setTimeout(() => setScanMessage(null), 8000);
         } catch (error: any) {
             console.error("System scan failed:", error);
-            // Show the server's actual reason (e.g. no scanner
-            // connected), not a connectivity guess.
-            setScanMessage(error?.message || "System scan failed.");
-            setTimeout(() => setScanMessage(null), 8000);
+            setScanMessage(`System scan failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+            setTimeout(() => setScanMessage(null), 5000);
         } finally {
             setScanningAgentId(null);
         }
@@ -205,20 +205,33 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
         const targetIsolate = agent.status !== 'Isolated' && !agent.isolated;
         try {
             const res = await api.isolateAgent(agent.id, targetIsolate);
-            setScanMessage(targetIsolate
-                ? `Isolation confirmed by the server for ${agent.name} (${agent.ip}).`
-                : `Isolation release confirmed by the server for ${agent.name} (${agent.ip}).`);
+            setScanMessage(res.queued
+                ? (res.message || `Isolation command queued for ${agent.name}.`)
+                : targetIsolate
+                ? `⛔ ENDPOINT ISOLATED: agent firewall rules engaged on ${agent.name} (${agent.ip}); console channel kept open.`
+                : `✓ ISOLATION RELEASED: Endpoint ${agent.name} (${agent.ip}) restored to normal network activity.`);
             if (onRefresh) onRefresh();
             setTimeout(() => setScanMessage(null), 8000);
         } catch (error: any) {
             console.error("Failed to update isolation state:", error);
-            setScanMessage(error?.message || "Failed to execute isolation command.");
-            setTimeout(() => setScanMessage(null), 8000);
+            setScanMessage(`Isolation command failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+            setTimeout(() => setScanMessage(null), 5000);
         }
     };
 
-    const handleDeleteAgent = async (id: string) => {
-        await api.deleteAgent(id);
+    const handleDeleteAgent = async (agent: Agent) => {
+        try {
+            const res = await api.deleteAgent(agent.id);
+            setScanMessage(res.message || `Device ${agent.name} removed from the console.`);
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : 'unknown error';
+            if (msg.includes('offline') && window.confirm(`${msg}\n\nRemove only the console record?`)) {
+                await api.deleteAgent(agent.id, true);
+                setScanMessage(`Console record for ${agent.name} removed. The agent daemon may still be installed on the host.`);
+            } else {
+                setScanMessage(`Remove device failed: ${msg}`);
+            }
+        }
         if (onRefresh) onRefresh();
     };
 
@@ -266,6 +279,10 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                             <span className={`px-2.5 py-0.5 rounded text-xs font-bold ${getAgentStatusColor(agent.status)}`}>
                                 {agent.status}
                             </span>
+                            <div className="text-[10px] text-slate-400 mt-1">
+                                {agent.lastSeen ? `Last seen ${new Date(agent.lastSeen).toLocaleString()}` : 'Never connected'}
+                                {agent.signatureStale ? <span className="text-red-500 font-bold"> · signatures stale/missing</span> : null}
+                            </div>
                         </td>
                         <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{(agent as any).lastSeen || 'Never reported'}</td>
                         <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{agent.dateAdded}</td>
@@ -294,9 +311,9 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                                     <HardDrive size={15} />
                                 </button>
                                 <button 
-                                    onClick={() => handleDeleteAgent(agent.id)}
+                                    onClick={() => handleDeleteAgent(agent)}
                                     className="p-1.5 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/60 text-red-700 dark:text-red-300 rounded-lg border border-red-200 dark:border-red-800/50 transition-colors" 
-                                    title="Remove Agent"
+                                    title="Remove device (uninstalls the agent from the console)"
                                 >
                                     <Trash2 size={15} />
                                 </button>

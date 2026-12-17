@@ -17,6 +17,7 @@ export const HorusLiveQueryView: React.FC = () => {
   const [agents, setAgents] = useState<any[]>([]);
   const [isExecuting, setIsExecuting] = useState(false);
   const [queryResult, setQueryResult] = useState<LiveQueryResult | null>(null);
+  const [queryError, setQueryError] = useState<string | null>(null);
 
   useEffect(() => {
     loadPacks();
@@ -44,11 +45,15 @@ export const HorusLiveQueryView: React.FC = () => {
 
   const handleExecute = async () => {
     setIsExecuting(true);
+    setQueryError(null);
     try {
       const res = await api.executeLiveQuery(sqlInput, targetHosts);
       setQueryResult(res);
+      if (res?.error) setQueryError(res.error);
     } catch (e) {
       console.error(e);
+      setQueryResult(null);
+      setQueryError(e instanceof Error ? e.message : 'Live query failed');
     } finally {
       setIsExecuting(false);
     }
@@ -140,6 +145,11 @@ export const HorusLiveQueryView: React.FC = () => {
             </div>
           </div>
 
+          {queryError && (
+            <div className="p-4 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-2xl text-red-800 dark:text-red-200 text-xs font-semibold">
+              Live query error: {queryError}
+            </div>
+          )}
           {/* Results Table */}
           {queryResult && (
             <div className="bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl overflow-hidden shadow-xl space-y-2">

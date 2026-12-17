@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Eyeofhorus Agent Status
+Comment=Protection status, signature freshness, last scan, scan now
+Exec=xdg-open http://127.0.0.1:8917
+Icon=security-high
+Categories=Security;System;
+Terminal=false

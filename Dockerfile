@@ -49,6 +49,8 @@ RUN groupadd --system eyeofhorus \
 COPY --from=builder --chown=eyeofhorus:eyeofhorus /app/dist ./dist
 COPY --from=prod-deps --chown=eyeofhorus:eyeofhorus /app/node_modules ./node_modules
 COPY --from=builder --chown=eyeofhorus:eyeofhorus /app/package.json ./package.json
+# Endpoint agent bundle served by the Deploy Agent flow.
+COPY --from=builder --chown=eyeofhorus:eyeofhorus /app/agent ./agent
 
 USER eyeofhorus
 EXPOSE 3000

@@ -61,6 +61,10 @@ import {
   clearComplianceState, getPasswordMinLength,
 } from './server/compliance';
 import { registerSuitesModules } from './server/suitesRegister';
+import {
+  registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
+  resetAgentChannel, enrichAgent,
+} from './server/agentChannel';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -433,6 +437,7 @@ function snapshotState(): StateSnapshot {
       inventories,
       compliance: getComplianceState(),
       ingestionCounters,
+      agentChannel: serializeAgentChannel(),
     },
   };
 }
@@ -554,6 +559,7 @@ function applyState(snapshot: StateSnapshot) {
       }
     }
   }
+  if (kv.agentChannel) restoreAgentChannel(kv.agentChannel);
 }
 
 /** Write the current in-memory state through to the database. */
@@ -901,11 +907,13 @@ async function startServer() {
       (req.method === 'POST' && req.path === '/agents/enroll') ||
       (req.method === 'POST' && /^\/agents\/[^/]+\/heartbeat$/.test(req.path)) ||
       (/^\/agents\/[^/]+\/inventory$/.test(req.path)) ||
-      (req.method === 'GET' && (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1'));
+      (/^\/agents\/[^/]+\/(commands(\/[^/]+\/result)?|telemetry|tamper-event|unlock\/verify)$/.test(req.path)) ||
+      (req.method === 'GET' && (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1' ||
+        req.path.startsWith('/agent-bundle/')));
 
     if (isAgentRoute) {
       const presented = agentKey || (req.path === '/agents/enroll' ? req.body?.key : '') || '';
-      const inventoryOrHeartbeatId = /^\/agents\/([^/]+)\/(?:heartbeat|inventory)$/.exec(req.path)?.[1];
+      const inventoryOrHeartbeatId = /^\/agents\/([^/]+)\/(?:heartbeat|inventory|commands|telemetry|tamper-event|unlock)(?:\/|$)/.exec(req.path)?.[1];
       const matchesGlobal = !!AGENT_ENROLLMENT_KEY && timingSafeEqualStr(presented, AGENT_ENROLLMENT_KEY);
       const matchesAgent = inventoryOrHeartbeatId
         ? agents.some((a) => (a.id === inventoryOrHeartbeatId || a.name === inventoryOrHeartbeatId) && timingSafeEqualStr(presented, a.key))
@@ -1002,6 +1010,22 @@ async function startServer() {
     }
   });
 
+  // Agent daemon command channel + AV/tamper routes (server/agentChannel.ts).
+  const agentChannel = registerAgentRoutes(app, {
+    getAgents: () => agents,
+    setAgents: (next) => { agents = next; },
+    getAlerts: () => securityAlerts,
+    getCases: () => cases,
+    getInventories: () => inventories,
+    setInventories: (next) => { inventories = next; },
+    getIpLists: () => ipLists,
+    getCdbLists: () => cdbLists,
+    getInstances: () => instances,
+    saveState,
+    sanitizeAgent,
+    generateSecret,
+  });
+
   // REST API Routes
 
   // Reset / Clear Data
@@ -1032,6 +1056,7 @@ async function startServer() {
     threatIntelHashes = [];
     inventories = {};
     clearComplianceState();
+    resetAgentChannel();
     for (const collection of [hscEvents, hqlSavedQueries, timelineItems, entityProfiles,
       detectionRules, suppressionRules, securityExceptions, eventFilters, liveQueryPacks,
       attackDiscoveryStories, mlAnomalies, logSourceHealth, dataLifecycles, securityContentPacks]) {
@@ -1355,18 +1380,8 @@ async function startServer() {
     res.json(Array.from(grouped.values()));
   });
 
-  // There is no agent-side scanner: the server cannot inspect endpoints,
-  // so scan requests are answered honestly instead of fabricating events,
-  // vulnerabilities, FIM entries, scores, or inventory.
-  function agentScanNotImplemented(res: any) {
-    return res.status(501).json({
-      success: false,
-      configured: false,
-      source: 'none',
-      scanResult: null,
-      error: 'Agent scanning is not implemented: no agent-side scanner is connected, so no scan results exist.'
-    });
-  }
+  // Agent scanning runs on the endpoint daemon via the command channel
+  // (server/agentChannel.ts); see POST /api/agents/:id/scan.
 
   // Actions with no real execution path (no agent command channel, no
   // third-party integration connected) fail honestly instead of flipping
@@ -1383,168 +1398,15 @@ async function startServer() {
   // Agents
 
   app.get('/api/agents', (req: any, res) => {
-    res.json(scoped(req, agents).map(sanitizeAgent));
+    res.json(scoped(req, agents).map((a: any) => enrichAgent({ sanitizeAgent } as any, a)));
   });
 
-  // Live Agent Enrollment from Bash / PowerShell script
-  app.post('/api/agents/enroll', (req, res) => {
-    const { name, hostname, ip, os, key, hardware, version } = req.body;
-    const resolvedName = name || hostname || '';
-    if (!resolvedName) {
-      return res.status(400).json({ error: 'name or hostname is required for enrollment.' });
-    }
-    // Only what the enrolling host reported (or its real source address).
-    const resolvedIp = ip || req.ip || '';
-    const resolvedOs = os || '';
-    // Auth middleware already verified the presented key. If the shared
-    // enrollment key was used, mint a fresh per-agent key instead of
-    // storing the shared secret on the agent record.
-    const presentedKey = (req as any).auth?.viaGlobalKey ? '' : (key || req.get('x-agent-key') || '');
-    const resolvedKey = presentedKey || generateSecret('eoh_reg_');
-
-    // Check if agent with same name or key already exists
-    let existingIndex = agents.findIndex(a =>
-      (a.key && presentedKey && a.key === presentedKey) ||
-      ((req as any).auth?.viaGlobalKey && a.name && a.name.toLowerCase() === resolvedName.toLowerCase())
-    );
-    // Agent enrollment is bound to an instance: a pre-registered agent
-    // keeps its instance; a global-key enrollment may name one explicitly.
-    const enrollInstanceId = existingIndex !== -1
-      ? (agents[existingIndex].instanceId || 'default')
-      : (instances.some((i) => i.id === req.body.instanceId) ? req.body.instanceId : 'default');
-
-    let assignedAgent: any;
-
-    if (existingIndex !== -1) {
-      agents[existingIndex] = {
-        ...agents[existingIndex],
-        ip: resolvedIp,
-        os: resolvedOs,
-        status: 'Active',
-        version: version || agents[existingIndex].version || '',
-        instanceId: enrollInstanceId,
-        lastSeen: new Date().toISOString()
-      };
-      assignedAgent = agents[existingIndex];
-    } else {
-      const newId = `00${agents.length + 1}`;
-      assignedAgent = {
-        id: newId,
-        name: resolvedName,
-        ip: resolvedIp,
-        os: resolvedOs,
-        version: version || '',
-        status: 'Active',
-        dateAdded: new Date().toISOString().split('T')[0],
-        key: resolvedKey,
-        instanceId: enrollInstanceId,
-        lastSeen: new Date().toISOString()
-      };
-      agents.unshift(assignedAgent);
-    }
-
-    // Inventory contains only what the enrolling host reported; unknown
-    // categories stay empty until the agent posts real inventory.
-    const reportedHardware: any[] = [];
-    if (hardware?.cpuName || hardware?.cores) {
-      reportedHardware.push({
-        type: 'CPU',
-        name: hardware?.cpuName || '',
-        cores: hardware?.cores || '',
-        threads: hardware?.threads || '',
-        total: hardware?.cores ? `${hardware.cores} Cores` : '',
-        used: ''
-      });
-    }
-    if (hardware?.ram) {
-      reportedHardware.push({ type: 'RAM', name: '', cores: '', threads: '', total: hardware.ram, used: '' });
-    }
-    if (hardware?.disk) {
-      reportedHardware.push({ type: 'Disk', name: '', cores: '', threads: '', total: hardware.disk, used: '' });
-    }
-    inventories[assignedAgent.id] = {
-      hardware: reportedHardware,
-      network: resolvedIp
-        ? [{ interface: '', type: '', address: resolvedIp, mac: '', gateway: '' }]
-        : [],
-      packages: Array.isArray(req.body.packages) ? req.body.packages : [],
-      processes: Array.isArray(req.body.processes) ? req.body.processes : []
-    };
-    saveState();
-
-    // Add security alert for new enrollment
-    const alertTime = new Date().toTimeString().split(' ')[0];
-    securityAlerts.unshift({
-      id: String(Date.now()),
-      time: alertTime,
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: assignedAgent.id,
-      agentName: assignedAgent.name,
-      technique: '',
-      tactic: 'Agent Enrollment',
-      description: `Endpoint "${assignedAgent.name}"${assignedAgent.ip ? ` (${assignedAgent.ip})` : ''} enrolled.`,
-      level: 3,
-      ruleId: '80100',
-      rule: 'Endpoint Agent Registration Succeeded',
-      agent: assignedAgent.name,
-      Mitre: '',
-      instanceId: enrollInstanceId, status: 'New', count: 1,
-      createdAt: new Date().toISOString(),
-    });
-
-    res.status(201).json({
-      success: true,
-      agent: sanitizeAgent(assignedAgent),
-      agentId: assignedAgent.id,
-      message: 'Agent successfully enrolled',
-      scanResult: null
-    });
-  });
-
-  // Heartbeat ping from live agent
-  app.post('/api/agents/:id/heartbeat', (req, res) => {
-    const agent = agents.find(a => a.id === req.params.id || a.name === req.params.id);
-    if (!agent) {
-      return res.status(404).json({ error: 'Agent not registered' });
-    }
-    agent.lastSeen = new Date().toISOString();
-    agent.status = 'Active';
-    saveState();
-    res.json({ success: true, status: 'Active', lastSeen: agent.lastSeen });
-  });
-
-  app.post('/api/agents', (req: any, res) => {
-    if (!req.body.name) {
-      return res.status(400).json({ error: 'name is required to register an agent.' });
-    }
-    const registrationKey = generateSecret('eoh_reg_');
-    const newAgent = {
-      id: `00${agents.length + 1}`,
-      name: req.body.name,
-      ip: req.body.ip || '',
-      os: req.body.os || '',
-      version: req.body.version || '',
-      // Pre-registered only: it has not connected yet.
-      status: 'Never connected',
-      dateAdded: new Date().toISOString().split('T')[0],
-      key: registrationKey,
-      instanceId: instances.some((i) => i.id === req.body.instanceId) ? req.body.instanceId
-        : (req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default'),
-      lastSeen: null as string | null
-    };
-    agents.unshift(newAgent);
-    inventories[newAgent.id] = { hardware: [], network: [], packages: [], processes: [] };
-    saveState();
-    res.status(201).json({ ...newAgent, scanResult: null });
-  });
-
-  app.post('/api/agents/:id/scan', (req, res) => {
-    const agent = agents.find(a => a.id === req.params.id);
-    if (!agent) {
-      return res.status(404).json({ error: 'Agent not found' });
-    }
-    return agentScanNotImplemented(res);
-  });
+  // Live agent enrollment / auto-promotion, heartbeat, pre-register, scan:
+  // implemented by the command channel (server/agentChannel.ts).
+  app.post('/api/agents/enroll', agentChannel.enroll);
+  app.post('/api/agents/:id/heartbeat', agentChannel.heartbeat);
+  app.post('/api/agents', agentChannel.createAgent);
+  app.post('/api/agents/:id/scan', agentChannel.scan);
 
   app.put('/api/agents/:id', (req, res) => {
     const idx = agents.findIndex(a => a.id === req.params.id);
@@ -1558,51 +1420,8 @@ async function startServer() {
     }
   });
 
-  app.post('/api/agents/:id/isolate', (req, res) => {
-    const agent = agents.find(a => a.id === req.params.id);
-    if (!agent) return res.status(404).json({ error: 'Agent not found' });
-    return notImplemented(res, 'Endpoint isolation');
-  });
-
-  app.post('/api/agents/:id/xdr-action', (req, res) => {
-    const agent = agents.find(a => a.id === req.params.id);
-    if (!agent) return res.status(404).json({ error: 'Agent not found' });
-    const { action, target } = req.body;
-
-    if (action !== 'block_ip') {
-      // kill_process / quarantine_file / flush_dns would have to run on
-      // the endpoint; there is no agent command channel to run them.
-      return notImplemented(res, `XDR action '${action || ''}'`);
-    }
-    if (!target) {
-      return res.status(400).json({ error: 'target IP is required for block_ip.' });
-    }
-    if (!ipLists.blacklist.includes(target)) {
-      ipLists.blacklist.unshift(target);
-      const blacklistCdb = cdbLists.find(c => c.id === 'cdb-1' || c.name === 'blacklisted-ips');
-      if (blacklistCdb) {
-        blacklistCdb.entries = ipLists.blacklist;
-        blacklistCdb.entriesCount = ipLists.blacklist.length;
-      }
-    }
-    const alert = {
-      id: String(Date.now()),
-      time: new Date().toTimeString().split(' ')[0],
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: agent.id,
-      agentName: agent.name,
-      technique: '',
-      tactic: 'XDR Active Response',
-      description: `IP '${target}' added to the server blacklist. No endpoint firewall push is configured.`,
-      level: 12,
-      ruleId: '90300',
-      rule: 'IP Added to Server Blacklist',
-      agent: agent.name,
-      Mitre: ''
-    };
-    securityAlerts.unshift(alert);
-    res.json({ success: true, action, target, agent: sanitizeAgent(agent), alert });
-  });
+  app.post('/api/agents/:id/isolate', agentChannel.isolate);
+  app.post('/api/agents/:id/xdr-action', agentChannel.xdrAction);
 
   // IP Blacklist & Whitelist Routes
   app.get('/api/ip-lists', (req, res) => {
@@ -1758,209 +1577,13 @@ async function startServer() {
   });
 
 
-  app.delete('/api/agents/:id', (req, res) => {
-    agents = agents.filter(a => a.id !== req.params.id);
-    delete inventories[req.params.id];
-    saveState();
-    res.json({ success: true });
-  });
-
-  // Agent Installer Scripts
-  app.get('/api/agent-installer.sh', (req, res) => {
-    res.setHeader('Content-Type', 'text/x-shellscript');
-    res.send(`#!/usr/bin/env bash
-# Eye of Horus Security Agent Live Installer for Linux & macOS
-set -e
-
-echo "========================================================"
-echo "       👁️ EYE OF HORUS DEFENSE PLATFORM AGENT          "
-echo "========================================================"
-
-SERVER_URL="\${EOH_SERVER:-http://localhost:3000}"
-REG_KEY="\${EOH_KEY:-}"
-
-# Strip trailing slashes
-SERVER_URL="\${SERVER_URL%/}"
-
-echo "[+] Contacting Manager: \$SERVER_URL"
-echo "[+] Registration Key: \$REG_KEY"
-
-# Detect Host Details
-HOSTNAME="\$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo "linux-host-\$(date +%s)")"
-OS_NAME="\$(uname -s)"
-KERNEL="\$(uname -r)"
-ARCH="\$(uname -m)"
-
-if [ -f /etc/os-release ]; then
-  . /etc/os-release
-  OS_PRETTY="\${PRETTY_NAME:-\$NAME \$VERSION}"
-elif [ "\$OS_NAME" = "Darwin" ]; then
-  OS_PRETTY="macOS \$(sw_vers -productVersion 2>/dev/null || echo "") (\$ARCH)"
-else
-  OS_PRETTY="\$OS_NAME \$KERNEL (\$ARCH)"
-fi
-
-# Detect Local IP
-IP_ADDR="\$(hostname -I 2>/dev/null | awk '{print \$1}' || echo "")"
-if [ -z "\$IP_ADDR" ]; then
-  IP_ADDR="\$(ip route get 1.1.1.1 2>/dev/null | awk '{print \$7}' || echo "")"
-fi
-
-# Hardware stats
-CPU_CORES="\$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "")"
-RAM_TOTAL="\$(free -h 2>/dev/null | awk '/^Mem:/ {print \$2}' || echo "")"
-
-echo "[+] Hostname: \$HOSTNAME"
-echo "[+] Operating System: \$OS_PRETTY"
-echo "[+] Network Address: \$IP_ADDR"
-echo "[+] Hardware Specs: \$CPU_CORES Cores | \$RAM_TOTAL RAM"
-
-echo "[+] Enrolling agent into Eye of Horus Manager..."
-
-PAYLOAD=\$(cat <<EOF
-{
-  "name": "\$HOSTNAME",
-  "hostname": "\$HOSTNAME",
-  "ip": "\$IP_ADDR",
-  "os": "\$OS_PRETTY",
-  "key": "\$REG_KEY",
-  "version": "",
-  "status": "Active",
-  "hardware": {
-    "cores": "\$CPU_CORES",
-    "ram": "\$RAM_TOTAL"
-  }
-}
-EOF
-)
-
-RESPONSE=\$(curl -s -X POST "\$SERVER_URL/api/agents/enroll" \\
-  -H "Content-Type: application/json" \\
-  -H "x-agent-key: \$REG_KEY" \\
-  -d "\$PAYLOAD" || echo "")
-
-AGENT_ID=\$(echo "\$RESPONSE" | grep -o '"agentId":"[^"]*' | cut -d'"' -f4 || echo "")
-if [ -z "\$AGENT_ID" ]; then
-  AGENT_ID=\$(echo "\$RESPONSE" | grep -o '"id":"[^"]*' | cut -d'"' -f4 || echo "")
-fi
-
-mkdir -p /etc/eyeofhorus 2>/dev/null || sudo mkdir -p /etc/eyeofhorus 2>/dev/null || true
-CONF_FILE="/etc/eyeofhorus/agent.conf"
-cat <<EOF > /tmp/eoh_agent.conf
-SERVER=\$SERVER_URL
-KEY=\$REG_KEY
-AGENT_ID=\$AGENT_ID
-HOSTNAME=\$HOSTNAME
-EOF
-sudo cp /tmp/eoh_agent.conf "\$CONF_FILE" 2>/dev/null || cp /tmp/eoh_agent.conf "\$HOME/.eoh_agent.conf" 2>/dev/null || true
-
-echo ""
-echo "========================================================"
-echo " [✓] EYE OF HORUS AGENT ENROLLMENT RECORDED            "
-echo " [✓] Assigned Agent ID: \$AGENT_ID                      "
-echo " [!] No persistent agent daemon was installed by this   "
-echo "     script; heartbeat/inventory require a real agent.  "
-echo "========================================================"
-echo ""
-`);
-  });
-
-  app.get('/api/agent-installer.ps1', (req, res) => {
-    res.setHeader('Content-Type', 'text/plain');
-    res.send(`# Eye of Horus Security Agent Live Installer for Windows PowerShell
-Param(
-    [string]$Server = "http://localhost:3000",
-    [string]$RegistrationKey = ""
-)
-
-$Server = $Server.TrimEnd('/')
-Write-Host "========================================================" -ForegroundColor Cyan
-Write-Host "       👁️ EYE OF HORUS DEFENSE PLATFORM AGENT          " -ForegroundColor Yellow
-Write-Host "========================================================" -ForegroundColor Cyan
-Write-Host "[+] Contacting Manager: $Server" -ForegroundColor Cyan
-Write-Host "[+] Registration Key: $RegistrationKey" -ForegroundColor DarkCyan
-
-# Host details
-$hostname = $env:COMPUTERNAME
-$osInfo = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue)
-$osName = if ($osInfo) { "$($osInfo.Caption) (Build $($osInfo.BuildNumber))" } else { "Microsoft Windows" }
-
-$ipAddress = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | 
-    Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | 
-    Select-Object -First 1).IPAddress
-if (-not $ipAddress) { $ipAddress = "" }
-
-$cpu = (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1)
-$cores = if ($cpu) { $cpu.NumberOfCores } else { "" }
-$ramBytes = if ($osInfo) { $osInfo.TotalVisibleMemorySize * 1024 } else { 0 }
-$ramGB = [math]::Round($ramBytes / 1GB, 1)
-
-Write-Host "[+] Hostname: $hostname" -ForegroundColor White
-Write-Host "[+] OS: $osName" -ForegroundColor White
-Write-Host "[+] IP Address: $ipAddress" -ForegroundColor White
-Write-Host "[+] CPU: $cores Cores | RAM: $ramGB GB" -ForegroundColor White
-
-Write-Host "[+] Enrolling Windows Agent into Eye of Horus Manager..." -ForegroundColor Yellow
-
-$payload = @{
-    name = $hostname
-    hostname = $hostname
-    ip = $ipAddress
-    os = $osName
-    key = $RegistrationKey
-    version = ""
-    status = "Active"
-    hardware = @{
-        cores = $cores
-        ram = "$ramGB GB"
-    }
-} | ConvertTo-Json -Depth 4
-
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $response = Invoke-RestMethod -Uri "$Server/api/agents/enroll" -Method Post -Body $payload -ContentType "application/json" -Headers @{ "x-agent-key" = $RegistrationKey }
-    $agentId = if ($response.agentId) { $response.agentId } elseif ($response.agent.id) { $response.agent.id } else { "" }
-
-    $installDir = "C:\\Program Files\\EyeOfHorus"
-    if (-not (Test-Path $installDir)) {
-        New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-    }
-    $confContent = "SERVER=$Server\`nKEY=$RegistrationKey\`nAGENT_ID=$agentId\`nHOSTNAME=$hostname"
-    Set-Content -Path "$installDir\\agent.conf" -Value $confContent
-
-    Write-Host ""
-    Write-Host "========================================================" -ForegroundColor Green
-    Write-Host " [✓] EYE OF HORUS WINDOWS AGENT ENROLLMENT RECORDED    " -ForegroundColor Green
-    Write-Host " [✓] Assigned Agent ID: $agentId                       " -ForegroundColor White
-    Write-Host " [!] No persistent agent daemon was installed by this   " -ForegroundColor Yellow
-    Write-Host "     script; heartbeat/inventory require a real agent.  " -ForegroundColor Yellow
-    Write-Host "========================================================" -ForegroundColor Green
-    Write-Host ""
-} catch {
-    Write-Host "[!] Failed to enroll with server: $_" -ForegroundColor Red
-    Write-Host "[*] Check server connectivity at: $Server" -ForegroundColor Yellow
-}
-`);
-  });
-
-  // Inventory
-  app.get('/api/agents/:id/inventory', (req, res) => {
-    res.json(inventories[req.params.id] || { hardware: [], network: [], packages: [], processes: [] });
-  });
-
-  app.post('/api/agents/:id/inventory', (req, res) => {
-    const id = req.params.id;
-    const { category, item } = req.body; // category: 'hardware'|'network'|'packages'|'processes'
-    if (!inventories[id]) {
-      inventories[id] = { hardware: [], network: [], packages: [], processes: [] };
-    }
-    if (category && Array.isArray(inventories[id][category])) {
-      inventories[id][category].unshift(item);
-      res.status(201).json(inventories[id]);
-    } else {
-      res.status(400).json({ error: 'Invalid inventory category' });
-    }
-  });
+  // Console device removal (uninstall command to online agent; force =
+  // record-only), Deploy Agent installers, and inventory intake.
+  app.delete('/api/agents/:id', agentChannel.removeDevice);
+  app.get('/api/agent-installer.sh', agentChannel.installerShHandler);
+  app.get('/api/agent-installer.ps1', agentChannel.installerPs1Handler);
+  app.get('/api/agents/:id/inventory', agentChannel.inventoryGet);
+  app.post('/api/agents/:id/inventory', agentChannel.inventoryPost);
 
   // User Management: directory rows are backed by real auth accounts.
   // Add User creates a login; disable/delete blocks sign-in. (Admin-only
@@ -2685,20 +2308,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   // =========================================================================
   app.get('/api/live-query/packs', (req, res) => res.json(liveQueryPacks));
 
-  app.post('/api/live-query/execute', (req, res) => {
-    return res.status(501).json({
-      success: false,
-      configured: false,
-      source: 'none',
-      id: null,
-      query: req.body.query || '',
-      targetAgents: Array.isArray(req.body.targetAgents) ? req.body.targetAgents : [],
-      executedAt: null,
-      status: 'Not executed',
-      rows: [],
-      error: 'Live query is not implemented: no osquery/agent query channel is connected.'
-    });
-  });
+  app.post('/api/live-query/execute', agentChannel.liveQuery);
 
   // =========================================================================
   // 66. ATTACK DISCOVERY & 67. ML SECURITY ANALYTICS

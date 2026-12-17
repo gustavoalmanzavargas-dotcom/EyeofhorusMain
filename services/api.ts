@@ -198,21 +198,23 @@ export const api = {
     return updated;
   },
 
-  async deleteAgent(id: string) {
-    const res = await handleResponse<{ success: boolean }>(await authFetch(`${API_BASE}/agents/${id}`, {
+  async deleteAgent(id: string, force = false) {
+    const res = await handleResponse<any>(await authFetch(`${API_BASE}/agents/${id}${force ? '?force=true' : ''}`, {
       method: 'DELETE'
     }));
     return res;
   },
 
   async scanAgent(id: string) {
-    return handleResponse<{ success: boolean; scanResult: any; agent: Agent }>(await authFetch(`${API_BASE}/agents/${id}/scan`, {
-      method: 'POST'
+    return handleResponse<any>(await authFetch(`${API_BASE}/agents/${id}/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
     }));
   },
 
   async isolateAgent(id: string, isolate: boolean) {
-    return handleResponse<{ success: boolean; agent: Agent; alert: any }>(await authFetch(`${API_BASE}/agents/${id}/isolate`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/agents/${id}/isolate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ isolate })
@@ -220,7 +222,7 @@ export const api = {
   },
 
   async executeXdrAction(id: string, action: string, target?: string) {
-    return handleResponse<{ success: boolean; action: string; target?: string; agent: Agent; alert: any }>(await authFetch(`${API_BASE}/agents/${id}/xdr-action`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/agents/${id}/xdr-action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, target })

@@ -1,0 +1,120 @@
+# Eyeofhorus endpoint agent
+
+Real cross-platform daemon (`agent/eyeofhorus-agent.mjs`, Node ≥ 18, zero
+dependencies) with a console command channel, AV scanner, and tamper lock.
+
+## Deploy (auto-enroll / auto-promote)
+
+Console → **Agents → Deploy Agent** registers the host and shows a
+one-command installer. The installer downloads the daemon from the console
+(`GET /api/agent-bundle/eyeofhorus-agent.mjs`, registration-key
+authenticated), installs it as a service, enrolls, and the host appears in
+Agents with its real hostname/OS/IP/version and starts heartbeating
+(server marks it **Disconnected** after `AGENT_OFFLINE_AFTER_SEC`, default
+90s, without a heartbeat).
+
+- Linux: systemd unit `eyeofhorus-agent` (`Restart=always`) when root;
+  user-prefix + background process otherwise (weaker, stated at install).
+- macOS: launchd daemon `com.eyeofhorus.agent` (script built/inspected;
+  **not live-tested on a real Mac**; unsigned/un-notarized).
+- Windows: `EyeOfHorusAgent` service via the PowerShell installer
+  (built/inspected; **not live-tested on real Windows**; unsigned).
+- Node.js ≥ 18 must exist on the host (Windows flow tries winget; Linux/
+  macOS flows stop with instructions). This is the honest current limit —
+  bundling a Node runtime per-OS is future packaging work.
+
+Offline packages: `agent/packaging/build-linux-tarball.sh`,
+`build-linux-deb.sh` (Linux, live-tested), `eyeofhorus-agent.nsi`
+(Windows NSIS, inspected only), `build-macos-pkg.sh` (needs macOS +
+Developer ID to sign/notarize).
+
+Local status UI (tray/desktop presence): `http://127.0.0.1:8917` —
+protection state, signature freshness, last scan, **Scan now**. Linux
+ships a `.desktop` launcher; Windows/macOS open the same loopback page.
+
+## What the agent does
+
+- Heartbeat + telemetry (version, IP, OS, uptime, load, memory,
+  signatures, protection, last scan, quarantine count).
+- Inventory: hardware, network interfaces, installed packages
+  (dpkg/rpm/apk/brew/Windows uninstall registry), running processes.
+- Command channel (agent polls; operator queues): `scan`,
+  `quarantine_file` / `quarantine_restore` / `quarantine_delete` /
+  `quarantine_list`, `kill_process`, `isolate` / `release_isolation`,
+  `block_ip`, `flush_dns`, `live_query`, `collect_inventory`,
+  `update_signatures`, `uninstall` (console-initiated only).
+  Console endpoints: `POST /api/agents/:id/scan|isolate|xdr-action`,
+  `POST /api/live-query/execute`, `POST /api/agents/:id/commands`,
+  `GET /api/agents/:id/commands[/:commandId]`,
+  `GET|POST /api/agents/:id/quarantine[/:id/restore|delete]`.
+  Offline agents: commands queue and run on reconnect (stated in the
+  response, never silently swallowed).
+- Host isolation uses nftables (Linux), Windows Firewall, or pf (macOS):
+  default-drop except loopback, established traffic, and the console
+  endpoint so the operator can release it. If the host does not permit
+  firewall changes, the command **fails honestly** with the OS error.
+- Live query is an honest osquery-style subset — tables `processes`,
+  `packages`, `services`, `listening_ports`, `users`, `system_info`;
+  `SELECT … WHERE col = 'x' | col IN (…) LIMIT n`. Anything else returns
+  an explicit unsupported error.
+
+## AV scanner and signatures
+
+Engines, all reported truthfully in the console (version, DB date,
+stale warning after 48h):
+
+1. **ClamAV** — `clamscan` with the freshclam-maintained database
+   (official `database.clamav.net` feed) when installed. The Deploy flow
+   tries to install ClamAV+YARA via apt/dnf/apk/brew/winget; if that
+   fails the agent reports ClamAV **not-installed** instead of pretending.
+   Bundle/download path: install your OS ClamAV package, or set
+   `EOH_SKIP_AV_INSTALL=1` and manage it yourself; the agent uses
+   `<stateDir>/signatures/clamav` (freshclam) or `/var/lib/clamav`.
+2. **Hash IOCs** — abuse.ch MalwareBazaar SHA-256 hashes. Since Oct 2026
+   abuse.ch requires a free Auth-Key (https://auth.abuse.ch/); set
+   `ABUSE_CH_AUTH_KEY` in the agent config/env. Without it the feed is
+   reported **not configured** — no hashes are invented.
+3. **YARA** — bundled `agent/yara/eyeofhorus.yar` plus rules downloaded
+   from Neo23x0/signature-base, run when the `yara` binary exists.
+4. Built-in **EICAR** test-file signature (SHA-256), so the standard AV
+   test file is detected even before ClamAV signatures land.
+
+Scans: on-demand from the console, **Scan now** in the status UI, and
+scheduled whole-host scans (`scanIntervalHours`, default 24;
+`scanPaths` configurable; pseudo-filesystems and the quarantine vault
+are excluded; 512MB per-file cap). Signature updates run on
+`signatureIntervalHours` (default 6) and on console command.
+Detections create SOC alerts (level 12–14) and an incident case;
+quarantine moves the file into a locked vault (`chmod 000`) with
+console restore/delete.
+
+## Tamper lock
+
+- Local `uninstall`/`stop` (CLI, package removal, SIGTERM/SIGINT) is
+  **refused** without console authorization, and every attempt raises a
+  SOC alert + case. The service manager restarts a killed agent.
+- Uninstall paths that work: **console → remove device** (online agent
+  gets an uninstall command, removes its service/files, acks, and the
+  console record is deleted), or a **console-issued one-time unlock
+  token** (`POST /api/agents/:id/unlock-token`, then locally
+  `eyeofhorus-agent.mjs uninstall --unlock-token <token>`).
+- Removing an **offline** device from the console requires explicit
+  `force=true` and is record-only — the daemon remains on the host and
+  will re-enroll if it reconnects. The UI says so.
+- **Honest limit:** without kernel-level protection, a local root/admin
+  can ultimately kill/remove any userland agent (SIGKILL, deleting
+  files, disabling the service). The lock stops casual/accidental and
+  non-admin removal, forces the console path, and alarms on attempts;
+  it is not absolute tamper-proofing.
+
+### Break-glass recovery
+
+If the console is permanently gone and the agent must come off a host:
+as root/admin, stop the service manager from restarting it
+(`systemctl disable --now eyeofhorus-agent` after `systemctl mask
+eyeofhorus-agent`, `launchctl bootout system/com.eyeofhorus.agent`, or
+`sc.exe stop/delete EyeOfHorusAgent`), then delete the install/config
+directories (`/opt/eyeofhorus-agent`, `/etc/eyeofhorus-agent`, or the
+per-OS equivalents). Expect a tamper alert if the console is still
+reachable, and a Disconnected agent in the console until its record is
+force-removed. This is deliberately a root-only, noisy path.

@@ -30,14 +30,15 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
         try {
             const res = await api.isolateAgent(currentAgent.id, targetIsolate);
             setCurrentAgent(res.agent);
-            setScanMessage(targetIsolate
-                ? `Isolation confirmed by the server for ${currentAgent.name} (${currentAgent.ip}).`
-                : `Isolation release confirmed by the server for ${currentAgent.name} (${currentAgent.ip}).`);
+            setScanMessage(res.queued ? (res.message || 'Isolation command queued.')
+                : targetIsolate
+                ? `⛔ ENDPOINT ISOLATED: agent firewall rules engaged on ${currentAgent.name} (${currentAgent.ip}); console channel kept open.`
+                : `✓ ISOLATION RELEASED: Network lockdown released on ${currentAgent.name} (${currentAgent.ip}). Normal operation restored.`);
             setTimeout(() => setScanMessage(null), 8000);
         } catch (err: any) {
             console.error(err);
-            setScanMessage(err?.message || "Failed to execute network isolation toggle.");
-            setTimeout(() => setScanMessage(null), 8000);
+            setScanMessage(`Isolation failed: ${err instanceof Error ? err.message : "unknown error"}`);
+            setTimeout(() => setScanMessage(null), 5000);
         }
     };
 
@@ -45,14 +46,14 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
         e.preventDefault();
         try {
             const res = await api.executeXdrAction(currentAgent.id, xdrAction, xdrTarget);
-            setScanMessage(res.alert?.description || 'Action completed as reported by the server.');
+            setScanMessage(res.queued ? `⚡ ${res.message || 'XDR command queued for the agent.'}` : `⚡ XDR ACTIVE RESPONSE EXECUTED on ${currentAgent.name}: ${xdrAction}${xdrTarget ? ' ' + xdrTarget : ''}`);
             setIsXdrModalOpen(false);
             setXdrTarget('');
             await fetchInventory();
             setTimeout(() => setScanMessage(null), 8000);
         } catch (err: any) {
             console.error(err);
-            setScanMessage(err?.message || "Failed to execute XDR action.");
+            setScanMessage(`XDR action failed: ${err instanceof Error ? err.message : "unknown error"}`);
             setIsXdrModalOpen(false);
             setTimeout(() => setScanMessage(null), 8000);
         }
@@ -79,14 +80,14 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
         setScanning(true);
         try {
             const res = await api.scanAgent(agent.id);
-            setScanMessage(`Passive system scan executed for ${agent.name}! Logged ${res.scanResult?.eventsCount ?? 0} security events, detected ${res.scanResult?.vulnsCount ?? 0} vulnerabilities, checked ${res.scanResult?.fimCount ?? 0} FIM system files, and updated MITRE ATT&CK telemetry.`);
+            setScanMessage(res.scanResult ? `Scan complete for ${agent.name}: ${res.scanResult.filesScanned ?? 0} files, ${res.scanResult.detections?.length ?? 0} detection(s).` : (res.message || `Scan queued for ${agent.name}.`));
             await fetchInventory();
             setActiveTab('posture');
             setTimeout(() => setScanMessage(null), 8000);
         } catch (err: any) {
             console.error("Failed to run system scan:", err);
-            setScanMessage(err?.message || "System scan failed.");
-            setTimeout(() => setScanMessage(null), 8000);
+            setScanMessage(`System scan failed: ${err instanceof Error ? err.message : "unknown error"}`);
+            setTimeout(() => setScanMessage(null), 5000);
         } finally {
             setScanning(false);
         }

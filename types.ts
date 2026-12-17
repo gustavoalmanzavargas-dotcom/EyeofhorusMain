@@ -9,6 +9,17 @@ export interface Agent {
   key?: string;
   isolated?: boolean;
   scanResult?: any;
+  lastSeen?: string | null;
+  online?: boolean;
+  hostname?: string;
+  machineId?: string;
+  signatures?: any;
+  signatureStale?: boolean;
+  protection?: any;
+  lastScan?: any;
+  quarantine?: any[];
+  quarantineCount?: number;
+  pendingRemoval?: boolean;
 }
 
 export interface Alert {
