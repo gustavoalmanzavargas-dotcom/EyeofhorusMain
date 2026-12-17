@@ -664,6 +664,50 @@ export const api = {
     }));
   },
 
+  // Built-in compliance automation
+  async getComplianceStatus() {
+    return handleResponse<any>(await authFetch(`${API_BASE}/compliance/status`));
+  },
+  async runComplianceScan(frameworks: string[]) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/compliance/scan`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frameworks })
+    }));
+  },
+  async remediateCompliance(checkId: string) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/compliance/remediate`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ checkId, confirm: true })
+    }));
+  },
+  async getComplianceGuidance(checkId: string) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/compliance/guidance`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ checkId })
+    }));
+  },
+  async attestCompliance(framework: string, controlId: string, note: string) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/compliance/attest`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ framework, controlId, note, confirm: true })
+    }));
+  },
+  async generateComplianceDocs(frameworks: string[]) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/compliance/docs/generate`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frameworks })
+    }));
+  },
+  async downloadComplianceFile(url: string, filename: string) {
+    const res = await authFetch(url);
+    if (!res.ok) throw new Error(await res.text().catch(() => `HTTP ${res.status}`));
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl; a.download = filename; a.click();
+    URL.revokeObjectURL(objectUrl);
+  },
+
   // Reset all runtime logs and telemetry state
   async resetData(): Promise<{ success: boolean; message: string }> {
     return handleResponse<{ success: boolean; message: string }>(await authFetch(`${API_BASE}/reset-data`, {

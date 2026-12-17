@@ -41,6 +41,10 @@ import {
   errorHandler,
   installGracefulShutdown,
 } from './server/hardening';
+import {
+  registerComplianceRoutes, getComplianceState, setComplianceState,
+  clearComplianceState, getPasswordMinLength,
+} from './server/compliance';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -380,6 +384,7 @@ function snapshotState(): StateSnapshot {
       systemConfig,
       integrationsConfig,
       inventories,
+      compliance: getComplianceState(),
     },
   };
 }
@@ -480,6 +485,7 @@ function applyState(snapshot: StateSnapshot) {
   };
   scrubInvented(systemConfig);
   scrubInvented(integrationsConfig);
+  if (kv.compliance) setComplianceState(kv.compliance);
   if (kv.inventories) {
     inventories = kv.inventories;
     // securityPosture/registry were only ever written by the removed
@@ -633,6 +639,7 @@ async function startServer() {
     dnsQueryLogs = [];
     threatIntelHashes = [];
     inventories = {};
+    clearComplianceState();
     for (const collection of [hscEvents, hqlSavedQueries, timelineItems, entityProfiles,
       detectionRules, suppressionRules, securityExceptions, eventFilters, liveQueryPacks,
       attackDiscoveryStories, mlAnomalies, logSourceHealth, dataLifecycles, securityContentPacks]) {
@@ -696,8 +703,8 @@ async function startServer() {
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
     }
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    if (password.length < getPasswordMinLength()) {
+      return res.status(400).json({ error: `Password must be at least ${getPasswordMinLength()} characters long.` });
     }
     if (await findAuthUserByEmail(email)) {
       return res.status(409).json({ error: 'An operator account with this email address already exists.' });
@@ -2064,6 +2071,23 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   });
 
 
+
+  // Built-in compliance automation (frameworks, host scan, gaps,
+  // one-click remediation, documentation) -- see server/compliance.ts.
+  registerComplianceRoutes(app, {
+    getSnapshot: () => ({
+      agents, users, roles, policies, apiKeys, systemConfig, integrationsConfig,
+      securityAlerts, vulnerabilities, fimEvents, cases, rules, detectionRules,
+      ipLists, inventories,
+    }),
+    updateSystemConfig: (patch) => { systemConfig = { ...systemConfig, ...patch }; },
+    revokeApiKeys: (ids) => {
+      const before = apiKeys.length;
+      apiKeys = apiKeys.filter((k) => !ids.includes(k.id));
+      return before - apiKeys.length;
+    },
+    getAiClient,
+  });
 
   // Unknown API routes get a JSON 404, not the SPA shell.
   app.use('/api', apiNotFound);
