@@ -81,6 +81,13 @@ function connectionFor(
   } else {
     const ssl = sslOption();
     if (ssl) base.ssl = ssl;
+    // MySQL 8 caching_sha2_password over a non-TLS connection needs the
+    // server RSA public key; mysql2 refuses to fetch it unauthenticated
+    // unless explicitly allowed. Prefer DB_SSL=true; use this only on
+    // trusted networks.
+    if (client === 'mysql2' && boolEnv('DB_ALLOW_PUBLIC_KEY_RETRIEVAL')) {
+      base.allowPublicKeyRetrieval = true;
+    }
   }
   return base;
 }

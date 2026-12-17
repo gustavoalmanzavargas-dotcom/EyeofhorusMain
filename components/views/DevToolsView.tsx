@@ -49,7 +49,7 @@ export const DevToolsView: React.FC<{ onThreatSimulated?: () => void }> = ({ onT
               <h3 className="text-xl font-bold text-white">Live Threat Simulation Engine</h3>
             </div>
             <p className="text-sm text-indigo-100 max-w-2xl">
-              Transmit a real-time simulated security breach (SSH brute force, ransomware pattern, or web shell upload) directly into the Eye of Horus backend and Firestore data feeds.
+              Transmit a real-time simulated security breach (SSH brute force, ransomware pattern, or web shell upload) directly into the Eye of Horus backend and database data feeds.
             </p>
           </div>
           <button 
