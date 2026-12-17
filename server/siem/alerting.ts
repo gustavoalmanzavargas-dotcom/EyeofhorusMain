@@ -77,8 +77,8 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
   const secure = cfg?.secure === true || port === 465;
   const username = cfg?.username || process.env.SMTP_USER || '';
   const password = cfg?.password || process.env.SMTP_PASSWORD || '';
-  const subject = `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`;
-  const body = `${alertText(alert)}\r\n\r\n${JSON.stringify(alert, null, 2)}`;
+  const subject = cfg?.subject || `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`;
+  const body = cfg?.body || `${alertText(alert)}\r\n\r\n${JSON.stringify(alert, null, 2)}`;
   return new Promise((resolve) => {
     let socket: net.Socket | tls.TLSSocket;
     let buffer = ''; let step = 0; let done = false;

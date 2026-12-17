@@ -32,6 +32,7 @@ export const COMMAND_TYPES = [
   'scan', 'quarantine_file', 'quarantine_restore', 'quarantine_delete', 'quarantine_list',
   'kill_process', 'isolate', 'release_isolation', 'block_ip', 'flush_dns',
   'live_query', 'collect_inventory', 'update_signatures', 'uninstall',
+  'canary_deploy', 'canary_check', 'snapshot_create', 'rollback_restore', 'patch_package',
 ] as const;
 
 let commands: any[] = [];

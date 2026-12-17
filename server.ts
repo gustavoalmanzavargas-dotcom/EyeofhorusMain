@@ -63,6 +63,9 @@ import {
 import { registerSuitesModules } from './server/suitesRegister';
 import { registerCyveraxNovaIntegrations } from './server/integrations';
 import {
+  registerAdditionsRoutes, canaryListHandler, canaryTriggerTestHandler,
+} from './server/additions';
+import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
   resetAgentChannel, enrichAgent,
 } from './server/agentChannel';
@@ -934,19 +937,23 @@ async function startServer() {
     if (req.path.startsWith('/mdm/device/') || req.path === '/archive/ingest/webhook') return next();
     // Horus Support status webhook carries its own shared-secret auth.
     if (req.method === 'POST' && req.path === '/support/webhook') return next();
+    // Identity webhook (per-connector secret) and phishing tracking
+    // (per-target token) authenticate inside the additions module.
+    if (req.path.startsWith('/additions/identity/webhook/') ||
+        req.path.startsWith('/phishing/track/')) return next();
 
     const agentKey = req.get('x-agent-key') || '';
     const isAgentRoute =
       (req.method === 'POST' && req.path === '/agents/enroll') ||
       (req.method === 'POST' && /^\/agents\/[^/]+\/heartbeat$/.test(req.path)) ||
       (/^\/agents\/[^/]+\/inventory$/.test(req.path)) ||
-      (/^\/agents\/[^/]+\/(commands(\/[^/]+\/result)?|telemetry|tamper-event|unlock\/verify)$/.test(req.path)) ||
+      (/^\/agents\/[^/]+\/(commands(\/[^/]+\/result)?|telemetry|tamper-event|canary-event|unlock\/verify)$/.test(req.path)) ||
       (req.method === 'GET' && (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1' ||
         req.path.startsWith('/agent-bundle/')));
 
     if (isAgentRoute) {
       const presented = agentKey || (req.path === '/agents/enroll' ? req.body?.key : '') || '';
-      const inventoryOrHeartbeatId = /^\/agents\/([^/]+)\/(?:heartbeat|inventory|commands|telemetry|tamper-event|unlock)(?:\/|$)/.exec(req.path)?.[1];
+      const inventoryOrHeartbeatId = /^\/agents\/([^/]+)\/(?:heartbeat|inventory|commands|telemetry|tamper-event|canary-event|unlock)(?:\/|$)/.exec(req.path)?.[1];
       const matchesGlobal = !!AGENT_ENROLLMENT_KEY && timingSafeEqualStr(presented, AGENT_ENROLLMENT_KEY);
       const matchesAgent = inventoryOrHeartbeatId
         ? agents.some((a) => (a.id === inventoryOrHeartbeatId || a.name === inventoryOrHeartbeatId) && timingSafeEqualStr(presented, a.key))
@@ -1050,7 +1057,7 @@ async function startServer() {
   });
 
   // Agent daemon command channel + AV/tamper routes (server/agentChannel.ts).
-  const agentChannel = registerAgentRoutes(app, {
+  const agentChannelCtx = {
     getAgents: () => agents,
     setAgents: (next) => { agents = next; },
     getAlerts: () => securityAlerts,
@@ -1063,7 +1070,8 @@ async function startServer() {
     saveState,
     sanitizeAgent,
     generateSecret,
-  });
+  };
+  const agentChannel = registerAgentRoutes(app, agentChannelCtx);
 
   // REST API Routes
 
@@ -1376,6 +1384,11 @@ async function startServer() {
   });
 
   app.put('/api/vulnerabilities/:id', (req, res) => {
+    // No record-only patching: Patched status is set only by the agent
+    // patch flow (POST /api/additions/vuln/:id/patch) after it verifies
+    // the post-patch package version on the endpoint.
+    if (/^(patched|fixed)/i.test(String(req.body?.status || '')))
+      return res.status(400).json({ error: 'Status cannot be set to Patched/Fixed by record edit. Run the agent patch: POST /api/additions/vuln/:id/patch' });
     const index = vulnerabilities.findIndex(v => v.id === req.params.id);
     if (index !== -1) {
       vulnerabilities[index] = { ...vulnerabilities[index], ...req.body };
@@ -1577,13 +1590,9 @@ async function startServer() {
     return notImplemented(res, 'Huntress foothold quarantine');
   });
 
-  app.get('/api/huntress/canaries', (req, res) => {
-    res.json(ransomwareCanaries);
-  });
+  app.get('/api/huntress/canaries', canaryListHandler);
 
-  app.post('/api/huntress/canaries/:id/trigger-test', (req, res) => {
-    return notImplemented(res, 'Ransomware canary testing');
-  });
+  app.post('/api/huntress/canaries/:id/trigger-test', canaryTriggerTestHandler);
 
   // =========================================================================
   // WEBROOT INTEROPERABILITY: WEB THREAT SHIELD, DNS FILTERING & THREAT INTEL HASHES
@@ -2673,6 +2682,16 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     dispatchAlert,
     sendWebhook,
     getAiClient,
+  });
+
+  // Approved additions: ransomware canary/rollback, identity monitoring,
+  // vuln+patch, dark-web monitoring, phishing/training, shadow-IT,
+  // monthly client report, insurance readiness (server/additions*.ts).
+  registerAdditionsRoutes(app, {
+    ...agentChannelCtx,
+    getVulns: () => vulnerabilities,
+    getConfig: () => ({ systemConfig, integrationsConfig }),
+    audit,
   });
 
   // Unknown API routes get a JSON 404, not the SPA shell.
