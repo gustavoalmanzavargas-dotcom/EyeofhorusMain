@@ -13,7 +13,7 @@ const API_BASE = '/api';
 
 // Attach the signed-in user's Firebase ID token to every API call; the
 // server requires it on all /api/* routes except GET /api/health.
-async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   try {
     const token = await auth.currentUser?.getIdToken();
