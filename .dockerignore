@@ -1,0 +1,28 @@
+# Secrets and local configuration (never bake into the image)
+.env
+.env.*
+!.env.example
+
+# Dependencies and build output (rebuilt inside the image)
+node_modules
+dist
+dist-ssr
+
+# Runtime data (SQLite files, legacy JSON state, backups)
+data/
+backups/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.dump
+*.sql.gz
+
+# VCS / editor / logs
+.git
+.github
+.vscode
+.idea
+*.log
+logs
+.DS_Store

@@ -82,24 +82,217 @@ npm run create-admin -- --email you@example.com --password 'choose-a-strong-pass
 
 Public sign-up is **off by default**. Registration opens only with
 `ALLOW_PUBLIC_SIGNUP=true`, or for emails listed in `ALLOWED_USER_EMAILS`.
-Set `JWT_SECRET` explicitly in production (otherwise one is generated and
+Set `JWT_SECRET` explicitly in production -- it is required there (in development one is generated and
 stored in the database).
 
-### Production Build
+### Production deployment
+
+Production mode (`NODE_ENV=production`) validates its configuration at
+boot and **refuses to start** with a clear error if `JWT_SECRET` (minimum
+32 characters) or an explicit database (`DATABASE_URL`, or `DB_CLIENT` +
+`DB_*`) is missing -- it will not silently fall back to the zero-setup
+SQLite file or a database-stored signing secret. Public sign-up stays off
+unless `ALLOW_PUBLIC_SIGNUP=true`.
+
+#### Option A: Docker Compose with PostgreSQL (recommended)
 
 ```bash
-npm run build
-DATABASE_URL=postgres://user:pass@host:5432/eyeofhorus JWT_SECRET='...' npm start
+# 1. Generate secrets. POSTGRES_PASSWORD must be URL-safe (letters, digits,
+#    - and _ are safest) because it is embedded in DATABASE_URL.
+export JWT_SECRET="$(openssl rand -base64 48)"
+export POSTGRES_PASSWORD='<choose-a-strong-password>'
+export ADMIN_EMAIL='you@example.com'
+export ADMIN_PASSWORD='<choose-a-strong-admin-password>'
+
+# 2. Build and start app + PostgreSQL
+docker compose up -d --build
+
+# 3. Verify: liveness, then readiness (database check)
+curl http://localhost:3000/api/health
+curl http://localhost:3000/api/ready
 ```
+
+Open http://localhost:3000 and sign in with the admin account. The admin
+is seeded from `ADMIN_EMAIL`/`ADMIN_PASSWORD` on first boot only; later
+boots never overwrite its password, so you may unset `ADMIN_PASSWORD`
+after first sign-in. `APP_PORT` changes the published port. Database
+ports are bound to `127.0.0.1` only -- PostgreSQL is reachable from the
+app over the internal Compose network, not from the internet. Logs are
+structured JSON on stdout: `docker compose logs -f app`. Stop with
+`docker compose down` (add `-v` only to delete the database volume).
+
+Keep `JWT_SECRET` stable across restarts/upgrades: changing it signs out
+every operator. Store it (and `POSTGRES_PASSWORD`) in your secret manager,
+never in git.
+
+#### Option B: Docker image against your own database
+
+```bash
+docker build -t eyeofhorus .
+docker run -d --name eyeofhorus -p 3000:3000 \
+  -e NODE_ENV=production \
+  -e JWT_SECRET="$(openssl rand -base64 48)" \
+  -e DATABASE_URL='postgres://eyeofhorus:<password>@db-host:5432/eyeofhorus' \
+  -e ADMIN_EMAIL='you@example.com' -e ADMIN_PASSWORD='<strong password>' \
+  eyeofhorus
+```
+
+The image runs as a non-root user and carries a `/api/health`
+healthcheck. For SQLite, mount a volume at `/app/data` and set
+`DB_CLIENT=better-sqlite3` + `DB_FILENAME=/app/data/eyeofhorus.sqlite`
+instead of `DATABASE_URL`.
+
+#### Option C: Bare metal / VM (Node.js 20+)
+
+```bash
+npm ci
+npm run build
+NODE_ENV=production \
+JWT_SECRET="$(openssl rand -base64 48)" \
+DATABASE_URL='postgres://eyeofhorus:<password>@db-host:5432/eyeofhorus' \
+ADMIN_EMAIL='you@example.com' ADMIN_PASSWORD='<strong password>' \
+npm start
+```
+
+Run it under your process supervisor (systemd, etc.); the server shuts
+down gracefully on SIGTERM/SIGINT (drains connections, closes the
+database pool). The first admin can also be created/reset with the CLI
+(not available inside the production image -- use the env seed there, or
+run the CLI from a checkout pointed at the same database):
+
+```bash
+npm run create-admin -- --email you@example.com --password '<strong password>'
+npm run create-admin -- --email you@example.com --password '<new password>' --reset-password
+```
+
+#### Other databases
+
+One Knex data layer and one migration set serve all four databases;
+migrations apply automatically on boot.
+
+- **Microsoft SQL Server 2019+**: create the database first
+  (`CREATE DATABASE eyeofhorus;` -- the app creates tables, not the
+  database), then
+  `DATABASE_URL='sqlserver://eyeofhorus:<password>@db-host:1433/eyeofhorus'`.
+  For TLS set `DB_SSL=true` (plus `DB_TRUST_SERVER_CERTIFICATE=true` only
+  for self-signed dev certificates). Local test instance:
+  `docker compose --profile mssql up -d mssql`.
+  **Honesty note:** the SQL Server dialect is compile-verified but has
+  **not yet been live-tested** against a running SQL Server; validate
+  against your instance (boot, sign-in, create an agent, restart) before
+  relying on it in production. PostgreSQL, MySQL 8, and SQLite have been
+  live-tested end to end.
+- **MySQL 8+ / MariaDB 10.6+**:
+  `DATABASE_URL='mysql://eyeofhorus:<password>@db-host:3306/eyeofhorus'`.
+  Prefer `DB_SSL=true`; on a trusted network without TLS, MySQL 8's
+  `caching_sha2_password` auth additionally needs
+  `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true`. Local test instance:
+  `docker compose --profile mysql up -d mysql`.
+- **SQLite**: small/single-host installs only. In production it must be
+  explicit: `DB_CLIENT=better-sqlite3` and
+  `DB_FILENAME=/path/to/eyeofhorus.sqlite` on persistent storage.
+
+Run **one app instance** per database. State is held in memory and
+written through to the database, and rate limiting is per-process, so
+multiple replicas would diverge; scale vertically or put the single
+instance behind a reverse proxy.
+
+#### Reverse proxy / TLS
+
+Terminate TLS at a reverse proxy you control (Caddy, nginx, Traefik, a
+cloud load balancer) and forward to the app port. Then set
+`TRUST_PROXY=1` (one proxy hop; or a comma-separated list of proxy
+IPs/subnets) so client IPs (rate limiting) and the forwarded scheme
+(HSTS) are honoured. **Never** set `TRUST_PROXY` when clients can reach
+the app directly -- they could spoof their IP. Example (Caddy):
+
+```
+console.example.com {
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+With `TRUST_PROXY=1` the app sends `Strict-Transport-Security` on HTTPS
+requests, plus CSP/`X-Frame-Options: DENY`/`nosniff` and friends on every
+response. If the console is served from a different origin than the API,
+allowlist it with `CORS_ORIGINS=https://console.example.com`.
+
+#### Backup and restore
+
+PostgreSQL (scripts wrap `pg_dump`/`pg_restore`, custom format):
+
+```bash
+DATABASE_URL='postgres://eyeofhorus:<password>@db-host:5432/eyeofhorus' \
+  ./scripts/backup-postgres.sh            # writes backups/eyeofhorus-<ts>.dump
+
+# Restore (stop the app first; this replaces current data):
+docker compose stop app
+DATABASE_URL='postgres://eyeofhorus:<password>@db-host:5432/eyeofhorus' \
+  ./scripts/restore-postgres.sh backups/eyeofhorus-<ts>.dump
+docker compose start app
+curl http://localhost:3000/api/ready
+```
+
+With Compose you can also dump from inside the database container:
+`docker compose exec -T postgres pg_dump -U eyeofhorus -Fc eyeofhorus > backup.dump`.
+
+Other databases: SQL Server -- `BACKUP DATABASE eyeofhorus TO DISK = '...'`
+/ `RESTORE DATABASE ... WITH REPLACE` via sqlcmd/SSMS; MySQL/MariaDB --
+`mysqldump --single-transaction eyeofhorus > backup.sql` /
+`mysql eyeofhorus < backup.sql`; SQLite -- stop the app (or use
+`sqlite3 eyeofhorus.sqlite ".backup backup.sqlite"`) and copy the file.
+
+Backups contain operator password hashes and API-key hashes: encrypt
+them and control access like the database itself, keep copies off-host,
+and test a restore before you need one.
+
+#### Upgrades and migration safety
+
+1. Take a backup (above) and note the current image/tag.
+2. Deploy the new build (`docker compose up -d --build`, or `npm ci &&
+   npm run build` + restart). Database migrations run automatically on
+   boot; watch the logs and check `/api/ready`.
+3. Rollback: migrations are forward-only. To roll back, restore the
+   pre-upgrade backup and start the previous build. Restoring an older
+   backup into a newer release is safe (migrations re-apply); the reverse
+   is not.
+4. Keep `JWT_SECRET` unchanged across upgrades unless you intend to sign
+   everyone out.
+
+#### Health, logging, limits
+
+- `GET /api/health` -- liveness (process up, no dependencies, no data).
+- `GET /api/ready` -- readiness (also checks the database; 503 if it
+  cannot answer). Point load-balancer/orchestrator readiness here.
+- Logs: one JSON object per line (request logs include method, path
+  without query string, status, duration, request id; secrets are never
+  logged). `REQUEST_LOG=false` disables request logs.
+- Rate limits per client IP: 30/15 min on login+register, 900/15 min on
+  the rest of `/api` (probes and agent heartbeat/inventory exempt);
+  tune with `RATE_LIMIT_AUTH_MAX` / `RATE_LIMIT_API_MAX` /
+  `RATE_LIMIT_WINDOW_MS`. Request bodies are capped by `BODY_LIMIT`
+  (default `2mb`, oversized requests get 413).
 
 ### Environment reference
 
-See `.env.example` for the full list: `DATABASE_URL` / `DB_*` (database),
-`ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` (first admin),
-`JWT_SECRET`, `AUTH_TOKEN_TTL_HOURS`, `ALLOW_PUBLIC_SIGNUP`,
-`ALLOWED_USER_EMAILS` / `ALLOWED_USER_UIDS` (operator allowlist),
-`AGENT_ENROLLMENT_KEY` (shared agent enrollment), `CORS_ORIGINS`,
-`GEMINI_API_KEY` (server-only), `PORT`.
+`.env.example` is the complete, commented list. Summary:
+
+| Variable | Required in production | Purpose |
+|----------|------------------------|---------|
+| `NODE_ENV=production` | yes | Enables fail-fast config validation + HSTS |
+| `JWT_SECRET` | **yes** (32+ chars) | Session signing secret (`AUTH_SECRET` alias) |
+| `DATABASE_URL` | **yes** (or `DB_CLIENT`+`DB_*`) | PostgreSQL/SQL Server/MySQL/SQLite connection |
+| `DB_SSL`, `DB_SSL_REJECT_UNAUTHORIZED`, `DB_TRUST_SERVER_CERTIFICATE`, `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` | no | Database TLS options |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | first boot (or `create-admin` CLI) | Seed the first admin |
+| `ALLOW_PUBLIC_SIGNUP`, `ALLOWED_USER_EMAILS`, `ALLOWED_USER_UIDS` | no | Registration gate / operator allowlist |
+| `AUTH_TOKEN_TTL_HOURS` | no (12) | Session lifetime |
+| `AGENT_ENROLLMENT_KEY` | no | Shared agent enrollment key |
+| `CORS_ORIGINS` | no | Cross-origin browser allowlist |
+| `TRUST_PROXY` | behind a proxy | Trust `X-Forwarded-*` from your proxy (see above) |
+| `BODY_LIMIT`, `RATE_LIMIT_*`, `REQUEST_LOG`, `CONTENT_SECURITY_POLICY`, `SHUTDOWN_TIMEOUT_MS` | no | Hardening knobs (see `.env.example`) |
+| `GEMINI_API_KEY` | no | Server-only AI triaging key |
+| `WEBHOOK_URL`, `LDAPS_BIND_PASSWORD`, `SAML_IDP_CERTIFICATE`, `JIRA_API_TOKEN`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `PAGERDUTY_KEY` | no | Initial integration secrets (masked in API) |
+| `PORT` | no (3000) | Listen port |
 
 ---
 
