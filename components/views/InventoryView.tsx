@@ -30,14 +30,14 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
         try {
             const res = await api.isolateAgent(currentAgent.id, targetIsolate);
             setCurrentAgent(res.agent);
-            setScanMessage(targetIsolate 
-                ? `⛔ ENDPOINT ISOLATED: Network lockdown engaged on ${currentAgent.name} (${currentAgent.ip}). Non-C2 network traffic restricted!`
-                : `✓ ISOLATION RELEASED: Network lockdown released on ${currentAgent.name} (${currentAgent.ip}). Normal operation restored.`);
+            setScanMessage(targetIsolate
+                ? `Isolation confirmed by the server for ${currentAgent.name} (${currentAgent.ip}).`
+                : `Isolation release confirmed by the server for ${currentAgent.name} (${currentAgent.ip}).`);
             setTimeout(() => setScanMessage(null), 8000);
-        } catch (err) {
+        } catch (err: any) {
             console.error(err);
-            setScanMessage("Failed to execute network isolation toggle.");
-            setTimeout(() => setScanMessage(null), 5000);
+            setScanMessage(err?.message || "Failed to execute network isolation toggle.");
+            setTimeout(() => setScanMessage(null), 8000);
         }
     };
 
@@ -45,15 +45,16 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
         e.preventDefault();
         try {
             const res = await api.executeXdrAction(currentAgent.id, xdrAction, xdrTarget);
-            setScanMessage(`⚡ XDR ACTIVE RESPONSE EXECUTED: ${res.alert?.description || 'Action completed successfully.'}`);
+            setScanMessage(res.alert?.description || 'Action completed as reported by the server.');
             setIsXdrModalOpen(false);
             setXdrTarget('');
             await fetchInventory();
             setTimeout(() => setScanMessage(null), 8000);
-        } catch (err) {
+        } catch (err: any) {
             console.error(err);
-            setScanMessage("Failed to execute XDR action.");
-            setTimeout(() => setScanMessage(null), 5000);
+            setScanMessage(err?.message || "Failed to execute XDR action.");
+            setIsXdrModalOpen(false);
+            setTimeout(() => setScanMessage(null), 8000);
         }
     };
 
@@ -82,10 +83,10 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
             await fetchInventory();
             setActiveTab('posture');
             setTimeout(() => setScanMessage(null), 8000);
-        } catch (err) {
+        } catch (err: any) {
             console.error("Failed to run system scan:", err);
-            setScanMessage("System scan failed. Please check agent connectivity.");
-            setTimeout(() => setScanMessage(null), 5000);
+            setScanMessage(err?.message || "System scan failed.");
+            setTimeout(() => setScanMessage(null), 8000);
         } finally {
             setScanning(false);
         }
@@ -287,8 +288,8 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                         {scanning ? 'Scanning...' : 'Passive Scan'}
                     </button>
 
-                    {activeTab !== 'posture' && (
-                        <button 
+                    {activeTab !== 'posture' && activeTab !== 'registry' && (
+                        <button
                             onClick={() => setIsModalOpen(true)}
                             className="bg-slate-800 hover:bg-slate-900 text-white font-bold py-2 px-4 rounded-xl flex items-center shadow-md text-xs transition-transform hover:scale-105"
                         >
@@ -303,7 +304,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                     <Lock size={24} className="shrink-0 text-red-600 dark:text-red-400" />
                     <div className="flex-1">
                         <div className="text-sm font-black uppercase tracking-wider text-red-600 dark:text-red-400">Endpoint Network Isolation Active (Lockdown)</div>
-                        <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-0.5">This host is isolated from the network. Non-essential ingress/egress firewall rules are dropped by Eye of Horus Agent.</div>
+                        <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-0.5">The server reports this host as isolated. Enforcement depends on the connected agent; verify on the host before relying on it.</div>
                     </div>
                 </div>
             )}
@@ -362,13 +363,13 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                     )}
 
                     <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs text-amber-900 dark:text-amber-200 font-semibold">
-                        ⚠️ Action will be dispatched immediately to Eye of Horus Agent on <span className="font-mono font-bold">{currentAgent.name} ({currentAgent.ip})</span> and logged to SIEM audit stream.
+                        ⚠️ This sends the action to the server for <span className="font-mono font-bold">{currentAgent.name} ({currentAgent.ip})</span>. Endpoint actions (kill / quarantine / DNS flush) need a connected agent command channel; if none is connected the server will say so and nothing runs on the host. Block IP only adds the address to the server blacklist.
                     </div>
 
                     <div className="flex justify-end space-x-3 pt-3">
                         <button type="button" onClick={() => setIsXdrModalOpen(false)} className="px-4 py-2 text-slate-500 text-sm font-semibold">Cancel</button>
                         <button type="submit" className="bg-red-600 hover:bg-red-700 text-white font-bold py-2.5 px-6 rounded-xl text-sm shadow-md flex items-center">
-                            <Zap size={16} className="mr-1.5" /> Dispatch Active Response
+                            <Zap size={16} className="mr-1.5" /> Send Action Request
                         </button>
                     </div>
                 </form>

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import LoginView from './components/LoginView';
-import { LoadingSpinner, ErrorDisplay } from './components/UI';
+import { LoadingSpinner, ErrorDisplay, ToastViewport } from './components/UI';
 import DashboardView from './components/views/DashboardView';
 import AgentsView from './components/views/AgentsView';
 import InventoryView from './components/views/InventoryView';
@@ -47,6 +47,9 @@ export default function App() {
   });
   const [currentView, setCurrentView] = useState('dashboard');
   const [selectedAgent, setSelectedAgent] = useState<any>(null);
+  // Global-search deep link: the specific item to open/highlight in the
+  // destination view (nonce so repeat clicks on the same item re-fire).
+  const [focusItem, setFocusItem] = useState<{ view: string; id: string; nonce: number } | null>(null);
 
   const handleToggleSidebar = (newState?: boolean) => {
     setSidebarOpen(prev => {
@@ -191,6 +194,8 @@ export default function App() {
 
   if (!currentUser) {
     return (
+      <>
+      <ToastViewport />
       <LoginView 
         themeMode={themeMode}
         onThemeChange={setThemeMode}
@@ -199,6 +204,7 @@ export default function App() {
           localStorage.setItem('eoh_operator_user', JSON.stringify(u));
         }} 
       />
+      </>
     );
   }
 
@@ -237,7 +243,7 @@ export default function App() {
       case 'socQueue':
         return <HorusSocQueueView />;
       case 'hunt':
-        return <SecurityEventsView data={data.securityEvents || []} onRefresh={reloadData} />;
+        return <SecurityEventsView data={data.securityEvents || []} onRefresh={reloadData} focusAlertId={focusItem?.view === 'securityEvents' ? focusItem.id : undefined} focusNonce={focusItem?.nonce} />;
       case 'automate':
         return <HorusAutomateView />;
       case 'oracle':
@@ -269,9 +275,9 @@ export default function App() {
       case 'horusContentPacks':
         return <HorusContentPacksView />;
       case 'securityEvents':
-        return <SecurityEventsView data={data.securityEvents || []} onRefresh={reloadData} />;
+        return <SecurityEventsView data={data.securityEvents || []} onRefresh={reloadData} focusAlertId={focusItem?.view === 'securityEvents' ? focusItem.id : undefined} focusNonce={focusItem?.nonce} />;
       case 'vulnerabilities':
-        return <VulnerabilitiesView data={data.vulnerabilities || []} onRefresh={reloadData} />;
+        return <VulnerabilitiesView data={data.vulnerabilities || []} onRefresh={reloadData} focusId={focusItem?.view === 'vulnerabilities' ? focusItem.id : undefined} />;
       case 'fim':
         return <FimView data={data.fim || []} onRefresh={reloadData} />;
       case 'mitre':
@@ -283,7 +289,7 @@ export default function App() {
       case 'webroot':
         return <WebrootShieldView onRefresh={reloadData} />;
       case 'agents':
-        return <AgentsView data={data.agents || []} onAgentSelect={handleAgentSelect} onRefresh={reloadData} />;
+        return <AgentsView data={data.agents || []} onAgentSelect={handleAgentSelect} onRefresh={reloadData} focusId={focusItem?.view === 'agents' ? focusItem.id : undefined} />;
       case 'inventory':
         return selectedAgent ? (
           <InventoryView agent={selectedAgent} onBack={handleBackToAgents} userId="admin" />
@@ -297,7 +303,7 @@ export default function App() {
       case 'policies':
         return <PoliciesView data={data.policies || []} onRefresh={reloadData} />;
       case 'rules':
-        return <RulesView data={data.rules || []} onRefresh={reloadData} />;
+        return <RulesView data={data.rules || []} onRefresh={reloadData} focusId={focusItem?.view === 'rules' ? focusItem.id : undefined} />;
       case 'decoders':
         return <DecodersView data={data.decoders || []} onRefresh={reloadData} />;
       case 'cdb':
@@ -336,7 +342,10 @@ export default function App() {
         <Header 
           sidebarOpen={sidebarOpen} 
           onToggleSidebar={() => handleToggleSidebar()}
-          onNavigate={(v) => setCurrentView(v)} 
+          onNavigate={(v, itemId) => {
+            if (itemId) setFocusItem({ view: v, id: itemId, nonce: Date.now() });
+            setCurrentView(v);
+          }} 
           currentUser={currentUser} 
           onLogout={handleLogout}
           themeMode={themeMode}
@@ -345,6 +354,7 @@ export default function App() {
         <main className="flex-1 overflow-y-auto bg-slate-50 dark:bg-gray-950 relative">
           {renderView()}
         </main>
+        <ToastViewport />
       </div>
     </div>
   );

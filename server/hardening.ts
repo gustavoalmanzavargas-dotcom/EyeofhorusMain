@@ -160,7 +160,7 @@ export function validateProductionEnv(): void {
 // replace the whole policy with CONTENT_SECURITY_POLICY.
 const DEFAULT_CSP = [
   "default-src 'self'",
-  "script-src 'self' https://cdn.tailwindcss.com 'unsafe-inline' 'unsafe-eval'",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",

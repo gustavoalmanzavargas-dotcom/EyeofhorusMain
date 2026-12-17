@@ -7,6 +7,7 @@ import {
   PanelLeftClose, PanelLeftOpen, ChevronLeft
 } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
+import { t, useLanguage } from '../services/i18n';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -16,6 +17,7 @@ interface SidebarProps {
 }
 
 const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setView }) => {
+  useLanguage();
   const [openModules, setOpenModules] = useState<Record<string, boolean>>({ 
     commandSuite: true,
     horusSearch: true,
@@ -38,19 +40,19 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
     <div className="mb-2">
       <div 
         onClick={() => toggleModule(moduleKey)} 
-        title={!isOpen ? title : undefined}
+        title={!isOpen ? t(title) : undefined}
         className={`flex items-center ${isOpen ? 'justify-between px-3' : 'justify-center px-0'} py-2 rounded-xl cursor-pointer text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800/80 hover:text-slate-900 dark:hover:text-white transition-colors group relative`}
       >
         <div className={`flex items-center ${isOpen ? 'gap-2.5' : 'justify-center'}`}>
           <div className="shrink-0 flex items-center justify-center w-6 h-6">{icon}</div>
-          {isOpen && <span className="font-extrabold text-[11px] uppercase tracking-wider truncate">{title}</span>}
+          {isOpen && <span className="font-extrabold text-[11px] uppercase tracking-wider truncate">{t(title)}</span>}
         </div>
         {isOpen && (openModules[moduleKey] ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
 
         {/* Collapsed Tooltip */}
         {!isOpen && (
           <div className="absolute left-full ml-2 px-2.5 py-1 bg-slate-900 text-white text-xs font-semibold rounded-lg whitespace-nowrap opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto transition-opacity z-50 shadow-xl border border-slate-700">
-            {title}
+            {t(title)}
           </div>
         )}
       </div>
@@ -66,13 +68,13 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
   const NavItem = ({ icon, text, viewId }: { icon: React.ReactNode, text: string, viewId: string }) => (
     <div 
       onClick={() => setView(viewId)} 
-      title={!isOpen ? text : undefined}
+      title={!isOpen ? t(text) : undefined}
       className={`relative flex items-center ${isOpen ? 'py-1.5 px-3' : 'py-2 px-0 justify-center'} rounded-xl cursor-pointer transition-all duration-200 group ${currentView === viewId ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30 font-semibold' : 'text-slate-600 dark:text-gray-400 hover:bg-slate-100 dark:hover:bg-gray-800/60 hover:text-slate-900 dark:hover:text-white'}`}
     >
       <span className={`shrink-0 flex items-center justify-center w-5 h-5 ${currentView === viewId ? 'text-white' : 'text-slate-400 dark:text-gray-400 group-hover:text-slate-900 dark:group-hover:text-white'}`}>
         {icon}
       </span> 
-      {isOpen && <span className="ml-2.5 text-xs tracking-tight truncate">{text}</span>}
+      {isOpen && <span className="ml-2.5 text-xs tracking-tight truncate">{t(text)}</span>}
 
       {/* Floating Tooltip when Sidebar is Collapsed */}
       {!isOpen && (
@@ -93,7 +95,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
 
         <button 
           onClick={() => setIsOpen(!isOpen)} 
-          title={isOpen ? 'Collapse Sidebar (Click to minimize)' : 'Expand Sidebar'}
+          title={isOpen ? t('Collapse Sidebar') : t('Expand Sidebar')}
           className={`p-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-gray-800 text-slate-500 dark:text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-all ${!isOpen ? 'hidden' : 'flex items-center'}`}
         >
           <PanelLeftClose size={16} />
@@ -174,14 +176,14 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
       <div className="p-2 border-t border-slate-200 dark:border-gray-800/80 shrink-0 bg-slate-50/50 dark:bg-slate-900/30">
         <button
           onClick={() => setIsOpen(!isOpen)}
-          title={isOpen ? "Collapse Sidebar" : "Expand Sidebar"}
+          title={isOpen ? t('Collapse Sidebar') : t('Expand Sidebar')}
           className={`w-full flex items-center ${isOpen ? 'justify-between px-3' : 'justify-center px-0'} py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-300 dark:hover:border-indigo-700 transition-all text-xs font-semibold shadow-2xs group`}
         >
           {isOpen ? (
             <>
               <span className="flex items-center gap-2">
                 <PanelLeftClose size={15} className="text-indigo-500" />
-                <span>Collapse Sidebar</span>
+                <span>{t('Collapse Sidebar')}</span>
               </span>
               <ChevronLeft size={14} className="text-slate-400 group-hover:-translate-x-0.5 transition-transform" />
             </>

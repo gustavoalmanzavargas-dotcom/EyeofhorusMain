@@ -44,7 +44,7 @@ export const HorusSuppressionView: React.FC = () => {
       await api.createSuppressionRule(newSup);
       setIsAddModalOpen(false);
       setNewSup({ name: '', field: 'process', value: '' });
-      setNotification('Suppression rule applied to ingestion pipeline.');
+      setNotification('Suppression rule saved. It is not applied to ingestion until the correlation engine enforces it.');
       loadAll();
       setTimeout(() => setNotification(null), 3000);
     } catch (e) {
@@ -61,7 +61,7 @@ export const HorusSuppressionView: React.FC = () => {
       });
       setIsAddModalOpen(false);
       setNewExc({ title: '', scope: 'Trusted Hash', targetValue: '', reason: '', expiration: '2026-12-31' });
-      setNotification('Security exception cataloged with strict expiration policy.');
+      setNotification('Security exception saved with its expiration date. The ingestion pipeline applies it to matching events.');
       loadAll();
       setTimeout(() => setNotification(null), 3000);
     } catch (e) {
@@ -226,7 +226,8 @@ export const HorusSuppressionView: React.FC = () => {
 
       {/* Add Modal */}
       {isAddModalOpen && (
-        <Modal 
+        <Modal
+          isOpen={isAddModalOpen}
           title={activeTab === 'suppression' ? 'Create Alert Suppression Rule' : 'Authorize Security Exception'} 
           onClose={() => setIsAddModalOpen(false)}
         >

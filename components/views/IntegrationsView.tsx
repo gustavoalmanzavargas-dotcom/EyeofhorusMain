@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { 
   Network, Server, Shield, Key, CheckCircle2, XCircle, Loader2, RefreshCw, 
-  ExternalLink, Sliders, Database, AlertCircle, FileCode, Cpu, Radio, Zap, Mail, MessageSquare, Check, Sparkles, Lock
+  ExternalLink, Sliders, Database, AlertCircle, AlertTriangle, FileCode, Cpu, Radio, Zap, Mail, MessageSquare, Check, Sparkles, Lock
 } from 'lucide-react';
 import { api } from '../../services/api';
 
@@ -422,8 +422,8 @@ export const IntegrationsView: React.FC = () => {
           </div>
 
           {samlTestResult && (
-            <div className="p-4 bg-emerald-950/60 border border-emerald-500/40 rounded-xl text-emerald-200 text-xs font-semibold flex items-center gap-2">
-              <CheckCircle2 size={18} className="text-emerald-400" />
+            <div className={`p-4 rounded-xl border text-xs font-semibold flex items-center gap-2 ${samlTestResult.success ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200' : 'bg-amber-950/60 border-amber-500/40 text-amber-200'}`}>
+              {samlTestResult.success ? <CheckCircle2 size={18} className="text-emerald-400" /> : <AlertTriangle size={18} className="text-amber-400" />}
               <span>{samlTestResult.message}</span>
             </div>
           )}
@@ -513,8 +513,8 @@ export const IntegrationsView: React.FC = () => {
           </div>
 
           {jiraTestResult && (
-            <div className="p-4 bg-emerald-950/60 border border-emerald-500/40 rounded-xl text-emerald-200 text-xs font-semibold flex items-center gap-2">
-              <CheckCircle2 size={18} className="text-emerald-400" />
+            <div className={`p-4 rounded-xl border text-xs font-semibold flex items-center gap-2 ${jiraTestResult.success ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200' : 'bg-amber-950/60 border-amber-500/40 text-amber-200'}`}>
+              {jiraTestResult.success ? <CheckCircle2 size={18} className="text-emerald-400" /> : <AlertTriangle size={18} className="text-amber-400" />}
               <span>{jiraTestResult.message}</span>
             </div>
           )}

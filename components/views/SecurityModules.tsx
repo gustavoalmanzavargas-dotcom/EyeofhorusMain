@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { PageHeader, Modal, Card } from '../UI';
 import { Table } from '../Table';
 import { getAlertLevelColor, getSeverityColor } from '../../constants';
@@ -6,8 +6,15 @@ import { Alert, Vulnerability, FimEvent, MitreItem } from '../../types';
 import { api } from '../../services/api';
 import { Plus, Check, ShieldAlert, FileText, Bug, Search, Filter } from 'lucide-react';
 
-export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => void }> = ({ data, onRefresh }) => {
+export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => void; focusAlertId?: string; focusNonce?: number }> = ({ data, onRefresh, focusAlertId, focusNonce }) => {
     const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
+
+    // Global-search deep link: open the exact alert that was clicked.
+    useEffect(() => {
+        if (!focusAlertId) return;
+        const match = data.find((item) => item.id === focusAlertId);
+        if (match) setSelectedAlert(match);
+    }, [focusAlertId, focusNonce, data]);
     const [filterLevel, setFilterLevel] = useState<number>(0);
     const [searchQuery, setSearchQuery] = useState('');
     const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -135,7 +142,7 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
 
                         <div className="flex justify-end space-x-3 pt-2">
                             <button onClick={() => setSelectedAlert(null)} className="px-4 py-2 bg-slate-100 dark:bg-gray-700 text-slate-700 dark:text-gray-300 rounded-xl font-bold">Close</button>
-                            <button onClick={() => handleAcknowledge(selectedAlert.id)} className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow-md">
+                            <button onClick={() => handleAcknowledge(selectedAlert.id)} title="Acknowledges this event (record is preserved)" className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow-md">
                                 Acknowledge & Resolve
                             </button>
                         </div>
@@ -167,7 +174,9 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
     );
 };
 
-export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: () => void }> = ({ data, onRefresh }) => {
+export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: () => void; focusId?: string }> = ({ data, onRefresh, focusId }) => {
+    // Marking patched only updates this record. No agent command
+    // channel exists to patch the endpoint, and the UI must say so.
     const handlePatch = async (vuln: Vulnerability) => {
         await api.updateVulnerability(vuln.id, { status: 'Patched' });
         if (onRefresh) onRefresh();
@@ -180,7 +189,7 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                 headers={['CVE ID', 'Severity', 'Package', 'Affected Agents', 'Status', 'Remediation']} 
                 data={data} 
                 renderRow={(item) => (
-                    <tr key={item.id} className="border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors">
+                    <tr key={item.id} className={`border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors ${focusId === item.id ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
                         <td className="p-3 font-bold text-indigo-600 dark:text-indigo-400 font-mono text-xs">{item.cve}</td>
                         <td className="p-3">
                             <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${getSeverityColor(item.severity)}`}>
@@ -196,11 +205,12 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                         </td>
                         <td className="p-3">
                             {item.status !== 'Patched' && item.status !== 'Fixed' ? (
-                                <button 
+                                <button
                                     onClick={() => handlePatch(item)}
+                                    title="Marks this record patched only — no endpoint patching runs"
                                     className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-3 py-1.5 rounded-xl shadow-xs transition-colors"
                                 >
-                                    Apply Patch
+                                    Mark Patched (record only)
                                 </button>
                             ) : (
                                 <span className="text-xs text-slate-400 dark:text-gray-500 italic">Resolved</span>
@@ -276,7 +286,9 @@ export const FimView: React.FC<{ data: FimEvent[]; onRefresh?: () => void }> = (
     );
 };
 
-export const MitreView: React.FC<{ data: MitreItem[] }> = ({ data }) => (
+export const MitreView: React.FC<{ data: MitreItem[] }> = ({ data }) => {
+    const maxAlerts = Math.max(...data.map((item) => item.alerts || 0), 0);
+    return (
     <div className="p-8 space-y-6">
         <PageHeader title="MITRE ATT&CK Framework Analysis" />
         <Table<MitreItem> 
@@ -290,7 +302,7 @@ export const MitreView: React.FC<{ data: MitreItem[] }> = ({ data }) => (
                         <div className="flex items-center">
                             <span className="w-16 text-right mr-3 font-bold text-slate-900 dark:text-white text-xs">{item.alerts}</span>
                             <div className="h-2 bg-slate-100 dark:bg-gray-700 rounded-full flex-grow max-w-[150px]">
-                                <div className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 rounded-full" style={{ width: `${Math.min((item.alerts / 250) * 100, 100)}%` }}></div>
+                                <div className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 rounded-full" style={{ width: `${maxAlerts > 0 ? Math.round((item.alerts / maxAlerts) * 100) : 0}%` }}></div>
                             </div>
                         </div>
                     </td>
@@ -298,4 +310,5 @@ export const MitreView: React.FC<{ data: MitreItem[] }> = ({ data }) => (
             )} 
         />
     </div>
-);
+    );
+};

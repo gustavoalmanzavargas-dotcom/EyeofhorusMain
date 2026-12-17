@@ -4,7 +4,8 @@ import {
   AlertTriangle, RefreshCw, Server, ArrowRight, Code, Download, Shield
 } from 'lucide-react';
 import { PageHeader, Card, Modal } from '../UI';
-import { api } from '../../services/api';
+import { api, authFetch } from '../../services/api';
+import { notify } from '../../services/toast';
 import { LogSourceHealth, DataLifecyclePolicy } from '../../types';
 
 export const HorusDataPlatformView: React.FC = () => {
@@ -33,6 +34,25 @@ export const HorusDataPlatformView: React.FC = () => {
       setLifecycles(Array.isArray(lifecycleData) ? lifecycleData : []);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const handleIngestParsed = async () => {
+    if (!parsedHscJson) return;
+    try {
+      const res = await authFetch('/api/horus-search/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+        body: JSON.stringify(parsedHscJson)
+      });
+      if (res.ok) {
+        notify('success', 'Parsed record ingested into the HSC dataset.');
+        setParsedHscJson(null);
+      } else {
+        notify('error', `Ingest not available yet (HTTP ${res.status}): the parsed record was not stored. Copy it from the output above if you need it.`);
+      }
+    } catch {
+      notify('error', 'Ingest failed: could not reach the server. The parsed record was not stored.');
     }
   };
 
@@ -245,8 +265,16 @@ export const HorusDataPlatformView: React.FC = () => {
 
             {parsedHscJson && (
               <div className="space-y-2 pt-2">
-                <div className="text-xs font-black uppercase tracking-wider text-emerald-500 flex items-center gap-1.5">
-                  <CheckCircle size={14} /> Normalized HSC Output Record (Ready for Ingest)
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-black uppercase tracking-wider text-emerald-500 flex items-center gap-1.5">
+                    <CheckCircle size={14} /> Normalized HSC Output Record
+                  </div>
+                  <button
+                    onClick={handleIngestParsed}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold"
+                  >
+                    Ingest Record
+                  </button>
                 </div>
                 <pre className="p-4 bg-gray-950 text-emerald-400 font-mono text-xs rounded-xl overflow-x-auto border border-gray-800 max-h-72">
                   {JSON.stringify(parsedHscJson, null, 2)}

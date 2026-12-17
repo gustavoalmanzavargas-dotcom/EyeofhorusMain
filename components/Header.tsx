@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, CheckCircle, Bell, ChevronDown, RefreshCw, AlertTriangle, Shield, Server, Bug, X, LogOut, Sun, Moon, Monitor, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { api } from '../services/api';
+import { t, useLanguage, setLanguage, Language } from '../services/i18n';
+import { notify } from '../services/toast';
 
 interface HeaderProps {
   sidebarOpen: boolean;
   onToggleSidebar?: () => void;
-  onNavigate?: (view: string) => void;
+  onNavigate?: (view: string, itemId?: string) => void;
   currentUser?: { email: string; name: string } | null;
   onLogout?: () => void;
   themeMode?: 'dark' | 'light' | 'auto';
@@ -31,6 +33,7 @@ export const Header: React.FC<HeaderProps> = ({
   const [instanceId, setInstanceId] = useState(() => localStorage.getItem('eoh-instance-id') || 'default');
   useEffect(() => { api.getInstances().then((list) => setInstances(Array.isArray(list) ? list : [])).catch(() => {}); }, []);
   const [alertsList, setAlertsList] = useState<any[]>([]);
+  const language = useLanguage();
   
   const [profileOpen, setProfileOpen] = useState(false);
   const [themeOpen, setThemeOpen] = useState(false);
@@ -44,7 +47,7 @@ export const Header: React.FC<HeaderProps> = ({
     ? currentUser.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase()
     : (currentUser?.email ? currentUser.email.substring(0, 2).toUpperCase() : '—');
 
-  const userName = currentUser?.name || (currentUser?.email ? currentUser.email.split('@')[0] : 'No data yet');
+  const userName = currentUser?.name || (currentUser?.email ? currentUser.email.split('@')[0] : t('No data yet'));
   const userEmail = currentUser?.email || 'No data yet';
 
   // Close dropdowns when clicking outside
@@ -91,7 +94,7 @@ export const Header: React.FC<HeaderProps> = ({
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  // Load notifications (level >= 12 alerts)
+  // Load notifications from the server (read state persists there).
   const fetchNotifications = async () => {
     try {
       const data = await api.getNotifications();
@@ -111,10 +114,10 @@ export const Header: React.FC<HeaderProps> = ({
     fetchNotifications();
   }, []);
 
-  const handleSelectResult = (view: string) => {
+  const handleSelectResult = (view: string, itemId?: string) => {
     setShowSearchDropdown(false);
     setSearchQuery('');
-    if (onNavigate) onNavigate(view);
+    if (onNavigate) onNavigate(view, itemId);
   };
 
   return (
@@ -141,7 +144,7 @@ export const Header: React.FC<HeaderProps> = ({
               <Search className="text-slate-400 dark:text-gray-400 shrink-0" size={16} />
               <input 
                 type="text" 
-                placeholder="Search CVEs, rules, IP, agents..." 
+                placeholder={t('Search CVEs, rules, IP, agents...')} 
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onFocus={() => searchQuery.trim() && setShowSearchDropdown(true)}
@@ -162,13 +165,13 @@ export const Header: React.FC<HeaderProps> = ({
                 {searchResults.agents.length > 0 && (
                   <div>
                     <div className="text-[10px] font-bold text-slate-400 dark:text-gray-400 uppercase tracking-wider mb-1.5 flex items-center">
-                      <Server size={12} className="mr-1 text-indigo-500 dark:text-indigo-400" /> Agents
+                      <Server size={12} className="mr-1 text-indigo-500 dark:text-indigo-400" /> {t('Agents')}
                     </div>
                     <div className="space-y-1">
                       {searchResults.agents.slice(0, 3).map(agent => (
                         <div 
                           key={agent.id} 
-                          onClick={() => handleSelectResult('agents')}
+                          onClick={() => handleSelectResult('agents', agent.id)}
                           className="p-2 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl cursor-pointer transition-colors text-xs flex justify-between items-center"
                         >
                           <span className="font-bold text-slate-800 dark:text-white">{agent.name}</span>
@@ -182,13 +185,13 @@ export const Header: React.FC<HeaderProps> = ({
                 {searchResults.rules.length > 0 && (
                   <div>
                     <div className="text-[10px] font-bold text-slate-400 dark:text-gray-400 uppercase tracking-wider mb-1.5 flex items-center">
-                      <Shield size={12} className="mr-1 text-amber-500 dark:text-amber-400" /> Detection Rules
+                      <Shield size={12} className="mr-1 text-amber-500 dark:text-amber-400" /> {t('Detection Rules')}
                     </div>
                     <div className="space-y-1">
                       {searchResults.rules.slice(0, 3).map(rule => (
                         <div 
                           key={rule.id} 
-                          onClick={() => handleSelectResult('rules')}
+                          onClick={() => handleSelectResult('rules', rule.id)}
                           className="p-2 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl cursor-pointer transition-colors text-xs flex justify-between items-center"
                         >
                           <span className="font-bold text-indigo-600 dark:text-indigo-400 font-mono">#{rule.id}</span>
@@ -202,13 +205,13 @@ export const Header: React.FC<HeaderProps> = ({
                 {searchResults.vulnerabilities.length > 0 && (
                   <div>
                     <div className="text-[10px] font-bold text-slate-400 dark:text-gray-400 uppercase tracking-wider mb-1.5 flex items-center">
-                      <Bug size={12} className="mr-1 text-red-500 dark:text-red-400" /> Vulnerabilities
+                      <Bug size={12} className="mr-1 text-red-500 dark:text-red-400" /> {t('Vulnerabilities')}
                     </div>
                     <div className="space-y-1">
                       {searchResults.vulnerabilities.slice(0, 3).map(v => (
                         <div 
                           key={v.id} 
-                          onClick={() => handleSelectResult('vulnerabilities')}
+                          onClick={() => handleSelectResult('vulnerabilities', v.id)}
                           className="p-2 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl cursor-pointer transition-colors text-xs flex justify-between items-center"
                         >
                           <span className="font-bold text-red-600 dark:text-red-400 font-mono">{v.cve}</span>
@@ -219,7 +222,27 @@ export const Header: React.FC<HeaderProps> = ({
                   </div>
                 )}
 
-                {searchResults.agents.length === 0 && searchResults.rules.length === 0 && searchResults.vulnerabilities.length === 0 && (
+                {searchResults.alerts.length > 0 && (
+                  <div>
+                    <div className="text-[10px] font-bold text-slate-400 dark:text-gray-400 uppercase tracking-wider mb-1.5 flex items-center">
+                      <AlertTriangle size={12} className="mr-1 text-red-500 dark:text-red-400" /> {t('Security Alerts')}
+                    </div>
+                    <div className="space-y-1">
+                      {searchResults.alerts.slice(0, 3).map(alert => (
+                        <div
+                          key={alert.id}
+                          onClick={() => handleSelectResult('securityEvents', alert.id)}
+                          className="p-2 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl cursor-pointer transition-colors text-xs flex justify-between items-center"
+                        >
+                          <span className="font-bold text-slate-800 dark:text-white truncate max-w-[220px]">{alert.rule || alert.description}</span>
+                          <span className="text-red-500 dark:text-red-400 font-mono text-[10px] shrink-0">Lvl {alert.level}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {searchResults.agents.length === 0 && searchResults.alerts.length === 0 && searchResults.rules.length === 0 && searchResults.vulnerabilities.length === 0 && (
                   <div className="p-4 text-center text-xs text-slate-400 dark:text-gray-400 italic">
                     No matching items found for "{searchQuery}"
                   </div>
@@ -232,12 +255,32 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Right Section: Theme Switcher, Notifications, Profile */}
         <div className="flex items-center space-x-3 md:space-x-4">
           
+          {/* Language Toggle (EN/ES core navigation & labels) */}
+          <div
+            className="flex items-center bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl p-1 shadow-xs"
+            title={t('Language / Idioma')}
+          >
+            {(['en', 'es'] as Language[]).map((lang) => (
+              <button
+                key={lang}
+                onClick={() => setLanguage(lang)}
+                className={`px-2 py-1 rounded-lg text-[11px] font-black uppercase transition-all ${
+                  language === lang
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'text-slate-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {lang}
+              </button>
+            ))}
+          </div>
+
           {/* Theme Switcher Dropdown (Dark, Light, Auto System) */}
           <div className="relative" ref={themeRef}>
             <button
               onClick={() => setThemeOpen(!themeOpen)}
               className="p-2 rounded-xl bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 text-slate-700 dark:text-gray-300 hover:border-indigo-500 transition-colors flex items-center gap-1.5 shadow-xs"
-              title="Change UI Theme"
+              title={t('Change UI Theme')}
             >
               {themeMode === 'dark' && <Moon size={16} className="text-indigo-500 dark:text-indigo-400" />}
               {themeMode === 'light' && <Sun size={16} className="text-amber-500 dark:text-amber-400" />}
@@ -247,11 +290,11 @@ export const Header: React.FC<HeaderProps> = ({
 
             {themeOpen && (
               <div className="absolute right-0 top-11 w-44 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-2 z-50 text-xs space-y-1">
-                <div className="px-2 py-1 text-[10px] font-mono font-bold uppercase text-slate-400 dark:text-gray-500">Appearance Mode</div>
+                <div className="px-2 py-1 text-[10px] font-mono font-bold uppercase text-slate-400 dark:text-gray-500">{t('Appearance Mode')}</div>
                 {[
-                  { id: 'dark', label: 'Dark Mode', icon: <Moon size={14} className="text-indigo-500 dark:text-indigo-400" /> },
-                  { id: 'light', label: 'Light Mode', icon: <Sun size={14} className="text-amber-500 dark:text-amber-400" /> },
-                  { id: 'auto', label: 'System Auto', icon: <Monitor size={14} className="text-emerald-500 dark:text-emerald-400" /> },
+                  { id: 'dark', label: t('Dark Mode'), icon: <Moon size={14} className="text-indigo-500 dark:text-indigo-400" /> },
+                  { id: 'light', label: t('Light Mode'), icon: <Sun size={14} className="text-amber-500 dark:text-amber-400" /> },
+                  { id: 'auto', label: t('System Auto'), icon: <Monitor size={14} className="text-emerald-500 dark:text-emerald-400" /> },
                 ].map((mode) => (
                   <button
                     key={mode.id}
@@ -301,9 +344,9 @@ export const Header: React.FC<HeaderProps> = ({
               <div className="absolute right-0 top-11 w-80 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-4 z-50 space-y-3">
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-800 pb-2">
                   <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center">
-                    <AlertTriangle size={14} className="text-red-500 dark:text-red-400 mr-2" /> Critical Alerts ({alertsList.length})
+                    <AlertTriangle size={14} className="text-red-500 dark:text-red-400 mr-2" /> {t('Critical Alerts')} ({alertsList.length})
                   </span>
-                  <button onClick={clearNotifications} className="text-[11px] text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white">Clear</button>
+                  <button onClick={clearNotifications} className="text-[11px] text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white">{t('Clear')}</button>
                 </div>
 
                 <div className="max-h-64 overflow-y-auto space-y-2">
@@ -318,7 +361,7 @@ export const Header: React.FC<HeaderProps> = ({
                       </div>
                     ))
                   ) : (
-                    <div className="text-center py-6 text-xs text-slate-400 dark:text-gray-500 italic">No unread critical alerts</div>
+                    <div className="text-center py-6 text-xs text-slate-400 dark:text-gray-500 italic">{t('No unread critical alerts')}</div>
                   )}
                 </div>
               </div>
@@ -348,38 +391,38 @@ export const Header: React.FC<HeaderProps> = ({
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('myAccount'); }}
                   className="w-full text-left px-3 py-2 text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl transition-colors font-bold text-amber-600 dark:text-amber-400 flex items-center justify-between"
                 >
-                  <span>My Account</span>
+                  <span>{t('My Account')}</span>
                 </button>
                 <button 
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('branding'); }}
                   className="w-full text-left px-3 py-2 text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl transition-colors font-medium"
                 >
-                  Branding & Whitelabel
+                  {t('Branding & Whitelabel')}
                 </button>
                 <button 
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('integrations'); }}
                   className="w-full text-left px-3 py-2 text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl transition-colors font-medium"
                 >
-                  Enterprise Integrations & LDAPS
+                  {t('Enterprise Integrations & LDAPS')}
                 </button>
                 <button 
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('configuration'); }}
                   className="w-full text-left px-3 py-2 text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl transition-colors font-medium"
                 >
-                  System Settings
+                  {t('System Settings')}
                 </button>
                 <button 
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('api'); }}
                   className="w-full text-left px-3 py-2 text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl transition-colors font-medium"
                 >
-                  API Keys
+                  {t('API Keys')}
                 </button>
                 {onLogout && (
                   <button 
                     onClick={() => { setProfileOpen(false); onLogout(); }}
                     className="w-full text-left px-3 py-2 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 rounded-xl transition-colors font-bold flex items-center"
                   >
-                    <LogOut size={14} className="mr-2" /> Log Out
+                    <LogOut size={14} className="mr-2" /> {t('Log Out')}
                   </button>
                 )}
               </div>

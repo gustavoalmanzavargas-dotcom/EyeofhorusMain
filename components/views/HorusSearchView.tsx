@@ -36,6 +36,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
     'timestamp', 'event.action', 'host.name', 'user.name', 'process.name', 'risk.severity', 'threat.technique'
   ]);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [saveQueryName, setSaveQueryName] = useState('');
 
   useEffect(() => {
     loadSavedQueries();
@@ -106,10 +107,11 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
   };
 
   const handleSaveQuery = async () => {
-    const name = window.prompt('Name for this saved query:');
-    if (!name) return;
+    if (!queryInput.trim()) return;
     try {
+      const name = saveQueryName.trim() || 'Untitled query';
       await api.saveHqlQuery({ name, description: '', query: queryInput, category: 'Custom' });
+      setSaveQueryName('');
       await loadSavedQueries();
       setActionSuccess(`Saved query "${name}".`);
       setTimeout(() => setActionSuccess(null), 4000);
@@ -369,6 +371,22 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                   <span className="text-[10px] font-mono text-slate-400">{savedQueries.length}</span>
                 </div>
 
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={saveQueryName}
+                    onChange={(e) => setSaveQueryName(e.target.value)}
+                    placeholder="Name for current query"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    onClick={handleSaveQuery}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <Bookmark size={12} /> Save Query
+                  </button>
+                </div>
+
                 <div className="space-y-2">
                   {savedQueries.map((sq) => (
                     <div
@@ -546,7 +564,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
 
       {/* HSC Event Details Modal (Normalized Fields & Raw JSON) */}
       {selectedEvent && (
-        <Modal title={`HSC Event Record — ${selectedEvent.event.id}`} onClose={() => setSelectedEvent(null)}>
+        <Modal isOpen={!!selectedEvent} title={`HSC Event Record — ${selectedEvent.event.id}`} onClose={() => setSelectedEvent(null)}>
           <div className="space-y-4 text-xs">
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-slate-50 dark:bg-gray-950 p-4 rounded-xl border border-slate-200 dark:border-gray-800 font-mono">
               <div>

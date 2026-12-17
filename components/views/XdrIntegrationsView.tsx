@@ -45,8 +45,13 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
     }
   };
 
-  const handleExportWazuhXml = () => {
-    window.open('/api/wazuh/rules/export', '_blank');
+  const handleExportWazuhXml = async () => {
+    // Authenticated download: window.open sends no session token (401).
+    try {
+      await api.exportWazuhRulesXml();
+    } catch (e: any) {
+      console.error(e);
+    }
   };
 
   return (
@@ -190,11 +195,12 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
   const handleQuarantineFoothold = async (id: string) => {
     try {
       const res = await api.quarantineFoothold(id);
-      setActionMessage(`✅ Foothold ${res.foothold.executablePath} successfully purged and quarantined.`);
+      setActionMessage(`Foothold ${res.foothold.executablePath} quarantined as reported by the server.`);
       fetchData();
       if (onRefresh) onRefresh();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setActionMessage(e?.message || 'Quarantine failed.');
     }
   };
 
@@ -263,7 +269,7 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
                       <Trash2 size={14} className="mr-1" /> Quarantine Foothold
                     </button>
                   ) : (
-                    <span className="text-xs text-slate-400 italic font-bold">Purged & Secured</span>
+                    <span className="text-xs text-slate-400 italic font-bold">Quarantined (server record)</span>
                   )}
                 </td>
               </tr>
@@ -349,7 +355,8 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
     if (!queryHash) return;
     try {
       const res = await api.lookupThreatHash(queryHash);
-      setHashResult(res.threatData);
+      // Unknown hash is unknown -- not clean, not suspect.
+      setHashResult(res.matchFound ? res.threatData : { unknown: true });
     } catch (e) {
       console.error(e);
     }
@@ -394,7 +401,7 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
                 required 
               />
               <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-2.5 rounded-xl text-xs flex items-center shadow-md">
-                <PlusCircle size={16} className="mr-1.5" /> Block Domain Globally
+                <PlusCircle size={16} className="mr-1.5" /> Request Domain Block
               </button>
             </form>
           </div>
@@ -440,7 +447,13 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
               </button>
             </form>
 
-            {hashResult && (
+            {hashResult?.unknown && (
+              <div className="p-4 bg-amber-50 dark:bg-amber-950/40 rounded-2xl border border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                Unknown hash: no match in the local threat-intel table and no external reputation service is connected. Unknown does not mean clean.
+              </div>
+            )}
+
+            {hashResult && !hashResult.unknown && (
               <div className="p-4 bg-slate-50 dark:bg-gray-900/80 rounded-2xl border border-slate-200 dark:border-gray-700 space-y-2 animate-fade-in">
                 <div className="flex justify-between items-center border-b border-slate-200 dark:border-gray-800 pb-2">
                   <span className="font-bold text-sm text-slate-900 dark:text-white">{hashResult.fileName}</span>

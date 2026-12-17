@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { PlusCircle, Loader2, HardDrive, Trash2, Copy, Check, Download, Terminal, ShieldCheck, ShieldAlert, Search, Lock, Unlock, Zap, Ban, ShieldOff, AlertOctagon } from 'lucide-react';
 import { PageHeader, Modal } from '../UI';
 import { Table } from '../Table';
@@ -11,6 +11,7 @@ interface AgentsViewProps {
   onAgentSelect: (agent: Agent) => void;
   userId?: string | null;
   onRefresh?: () => void;
+  focusId?: string;
 }
 
 const AgentCreationModal: React.FC<{ 
@@ -157,10 +158,24 @@ const AgentCreationModal: React.FC<{
     );
 };
 
-const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh }) => {
+const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh, focusId }) => {
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [scanningAgentId, setScanningAgentId] = useState<string | null>(null);
     const [scanMessage, setScanMessage] = useState<string | null>(null);
+    // AV signature freshness, when the scanner API exists. Null means
+    // not configured -- shown honestly, never invented.
+    const [signatures, setSignatures] = useState<any | null>(null);
+    const [signaturesChecked, setSignaturesChecked] = useState(false);
+
+    useEffect(() => {
+        let cancelled = false;
+        api.probeOptional('/api/signatures/status').then((data) => {
+            if (cancelled) return;
+            setSignatures(data);
+            setSignaturesChecked(true);
+        });
+        return () => { cancelled = true; };
+    }, []);
 
     const handleDeployAgent = async (newAgentData: Partial<Agent>): Promise<Agent> => {
         const created = await api.createAgent(newAgentData);
@@ -175,10 +190,12 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh 
             setScanMessage(`Passive system scan complete for ${agent.name}: Logged ${res.scanResult?.eventsCount ?? 0} security events, detected ${res.scanResult?.vulnsCount ?? 0} CVE vulnerabilities, checked ${res.scanResult?.fimCount ?? 0} FIM system files, and updated MITRE ATT&CK telemetry.`);
             if (onRefresh) onRefresh();
             setTimeout(() => setScanMessage(null), 8000);
-        } catch (error) {
+        } catch (error: any) {
             console.error("System scan failed:", error);
-            setScanMessage("System scan failed. Please check agent connectivity.");
-            setTimeout(() => setScanMessage(null), 5000);
+            // Show the server's actual reason (e.g. no scanner
+            // connected), not a connectivity guess.
+            setScanMessage(error?.message || "System scan failed.");
+            setTimeout(() => setScanMessage(null), 8000);
         } finally {
             setScanningAgentId(null);
         }
@@ -188,15 +205,15 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh 
         const targetIsolate = agent.status !== 'Isolated' && !agent.isolated;
         try {
             const res = await api.isolateAgent(agent.id, targetIsolate);
-            setScanMessage(targetIsolate 
-                ? `⛔ ENDPOINT ISOLATED: Network lockdown engaged on ${agent.name} (${agent.ip}). Non-C2 traffic blocked!`
-                : `✓ ISOLATION RELEASED: Endpoint ${agent.name} (${agent.ip}) restored to normal network activity.`);
+            setScanMessage(targetIsolate
+                ? `Isolation confirmed by the server for ${agent.name} (${agent.ip}).`
+                : `Isolation release confirmed by the server for ${agent.name} (${agent.ip}).`);
             if (onRefresh) onRefresh();
             setTimeout(() => setScanMessage(null), 8000);
-        } catch (error) {
+        } catch (error: any) {
             console.error("Failed to update isolation state:", error);
-            setScanMessage("Failed to execute isolation command.");
-            setTimeout(() => setScanMessage(null), 5000);
+            setScanMessage(error?.message || "Failed to execute isolation command.");
+            setTimeout(() => setScanMessage(null), 8000);
         }
     };
 
@@ -213,6 +230,21 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh 
                 </button>
             </PageHeader>
 
+            <div className="p-4 bg-white dark:bg-gray-800/90 border border-slate-200 dark:border-gray-800 rounded-2xl flex items-center space-x-3 text-xs font-semibold text-slate-700 dark:text-gray-300">
+                <ShieldCheck size={18} className="shrink-0 text-indigo-500" />
+                {signatures ? (
+                    <span>
+                        AV signatures: {signatures.engine || 'engine'} {signatures.version || ''}
+                        {signatures.updatedAt ? ` — updated ${signatures.updatedAt}` : ''}
+                        {signatures.stale ? ' (STALE — update signatures)' : ''}
+                    </span>
+                ) : (
+                    <span>{signaturesChecked
+                        ? 'AV signature status: not configured — no scanner/signature feed is connected yet, so no freshness data exists.'
+                        : 'AV signature status: checking…'}</span>
+                )}
+            </div>
+
             {scanMessage && (
                 <div className="p-4 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-2xl flex items-center space-x-3 text-indigo-900 dark:text-indigo-200 text-xs font-semibold shadow-xs transition-all animate-fadeIn">
                     <ShieldAlert size={20} className="shrink-0 text-indigo-600 dark:text-indigo-400" />
@@ -221,20 +253,21 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh 
             )}
 
             <Table<Agent> 
-                headers={['Agent ID', 'Name', 'IP Address', 'OS', 'Version', 'Status', 'Date Added', 'Actions']} 
+                headers={['Agent ID', 'Name', 'IP Address', 'OS', 'Version', 'Status', 'Last Seen', 'Date Added', 'Actions']} 
                 data={data} 
                 renderRow={(agent) => (
-                    <tr key={agent.id} className="border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors">
+                    <tr key={agent.id} className={`border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors ${focusId === agent.id ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
                         <td className="p-3 font-mono text-slate-500 dark:text-gray-400 text-xs font-bold">{agent.id}</td>
                         <td className="p-3 font-semibold text-slate-900 dark:text-white">{agent.name}</td>
                         <td className="p-3 text-slate-700 dark:text-gray-300 font-mono text-xs">{agent.ip}</td>
                         <td className="p-3 text-sm text-slate-800 dark:text-gray-200">{agent.os}</td>
-                        <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{agent.version}</td>
+                        <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{agent.version || '—'}</td>
                         <td className="p-3">
                             <span className={`px-2.5 py-0.5 rounded text-xs font-bold ${getAgentStatusColor(agent.status)}`}>
                                 {agent.status}
                             </span>
                         </td>
+                        <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{(agent as any).lastSeen || 'Never reported'}</td>
                         <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{agent.dateAdded}</td>
                         <td className="p-3">
                             <div className="flex items-center space-x-2">
@@ -249,7 +282,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh 
                                     onClick={() => handleScanAgent(agent)}
                                     disabled={scanningAgentId === agent.id}
                                     className="p-1.5 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/80 text-emerald-700 dark:text-emerald-300 rounded-lg border border-emerald-200 dark:border-emerald-800/50 transition-colors disabled:opacity-50" 
-                                    title="Run Passive System Security Scan (Events, CVEs, FIM, MITRE)"
+                                    title="Run agent security scan (requires a connected agent scanner)"
                                 >
                                     {scanningAgentId === agent.id ? <Loader2 size={15} className="animate-spin text-emerald-600" /> : <ShieldAlert size={15} />}
                                 </button>

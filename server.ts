@@ -294,7 +294,18 @@ let systemConfig = {
   webhookUrl: process.env.WEBHOOK_URL || '',
   webhookEnabled: false,
   emailNotifications: false,
-  adminEmail: ''
+  adminEmail: '',
+  // Console branding (org name / login subtitle / logo / accent).
+  // Served publicly by GET /api/branding so the login screen renders
+  // it before sign-in; only operators can change it (PUT).
+  branding: {
+    orgName: '',
+    logoPreset: 'horus-corporate',
+    customLogoUrl: '',
+    primaryColor: 'indigo',
+    loginSubtitle: '',
+    hidePoweredBy: false
+  }
 };
 
 let apiKeys: any[] = [];
@@ -879,7 +890,7 @@ async function startServer() {
 
   // Authentication for every /api/* route (see notes at top of file).
   app.use('/api', async (req: any, res: any, next: any) => {
-    if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready')) return next();
+    if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready' || req.path === '/branding')) return next();
     if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
     // MDM device endpoints and the email-archive journaling webhook carry
     // their own token/secret authentication inside their modules.
@@ -2148,6 +2159,31 @@ try {
 
   app.post('/api/devtools/simulate-threat', (req, res) => {
     return notImplemented(res, 'Threat simulation');
+  });
+
+  // Branding: public read for the login screen, operator-only write.
+  // Stored inside systemConfig so existing write-through persistence
+  // covers it; fields are validated/clamped, logo URL must be http(s).
+  const sanitizeBranding = (input: any) => {
+    const b = input && typeof input === 'object' ? input : {};
+    const str = (v: any, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
+    let customLogoUrl = str(b.customLogoUrl, 500).trim();
+    if (customLogoUrl && !/^https?:\/\//i.test(customLogoUrl)) customLogoUrl = '';
+    return {
+      orgName: str(b.orgName, 80),
+      logoPreset: ['horus-corporate', 'horus-sapphire', 'custom-upload'].includes(b.logoPreset) ? b.logoPreset : 'horus-corporate',
+      customLogoUrl,
+      primaryColor: ['indigo', 'amber', 'emerald', 'crimson'].includes(b.primaryColor) ? b.primaryColor : 'indigo',
+      loginSubtitle: str(b.loginSubtitle, 160),
+      hidePoweredBy: b.hidePoweredBy === true
+    };
+  };
+  app.get('/api/branding', (req, res) => {
+    res.json({ branding: sanitizeBranding((systemConfig as any).branding) });
+  });
+  app.put('/api/branding', (req, res) => {
+    (systemConfig as any).branding = sanitizeBranding(req.body);
+    res.json({ branding: (systemConfig as any).branding, message: 'Branding saved on the server.' });
   });
 
   // Configuration: settings are applied, not just persisted (syslog port

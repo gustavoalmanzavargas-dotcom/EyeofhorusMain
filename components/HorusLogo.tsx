@@ -1,4 +1,6 @@
 import React from 'react';
+import { useBranding } from '../services/branding';
+import { t, useLanguage } from '../services/i18n';
 
 interface HorusLogoProps {
   size?: number;
@@ -13,9 +15,21 @@ export const HorusLogo: React.FC<HorusLogoProps> = ({
   className = '',
   variant = 'default'
 }) => {
+  const branding = useBranding();
+  useLanguage();
+  const orgName = branding.orgName.trim();
   return (
     <div className={`inline-flex items-center gap-3 select-none ${className}`} id="brand-logo-container">
-      {/* Dynamic Theme-Adaptive B2B Cyber Emblem */}
+      {/* Dynamic Theme-Adaptive B2B Cyber Emblem (or the organization's
+          custom logo when branding provides one) */}
+      {branding.customLogoUrl.trim() ? (
+        <img
+          src={branding.customLogoUrl.trim()}
+          alt={orgName || 'Eye of Horus'}
+          className="relative shrink-0 rounded-xl border border-slate-200 dark:border-slate-800 object-contain bg-white dark:bg-slate-950"
+          style={{ width: size, height: size, minWidth: size, minHeight: size }}
+        />
+      ) : (
       <div 
         className="relative flex items-center justify-center shrink-0 rounded-xl bg-gradient-to-b from-slate-50 to-slate-100 dark:from-slate-900 dark:to-slate-950 border border-slate-200 dark:border-slate-800 shadow-sm transition-all duration-200 hover:scale-[1.02] hover:border-blue-400 dark:hover:border-cyan-500/50"
         style={{ width: size, height: size, minWidth: size, minHeight: size }}
@@ -136,23 +150,26 @@ export const HorusLogo: React.FC<HorusLogoProps> = ({
           <circle cx="50" cy="20" r="2" className="fill-blue-600 dark:fill-cyan-400" />
         </svg>
       </div>
+      )}
 
       {showText && (
         <div className="flex flex-col select-none">
           <div className="flex items-center gap-2">
             <span className="font-extrabold text-[15px] tracking-[0.12em] text-slate-900 dark:text-slate-100 uppercase font-sans">
-              EYE OF HORUS
+              {orgName || 'EYE OF HORUS'}
             </span>
           </div>
+          {!branding.hidePoweredBy && (
           <div className="flex items-center gap-1.5 mt-0.5">
             <span className="text-[10px] font-bold font-mono tracking-[0.16em] text-blue-600 dark:text-cyan-400 uppercase">
               CYVERAX
             </span>
             <span className="text-[10px] text-slate-300 dark:text-slate-600 font-bold">•</span>
             <span className="text-[10px] font-medium tracking-wider text-slate-500 dark:text-slate-400 uppercase">
-              CYBER DEFENSE
+              {t('CYBER DEFENSE')}
             </span>
           </div>
+          )}
         </div>
       )}
     </div>

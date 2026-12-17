@@ -34,7 +34,7 @@ export const DevToolsView: React.FC = () => {
             </div>
           </div>
           <p className="text-xs text-slate-500 dark:text-gray-400">
-            Paste raw Syslog, Apache, Windows EventLog or JSON string to test decoder fields extraction and rule matching logic.
+            Paste a raw log line to test the real decoder and detection-rule matching used by the ingestion pipeline.
           </p>
 
           <textarea 
@@ -60,9 +60,15 @@ export const DevToolsView: React.FC = () => {
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-800 pb-3">
             <h3 className="text-sm font-bold uppercase tracking-wider text-slate-500 dark:text-gray-400">Evaluation Output</h3>
             {testResult && (
-              <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/30 font-bold">
-                Rule Matched
-              </span>
+              testResult.ruleMatched ? (
+                <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/30 font-bold">
+                  Rule Matched
+                </span>
+              ) : (
+                <span className="text-xs px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30 font-bold">
+                  No Rule Matched
+                </span>
+              )
             )}
           </div>
 
@@ -71,7 +77,7 @@ export const DevToolsView: React.FC = () => {
               <div>
                 <span className="text-slate-500 dark:text-gray-400 block mb-1 font-sans font-bold">DECODER MATCHED:</span>
                 <span className="text-indigo-700 dark:text-indigo-300 font-bold bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800/50">
-                  {testResult.decoderMatched}
+                  {testResult.decoderMatched || 'No decoder matched (field extraction only)'}
                 </span>
               </div>
 
@@ -84,11 +90,17 @@ export const DevToolsView: React.FC = () => {
 
               <div>
                 <span className="text-slate-500 dark:text-gray-400 block mb-1 font-sans font-bold">TRIGGERED RULE:</span>
+                {testResult.ruleMatched ? (
                 <div className="bg-slate-900 p-3 rounded-xl border border-slate-800 space-y-1">
-                  <div><span className="text-slate-400">ID:</span> <span className="text-indigo-400 font-bold">{testResult.ruleMatched?.id}</span></div>
-                  <div><span className="text-slate-400">Level:</span> <span className="text-red-400 font-bold">Level {testResult.ruleMatched?.level}</span></div>
-                  <div><span className="text-slate-400">Description:</span> <span className="text-slate-200">{testResult.ruleMatched?.description}</span></div>
+                  <div><span className="text-slate-400">ID:</span> <span className="text-indigo-400 font-bold">{testResult.ruleMatched.id}</span></div>
+                  <div><span className="text-slate-400">Level:</span> <span className="text-red-400 font-bold">Level {testResult.ruleMatched.level}</span></div>
+                  <div><span className="text-slate-400">Description:</span> <span className="text-slate-200">{testResult.ruleMatched.description}</span></div>
                 </div>
+                ) : (
+                <div className="bg-slate-900 p-3 rounded-xl border border-slate-800 text-slate-400">
+                  No detection rule matched this log line.
+                </div>
+                )}
               </div>
             </div>
           ) : (

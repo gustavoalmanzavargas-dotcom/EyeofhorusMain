@@ -68,7 +68,7 @@ export const HorusDetectionsView: React.FC = () => {
         yamlCode: `id: HORUS-CUST-${Date.now()}\nname: ${newRule.name}\nseverity: ${newRule.severity}\nquery: |\n  ${newRule.query?.replace(/\n/g, '\n  ')}`
       });
       setIsCreateModalOpen(false);
-      setNotification('Detection rule successfully created and staged in Development lifecycle.');
+      setNotification('Detection rule created in Development lifecycle. Promote it to Production for scheduled evaluation to fire it.');
       loadRules();
       setTimeout(() => setNotification(null), 3500);
     } catch (e) {
@@ -267,7 +267,7 @@ export const HorusDetectionsView: React.FC = () => {
 
       {/* Create Modal */}
       {isCreateModalOpen && (
-        <Modal title="Create New Detection Rule" onClose={() => setIsCreateModalOpen(false)}>
+        <Modal isOpen={isCreateModalOpen} title="Create New Detection Rule" onClose={() => setIsCreateModalOpen(false)}>
           <div className="space-y-4 text-xs">
             <div>
               <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Rule Name *</label>
