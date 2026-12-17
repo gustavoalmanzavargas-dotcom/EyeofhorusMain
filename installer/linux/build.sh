@@ -78,6 +78,7 @@ rm -rf "$STAGE/app/node_modules/react" "$STAGE/app/node_modules/react-dom" \
        "$STAGE/app/node_modules/world-atlas" "$STAGE/app/node_modules/scheduler" \
        "$STAGE/app/node_modules/@types/d3-geo" "$STAGE/app/node_modules/@types/topojson-client"
 cp -R --preserve=mode,timestamps dist "$STAGE/app/dist"
+cp -R --preserve=mode,timestamps agent "$STAGE/app/agent"
 rm -f "$STAGE/app/dist/server.cjs.map"
 
 echo "== Node.js $NODE_VERSION runtime =="

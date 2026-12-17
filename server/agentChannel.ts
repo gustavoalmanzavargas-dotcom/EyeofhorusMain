@@ -1,0 +1,929 @@
+// Agent daemon command channel + AV/tamper server side (Workstream 1).
+//
+// Extracted from server.ts so parallel workstreams touch server.ts only at
+// small delegation hooks. Owns: enrollment/auto-promotion, heartbeat +
+// offline sweeper, inventory/telemetry intake, the command queue
+// (scan/quarantine/kill/isolate/live-query/update-signatures/uninstall/...),
+// detection -> alert/incident creation, tamper events, console-issued
+// one-time unlock tokens, console device removal, and the Deploy Agent
+// installer scripts that install the real daemon in agent/.
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+
+export interface AgentChannelContext {
+  getAgents: () => any[];
+  setAgents: (agents: any[]) => void;
+  getAlerts: () => any[];
+  getCases: () => any[];
+  getInventories: () => Record<string, any>;
+  setInventories: (inv: Record<string, any>) => void;
+  getIpLists: () => { blacklist: string[]; whitelist: string[] };
+  getCdbLists: () => any[];
+  getInstances?: () => any[];
+  saveState: () => Promise<void> | void;
+  sanitizeAgent: (agent: any) => any;
+  generateSecret: (prefix: string, bytes?: number) => string;
+}
+
+const OFFLINE_AFTER_MS = Math.max(15, Number(process.env.AGENT_OFFLINE_AFTER_SEC || 90)) * 1000;
+const SIGNATURE_STALE_MS = 48 * 3600 * 1000;
+export const COMMAND_TYPES = [
+  'scan', 'quarantine_file', 'quarantine_restore', 'quarantine_delete', 'quarantine_list',
+  'kill_process', 'isolate', 'release_isolation', 'block_ip', 'flush_dns',
+  'live_query', 'collect_inventory', 'update_signatures', 'uninstall',
+] as const;
+
+let commands: any[] = [];
+let unlockTokens: any[] = [];
+const waiters = new Map<string, Array<(cmd: any) => void>>();
+
+export function serializeAgentChannel() {
+  return { commands: commands.slice(0, 500), unlockTokens: unlockTokens.filter((t) => !t.used && Date.parse(t.expiresAt) > Date.now()) };
+}
+export function restoreAgentChannel(data: any) {
+  if (Array.isArray(data?.commands)) commands = data.commands;
+  if (Array.isArray(data?.unlockTokens)) unlockTokens = data.unlockTokens;
+}
+export function resetAgentChannel() { commands = []; unlockTokens = []; }
+
+function nowIso() { return new Date().toISOString(); }
+function alertStamp() {
+  return {
+    time: new Date().toTimeString().split(' ')[0],
+    timestamp: nowIso().replace('T', ' ').substring(0, 19),
+  };
+}
+export function isAgentOnline(agent: any): boolean {
+  return !!agent?.lastSeen && Date.now() - Date.parse(agent.lastSeen) <= OFFLINE_AFTER_MS;
+}
+export function enrichAgent(ctx: AgentChannelContext, agent: any): any {
+  const clean = ctx.sanitizeAgent(agent);
+  const sigUpdated = agent?.signatures?.updatedAt || null;
+  return {
+    ...clean,
+    online: isAgentOnline(agent),
+    signatureStale: !sigUpdated || Date.now() - Date.parse(sigUpdated) > SIGNATURE_STALE_MS,
+  };
+}
+function pushAlert(ctx: AgentChannelContext, alert: any) {
+  ctx.getAlerts().unshift({
+    id: `al-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    ...alertStamp(),
+    technique: '', tactic: '', level: 3, ruleId: '', rule: '',
+    ...alert,
+    agent: alert.agentName || alert.agent || '',
+    Mitre: alert.technique || alert.Mitre || '',
+  });
+}
+function pushCase(ctx: AgentChannelContext, title: string, description: string, agent: any, severity = 'High') {
+  ctx.getCases().unshift({
+    id: `case-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    title, description, severity, status: 'Open',
+    agentId: agent?.id || '', agentName: agent?.name || '',
+    instanceId: agent?.instanceId || 'default',
+    createdAt: nowIso(), source: 'eyeofhorus-agent',
+  });
+}
+export function handleDetections(ctx: AgentChannelContext, agent: any, detections: any[], source: string) {
+  let created = 0;
+  for (const d of detections || []) {
+    const dupe = ctx.getAlerts().some((a) =>
+      a.agentId === agent.id && a.sha256 && d.sha256 && a.sha256 === d.sha256 && a.filePath === d.path);
+    if (dupe) continue;
+    pushAlert(ctx, {
+      agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
+      tactic: 'Malware Detection',
+      description: `Malware detected on "${agent.name}": ${d.signature} (${d.engine}) at ${d.path}${d.sha256 ? ` sha256=${d.sha256}` : ''}`,
+      level: d.severity === 'critical' ? 14 : 12,
+      ruleId: '91000', rule: `Endpoint AV Detection (${source})`,
+      filePath: d.path, sha256: d.sha256 || '', signature: d.signature, engine: d.engine,
+    });
+    created++;
+  }
+  if (created > 0) {
+    pushCase(ctx,
+      `Malware detection on ${agent.name}`,
+      `${created} detection(s) via ${source}: ${(detections || []).map((d) => `${d.signature} at ${d.path}`).join('; ').slice(0, 1000)}`,
+      agent, 'Critical');
+  }
+  return created;
+}
+function applyTelemetry(agent: any, t: any) {
+  if (!t || typeof t !== 'object') return;
+  if (t.version) agent.version = String(t.version);
+  if (t.ip) agent.ip = String(t.ip);
+  if (t.os) agent.os = String(t.os);
+  if (t.hostname) agent.hostname = String(t.hostname);
+  if (t.signatures) agent.signatures = t.signatures;
+  if (t.protection) agent.protection = t.protection;
+  if (t.lastScan) agent.lastScan = t.lastScan;
+  if (typeof t.quarantineCount === 'number') agent.quarantineCount = t.quarantineCount;
+  agent.telemetry = {
+    uptimeSec: t.uptimeSec ?? agent.telemetry?.uptimeSec ?? null,
+    loadAvg: t.loadAvg ?? agent.telemetry?.loadAvg ?? null,
+    memUsedPct: t.memUsedPct ?? agent.telemetry?.memUsedPct ?? null,
+  };
+  agent.lastSeen = nowIso();
+  agent.status = agent.isolated ? 'Isolated' : 'Active';
+}
+function applyScanResult(ctx: AgentChannelContext, agent: any, scan: any) {
+  if (!scan || typeof scan !== 'object') return 0;
+  agent.lastScan = {
+    finishedAt: scan.finishedAt || nowIso(),
+    filesScanned: scan.filesScanned ?? null,
+    detections: Array.isArray(scan.detections) ? scan.detections.length : 0,
+    enginesUsed: scan.enginesUsed || [],
+    errors: scan.errors || [],
+  };
+  if (scan.signatures) agent.signatures = scan.signatures;
+  if (Array.isArray(scan.quarantined)) {
+    agent.quarantine = [...(agent.quarantine || []),
+      ...scan.quarantined.filter((q: any) => q.id)];
+    agent.quarantineCount = agent.quarantine.length;
+  }
+  return handleDetections(ctx, agent, scan.detections || [], 'agent scan');
+}
+
+export function queueCommand(ctx: AgentChannelContext, agent: any, type: string, params: any, createdBy = '') {
+  const cmd = {
+    id: `cmd-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+    agentId: agent.id, agentName: agent.name, type, params: params || {},
+    status: 'queued', createdAt: nowIso(), createdBy,
+    deliveredAt: null as string | null, completedAt: null as string | null,
+    result: null as any, error: null as string | null,
+    agentOnlineAtQueue: isAgentOnline(agent),
+  };
+  commands.unshift(cmd);
+  commands = commands.slice(0, 500);
+  ctx.saveState();
+  return cmd;
+}
+export function waitForCommand(id: string, timeoutMs: number): Promise<any> {
+  const existing = commands.find((c) => c.id === id);
+  if (!existing || ['completed', 'failed'].includes(existing.status)) return Promise.resolve(existing);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(commands.find((c) => c.id === id)), timeoutMs);
+    const list = waiters.get(id) || [];
+    list.push((cmd) => { clearTimeout(timer); resolve(cmd); });
+    waiters.set(id, list);
+  });
+}
+function resolveWaiters(cmd: any) {
+  for (const fn of waiters.get(cmd.id) || []) fn(cmd);
+  waiters.delete(cmd.id);
+}
+
+// Offline sweeper: a host that stops heartbeating must not show Active
+// forever. Runs on an interval from registerAgentRoutes().
+export function sweepOfflineAgents(ctx: AgentChannelContext) {
+  let changed = false;
+  for (const agent of ctx.getAgents()) {
+    if (!agent.lastSeen) continue;
+    const offline = Date.now() - Date.parse(agent.lastSeen) > OFFLINE_AFTER_MS;
+    if (offline && (agent.status === 'Active' || agent.status === 'Isolated')) {
+      agent.status = 'Disconnected';
+      changed = true;
+      pushAlert(ctx, {
+        agentId: agent.id, agentName: agent.name, tactic: 'Agent Connectivity',
+        description: `Endpoint "${agent.name}" stopped heartbeating (last seen ${agent.lastSeen}); marked Disconnected.`,
+        level: 7, ruleId: '80110', rule: 'Endpoint Agent Offline',
+      });
+    }
+  }
+  if (changed) ctx.saveState();
+  return changed;
+}
+
+function findAgent(ctx: AgentChannelContext, id: string) {
+  return ctx.getAgents().find((a) => a.id === id || a.name === id);
+}
+function commandResponse(ctx: AgentChannelContext, res: any, cmd: any, extra: any = {}) {
+  if (cmd.status === 'completed') return res.json({ success: true, command: cmd, ...extra });
+  if (cmd.status === 'failed')
+    return res.status(502).json({ success: false, command: cmd, error: cmd.error || 'agent command failed', ...extra });
+  return res.status(202).json({
+    success: true, queued: true, command: cmd,
+    message: cmd.agentOnlineAtQueue
+      ? `Command queued for agent; it has not finished yet (poll /api/agents/${cmd.agentId}/commands/${cmd.id}).`
+      : 'Agent is offline; command is queued and will run when it reconnects.',
+    ...extra,
+  });
+}
+async function queueAndWait(ctx: AgentChannelContext, agent: any, type: string, params: any, waitSec: any, createdBy = '') {
+  const cmd = queueCommand(ctx, agent, type, params, createdBy);
+  const waitMs = Math.min(Math.max(Number(waitSec ?? 30), 0), 600) * 1000;
+  if (waitMs > 0 && isAgentOnline(agent)) await waitForCommand(cmd.id, waitMs);
+  return commands.find((c) => c.id === cmd.id) || cmd;
+}
+
+// ---------------------------------------------------------------------------
+// Deploy Agent installer scripts (install the real daemon, as a service)
+// ---------------------------------------------------------------------------
+export function agentBundleDir(): string | null {
+  const candidates = [
+    process.env.AGENT_BUNDLE_DIR || '',
+    path.join(process.cwd(), 'agent'),
+    path.join(process.cwd(), '..', 'agent'),
+    path.join(__dirname, '..', 'agent'),
+    path.join(__dirname, 'agent'),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'eyeofhorus-agent.mjs'))) return dir;
+  }
+  return null;
+}
+const BUNDLE_FILES: Record<string, string> = {
+  'eyeofhorus-agent.mjs': 'eyeofhorus-agent.mjs',
+  'yara/eyeofhorus.yar': path.join('yara', 'eyeofhorus.yar'),
+};
+function installerSh(): string {
+  return `#!/usr/bin/env bash
+# Eye of Horus agent installer for Linux & macOS.
+# Installs the real endpoint daemon (enroll + heartbeat + inventory +
+# command channel + AV scanner + tamper lock) as a service:
+#   Linux: systemd unit eyeofhorus-agent (root) or user prefix + nohup
+#   macOS: launchd daemon com.eyeofhorus.agent (root; untested on real Mac)
+# Tamper lock: local uninstall/stop is refused without a console-issued
+# unlock token. Honest limit: root/admin can ultimately remove any
+# userland agent; attempts are reported to the SOC.
+set -e
+SERVER_URL="\${EOH_SERVER:-http://localhost:3000}"
+REG_KEY="\${EOH_KEY:-}"
+SERVER_URL="\${SERVER_URL%/}"
+if [ -z "$REG_KEY" ]; then echo "[!] EOH_KEY (registration key) is required" >&2; exit 2; fi
+NODE_BIN="\${EOH_NODE:-$(command -v node || true)}"
+if [ -z "$NODE_BIN" ]; then
+  echo "[!] Node.js >= 18 is required and was not found." >&2
+  echo "    Install it (e.g. https://nodejs.org) or set EOH_NODE=/path/to/node, then re-run." >&2
+  exit 2
+fi
+NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
+if [ "$NODE_MAJOR" -lt 18 ]; then echo "[!] Node.js >= 18 required (found $("$NODE_BIN" --version))" >&2; exit 2; fi
+
+OS_NAME="$(uname -s)"
+if [ "$(id -u)" = "0" ]; then
+  INSTALL_DIR="/opt/eyeofhorus-agent"
+  if [ "$OS_NAME" = "Darwin" ]; then CONFIG_DIR="/Library/Application Support/EyeOfHorusAgent"; else CONFIG_DIR="/etc/eyeofhorus-agent"; fi
+else
+  INSTALL_DIR="$HOME/.local/share/eyeofhorus-agent"
+  CONFIG_DIR="$HOME/.config/eyeofhorus-agent"
+  echo "[!] Not root: installing to user prefix. Service/tamper protection is weaker; re-run with sudo for a system service."
+fi
+mkdir -p "$INSTALL_DIR/yara" "$CONFIG_DIR/state"
+echo "[+] Downloading agent daemon from $SERVER_URL"
+curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/eyeofhorus-agent.mjs" -o "$INSTALL_DIR/eyeofhorus-agent.mjs"
+curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/yara/eyeofhorus.yar" -o "$INSTALL_DIR/yara/eyeofhorus.yar" || true
+chmod 755 "$INSTALL_DIR/eyeofhorus-agent.mjs"
+
+# AV engine: install ClamAV + YARA when a package manager is available.
+if [ "\${EOH_SKIP_AV_INSTALL:-}" != "1" ] && ! command -v clamscan >/dev/null 2>&1; then
+  echo "[+] ClamAV not found; attempting install (set EOH_SKIP_AV_INSTALL=1 to skip)"
+  if [ "$(id -u)" = "0" ] && command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clamav clamav-freshclam yara || echo "[!] ClamAV install failed; agent will run hash/YARA engines and report ClamAV missing"
+  elif [ "$(id -u)" = "0" ] && command -v dnf >/dev/null 2>&1; then
+    dnf install -y clamav clamav-update yara || echo "[!] ClamAV install failed; agent will report it missing"
+  elif [ "$(id -u)" = "0" ] && command -v apk >/dev/null 2>&1; then
+    apk add --no-cache clamav yara || echo "[!] ClamAV install failed; agent will report it missing"
+  elif command -v brew >/dev/null 2>&1; then
+    brew install clamav yara || echo "[!] ClamAV install failed; agent will report it missing"
+  else
+    echo "[!] No supported package manager/root; install ClamAV manually (docs/AGENT.md). Agent reports it missing until then."
+  fi
+fi
+
+cat > "$CONFIG_DIR/config.json" <<EOF
+{
+  "server": "$SERVER_URL",
+  "key": "$REG_KEY",
+  "installDir": "$INSTALL_DIR",
+  "stateDir": "$CONFIG_DIR/state"
+}
+EOF
+chmod 600 "$CONFIG_DIR/config.json" || true
+echo "[+] Enrolling with console (auto-promotes this host into Agents)"
+"$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" enroll --config "$CONFIG_DIR/config.json"
+
+if [ "$(id -u)" = "0" ] && [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  PROXY_ENV_LINES=""
+  for v in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+    val="$(printenv "$v" || true)"
+    if [ -n "$val" ]; then PROXY_ENV_LINES="$PROXY_ENV_LINES
+Environment=$v=$val"; fi
+  done
+  if [ -n "$PROXY_ENV_LINES" ]; then PROXY_ENV_LINES="$PROXY_ENV_LINES
+Environment=NODE_USE_ENV_PROXY=1"; fi
+  cat > /etc/systemd/system/eyeofhorus-agent.service <<EOF
+[Unit]
+Description=Eyeofhorus endpoint agent (tamper-locked; uninstall from web console)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+ExecStart=$NODE_BIN $INSTALL_DIR/eyeofhorus-agent.mjs run --config $CONFIG_DIR/config.json
+Restart=always
+RestartSec=5
+$PROXY_ENV_LINES
+# Tamper resistance: a plain stop is refused by the daemon and reported;
+# systemd escalates to SIGKILL after TimeoutStopSec and Restart brings it back.
+TimeoutStopSec=20
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 600 /etc/systemd/system/eyeofhorus-agent.service
+  systemctl daemon-reload
+  systemctl enable --now eyeofhorus-agent.service
+  echo "[✓] systemd service eyeofhorus-agent enabled and started"
+elif [ "$(id -u)" = "0" ] && [ "$OS_NAME" = "Darwin" ]; then
+  cat > /Library/LaunchDaemons/com.eyeofhorus.agent.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.eyeofhorus.agent</string>
+  <key>ProgramArguments</key><array>
+    <string>$NODE_BIN</string>
+    <string>$INSTALL_DIR/eyeofhorus-agent.mjs</string>
+    <string>run</string><string>--config</string><string>$CONFIG_DIR/config.json</string>
+  </array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/var/log/eyeofhorus-agent.log</string>
+  <key>StandardErrorPath</key><string>/var/log/eyeofhorus-agent.log</string>
+</dict></plist>
+EOF
+  launchctl bootout system/com.eyeofhorus.agent 2>/dev/null || true
+  launchctl bootstrap system /Library/LaunchDaemons/com.eyeofhorus.agent.plist
+  echo "[✓] launchd daemon com.eyeofhorus.agent loaded (macOS path not live-tested by vendor)"
+else
+  nohup "$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" run --config "$CONFIG_DIR/config.json" >> "$CONFIG_DIR/agent.log" 2>&1 &
+  echo "[✓] Agent daemon started in background (pid $!); no service manager available in this environment"
+fi
+echo "[✓] Eyeofhorus agent installed. Status UI: http://127.0.0.1:8917"
+echo "    Uninstall only from the web console (tamper lock)."
+`;
+}
+function installerPs1(): string {
+  return `# Eye of Horus agent installer for Windows PowerShell.
+# Installs the real endpoint daemon as the EyeOfHorusAgent Windows service.
+# NOTE: built/inspected on Linux; not yet live-tested on real Windows.
+# Tamper lock: local uninstall/stop refused without console unlock token.
+Param(
+    [string]$Server = "http://localhost:3000",
+    [string]$RegistrationKey = ""
+)
+$ErrorActionPreference = "Stop"
+$Server = $Server.TrimEnd('/')
+if (-not $RegistrationKey) { throw "RegistrationKey is required" }
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Write-Warning "Not elevated: service install will fail. Re-run PowerShell as Administrator." }
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $node) {
+    Write-Host "[+] Node.js not found; attempting winget install of Node.js LTS"
+    winget install --id OpenJS.NodeJS.LTS --silent --accept-package-agreements --accept-source-agreements
+    $node = "$env:ProgramFiles\\nodejs\\node.exe"
+}
+if (-not (Test-Path $node)) { throw "Node.js >= 18 is required; install from https://nodejs.org and re-run" }
+$installDir = "$env:ProgramFiles\\EyeOfHorusAgent"
+$configDir = "$env:ProgramData\\EyeOfHorusAgent"
+New-Item -ItemType Directory -Force -Path "$installDir\\yara", "$configDir\\state" | Out-Null
+Write-Host "[+] Downloading agent daemon from $Server"
+Invoke-WebRequest -Uri "$Server/api/agent-bundle/eyeofhorus-agent.mjs" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-agent.mjs"
+Invoke-WebRequest -Uri "$Server/api/agent-bundle/yara/eyeofhorus.yar" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\yara\\eyeofhorus.yar"
+# AV engine: ClamAV for Windows via winget when available (honest warning otherwise).
+if (-not (Get-Command clamscan -ErrorAction SilentlyContinue)) {
+    Write-Host "[+] ClamAV not found; attempting winget install (Cisco.ClamAV)"
+    try { winget install --id Cisco.ClamAV --silent --accept-package-agreements --accept-source-agreements }
+    catch { Write-Warning "ClamAV install failed; agent will report it missing. Install manually per docs/AGENT.md." }
+}
+$config = @{ server = $Server; key = $RegistrationKey; installDir = $installDir; stateDir = "$configDir\\state" } | ConvertTo-Json
+Set-Content -Path "$configDir\\config.json" -Value $config
+# Restrict config (contains the agent key) to SYSTEM + Administrators.
+icacls $configDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+Write-Host "[+] Enrolling with console (auto-promotes this host into Agents)"
+& $node "$installDir\\eyeofhorus-agent.mjs" enroll --config "$configDir\\config.json"
+$binPath = '"' + $node + '" "' + $installDir + '\\eyeofhorus-agent.mjs" run --config "' + $configDir + '\\config.json"'
+sc.exe stop EyeOfHorusAgent 2>$null | Out-Null
+sc.exe delete EyeOfHorusAgent 2>$null | Out-Null
+sc.exe create EyeOfHorusAgent binPath= $binPath start= auto DisplayName= "EyeofHorus Endpoint Agent" | Out-Null
+sc.exe failure EyeOfHorusAgent reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+sc.exe start EyeOfHorusAgent | Out-Null
+Write-Host "[OK] EyeOfHorusAgent service installed and started. Status UI: http://127.0.0.1:8917"
+Write-Host "     Uninstall only from the web console (tamper lock)."
+`;
+}
+
+// ---------------------------------------------------------------------------
+// Routes. Returns handlers for the legacy route slots in server.ts so those
+// stay one-line delegations; everything new is registered here.
+// ---------------------------------------------------------------------------
+export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
+  const sweeper = setInterval(() => { try { sweepOfflineAgents(ctx); } catch (e) { console.error('[Eyeofhorus] offline sweeper:', e); } }, 15000);
+  sweeper.unref?.();
+  sweepOfflineAgents(ctx);
+
+  const requireOperator = (req: any, res: any) => {
+    if (req.auth?.agent && !req.auth?.uid) {
+      res.status(403).json({ error: 'Operator session required for this action' });
+      return false;
+    }
+    return true;
+  };
+  const requireAgentSelf = (req: any, res: any, agent: any) => {
+    if (req.auth?.agent && !req.auth?.uid) {
+      // Auth middleware verified the key belongs to this agent (or global).
+      if (req.auth.viaGlobalKey) {
+        res.status(403).json({ error: 'Per-agent key required for the command channel; enroll first' });
+        return false;
+      }
+      return true;
+    }
+    return requireOperator(req, res);
+  };
+
+  // --- Enrollment / auto-promotion ---
+  const enroll = (req: any, res: any) => {
+    const { name, hostname, ip, os, key, hardware, version, machineId, telemetry } = req.body || {};
+    const resolvedName = name || hostname || '';
+    if (!resolvedName) return res.status(400).json({ error: 'name or hostname is required for enrollment.' });
+    const presentedKey = req.auth?.viaGlobalKey ? '' : (key || req.get('x-agent-key') || '');
+    const agents = ctx.getAgents();
+    // Match by per-agent key first, then machineId (reinstall). Never match
+    // by hostname alone: a different host with the same name must not
+    // hijack an existing agent record.
+    let agent = presentedKey ? agents.find((a) => a.key && a.key === presentedKey) : undefined;
+    if (!agent && machineId) agent = agents.find((a) => a.machineId && a.machineId === machineId);
+    const isNew = !agent;
+    if (!agent) {
+      agent = {
+        id: `ag-${crypto.randomBytes(6).toString('hex')}`,
+        name: resolvedName, ip: '', os: '', version: '', status: 'Active',
+        dateAdded: nowIso().split('T')[0], key: presentedKey || ctx.generateSecret('eoh_reg_'),
+        lastSeen: null, machineId: machineId || '', isolated: false,
+        instanceId: (ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
+          ? req.body.instanceId : 'default',
+      };
+      agents.unshift(agent);
+    }
+    if (!presentedKey && req.auth?.viaGlobalKey) agent.key = ctx.generateSecret('eoh_reg_');
+    agent.name = resolvedName;
+    agent.hostname = hostname || resolvedName;
+    if (ip || req.ip) agent.ip = ip || req.ip;
+    if (os) agent.os = os;
+    if (version) agent.version = version;
+    if (machineId) agent.machineId = machineId;
+    agent.status = agent.isolated ? 'Isolated' : 'Active';
+    agent.lastSeen = nowIso();
+    if (telemetry) applyTelemetry(agent, telemetry);
+
+    const inventories = ctx.getInventories();
+    const existing = inventories[agent.id] || { hardware: [], network: [], packages: [], processes: [] };
+    const reportedHardware: any[] = [];
+    if (hardware?.cpuName || hardware?.cores) reportedHardware.push({
+      type: 'CPU', name: hardware?.cpuName || '', cores: hardware?.cores || '',
+      threads: hardware?.threads || '', total: hardware?.cores ? `${hardware.cores} Cores` : '', used: '',
+    });
+    if (hardware?.ram) reportedHardware.push({ type: 'RAM', name: '', cores: '', threads: '', total: hardware.ram, used: '' });
+    if (hardware?.disk) reportedHardware.push({ type: 'Disk', name: '', cores: '', threads: '', total: hardware.disk, used: '' });
+    inventories[agent.id] = {
+      hardware: reportedHardware.length ? reportedHardware : existing.hardware || [],
+      network: agent.ip ? [{ interface: '', type: '', address: agent.ip, mac: '', gateway: '' }] : existing.network || [],
+      packages: Array.isArray(req.body.packages) && req.body.packages.length ? req.body.packages : existing.packages || [],
+      processes: Array.isArray(req.body.processes) && req.body.processes.length ? req.body.processes : existing.processes || [],
+    };
+    if (isNew) {
+      pushAlert(ctx, {
+        agentId: agent.id, agentName: agent.name, tactic: 'Agent Enrollment',
+        description: `Endpoint "${agent.name}"${agent.ip ? ` (${agent.ip})` : ''} enrolled and auto-promoted into the console.`,
+        level: 3, ruleId: '80100', rule: 'Endpoint Agent Registration Succeeded',
+      });
+    }
+    ctx.saveState();
+    return res.status(201).json({
+      success: true, agent: enrichAgent(ctx, agent), agentId: agent.id,
+      // Returned only to the enrolling host over its authenticated channel
+      // so the daemon can store its per-agent key.
+      agentKey: agent.key,
+      message: isNew ? 'Agent enrolled and auto-promoted' : 'Agent re-enrolled',
+      scanResult: null,
+    });
+  };
+
+  const heartbeat = (req: any, res: any) => {
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not registered' });
+    applyTelemetry(agent, req.body || {});
+    agent.lastSeen = nowIso();
+    agent.status = agent.isolated ? 'Isolated' : 'Active';
+    ctx.saveState();
+    return res.json({ success: true, status: agent.status, lastSeen: agent.lastSeen, online: true });
+  };
+
+  const createAgent = (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    if (!req.body.name) return res.status(400).json({ error: 'name is required to register an agent.' });
+    const newAgent = {
+      id: `ag-${crypto.randomBytes(6).toString('hex')}`,
+      name: req.body.name, ip: req.body.ip || '', os: req.body.os || '',
+      version: req.body.version || '', status: 'Never connected',
+      dateAdded: nowIso().split('T')[0], key: ctx.generateSecret('eoh_reg_'),
+      lastSeen: null as string | null, machineId: '', isolated: false,
+      instanceId: (ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
+        ? req.body.instanceId
+        : (req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default'),
+    };
+    ctx.getAgents().unshift(newAgent);
+    ctx.getInventories()[newAgent.id] = { hardware: [], network: [], packages: [], processes: [] };
+    ctx.saveState();
+    return res.status(201).json({ ...newAgent, scanResult: null });
+  };
+
+  // --- Console actions wired to the command channel (were 501) ---
+  const scan = async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    const cmd = await queueAndWait(ctx, agent, 'scan', {
+      paths: Array.isArray(req.body?.paths) ? req.body.paths : undefined,
+      quarantineDetections: !!req.body?.quarantineDetections,
+    }, req.body?.waitSec ?? 55, req.auth?.email || '');
+    return commandResponse(ctx, res, cmd, {
+      agent: enrichAgent(ctx, agent),
+      scanResult: cmd.status === 'completed' ? cmd.result : null,
+    });
+  };
+  const isolate = async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    const isolateIt = req.body?.isolate !== false;
+    const cmd = await queueAndWait(ctx, agent, isolateIt ? 'isolate' : 'release_isolation',
+      { isolate: isolateIt }, req.body?.waitSec ?? 30, req.auth?.email || '');
+    if (cmd.status === 'completed') {
+      pushAlert(ctx, {
+        agentId: agent.id, agentName: agent.name, tactic: 'XDR Active Response',
+        description: isolateIt
+          ? `Endpoint "${agent.name}" isolated via agent firewall rules (${cmd.result?.via || 'agent'}); console channel kept open.`
+          : `Isolation released on "${agent.name}".`,
+        level: 12, ruleId: '90200', rule: isolateIt ? 'Host Isolation Engaged' : 'Host Isolation Released',
+      });
+      ctx.saveState();
+    }
+    return commandResponse(ctx, res, cmd, { agent: enrichAgent(ctx, agent) });
+  };
+  const xdrAction = async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    const { action, target } = req.body || {};
+    if (action === 'block_ip') {
+      if (!target) return res.status(400).json({ error: 'target IP is required for block_ip.' });
+      const ipLists = ctx.getIpLists();
+      if (!ipLists.blacklist.includes(target)) {
+        ipLists.blacklist.unshift(target);
+        const cdb = ctx.getCdbLists().find((c) => c.id === 'cdb-1' || c.name === 'blacklisted-ips');
+        if (cdb) { cdb.entries = ipLists.blacklist; cdb.entriesCount = ipLists.blacklist.length; }
+      }
+      const cmd = await queueAndWait(ctx, agent, 'block_ip', { ip: target }, req.body?.waitSec ?? 20, req.auth?.email || '');
+      pushAlert(ctx, {
+        agentId: agent.id, agentName: agent.name, tactic: 'XDR Active Response',
+        description: cmd.status === 'completed'
+          ? `IP '${target}' blocked on endpoint "${agent.name}" (${cmd.result?.via}) and added to the server blacklist.`
+          : `IP '${target}' added to the server blacklist; endpoint block ${cmd.status}${cmd.error ? `: ${cmd.error}` : ''}.`,
+        level: 12, ruleId: '90300', rule: 'IP Blocked (XDR)',
+      });
+      ctx.saveState();
+      return res.json({
+        success: cmd.status !== 'failed', action, target, command: cmd,
+        endpointBlocked: cmd.status === 'completed', agent: enrichAgent(ctx, agent),
+        ...(cmd.status === 'failed' ? { error: cmd.error } : {}),
+      });
+    }
+    const typeByAction: Record<string, string> = {
+      kill_process: 'kill_process', quarantine_file: 'quarantine_file', flush_dns: 'flush_dns',
+      isolate: 'isolate', release_isolation: 'release_isolation',
+      scan: 'scan', update_signatures: 'update_signatures',
+    };
+    const type = typeByAction[action];
+    if (!type) return res.status(400).json({ error: `unsupported XDR action '${action || ''}'; supported: ${Object.keys(typeByAction).join(', ')}, block_ip` });
+    if ((type === 'kill_process' || type === 'quarantine_file') && !target)
+      return res.status(400).json({ error: `target is required for ${action} (${type === 'kill_process' ? 'pid or process name' : 'file path'})` });
+    const params = type === 'kill_process' ? { target }
+      : type === 'quarantine_file' ? { path: target }
+      : {};
+    const cmd = await queueAndWait(ctx, agent, type, params, req.body?.waitSec ?? 30, req.auth?.email || '');
+    if (cmd.status === 'completed') {
+      pushAlert(ctx, {
+        agentId: agent.id, agentName: agent.name, tactic: 'XDR Active Response',
+        description: `XDR action ${action}${target ? ` on '${target}'` : ''} executed on "${agent.name}".`,
+        level: 10, ruleId: '90310', rule: `XDR Action ${action}`,
+      });
+      ctx.saveState();
+    }
+    return commandResponse(ctx, res, cmd, { action, target, agent: enrichAgent(ctx, agent) });
+  };
+  const liveQuery = async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const query = String(req.body?.query || '');
+    if (!query) return res.status(400).json({ error: 'query is required' });
+    const targets: string[] = Array.isArray(req.body?.targetAgents) ? req.body.targetAgents : [];
+    let agents = targets.length
+      ? targets.map((t) => findAgent(ctx, String(t))).filter(Boolean)
+      : ctx.getAgents().filter((a) => isAgentOnline(a));
+    if (!agents.length)
+      return res.status(409).json({
+        success: false, id: null, query, targetAgents: targets, executedAt: null,
+        status: 'Not executed', rows: [],
+        error: targets.length ? 'None of the target agents exist.' : 'No online agents to query. Deploy an agent first.',
+      });
+    const perAgent: any[] = [];
+    const rows: any[] = [];
+    for (const agent of agents) {
+      const cmd = await queueAndWait(ctx, agent, 'live_query', { query }, req.body?.waitSec ?? 30, req.auth?.email || '');
+      if (cmd.status === 'completed') {
+        for (const row of cmd.result?.rows || []) rows.push({ agent: agent.name, ...row });
+        perAgent.push({ agentId: agent.id, agentName: agent.name, status: 'completed', rows: cmd.result?.rows?.length || 0 });
+      } else {
+        perAgent.push({ agentId: agent.id, agentName: agent.name, status: cmd.status, error: cmd.error || 'timed out waiting for agent' });
+      }
+    }
+    const completed = perAgent.filter((p) => p.status === 'completed').length;
+    return res.json({
+      success: completed > 0,
+      id: `lq-${Date.now()}`, query,
+      targetAgents: agents.map((a) => a.id),
+      executedAt: nowIso(),
+      status: completed === perAgent.length ? 'Completed' : completed > 0 ? 'Partial' : 'Failed',
+      rows, perAgent,
+      ...(completed === 0 ? { error: perAgent.map((p) => `${p.agentName}: ${p.error}`).join('; ') } : {}),
+    });
+  };
+
+  // Console device removal: online agent gets an uninstall command and the
+  // record is deleted when it acks; offline removal is record-only and
+  // must be explicitly forced (the daemon stays on the host).
+  const removeDevice = async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    const force = req.query.force === 'true' || req.body?.force === true;
+    if (isAgentOnline(agent) && !force) {
+      agent.pendingRemoval = true;
+      const cmd = queueCommand(ctx, agent, 'uninstall', {}, req.auth?.email || '');
+      pushAlert(ctx, {
+        agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+        description: `Console-initiated uninstall sent to "${agent.name}"; device will be removed when the agent acks.`,
+        level: 7, ruleId: '80120', rule: 'Console Device Removal Initiated',
+      });
+      ctx.saveState();
+      return res.status(202).json({
+        success: true, uninstallQueued: true, command: cmd,
+        message: 'Uninstall command sent to the agent; the device is removed from the console when it acks.',
+      });
+    }
+    if (!force && agent.lastSeen) {
+      return res.status(409).json({
+        success: false, offline: true,
+        error: `Agent "${agent.name}" is offline, so the console cannot uninstall it from the host. Retry with force=true to remove only the console record (the daemon remains on the host and will re-enroll if it reconnects).`,
+      });
+    }
+    ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
+    delete ctx.getInventories()[agent.id];
+    pushAlert(ctx, {
+      agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+      description: `Device "${agent.name}" removed from the console${force ? ' (record-only force removal; daemon may still be on the host)' : ''}.`,
+      level: 7, ruleId: '80121', rule: 'Console Device Removed',
+    });
+    ctx.saveState();
+    return res.json({ success: true, removed: agent.id, recordOnly: !!force });
+  };
+
+  const installerShHandler = (req: any, res: any) => {
+    if (!agentBundleDir())
+      return res.status(503).json({ error: 'Agent bundle not found on server (agent/eyeofhorus-agent.mjs missing); cannot serve Deploy Agent installer.' });
+    res.setHeader('Content-Type', 'text/x-shellscript');
+    return res.send(installerSh());
+  };
+  const installerPs1Handler = (req: any, res: any) => {
+    if (!agentBundleDir())
+      return res.status(503).json({ error: 'Agent bundle not found on server (agent/eyeofhorus-agent.mjs missing); cannot serve Deploy Agent installer.' });
+    res.setHeader('Content-Type', 'text/plain');
+    return res.send(installerPs1());
+  };
+  const inventoryGet = (req: any, res: any) => {
+    const agent = findAgent(ctx, req.params.id);
+    const id = agent?.id || req.params.id;
+    return res.json(ctx.getInventories()[id] || { hardware: [], network: [], packages: [], processes: [] });
+  };
+  const inventoryPost = (req: any, res: any) => {
+    const agent = findAgent(ctx, req.params.id);
+    const id = agent?.id || req.params.id;
+    const inventories = ctx.getInventories();
+    if (req.body?.inventory && typeof req.body.inventory === 'object') {
+      const inv = req.body.inventory;
+      inventories[id] = {
+        hardware: Array.isArray(inv.hardware) ? inv.hardware : [],
+        network: Array.isArray(inv.network) ? inv.network : [],
+        packages: Array.isArray(inv.packages) ? inv.packages : [],
+        processes: Array.isArray(inv.processes) ? inv.processes : [],
+        collectedAt: inv.collectedAt || nowIso(),
+      };
+      if (agent) { agent.lastSeen = nowIso(); agent.status = agent.isolated ? 'Isolated' : 'Active'; }
+      ctx.saveState();
+      return res.status(201).json(inventories[id]);
+    }
+    const { category, item } = req.body || {};
+    if (!inventories[id]) inventories[id] = { hardware: [], network: [], packages: [], processes: [] };
+    if (category && Array.isArray(inventories[id][category])) {
+      inventories[id][category].unshift(item);
+      ctx.saveState();
+      return res.status(201).json(inventories[id]);
+    }
+    return res.status(400).json({ error: 'Invalid inventory category' });
+  };
+
+  // --- New routes ---
+  app.get('/api/agent-bundle/*splat', (req: any, res: any) => {
+    const rel = Array.isArray(req.params.splat) ? req.params.splat.join('/') : String(req.params.splat || '');
+    const mapped = BUNDLE_FILES[rel];
+    const dir = agentBundleDir();
+    if (!mapped || !dir) return res.status(404).json({ error: 'agent bundle file not found' });
+    res.setHeader('Content-Type', rel.endsWith('.mjs') ? 'text/javascript' : 'text/plain');
+    return res.send(fs.readFileSync(path.join(dir, mapped), 'utf8'));
+  });
+
+  app.get('/api/agents/:id/commands', (req: any, res: any) => {
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    if (req.auth?.agent && !req.auth?.uid) {
+      if (!requireAgentSelf(req, res, agent)) return;
+      const deliverable = commands.filter((c) => c.agentId === agent.id &&
+        (c.status === 'queued' ||
+          (c.status === 'delivered' && c.deliveredAt && Date.now() - Date.parse(c.deliveredAt) > 120000)));
+      for (const cmd of deliverable.slice(0, 10)) { cmd.status = 'delivered'; cmd.deliveredAt = nowIso(); }
+      if (deliverable.length) ctx.saveState();
+      return res.json({ commands: deliverable.slice(0, 10) });
+    }
+    if (!requireOperator(req, res)) return;
+    return res.json({ commands: commands.filter((c) => c.agentId === agent.id).slice(0, 100) });
+  });
+  app.post('/api/agents/:id/commands', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    const type = String(req.body?.type || '');
+    if (!(COMMAND_TYPES as readonly string[]).includes(type))
+      return res.status(400).json({ error: `unsupported command type '${type}'; supported: ${COMMAND_TYPES.join(', ')}` });
+    const cmd = await queueAndWait(ctx, agent, type, req.body?.params || {}, req.body?.waitSec ?? 0, req.auth?.email || '');
+    return commandResponse(ctx, res, cmd, { agent: enrichAgent(ctx, agent) });
+  });
+  app.get('/api/agents/:id/commands/:commandId', (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const cmd = commands.find((c) => c.id === req.params.commandId && c.agentId === req.params.id);
+    if (!cmd) return res.status(404).json({ error: 'Command not found' });
+    return res.json({ command: cmd });
+  });
+  app.post('/api/agents/:id/commands/:commandId/result', (req: any, res: any) => {
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    if (!requireAgentSelf(req, res, agent)) return;
+    const cmd = commands.find((c) => c.id === req.params.commandId && c.agentId === agent.id);
+    if (!cmd) return res.status(404).json({ error: 'Command not found' });
+    cmd.status = req.body?.status === 'failed' ? 'failed' : 'completed';
+    cmd.result = req.body?.result ?? null;
+    cmd.error = req.body?.error || null;
+    cmd.completedAt = nowIso();
+    agent.lastSeen = nowIso();
+    // Side effects from real agent results.
+    if (cmd.status === 'completed') {
+      if (cmd.type === 'scan') applyScanResult(ctx, agent, cmd.result);
+      if (cmd.type === 'update_signatures' && cmd.result?.signatures) agent.signatures = cmd.result.signatures;
+      if (cmd.type === 'isolate') { agent.isolated = true; agent.status = 'Isolated'; }
+      if (cmd.type === 'release_isolation') { agent.isolated = false; agent.status = 'Active'; }
+      if (cmd.type === 'quarantine_file' && cmd.result?.id) {
+        agent.quarantine = [cmd.result, ...(agent.quarantine || []).filter((q: any) => q.id !== cmd.result.id)];
+        agent.quarantineCount = agent.quarantine.length;
+      }
+      if ((cmd.type === 'quarantine_restore' || cmd.type === 'quarantine_delete') && cmd.result?.id) {
+        agent.quarantine = (agent.quarantine || []).filter((q: any) => q.id !== cmd.result.id);
+        agent.quarantineCount = agent.quarantine.length;
+      }
+      if (cmd.type === 'quarantine_list' && Array.isArray(cmd.result?.entries)) {
+        agent.quarantine = cmd.result.entries;
+        agent.quarantineCount = cmd.result.entries.length;
+      }
+      if (cmd.type === 'uninstall') {
+        pushAlert(ctx, {
+          agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+          description: `Agent "${agent.name}" acked console uninstall and is removing itself; device removed from console.`,
+          level: 7, ruleId: '80122', rule: 'Console Uninstall Completed',
+        });
+        ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
+        delete ctx.getInventories()[agent.id];
+      }
+    }
+    ctx.saveState();
+    resolveWaiters(cmd);
+    return res.json({ success: true, command: cmd });
+  });
+
+  app.post('/api/agents/:id/telemetry', (req: any, res: any) => {
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    if (!requireAgentSelf(req, res, agent)) return;
+    let detectionsCreated = 0;
+    if (req.body?.kind === 'scan' && req.body.scan) detectionsCreated = applyScanResult(ctx, agent, req.body.scan);
+    else applyTelemetry(agent, req.body || {});
+    agent.lastSeen = nowIso();
+    ctx.saveState();
+    return res.json({ success: true, detectionsCreated });
+  });
+  app.post('/api/agents/:id/tamper-event', (req: any, res: any) => {
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    if (!requireAgentSelf(req, res, agent)) return;
+    pushAlert(ctx, {
+      agentId: agent.id, agentName: agent.name, tactic: 'Tamper Protection',
+      description: `Tamper attempt on "${agent.name}": ${req.body?.kind || 'unknown'} — ${req.body?.detail || 'no detail'} (reported ${req.body?.at || nowIso()}).`,
+      level: 14, ruleId: '80130', rule: 'Agent Tamper Attempt Blocked',
+    });
+    pushCase(ctx, `Agent tamper attempt on ${agent.name}`,
+      `${req.body?.kind || 'tamper'}: ${req.body?.detail || ''}`, agent, 'Critical');
+    ctx.saveState();
+    return res.status(201).json({ success: true });
+  });
+
+  // Console-issued one-time unlock token for local uninstall.
+  app.post('/api/agents/:id/unlock-token', (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    const token = ctx.generateSecret('eoh_unlock_', 18);
+    const ttlMinutes = Math.min(Math.max(Number(req.body?.ttlMinutes || 60), 5), 1440);
+    unlockTokens = unlockTokens.filter((t) => !(t.agentId === agent.id && !t.used));
+    unlockTokens.push({
+      agentId: agent.id,
+      tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
+      expiresAt: new Date(Date.now() + ttlMinutes * 60000).toISOString(),
+      used: false, issuedBy: req.auth?.email || '', issuedAt: nowIso(),
+    });
+    pushAlert(ctx, {
+      agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+      description: `One-time local-uninstall unlock token issued for "${agent.name}" by ${req.auth?.email || 'operator'} (expires in ${ttlMinutes} minutes).`,
+      level: 7, ruleId: '80123', rule: 'Agent Unlock Token Issued',
+    });
+    ctx.saveState();
+    return res.status(201).json({ success: true, token, expiresAt: unlockTokens[unlockTokens.length - 1].expiresAt, agentId: agent.id });
+  });
+  app.post('/api/agents/:id/unlock/verify', (req: any, res: any) => {
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    if (!requireAgentSelf(req, res, agent)) return;
+    const presented = String(req.body?.token || '');
+    const hash = crypto.createHash('sha256').update(presented).digest('hex');
+    const record = unlockTokens.find((t) => t.agentId === agent.id && !t.used &&
+      crypto.timingSafeEqual(Buffer.from(t.tokenHash), Buffer.from(hash)));
+    if (!record || Date.parse(record.expiresAt) <= Date.now())
+      return res.json({ valid: false });
+    record.used = true;
+    pushAlert(ctx, {
+      agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+      description: `Unlock token redeemed for local uninstall of "${agent.name}".`,
+      level: 7, ruleId: '80124', rule: 'Agent Unlock Token Redeemed',
+    });
+    // The daemon removes itself after redeeming; drop the console record.
+    ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
+    delete ctx.getInventories()[agent.id];
+    ctx.saveState();
+    return res.json({ valid: true });
+  });
+
+  app.post('/api/agents/:id/uninstall', removeDevice);
+  app.get('/api/agents/:id/quarantine', (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    return res.json({ entries: agent.quarantine || [], reportedCount: agent.quarantineCount ?? (agent.quarantine || []).length });
+  });
+  app.post('/api/agents/:id/quarantine', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agent = findAgent(ctx, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    if (!req.body?.path) return res.status(400).json({ error: 'path is required' });
+    const cmd = await queueAndWait(ctx, agent, 'quarantine_file', { path: req.body.path }, req.body?.waitSec ?? 30, req.auth?.email || '');
+    return commandResponse(ctx, res, cmd, { agent: enrichAgent(ctx, agent) });
+  });
+  for (const action of ['restore', 'delete'] as const) {
+    app.post(`/api/agents/:id/quarantine/:quarantineId/${action}`, async (req: any, res: any) => {
+      if (!requireOperator(req, res)) return;
+      const agent = findAgent(ctx, req.params.id);
+      if (!agent) return res.status(404).json({ error: 'Agent not found' });
+      const cmd = await queueAndWait(ctx, agent, action === 'restore' ? 'quarantine_restore' : 'quarantine_delete',
+        { id: req.params.quarantineId }, req.body?.waitSec ?? 30, req.auth?.email || '');
+      return commandResponse(ctx, res, cmd, { agent: enrichAgent(ctx, agent) });
+    });
+  }
+
+  return {
+    enroll, heartbeat, createAgent, scan, isolate, xdrAction, liveQuery,
+    removeDevice, installerShHandler, installerPs1Handler, inventoryGet, inventoryPost,
+  };
+}

@@ -57,7 +57,7 @@ export const HorusIncidentGraphView: React.FC = () => {
     setActionSuccess(null);
     try {
       if (!selectedAlert.agentId) { setActionSuccess('No agent is associated with this alert — connect an agent first.'); return; }
-      await api.executeXdrAction(selectedAlert.agentId, 'quarantine_file', 'Malicious payload');
+      await api.executeXdrAction(selectedAlert.agentId, 'isolate');
       setActionSuccess(`Active Response request submitted for host ${selectedAlert.agentName || selectedAlert.agent || selectedAlert.agentId}.`);
       await fetchAlerts();
     } catch (e: any) {
