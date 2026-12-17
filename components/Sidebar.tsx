@@ -162,6 +162,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
 
         <NavGroup title="ADMIN & SETTINGS" icon={<Settings size={16} />} moduleKey="settings">
             <NavItem icon={<Award size={15} className="text-amber-400" />} text="My Account" viewId="myAccount" />
+            <NavItem icon={<ShieldCheck size={15} className="text-emerald-400" />} text="Cyverax Suites & Services" viewId="suites" />
             <NavItem icon={<Shield size={15} className="text-indigo-400" />} text="Branding & Whitelabel" viewId="branding" />
             <NavItem icon={<Network size={15} />} text="Integrations & LDAPS" viewId="integrations" />
             <NavItem icon={<FileText size={15} />} text="System Config" viewId="configuration" />
