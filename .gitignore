@@ -16,8 +16,12 @@ node_modules
 dist
 dist-ssr
 
-# Runtime persistence (agents/inventories written by server.ts)
+# Runtime persistence (local SQLite database / legacy JSON state)
 data/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
 *.local
 
 # Editor directories and files

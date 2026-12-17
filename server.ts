@@ -23,6 +23,8 @@ import {
   securityContentPacks
 } from './services/elasticSecurityService';
 import { realThreatFeedService } from './services/realThreatFeedService';
+import { initDb } from './server/db/index';
+import { loadState, persistState, type StateSnapshot } from './server/db/stateStore';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -215,23 +217,13 @@ const PERSISTENCE_DIR = path.join(process.cwd(), 'data');
 const AGENTS_PERSISTENCE_FILE = path.join(PERSISTENCE_DIR, 'persisted_agents.json');
 const INVENTORIES_PERSISTENCE_FILE = path.join(PERSISTENCE_DIR, 'persisted_inventories.json');
 
-function ensurePersistenceDir() {
+// One-time import of the pre-database JSON persistence files
+// (data/persisted_agents.json / persisted_inventories.json), used only when
+// the database has no state yet. After that the database is authoritative.
+function importLegacyJsonState() {
   try {
-    if (!fs.existsSync(PERSISTENCE_DIR)) {
-      fs.mkdirSync(PERSISTENCE_DIR, { recursive: true });
-    }
-  } catch (e) {
-    console.error('Failed to create persistence directory:', e);
-  }
-}
-
-function loadPersistedAgents() {
-  let rotatedPlaceholderKeys = false;
-  try {
-    ensurePersistenceDir();
     if (fs.existsSync(AGENTS_PERSISTENCE_FILE)) {
-      const content = fs.readFileSync(AGENTS_PERSISTENCE_FILE, 'utf8');
-      const loaded = JSON.parse(content);
+      const loaded = JSON.parse(fs.readFileSync(AGENTS_PERSISTENCE_FILE, 'utf8'));
       if (Array.isArray(loaded) && loaded.length > 0) {
         agents = loaded;
         // Rotate the well-known placeholder keys that shipped in the repo so
@@ -240,30 +232,15 @@ function loadPersistedAgents() {
           'eoh_reg_prod_web01', 'eoh_reg_dc_prod02', 'eoh_reg_macos_03', 'eoh_reg_default'
         ]);
         for (const a of agents) {
-          if (placeholderKeys.has(a.key)) { a.key = generateSecret('eoh_reg_'); rotatedPlaceholderKeys = true; }
+          if (placeholderKeys.has(a.key)) a.key = generateSecret('eoh_reg_');
         }
       }
     }
     if (fs.existsSync(INVENTORIES_PERSISTENCE_FILE)) {
-      const content = fs.readFileSync(INVENTORIES_PERSISTENCE_FILE, 'utf8');
-      inventories = JSON.parse(content) || {};
+      inventories = JSON.parse(fs.readFileSync(INVENTORIES_PERSISTENCE_FILE, 'utf8')) || {};
     }
-    // Persist rotated keys only after inventories are loaded, so the save
-    // does not overwrite them with the initial empty object.
-    if (rotatedPlaceholderKeys) savePersistedAgents();
   } catch (e) {
-    console.warn('Error reading persisted agents file:', e);
-  }
-
-}
-
-function savePersistedAgents() {
-  try {
-    ensurePersistenceDir();
-    fs.writeFileSync(AGENTS_PERSISTENCE_FILE, JSON.stringify(agents, null, 2), 'utf8');
-    fs.writeFileSync(INVENTORIES_PERSISTENCE_FILE, JSON.stringify(inventories, null, 2), 'utf8');
-  } catch (e) {
-    console.warn('Failed to save persisted agents:', e);
+    console.warn('Error importing legacy persisted agents file:', e);
   }
 }
 
@@ -381,7 +358,134 @@ let integrationsConfig = {
 
 let inventories: Record<string, any> = {};
 
+// ---------------------------------------------------------------------------
+// Database-backed state (PostgreSQL primary; SQL Server / MySQL / SQLite
+// supported -- see server/db/). In-memory collections stay the read model;
+// every mutation is written through to the DB and reloaded on boot.
+// ---------------------------------------------------------------------------
+function replaceArrayContents(target: any[], items: any[] | undefined) {
+  if (!Array.isArray(items)) return;
+  target.length = 0;
+  target.push(...items);
+}
+
+function snapshotState(): StateSnapshot {
+  return {
+    collections: {
+      agents,
+      securityAlerts,
+      vulnerabilities,
+      fimEvents,
+      mitreItems,
+      cases,
+      soarPlaybooks,
+      users,
+      roles,
+      policies,
+      rules,
+      decoders,
+      cdbLists,
+      scaPolicies,
+      persistentFootholds,
+      ransomwareCanaries,
+      dnsQueryLogs,
+      threatIntelHashes,
+      apiKeys,
+      hscEvents,
+      hqlSavedQueries,
+      timelineItems,
+      entityProfiles,
+      detectionRules,
+      suppressionRules,
+      securityExceptions,
+      eventFilters,
+      liveQueryPacks,
+      attackDiscoveryStories,
+      mlAnomalies,
+      logSourceHealth,
+      dataLifecycles,
+      securityContentPacks,
+    },
+    kv: {
+      dashboard: { stats, alertsEvolution, mitreAttck, topAgents, topAgentsEvolution },
+      ipLists,
+      systemConfig,
+      integrationsConfig,
+      inventories,
+    },
+  };
+}
+
+function applyState(snapshot: StateSnapshot) {
+  const c = snapshot.collections || {};
+  if (Array.isArray(c.agents)) agents = c.agents;
+  if (Array.isArray(c.securityAlerts)) securityAlerts = c.securityAlerts;
+  if (Array.isArray(c.vulnerabilities)) vulnerabilities = c.vulnerabilities;
+  if (Array.isArray(c.fimEvents)) fimEvents = c.fimEvents;
+  if (Array.isArray(c.mitreItems)) mitreItems = c.mitreItems;
+  if (Array.isArray(c.cases)) cases = c.cases;
+  if (Array.isArray(c.soarPlaybooks)) soarPlaybooks = c.soarPlaybooks;
+  if (Array.isArray(c.users)) users = c.users;
+  if (Array.isArray(c.roles)) roles = c.roles;
+  if (Array.isArray(c.policies)) policies = c.policies;
+  if (Array.isArray(c.rules)) rules = c.rules;
+  if (Array.isArray(c.decoders)) decoders = c.decoders;
+  if (Array.isArray(c.cdbLists)) cdbLists = c.cdbLists;
+  if (Array.isArray(c.scaPolicies)) scaPolicies = c.scaPolicies;
+  if (Array.isArray(c.persistentFootholds)) persistentFootholds = c.persistentFootholds;
+  if (Array.isArray(c.ransomwareCanaries)) ransomwareCanaries = c.ransomwareCanaries;
+  if (Array.isArray(c.dnsQueryLogs)) dnsQueryLogs = c.dnsQueryLogs;
+  if (Array.isArray(c.threatIntelHashes)) threatIntelHashes = c.threatIntelHashes;
+  if (Array.isArray(c.apiKeys)) apiKeys = c.apiKeys;
+  replaceArrayContents(hscEvents, c.hscEvents);
+  replaceArrayContents(hqlSavedQueries, c.hqlSavedQueries);
+  replaceArrayContents(timelineItems, c.timelineItems);
+  replaceArrayContents(entityProfiles, c.entityProfiles);
+  replaceArrayContents(detectionRules, c.detectionRules);
+  replaceArrayContents(suppressionRules, c.suppressionRules);
+  replaceArrayContents(securityExceptions, c.securityExceptions);
+  replaceArrayContents(eventFilters, c.eventFilters);
+  replaceArrayContents(liveQueryPacks, c.liveQueryPacks);
+  replaceArrayContents(attackDiscoveryStories, c.attackDiscoveryStories);
+  replaceArrayContents(mlAnomalies, c.mlAnomalies);
+  replaceArrayContents(logSourceHealth, c.logSourceHealth);
+  replaceArrayContents(dataLifecycles, c.dataLifecycles);
+  replaceArrayContents(securityContentPacks, c.securityContentPacks);
+
+  const kv = snapshot.kv || {};
+  if (kv.dashboard) {
+    stats = kv.dashboard.stats || stats;
+    alertsEvolution = kv.dashboard.alertsEvolution || [];
+    mitreAttck = kv.dashboard.mitreAttck || [];
+    topAgents = kv.dashboard.topAgents || [];
+    topAgentsEvolution = kv.dashboard.topAgentsEvolution || [];
+  }
+  if (kv.ipLists) ipLists = kv.ipLists;
+  if (kv.systemConfig) systemConfig = { ...systemConfig, ...kv.systemConfig };
+  if (kv.integrationsConfig) integrationsConfig = kv.integrationsConfig;
+  if (kv.inventories) inventories = kv.inventories;
+}
+
+/** Write the current in-memory state through to the database. */
+function saveState(): Promise<void> {
+  return persistState(snapshotState());
+}
+
+async function initStateFromDb() {
+  await initDb();
+  const stored = await loadState();
+  if (stored) {
+    applyState(stored);
+    console.log('[Eyeofhorus] State loaded from database.');
+  } else {
+    importLegacyJsonState();
+    await saveState();
+    console.log('[Eyeofhorus] Database initialized with current state.');
+  }
+}
+
 async function startServer() {
+  await initStateFromDb();
   const app = express();
   app.use(cors({
     origin: (origin, callback) => {
@@ -394,6 +498,23 @@ async function startServer() {
     credentials: false,
   }));
   app.use(express.json());
+
+  // Write-through persistence: after any successful mutating /api request,
+  // store the full state snapshot in the database before the response is
+  // flushed, so a restart never loses acknowledged changes.
+  app.use('/api', (req: any, res: any, next: any) => {
+    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+    const originalEnd = res.end.bind(res);
+    let persisted = false;
+    res.end = (...args: any[]) => {
+      if (persisted || res.statusCode >= 400) return originalEnd(...args);
+      persisted = true;
+      saveState()
+        .catch((e) => console.error('[Eyeofhorus] State persistence failed:', e))
+        .finally(() => originalEnd(...args));
+    };
+    return next();
+  });
 
   // Authentication for every /api/* route (see notes at top of file).
   app.use('/api', async (req: any, res: any, next: any) => {
@@ -859,7 +980,6 @@ async function startServer() {
   }
 
   // Agents
-  loadPersistedAgents();
 
   app.get('/api/agents', (req, res) => {
     res.json(agents.map(sanitizeAgent));
@@ -954,7 +1074,7 @@ async function startServer() {
 
     // Run passive vulnerability and posture scan
     const scanResult = runAgentSystemScan(assignedAgent);
-    savePersistedAgents();
+    saveState();
 
     // Add security alert for new enrollment
     const alertTime = new Date().toTimeString().split(' ')[0];
@@ -991,7 +1111,7 @@ async function startServer() {
     }
     agent.lastSeen = new Date().toISOString();
     agent.status = 'Active';
-    savePersistedAgents();
+    saveState();
     res.json({ success: true, status: 'Active', lastSeen: agent.lastSeen });
   });
 
@@ -1032,7 +1152,7 @@ async function startServer() {
 
     // Automatically run passive system scan for newly created agent
     const scanResult = runAgentSystemScan(newAgent);
-    savePersistedAgents();
+    saveState();
 
     res.status(201).json({ ...newAgent, scanResult });
   });
@@ -1043,7 +1163,7 @@ async function startServer() {
       return res.status(404).json({ error: 'Agent not found' });
     }
     const scanResult = runAgentSystemScan(agent);
-    savePersistedAgents();
+    saveState();
     res.json({ success: true, scanResult, agent: sanitizeAgent(agent) });
   });
 
@@ -1052,7 +1172,7 @@ async function startServer() {
     if (idx !== -1) {
       const { key: _ignoredKey, id: _ignoredId, ...updates } = req.body || {};
       agents[idx] = { ...agents[idx], ...updates, lastSeen: new Date().toISOString() };
-      savePersistedAgents();
+      saveState();
       res.json(sanitizeAgent(agents[idx]));
     } else {
       res.status(404).json({ error: 'Agent not found' });
@@ -1439,7 +1559,7 @@ async function startServer() {
   app.delete('/api/agents/:id', (req, res) => {
     agents = agents.filter(a => a.id !== req.params.id);
     delete inventories[req.params.id];
-    savePersistedAgents();
+    saveState();
     res.json({ success: true });
   });
 

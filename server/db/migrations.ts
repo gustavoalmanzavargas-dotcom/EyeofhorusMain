@@ -1,0 +1,82 @@
+import type { Knex } from 'knex';
+
+// ---------------------------------------------------------------------------
+// Schema migrations, written once against the Knex schema builder so the
+// same migration set runs on PostgreSQL (primary), Microsoft SQL Server,
+// MySQL / MariaDB, and SQLite. No dialect-specific raw SQL.
+//
+// Migrations live in code (not loose files) because the production server
+// is a single esbuild bundle (dist/server.cjs); a custom migration source
+// lets Knex run them identically in dev (tsx) and production.
+//
+// Tables:
+//   auth_users  Local operator accounts (email + argon2 password hash).
+//   documents   One row per record of every schemaless SIEM collection
+//               (agents, alerts, vulnerabilities, cases, API keys, ...).
+//               The record itself is stored as JSON in `data`; `collection`
+//               + `id` is the primary key and `sort_order` preserves the
+//               in-app ordering across restarts.
+//   app_state   Key/value JSON documents for singleton state (dashboard
+//               aggregates, system config, integrations config, IP lists,
+//               per-agent inventories, generated auth secret, ...).
+// ---------------------------------------------------------------------------
+
+export interface Migration {
+  name: string;
+  up: (knex: Knex) => Promise<void>;
+  down: (knex: Knex) => Promise<void>;
+}
+
+export const migrations: Migration[] = [
+  {
+    name: '001_initial_schema',
+    async up(knex) {
+      if (!(await knex.schema.hasTable('auth_users'))) {
+        await knex.schema.createTable('auth_users', (t) => {
+          t.string('id', 64).primary();
+          t.string('email', 320).notNullable().unique();
+          t.string('name', 255).notNullable().defaultTo('');
+          t.text('password_hash').notNullable();
+          t.string('role', 64).notNullable().defaultTo('operator');
+          t.integer('disabled').notNullable().defaultTo(0);
+          t.string('created_at', 64).notNullable();
+          t.string('updated_at', 64).notNullable();
+        });
+      }
+      if (!(await knex.schema.hasTable('documents'))) {
+        await knex.schema.createTable('documents', (t) => {
+          t.string('collection', 128).notNullable();
+          t.string('id', 255).notNullable();
+          t.text('data').notNullable();
+          t.integer('sort_order').notNullable().defaultTo(0);
+          t.string('updated_at', 64).notNullable();
+          t.primary(['collection', 'id']);
+          t.index(['collection', 'sort_order'], 'documents_collection_order_idx');
+        });
+      }
+      if (!(await knex.schema.hasTable('app_state'))) {
+        await knex.schema.createTable('app_state', (t) => {
+          t.string('key', 191).primary();
+          t.text('value').notNullable();
+          t.string('updated_at', 64).notNullable();
+        });
+      }
+    },
+    async down(knex) {
+      await knex.schema.dropTableIfExists('app_state');
+      await knex.schema.dropTableIfExists('documents');
+      await knex.schema.dropTableIfExists('auth_users');
+    },
+  },
+];
+
+/** Knex custom migration source backed by the in-code list above. */
+export const migrationSource = {
+  getMigrations: async () => migrations.map((m) => m.name),
+  getMigrationName: (name: string) => name,
+  getMigration: async (name: string) => {
+    const migration = migrations.find((m) => m.name === name);
+    if (!migration) throw new Error(`Unknown migration ${name}`);
+    return migration;
+  },
+};
