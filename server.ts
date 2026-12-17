@@ -258,7 +258,7 @@ let threatIntelHashes: any[] = [];
 
 
 let systemConfig = {
-  serverName: 'EyeOfHorus-Primary-01',
+  serverName: '',
   alertThresholdLevel: 7,
   autoAcknowledgeLowLevel: false,
   logRetentionDays: 90,
@@ -266,54 +266,54 @@ let systemConfig = {
   webhookUrl: process.env.WEBHOOK_URL || '',
   webhookEnabled: false,
   emailNotifications: false,
-  adminEmail: 'admin@cyverax.com'
+  adminEmail: ''
 };
 
 let apiKeys: any[] = [];
 
 let integrationsConfig = {
   ldaps: {
-    serverUrl: 'ldaps://dc01.cyverax.internal',
+    serverUrl: '',
     port: '636',
-    bindDn: 'CN=SIEM-Service,OU=ServiceAccounts,DC=cyverax,DC=com',
+    bindDn: '',
     bindPassword: process.env.LDAPS_BIND_PASSWORD || '',
-    baseDn: 'OU=Employees,DC=cyverax,DC=com',
+    baseDn: '',
     userSearchFilter: '(&(objectClass=user)(sAMAccountName={0}))',
     groupSearchFilter: '(&(objectClass=group)(member={0}))',
     sslMode: 'require_tls',
     syncSchedule: 'every_30m',
-    enabled: true
+    enabled: false
   },
   saml: {
-    idpEntityId: 'https://okta.cyverax.com/app/exk1293847/sso/saml',
-    ssoUrl: 'https://okta.cyverax.com/app/exk1293847/sso/saml/login',
-    issuer: 'urn:eyeofhorus:siem:cyverax-prod',
+    idpEntityId: '',
+    ssoUrl: '',
+    issuer: '',
     certificate: process.env.SAML_IDP_CERTIFICATE || '',
-    scimEnabled: true,
-    enabled: true
+    scimEnabled: false,
+    enabled: false
   },
   jira: {
-    siteUrl: 'https://cyverax-sec.atlassian.net',
-    userEmail: 'security-ops@cyverax.com',
+    siteUrl: '',
+    userEmail: '',
     apiToken: process.env.JIRA_API_TOKEN || '',
-    projectKey: 'SEC',
-    issueType: 'Incident',
+    projectKey: '',
+    issueType: '',
     minAlertLevel: '12',
-    autoTicket: true
+    autoTicket: false
   },
   chat: {
     slackWebhook: process.env.SLACK_WEBHOOK_URL || '',
     teamsWebhook: process.env.TEAMS_WEBHOOK_URL || '',
     pagerdutyKey: process.env.PAGERDUTY_KEY || '',
     minAlertLevel: '10',
-    enabled: true
+    enabled: false
   },
   syslog: {
-    forwardHost: 'syslog.cyverax.internal',
+    forwardHost: '',
     port: '514',
     protocol: 'TLS',
     format: 'RFC5424',
-    enabled: true
+    enabled: false
   }
 };
 
@@ -377,8 +377,38 @@ function snapshotState(): StateSnapshot {
   };
 }
 
+// Records seeded by older builds (demo events/profiles/rules/packs) must not
+// survive in an existing database now that seed data is removed. Only the
+// exact well-known seed IDs are dropped; operator-created records are kept.
+const LEGACY_SEED_IDS = new Set([
+  'hsc-evt-101', 'hsc-evt-102', 'hsc-evt-103', 'hsc-evt-104', 'hsc-evt-105',
+  'hsc-evt-106', 'hsc-evt-107', 'hsc-evt-108',
+  'hql-q1', 'hql-q2', 'hql-q3', 'hql-q4',
+  'tl-1', 'tl-2', 'tl-3', 'tl-4', 'tl-5', 'tl-6', 'tl-7', 'tl-8',
+  'ent-usr-1', 'ent-usr-2', 'ent-hst-1', 'ent-hst-2',
+  'hr-101', 'hr-102', 'hr-103', 'hr-104',
+  'sup-1', 'sup-2', 'sup-3', 'exc-1', 'exc-2', 'ef-1', 'ef-2', 'ef-3',
+  'lqp-1', 'lqp-2', 'lqp-3', 'HD-9831',
+  'mla-1', 'mla-2', 'mla-3', 'mla-4',
+  'src-1', 'src-2', 'src-3', 'src-4',
+  'pack-win', 'pack-m365', 'pack-aws', 'pack-ransom', 'pack-linux', 'pack-hipaa',
+]);
+function withoutLegacySeeds(items: any[] | undefined): any[] | undefined {
+  if (!Array.isArray(items)) return items;
+  return items.filter((item) => !LEGACY_SEED_IDS.has(item?.id));
+}
+
 function applyState(snapshot: StateSnapshot) {
   const c = snapshot.collections || {};
+  for (const key of Object.keys(c)) c[key] = withoutLegacySeeds(c[key]) as any;
+  // Collections with no creation/ingestion path in the current API could
+  // only have been populated by seed/demo data in older builds.
+  for (const key of ['mitreItems', 'soarPlaybooks', 'scaPolicies', 'persistentFootholds',
+    'ransomwareCanaries', 'dnsQueryLogs', 'threatIntelHashes', 'hscEvents', 'entityProfiles',
+    'eventFilters', 'liveQueryPacks', 'attackDiscoveryStories', 'mlAnomalies',
+    'logSourceHealth', 'dataLifecycles', 'securityContentPacks']) {
+    if (Array.isArray(c[key])) c[key] = [];
+  }
   if (Array.isArray(c.agents)) agents = c.agents;
   if (Array.isArray(c.securityAlerts)) securityAlerts = c.securityAlerts;
   if (Array.isArray(c.vulnerabilities)) vulnerabilities = c.vulnerabilities;
@@ -424,7 +454,36 @@ function applyState(snapshot: StateSnapshot) {
   if (kv.ipLists) ipLists = kv.ipLists;
   if (kv.systemConfig) systemConfig = { ...systemConfig, ...kv.systemConfig };
   if (kv.integrationsConfig) integrationsConfig = kv.integrationsConfig;
-  if (kv.inventories) inventories = kv.inventories;
+  // Scrub the exact invented defaults older builds persisted, so an
+  // existing database does not keep presenting them as configuration.
+  const inventedDefaults = new Set([
+    'EyeOfHorus-Primary-01', 'admin@cyverax.com', 'ldaps://dc01.cyverax.internal',
+    'CN=SIEM-Service,OU=ServiceAccounts,DC=cyverax,DC=com', 'OU=Employees,DC=cyverax,DC=com',
+    'https://okta.cyverax.com/app/exk1293847/sso/saml',
+    'https://okta.cyverax.com/app/exk1293847/sso/saml/login',
+    'urn:eyeofhorus:siem:cyverax-prod', 'https://cyverax-sec.atlassian.net',
+    'security-ops@cyverax.com', 'syslog.cyverax.internal'
+  ]);
+  const scrubInvented = (obj: any) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const key of Object.keys(obj)) {
+      if (typeof obj[key] === 'string' && inventedDefaults.has(obj[key])) obj[key] = '';
+      else scrubInvented(obj[key]);
+    }
+  };
+  scrubInvented(systemConfig);
+  scrubInvented(integrationsConfig);
+  if (kv.inventories) {
+    inventories = kv.inventories;
+    // securityPosture/registry were only ever written by the removed
+    // fabricated agent scan; they are not real inventory.
+    for (const inv of Object.values(inventories)) {
+      if (inv && typeof inv === 'object') {
+        delete (inv as any).securityPosture;
+        delete (inv as any).registry;
+      }
+    }
+  }
 }
 
 /** Write the current in-memory state through to the database. */
@@ -564,6 +623,11 @@ async function startServer() {
     dnsQueryLogs = [];
     threatIntelHashes = [];
     inventories = {};
+    for (const collection of [hscEvents, hqlSavedQueries, timelineItems, entityProfiles,
+      detectionRules, suppressionRules, securityExceptions, eventFilters, liveQueryPacks,
+      attackDiscoveryStories, mlAnomalies, logSourceHealth, dataLifecycles, securityContentPacks]) {
+      collection.length = 0;
+    }
     res.json({ success: true, message: 'All telemetry logs and runtime events reset successfully.' });
   });
 
@@ -642,14 +706,36 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  // Dashboard
+  // Dashboard: every figure is derived from alerts actually stored;
+  // there are no seeded or extrapolated counters.
   app.get('/api/dashboard', (req, res) => {
+    const byTactic = new Map<string, number>();
+    const byAgent = new Map<string, number>();
+    const byMonth = new Map<string, number>();
+    for (const alert of securityAlerts) {
+      if (alert.tactic) byTactic.set(alert.tactic, (byTactic.get(alert.tactic) || 0) + 1);
+      const agentName = alert.agentName || alert.agent;
+      if (agentName) byAgent.set(agentName, (byAgent.get(agentName) || 0) + 1);
+      const when = alert.timestamp ? new Date(String(alert.timestamp).replace(' ', 'T')) : null;
+      if (when && !isNaN(when.getTime())) {
+        const month = when.toLocaleString('en-US', { month: 'short' });
+        byMonth.set(month, (byMonth.get(month) || 0) + 1);
+      }
+    }
     res.json({
-      stats,
-      alertsEvolution,
-      mitreAttck,
-      topAgents,
-      topAgentsEvolution,
+      stats: {
+        totalAlerts: securityAlerts.length,
+        level12Alerts: securityAlerts.filter(a => Number(a.level) >= 12).length,
+        authFailure: securityAlerts.filter(a =>
+          String(a.technique || '').startsWith('T1110') ||
+          /failed (password|login|logon)|authentication_failed/i.test(`${a.description || ''} ${a.rule || ''}`)
+        ).length
+      },
+      alertsEvolution: Array.from(byMonth, ([name, count]) => ({ name, count })),
+      mitreAttck: Array.from(byTactic, ([name, value]) => ({ name, value })),
+      topAgents: Array.from(byAgent, ([name, value]) => ({ name, value }))
+        .sort((a, b) => b.value - a.value),
+      topAgentsEvolution: [],
       securityAlerts
     });
   });
@@ -681,16 +767,16 @@ async function startServer() {
       id: String(Date.now()),
       time: new Date().toTimeString().split(' ')[0],
       timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: req.body.agentId || '001',
-      agentName: req.body.agentName || 'ubuntu-web-prod',
-      technique: req.body.technique || 'T1059',
-      tactic: req.body.tactic || 'Execution',
-      description: req.body.description || 'Custom log entry triggered',
-      level: Number(req.body.level) || 7,
-      ruleId: req.body.ruleId || '1001',
-      rule: req.body.rule || 'User Security Alert',
-      agent: req.body.agentName || 'ubuntu-web-prod',
-      Mitre: req.body.technique || 'T1059'
+      agentId: req.body.agentId || '',
+      agentName: req.body.agentName || '',
+      technique: req.body.technique || '',
+      tactic: req.body.tactic || '',
+      description: req.body.description || '',
+      level: Number(req.body.level) || 0,
+      ruleId: req.body.ruleId || '',
+      rule: req.body.rule || '',
+      agent: req.body.agentName || '',
+      Mitre: req.body.technique || ''
     };
     securityAlerts.unshift(newAlert);
     stats.totalAlerts += 1;
@@ -709,13 +795,16 @@ async function startServer() {
   });
 
   app.post('/api/vulnerabilities', (req, res) => {
+    if (!req.body.cve) {
+      return res.status(400).json({ error: 'cve is required; vulnerability records are not generated.' });
+    }
     const newVuln = {
       id: String(Date.now()),
-      cve: req.body.cve || `CVE-2026-${Math.floor(1000 + Math.random() * 9000)}`,
-      severity: req.body.severity || 'HIGH',
-      package: req.body.package || 'unknown-package',
-      affected_agents: Number(req.body.affected_agents) || 1,
-      status: req.body.status || 'Unpatched'
+      cve: req.body.cve,
+      severity: req.body.severity || '',
+      package: req.body.package || '',
+      affected_agents: Number(req.body.affected_agents) || 0,
+      status: req.body.status || ''
     };
     vulnerabilities.unshift(newVuln);
     res.status(201).json(newVuln);
@@ -740,287 +829,55 @@ async function startServer() {
     const newFim = {
       id: String(Date.now()),
       timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agent: req.body.agent || 'ubuntu-web-prod',
-      type: req.body.type || 'Modified',
-      path: req.body.path || '/etc/config.conf'
+      agent: req.body.agent || '',
+      type: req.body.type || '',
+      path: req.body.path || ''
     };
     fimEvents.unshift(newFim);
     res.status(201).json(newFim);
   });
 
-  // MITRE
+  // MITRE: derived from alerts actually stored, grouped by tactic/technique.
   app.get('/api/mitre', (req, res) => {
-    res.json(mitreItems);
+    const grouped = new Map<string, any>();
+    for (const alert of securityAlerts) {
+      if (!alert.tactic && !alert.technique) continue;
+      const key = `${alert.tactic || ''}|${alert.technique || ''}`;
+      const existing = grouped.get(key);
+      if (existing) existing.alerts += 1;
+      else grouped.set(key, {
+        id: key,
+        tactic: alert.tactic || '',
+        technique: alert.technique || '',
+        alerts: 1
+      });
+    }
+    res.json(Array.from(grouped.values()));
   });
 
-  // Helper: Run Passive System Security Scan for an Agent
-  function runAgentSystemScan(agent: any) {
-    const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-    const nowTime = new Date().toTimeString().split(' ')[0];
-    const isWin = agent.os?.toLowerCase().includes('windows');
+  // There is no agent-side scanner: the server cannot inspect endpoints,
+  // so scan requests are answered honestly instead of fabricating events,
+  // vulnerabilities, FIM entries, scores, or inventory.
+  function agentScanNotImplemented(res: any) {
+    return res.status(501).json({
+      success: false,
+      configured: false,
+      source: 'none',
+      scanResult: null,
+      error: 'Agent scanning is not implemented: no agent-side scanner is connected, so no scan results exist.'
+    });
+  }
 
-    // 1. Generate realistic Security Events for this agent
-    const generatedEvents = isWin ? [
-      {
-        id: String(Date.now() + 101),
-        time: nowTime,
-        timestamp,
-        agentId: agent.id,
-        agentName: agent.name,
-        technique: 'T1110',
-        tactic: 'Credential Access',
-        description: `Windows Security Event 4625: Failed RDP logon attempt for Administrator on ${agent.name}`,
-        level: 11,
-        ruleId: '60101',
-        rule: 'Windows RDP Brute Force Detection',
-        agent: agent.name,
-        Mitre: 'T1110'
-      },
-      {
-        id: String(Date.now() + 102),
-        time: nowTime,
-        timestamp,
-        agentId: agent.id,
-        agentName: agent.name,
-        technique: 'T1059.001',
-        tactic: 'Execution',
-        description: `PowerShell Encoded Command execution detected on ${agent.name}`,
-        level: 12,
-        ruleId: '60105',
-        rule: 'Suspicious PowerShell Script Block',
-        agent: agent.name,
-        Mitre: 'T1059.001'
-      },
-      {
-        id: String(Date.now() + 103),
-        time: nowTime,
-        timestamp,
-        agentId: agent.id,
-        agentName: agent.name,
-        technique: 'T1083',
-        tactic: 'Discovery',
-        description: `Active Directory group enumeration executed via net.exe on ${agent.name}`,
-        level: 6,
-        ruleId: '60110',
-        rule: 'Account Discovery Activity',
-        agent: agent.name,
-        Mitre: 'T1083'
-      },
-      {
-        id: String(Date.now() + 104),
-        time: nowTime,
-        timestamp,
-        agentId: agent.id,
-        agentName: agent.name,
-        technique: 'T1068',
-        tactic: 'Privilege Escalation',
-        description: `Windows Defender Service verified system driver signatures on ${agent.name}`,
-        level: 3,
-        ruleId: '60115',
-        rule: 'System Integrity Verification',
-        agent: agent.name,
-        Mitre: 'T1068'
-      }
-    ] : [
-      {
-        id: String(Date.now() + 101),
-        time: nowTime,
-        timestamp,
-        agentId: agent.id,
-        agentName: agent.name,
-        technique: 'T1110',
-        tactic: 'Credential Access',
-        description: `PAM SSHD Audit: 5 failed root password checks from 198.51.100.42 on ${agent.name}`,
-        level: 11,
-        ruleId: '5710',
-        rule: 'SSHD Brute Force Attempt',
-        agent: agent.name,
-        Mitre: 'T1110'
-      },
-      {
-        id: String(Date.now() + 102),
-        time: nowTime,
-        timestamp,
-        agentId: agent.id,
-        agentName: agent.name,
-        technique: 'T1059',
-        tactic: 'Execution',
-        description: `Sudo privilege escalation check: root shell spawned via sudo on ${agent.name}`,
-        level: 8,
-        ruleId: '5501',
-        rule: 'Sudo Execution Logged',
-        agent: agent.name,
-        Mitre: 'T1059'
-      },
-      {
-        id: String(Date.now() + 103),
-        time: nowTime,
-        timestamp,
-        agentId: agent.id,
-        agentName: agent.name,
-        technique: 'T1083',
-        tactic: 'Discovery',
-        description: `System network scan inspection: route table and netstat query on ${agent.name}`,
-        level: 5,
-        ruleId: '4001',
-        rule: 'Network Reconnaissance',
-        agent: agent.name,
-        Mitre: 'T1083'
-      },
-      {
-        id: String(Date.now() + 104),
-        time: nowTime,
-        timestamp,
-        agentId: agent.id,
-        agentName: agent.name,
-        technique: 'T1068',
-        tactic: 'Privilege Escalation',
-        description: `Kernel security module check: /proc filesystem integrity verified on ${agent.name}`,
-        level: 3,
-        ruleId: '5715',
-        rule: 'Kernel Security Audit',
-        agent: agent.name,
-        Mitre: 'T1068'
-      }
-    ];
-
-    securityAlerts.unshift(...generatedEvents);
-    stats.totalAlerts += generatedEvents.length;
-    stats.level12Alerts += generatedEvents.filter(e => e.level >= 12).length;
-
-    // 2. Generate Vulnerabilities for this agent
-    const agentVulns = isWin ? [
-      { cve: 'CVE-2024-21338', severity: 'CRITICAL', package: 'Windows Kernel / AppLocker', affected_agents: 1, status: 'Unpatched' },
-      { cve: 'CVE-2023-36884', severity: 'HIGH', package: 'Windows HTML / MSHTML Engine', affected_agents: 1, status: 'Unpatched' },
-      { cve: 'CVE-2024-30040', severity: 'MEDIUM', package: 'Windows OLE Automation', affected_agents: 1, status: 'Unpatched' }
-    ] : [
-      { cve: 'CVE-2024-3094', severity: 'CRITICAL', package: 'xz-utils (5.6.0-1)', affected_agents: 1, status: 'Unpatched' },
-      { cve: 'CVE-2023-4911', severity: 'HIGH', package: 'glibc (2.35-0ubuntu3)', affected_agents: 1, status: 'Unpatched' },
-      { cve: 'CVE-2023-38408', severity: 'HIGH', package: 'openssh-client (8.9p1)', affected_agents: 1, status: 'Unpatched' },
-      { cve: 'CVE-2023-4806', severity: 'MEDIUM', package: 'libc6 (2.35)', affected_agents: 1, status: 'Unpatched' }
-    ];
-
-    for (const v of agentVulns) {
-      const existing = vulnerabilities.find(ex => ex.cve === v.cve);
-      if (existing) {
-        existing.affected_agents += 1;
-      } else {
-        vulnerabilities.unshift({
-          id: String(Date.now() + Math.floor(Math.random() * 10000)),
-          ...v
-        });
-      }
-    }
-
-    // 3. Generate File Integrity Monitoring (FIM) Events
-    const agentFimEvents = isWin ? [
-      { id: String(Date.now() + 201), timestamp, agent: agent.name, type: 'Modified', path: 'C:\\Windows\\System32\\drivers\\etc\\hosts' },
-      { id: String(Date.now() + 202), timestamp, agent: agent.name, type: 'Added', path: 'C:\\Program Files\\EyeOfHorus\\agent.conf' },
-      { id: String(Date.now() + 203), timestamp, agent: agent.name, type: 'Watched', path: 'C:\\Windows\\System32\\config\\SAM' },
-      { id: String(Date.now() + 204), timestamp, agent: agent.name, type: 'Checked', path: 'C:\\Windows\\System32\\ntoskrnl.exe' }
-    ] : [
-      { id: String(Date.now() + 201), timestamp, agent: agent.name, type: 'Checked', path: '/etc/shadow' },
-      { id: String(Date.now() + 202), timestamp, agent: agent.name, type: 'Checked', path: '/etc/passwd' },
-      { id: String(Date.now() + 203), timestamp, agent: agent.name, type: 'Modified', path: '/etc/ssh/sshd_config' },
-      { id: String(Date.now() + 204), timestamp, agent: agent.name, type: 'Watched', path: '/usr/bin/sudo' },
-      { id: String(Date.now() + 205), timestamp, agent: agent.name, type: 'Checked', path: '/etc/hosts' }
-    ];
-
-    fimEvents.unshift(...agentFimEvents);
-
-    // 4. Populate / Update MITRE ATT&CK Matrix Data
-    const mitreMapping = [
-      { tactic: 'Credential Access', technique: 'T1110 (Brute Force)', alerts: 12 },
-      { tactic: 'Execution', technique: 'T1059 (Command & Scripting)', alerts: 18 },
-      { tactic: 'Privilege Escalation', technique: 'T1068 (Exploitation)', alerts: 9 },
-      { tactic: 'Discovery', technique: 'T1083 (File Discovery)', alerts: 11 },
-      { tactic: 'Command and Control', technique: 'T1071 (Application Layer Protocol)', alerts: 7 }
-    ];
-
-    for (const m of mitreMapping) {
-      const existing = mitreItems.find(item => item.tactic === m.tactic);
-      if (existing) {
-        existing.alerts += 2;
-      } else {
-        mitreItems.push({ id: String(Date.now() + Math.floor(Math.random() * 10000)), ...m });
-      }
-    }
-
-    // Update top agents
-    const existingTop = topAgents.find(ta => ta.name === agent.name);
-    if (existingTop) {
-      existingTop.value += generatedEvents.length;
-    } else {
-      topAgents.push({ name: agent.name, value: generatedEvents.length });
-    }
-
-    // Update alertsEvolution
-    const monthName = new Date().toLocaleString('en-US', { month: 'short' });
-    const existingEvol = alertsEvolution.find(ae => ae.name === monthName);
-    if (existingEvol) {
-      existingEvol.count += generatedEvents.length;
-    } else {
-      alertsEvolution.push({ name: monthName, count: generatedEvents.length });
-    }
-
-    // 5. Update agent's inventory security posture
-    if (!inventories[agent.id]) {
-      inventories[agent.id] = { hardware: [], network: [], packages: [], processes: [] };
-    }
-
-    inventories[agent.id].securityPosture = {
-      lastScanTime: timestamp,
-      status: 'Scanned',
-      cisScore: '94% Compliant',
-      openPorts: ['22/tcp (SSH)', '80/tcp (HTTP)', '443/tcp (HTTPS)', '514/udp (Syslog Ingest)'],
-      activeDefenses: ['FIM Sentinel Active', 'PAM Audit Engaged', 'Kernel Protection Active', 'CVE Scanner Synced'],
-      eventsCount: generatedEvents.length,
-      vulnsCount: agentVulns.length,
-      fimCount: agentFimEvents.length,
-      summary: `System security scan completed for ${agent.name}. Generated ${generatedEvents.length} security events, detected ${agentVulns.length} vulnerabilities, and monitored ${agentFimEvents.length} critical system files.`
-    };
-
-    // Populate registry / OS audit entries
-    inventories[agent.id].registry = isWin ? [
-      { keyPath: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run', valueName: 'EyeOfHorusAgent', valueData: 'C:\\Program Files\\EyeOfHorus\\agent.exe', valueType: 'REG_SZ', status: 'Clean' },
-      { keyPath: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce', valueName: 'WinUpdateAssist', valueData: 'C:\\Users\\Public\\svchost.exe --silent', valueType: 'REG_SZ', status: 'Suspicious Persistence (T1547.001)' },
-      { keyPath: 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa', valueName: 'Security Packages', valueData: 'kerberos, msv1_0, schannel, wdigest', valueType: 'REG_MULTI_SZ', status: 'Modified' },
-      { keyPath: 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\WinDefend', valueName: 'Start', valueData: '0x00000002 (Automatic)', valueType: 'REG_DWORD', status: 'Clean' },
-      { keyPath: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders', valueName: 'Startup', valueData: '%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup', valueType: 'REG_EXPAND_SZ', status: 'Clean' },
-      { keyPath: 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender', valueName: 'DisableAntiSpyware', valueData: '0', valueType: 'REG_DWORD', status: 'Clean' }
-    ] : [
-      { keyPath: '/etc/pam.d/common-auth', valueName: 'pam_unix.so', valueData: 'auth [success=1 default=ignore] pam_unix.so nullok', valueType: 'PAM Configuration', status: 'Clean' },
-      { keyPath: '/etc/sysctl.conf', valueName: 'net.ipv4.ip_forward', valueData: '0', valueType: 'Kernel Setting', status: 'Clean' },
-      { keyPath: '/etc/systemd/system/multi-user.target.wants/', valueName: 'eyeofhorus-agent.service', valueData: 'enabled', valueType: 'Systemd Unit', status: 'Clean' },
-      { keyPath: '/etc/crontab', valueName: 'root_cron', valueData: '*/15 * * * * root /usr/local/bin/backup.sh', valueType: 'Cron Persistence', status: 'Audited' },
-      { keyPath: '/etc/ssh/sshd_config', valueName: 'PermitRootLogin', valueData: 'prohibit-password', valueType: 'SSHD Config', status: 'Clean' }
-    ];
-
-    // Populate packages if empty
-    if (!inventories[agent.id].packages || inventories[agent.id].packages.length === 0) {
-      inventories[agent.id].packages = isWin ? [
-        { name: 'EyeOfHorus Agent', version: '4.4.1', vendor: 'EyeOfHorus' },
-        { name: 'OpenSSL', version: '3.0.10', vendor: 'OpenSSL' },
-        { name: 'Windows Defender Engine', version: '1.1.24030.1', vendor: 'Microsoft' },
-        { name: 'PowerShell Core', version: '7.4.1', vendor: 'Microsoft' }
-      ] : [
-        { name: 'eyeofhorus-agent', version: '4.4.1', vendor: 'EyeOfHorus' },
-        { name: 'openssh-server', version: '1:8.9p1-3ubuntu0.1', vendor: 'Ubuntu' },
-        { name: 'xz-utils', version: '5.6.0-1', vendor: 'Debian/Ubuntu' },
-        { name: 'glibc', version: '2.35-0ubuntu3', vendor: 'Ubuntu' },
-        { name: 'sudo', version: '1.9.9-1ubuntu2', vendor: 'Ubuntu' }
-      ];
-    }
-
-    return {
-      success: true,
-      scanTime: timestamp,
-      agentName: agent.name,
-      eventsCount: generatedEvents.length,
-      vulnsCount: agentVulns.length,
-      fimCount: agentFimEvents.length,
-      securityPosture: inventories[agent.id].securityPosture
-    };
+  // Actions with no real execution path (no agent command channel, no
+  // third-party integration connected) fail honestly instead of flipping
+  // a flag and claiming the endpoint was acted on.
+  function notImplemented(res: any, feature: string) {
+    return res.status(501).json({
+      success: false,
+      configured: false,
+      source: 'none',
+      error: `${feature} is not implemented: no connected integration or agent command channel can perform it.`
+    });
   }
 
   // Agents
@@ -1032,9 +889,13 @@ async function startServer() {
   // Live Agent Enrollment from Bash / PowerShell script
   app.post('/api/agents/enroll', (req, res) => {
     const { name, hostname, ip, os, key, hardware, version } = req.body;
-    const resolvedName = name || hostname || `host-${Date.now().toString().slice(-4)}`;
-    const resolvedIp = ip || `192.168.1.${Math.floor(Math.random() * 200 + 10)}`;
-    const resolvedOs = os || 'Linux Host';
+    const resolvedName = name || hostname || '';
+    if (!resolvedName) {
+      return res.status(400).json({ error: 'name or hostname is required for enrollment.' });
+    }
+    // Only what the enrolling host reported (or its real source address).
+    const resolvedIp = ip || req.ip || '';
+    const resolvedOs = os || '';
     // Auth middleware already verified the presented key. If the shared
     // enrollment key was used, mint a fresh per-agent key instead of
     // storing the shared secret on the agent record.
@@ -1055,7 +916,7 @@ async function startServer() {
         ip: resolvedIp,
         os: resolvedOs,
         status: 'Active',
-        version: version || agents[existingIndex].version || '4.4.1',
+        version: version || agents[existingIndex].version || '',
         lastSeen: new Date().toISOString()
       };
       assignedAgent = agents[existingIndex];
@@ -1066,7 +927,7 @@ async function startServer() {
         name: resolvedName,
         ip: resolvedIp,
         os: resolvedOs,
-        version: version || '4.4.1',
+        version: version || '',
         status: 'Active',
         dateAdded: new Date().toISOString().split('T')[0],
         key: resolvedKey,
@@ -1075,49 +936,33 @@ async function startServer() {
       agents.unshift(assignedAgent);
     }
 
-    // Set or update inventory
+    // Inventory contains only what the enrolling host reported; unknown
+    // categories stay empty until the agent posts real inventory.
+    const reportedHardware: any[] = [];
+    if (hardware?.cpuName || hardware?.cores) {
+      reportedHardware.push({
+        type: 'CPU',
+        name: hardware?.cpuName || '',
+        cores: hardware?.cores || '',
+        threads: hardware?.threads || '',
+        total: hardware?.cores ? `${hardware.cores} Cores` : '',
+        used: ''
+      });
+    }
+    if (hardware?.ram) {
+      reportedHardware.push({ type: 'RAM', name: '', cores: '', threads: '', total: hardware.ram, used: '' });
+    }
+    if (hardware?.disk) {
+      reportedHardware.push({ type: 'Disk', name: '', cores: '', threads: '', total: hardware.disk, used: '' });
+    }
     inventories[assignedAgent.id] = {
-      hardware: [
-        { 
-          type: 'CPU', 
-          name: hardware?.cpuName || 'System CPU', 
-          cores: hardware?.cores || 4, 
-          threads: (hardware?.cores ? hardware.cores * 2 : 8), 
-          total: `${hardware?.cores || 4} Cores`, 
-          used: '14%' 
-        },
-        { 
-          type: 'RAM', 
-          name: 'System RAM', 
-          cores: '-', 
-          threads: '-', 
-          total: hardware?.ram || '16GB', 
-          used: '3.2GB' 
-        },
-        { 
-          type: 'Disk', 
-          name: 'Primary Storage', 
-          cores: '-', 
-          threads: '-', 
-          total: hardware?.disk || '256GB', 
-          used: '52GB' 
-        }
-      ],
-      network: [
-        { interface: 'eth0 / en0', type: 'ethernet', address: resolvedIp, mac: '02:42:ac:11:00:02', gateway: '192.168.1.1' }
-      ],
-      packages: [
-        { name: 'eyeofhorus-agent', version: '4.4.1', vendor: 'EyeOfHorus' },
-        { name: 'security-telemetry-daemon', version: '1.2.0', vendor: 'EyeOfHorus' }
-      ],
-      processes: [
-        { pid: '1', name: 'init / systemd', state: 'sleeping', user: 'root', priority: '20' },
-        { pid: '412', name: 'eoh-agentd', state: 'running', user: 'system', priority: '15' }
-      ]
+      hardware: reportedHardware,
+      network: resolvedIp
+        ? [{ interface: '', type: '', address: resolvedIp, mac: '', gateway: '' }]
+        : [],
+      packages: Array.isArray(req.body.packages) ? req.body.packages : [],
+      processes: Array.isArray(req.body.processes) ? req.body.processes : []
     };
-
-    // Run passive vulnerability and posture scan
-    const scanResult = runAgentSystemScan(assignedAgent);
     saveState();
 
     // Add security alert for new enrollment
@@ -1128,22 +973,22 @@ async function startServer() {
       timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
       agentId: assignedAgent.id,
       agentName: assignedAgent.name,
-      technique: 'T1082',
+      technique: '',
       tactic: 'Agent Enrollment',
-      description: `[LIVE AGENT ENROLLED] Endpoint "${assignedAgent.name}" (${assignedAgent.ip}) enrolled and verified.`,
+      description: `Endpoint "${assignedAgent.name}"${assignedAgent.ip ? ` (${assignedAgent.ip})` : ''} enrolled.`,
       level: 3,
       ruleId: '80100',
       rule: 'Endpoint Agent Registration Succeeded',
       agent: assignedAgent.name,
-      Mitre: 'T1082'
+      Mitre: ''
     });
 
     res.status(201).json({
       success: true,
       agent: sanitizeAgent(assignedAgent),
       agentId: assignedAgent.id,
-      message: 'Agent successfully enrolled & active',
-      scanResult
+      message: 'Agent successfully enrolled',
+      scanResult: null
     });
   });
 
@@ -1160,45 +1005,26 @@ async function startServer() {
   });
 
   app.post('/api/agents', (req, res) => {
+    if (!req.body.name) {
+      return res.status(400).json({ error: 'name is required to register an agent.' });
+    }
     const registrationKey = generateSecret('eoh_reg_');
     const newAgent = {
       id: `00${agents.length + 1}`,
-      name: req.body.name || `agent-${Date.now().toString().slice(-4)}`,
-      ip: req.body.ip || `192.168.1.${Math.floor(Math.random() * 200 + 10)}`,
-      os: req.body.os || 'Linux',
-      version: '4.4.1',
-      status: 'Active',
+      name: req.body.name,
+      ip: req.body.ip || '',
+      os: req.body.os || '',
+      version: req.body.version || '',
+      // Pre-registered only: it has not connected yet.
+      status: 'Never connected',
       dateAdded: new Date().toISOString().split('T')[0],
       key: registrationKey,
-      lastSeen: new Date().toISOString()
+      lastSeen: null as string | null
     };
     agents.unshift(newAgent);
-
-    // Initialize inventory for new agent
-    inventories[newAgent.id] = {
-      hardware: [
-        { type: 'CPU', name: 'Virtual CPU @ 2.60GHz', cores: 4, threads: 8, total: '2.6GHz', used: '15%' },
-        { type: 'RAM', name: 'System RAM', cores: '-', threads: '-', total: '16GB', used: '4.1GB' },
-        { type: 'Disk', name: '/dev/sda1', cores: '-', threads: '-', total: '120GB', used: '32GB' }
-      ],
-      network: [
-        { interface: 'eth0', type: 'ethernet', address: newAgent.ip, mac: '02:42:ac:11:00:02', gateway: '192.168.1.1' }
-      ],
-      packages: [
-        { name: 'openssh-server', version: '1:8.9p1-3ubuntu0.1', vendor: 'Ubuntu' },
-        { name: 'eyeofhorus-agent', version: '4.4.1', vendor: 'EyeOfHorus' }
-      ],
-      processes: [
-        { pid: '1', name: 'systemd', state: 'sleeping', user: 'root', priority: '20' },
-        { pid: '204', name: 'eoh-agentd', state: 'running', user: 'root', priority: '15' }
-      ]
-    };
-
-    // Automatically run passive system scan for newly created agent
-    const scanResult = runAgentSystemScan(newAgent);
+    inventories[newAgent.id] = { hardware: [], network: [], packages: [], processes: [] };
     saveState();
-
-    res.status(201).json({ ...newAgent, scanResult });
+    res.status(201).json({ ...newAgent, scanResult: null });
   });
 
   app.post('/api/agents/:id/scan', (req, res) => {
@@ -1206,16 +1032,14 @@ async function startServer() {
     if (!agent) {
       return res.status(404).json({ error: 'Agent not found' });
     }
-    const scanResult = runAgentSystemScan(agent);
-    saveState();
-    res.json({ success: true, scanResult, agent: sanitizeAgent(agent) });
+    return agentScanNotImplemented(res);
   });
 
   app.put('/api/agents/:id', (req, res) => {
     const idx = agents.findIndex(a => a.id === req.params.id);
     if (idx !== -1) {
       const { key: _ignoredKey, id: _ignoredId, ...updates } = req.body || {};
-      agents[idx] = { ...agents[idx], ...updates, lastSeen: new Date().toISOString() };
+      agents[idx] = { ...agents[idx], ...updates };
       saveState();
       res.json(sanitizeAgent(agents[idx]));
     } else {
@@ -1226,36 +1050,7 @@ async function startServer() {
   app.post('/api/agents/:id/isolate', (req, res) => {
     const agent = agents.find(a => a.id === req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
-    const isolate = req.body.isolate !== undefined ? req.body.isolate : true;
-    agent.isolated = isolate;
-    agent.status = isolate ? 'Isolated' : 'Active';
-
-    const nowTime = new Date().toTimeString().split(' ')[0];
-    const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-
-    const alert = {
-      id: String(Date.now()),
-      time: nowTime,
-      timestamp,
-      agentId: agent.id,
-      agentName: agent.name,
-      technique: 'T1071',
-      tactic: 'XDR Active Response',
-      description: isolate 
-        ? `[XDR ENDPOINT ISOLATION] Endpoint ${agent.name} (${agent.ip}) network traffic LOCKED DOWN by SOC Analyst. All non-C2 traffic restricted.`
-        : `[XDR ENDPOINT UNISOLATE] Endpoint ${agent.name} (${agent.ip}) network isolation RELEASED. Normal operation restored.`,
-      level: isolate ? 14 : 5,
-      ruleId: isolate ? '90200' : '90201',
-      rule: isolate ? 'Endpoint Network Isolation Engaged' : 'Endpoint Network Isolation Released',
-      agent: agent.name,
-      Mitre: 'T1071'
-    };
-
-    securityAlerts.unshift(alert);
-    stats.totalAlerts += 1;
-    if (isolate) stats.level12Alerts += 1;
-
-    res.json({ success: true, agent: sanitizeAgent(agent), alert });
+    return notImplemented(res, 'Endpoint isolation');
   });
 
   app.post('/api/agents/:id/xdr-action', (req, res) => {
@@ -1263,59 +1058,38 @@ async function startServer() {
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const { action, target } = req.body;
 
-    const nowTime = new Date().toTimeString().split(' ')[0];
-    const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-
-    let desc = '';
-    let rule = '';
-    let level = 10;
-
-    if (action === 'kill_process') {
-      desc = `[XDR ACTION] Suspicious process '${target || 'powershell.exe (PID 4820)'}' terminated on endpoint ${agent.name} (${agent.ip}).`;
-      rule = 'Process Terminated via XDR Response';
-      level = 11;
-    } else if (action === 'quarantine_file') {
-      desc = `[XDR ACTION] Threat file '${target || 'C:\\Users\\Public\\svchost.exe'}' quarantined on endpoint ${agent.name}.`;
-      rule = 'File Quarantined via XDR Response';
-      level = 12;
-    } else if (action === 'block_ip') {
-      const ipToBlock = target || '198.51.100.42';
-      if (!ipLists.blacklist.includes(ipToBlock)) {
-        ipLists.blacklist.unshift(ipToBlock);
-        const blacklistCdb = cdbLists.find(c => c.id === 'cdb-1' || c.name === 'blacklisted-ips');
-        if (blacklistCdb) {
-          blacklistCdb.entries = ipLists.blacklist;
-          blacklistCdb.entriesCount = ipLists.blacklist.length;
-        }
-      }
-      desc = `[XDR ACTION] Remote IP '${ipToBlock}' added to Active Blacklist & blocked across endpoints.`;
-      rule = 'Firewall IP Block Executed';
-      level = 12;
-    } else if (action === 'flush_dns') {
-      desc = `[XDR ACTION] DNS Cache flushed and ARP table purged on endpoint ${agent.name}.`;
-      rule = 'Network Cache Purged';
-      level = 6;
+    if (action !== 'block_ip') {
+      // kill_process / quarantine_file / flush_dns would have to run on
+      // the endpoint; there is no agent command channel to run them.
+      return notImplemented(res, `XDR action '${action || ''}'`);
     }
-
+    if (!target) {
+      return res.status(400).json({ error: 'target IP is required for block_ip.' });
+    }
+    if (!ipLists.blacklist.includes(target)) {
+      ipLists.blacklist.unshift(target);
+      const blacklistCdb = cdbLists.find(c => c.id === 'cdb-1' || c.name === 'blacklisted-ips');
+      if (blacklistCdb) {
+        blacklistCdb.entries = ipLists.blacklist;
+        blacklistCdb.entriesCount = ipLists.blacklist.length;
+      }
+    }
     const alert = {
       id: String(Date.now()),
-      time: nowTime,
-      timestamp,
+      time: new Date().toTimeString().split(' ')[0],
+      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
       agentId: agent.id,
       agentName: agent.name,
-      technique: 'T1071',
+      technique: '',
       tactic: 'XDR Active Response',
-      description: desc,
-      level,
+      description: `IP '${target}' added to the server blacklist. No endpoint firewall push is configured.`,
+      level: 12,
       ruleId: '90300',
-      rule,
+      rule: 'IP Added to Server Blacklist',
       agent: agent.name,
-      Mitre: 'T1071'
+      Mitre: ''
     };
-
     securityAlerts.unshift(alert);
-    stats.totalAlerts += 1;
-
     res.json({ success: true, action, target, agent: sanitizeAgent(agent), alert });
   });
 
@@ -1338,16 +1112,16 @@ async function startServer() {
         id: String(Date.now()),
         time: new Date().toTimeString().split(' ')[0],
         timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-        agentId: 'server-primary',
-        agentName: 'EyeOfHorus-Server',
-        technique: 'T1071',
-        tactic: 'Active Response Firewall',
-        description: `IP ${ip} added to Active Threat Intelligence Blacklist & Active Response Firewall Rule.`,
+        agentId: '',
+        agentName: '',
+        technique: '',
+        tactic: 'IP Blacklist',
+        description: `IP ${ip} added to the server blacklist.`,
         level: 10,
         ruleId: '80100',
-        rule: 'Active IP Blacklisted',
-        agent: 'EyeOfHorus-Server',
-        Mitre: 'T1071'
+        rule: 'IP Blacklisted',
+        agent: '',
+        Mitre: ''
       });
       stats.totalAlerts += 1;
     }
@@ -1387,23 +1161,13 @@ async function startServer() {
   });
 
   app.post('/api/wazuh/sca/scan', (req, res) => {
-    // Re-evaluate CIS checks
-    scaPolicies = scaPolicies.map(policy => {
-      const updatedChecks = policy.checks.map(check => {
-        // Randomly fix or verify
-        return { ...check };
-      });
-      const pass = updatedChecks.filter(c => c.result === 'PASSED').length;
-      const fail = updatedChecks.length - pass;
-      return {
-        ...policy,
-        passCount: pass,
-        failCount: fail,
-        scoreRatio: Math.round((pass / updatedChecks.length) * 100),
-        checks: updatedChecks
-      };
+    return res.status(501).json({
+      success: false,
+      configured: false,
+      source: 'none',
+      scaPolicies,
+      error: 'SCA scanning is not implemented: no Wazuh manager is connected.'
     });
-    res.json({ success: true, scaPolicies });
   });
 
   app.post('/api/wazuh/ingest', (req, res) => {
@@ -1415,23 +1179,23 @@ async function startServer() {
       id: String(Date.now()),
       time: nowTime,
       timestamp,
-      agentId: 'wazuh-agent-ext',
-      agentName: agentName || 'wazuh-agent-gateway',
-      technique: 'T1003',
-      tactic: 'Wazuh Syslog Ingest',
-      description: rawLog ? `[WAZUH LOG INGEST] ${rawLog}` : `[WAZUH AGENT] ${ruleDescription || 'Event ingested from Wazuh Syslog Pipeline'}`,
-      level: Number(level) || 8,
-      ruleId: ruleId || '5710',
-      rule: ruleDescription || 'Wazuh Ext Ingestion Rule',
-      agent: agentName || 'wazuh-agent-gateway',
-      Mitre: 'T1003'
+      agentId: req.body.agentId || '',
+      agentName: agentName || '',
+      technique: req.body.technique || '',
+      tactic: req.body.tactic || '',
+      description: rawLog || ruleDescription || '',
+      level: Number(level) || 0,
+      ruleId: ruleId || '',
+      rule: ruleDescription || '',
+      agent: agentName || '',
+      Mitre: req.body.technique || ''
     };
 
     securityAlerts.unshift(alert);
     stats.totalAlerts += 1;
     if (alert.level >= 12) stats.level12Alerts += 1;
 
-    res.json({ success: true, alert, totalAlerts: stats.totalAlerts });
+    res.json({ success: true, alert, totalAlerts: securityAlerts.length });
   });
 
   app.get('/api/wazuh/rules/export', (req, res) => {
@@ -1456,32 +1220,7 @@ async function startServer() {
   });
 
   app.post('/api/huntress/footholds/:id/quarantine', (req, res) => {
-    const fh = persistentFootholds.find(f => f.id === req.params.id);
-    if (!fh) return res.status(404).json({ error: 'Foothold not found' });
-
-    fh.status = 'Quarantined';
-    fh.threatScore = 0;
-
-    const alert = {
-      id: String(Date.now()),
-      time: new Date().toTimeString().split(' ')[0],
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: 'huntress-edr',
-      agentName: fh.agentName,
-      technique: fh.mitreTechnique.split(' ')[0],
-      tactic: 'Persistence Remediation',
-      description: `[HUNTRESS PERSISTENT FOOTHOLD PURGED] Quarantined executable '${fh.executablePath}' at persistence location '${fh.location}' on endpoint ${fh.agentName}.`,
-      level: 12,
-      ruleId: '90400',
-      rule: 'Persistent Foothold Remediated via Huntress Inspector',
-      agent: fh.agentName,
-      Mitre: fh.mitreTechnique.split(' ')[0]
-    };
-
-    securityAlerts.unshift(alert);
-    stats.totalAlerts += 1;
-
-    res.json({ success: true, foothold: fh, alert });
+    return notImplemented(res, 'Huntress foothold quarantine');
   });
 
   app.get('/api/huntress/canaries', (req, res) => {
@@ -1489,41 +1228,7 @@ async function startServer() {
   });
 
   app.post('/api/huntress/canaries/:id/trigger-test', (req, res) => {
-    const canary = ransomwareCanaries.find(c => c.id === req.params.id);
-    if (!canary) return res.status(404).json({ error: 'Canary trap not found' });
-
-    canary.status = 'Tampered / Ransomware Triggered';
-    canary.processResponsible = 'vssadmin.exe / vshadow.exe (PID 6612)';
-    canary.lastChecked = new Date().toISOString().replace('T', ' ').substring(0, 19);
-
-    // Auto-isolate agent if agent exists
-    const targetAgent = agents.find(a => a.name === canary.agentName);
-    if (targetAgent) {
-      targetAgent.isolated = true;
-      targetAgent.status = 'Isolated';
-    }
-
-    const alert = {
-      id: String(Date.now()),
-      time: new Date().toTimeString().split(' ')[0],
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: targetAgent ? targetAgent.id : 'canary-trap',
-      agentName: canary.agentName,
-      technique: 'T1486',
-      tactic: 'Impact (Ransomware Attack)',
-      description: `🚨 [HUNTRESS CANARY TRAP TRIGGERED] Ransomware file encryption detected on honeypot file '${canary.filePath}'. Responsible process: ${canary.processResponsible}. AUTOMATED ENDPOINT ISOLATION ENGAGED.`,
-      level: 15,
-      ruleId: '9001',
-      rule: 'Ransomware Canary File Encryption Attack Detected',
-      agent: canary.agentName,
-      Mitre: 'T1486'
-    };
-
-    securityAlerts.unshift(alert);
-    stats.totalAlerts += 1;
-    stats.level12Alerts += 1;
-
-    res.json({ success: true, canary, alert, agentIsolated: true });
+    return notImplemented(res, 'Ransomware canary testing');
   });
 
   // =========================================================================
@@ -1534,40 +1239,7 @@ async function startServer() {
   });
 
   app.post('/api/webroot/dns-block', (req, res) => {
-    const { domain, category } = req.body;
-    if (!domain) return res.status(400).json({ error: 'Domain required' });
-
-    const newLog = {
-      id: `dns-${Date.now()}`,
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentName: 'Webroot-DNS-Gateway',
-      domain: domain.trim(),
-      category: category || 'Custom Blacklisted Domain',
-      action: 'BLOCKED BY WEBROOT SHIELD' as const,
-      clientIp: '0.0.0.0 (Global Edge Rule)'
-    };
-
-    dnsQueryLogs.unshift(newLog);
-
-    securityAlerts.unshift({
-      id: String(Date.now()),
-      time: new Date().toTimeString().split(' ')[0],
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: 'webroot-shield',
-      agentName: 'Webroot-DNS-Gateway',
-      technique: 'T1071',
-      tactic: 'Web Threat Shield Domain Block',
-      description: `[WEBROOT SHIELD] Malicious domain '${domain}' added to Active Web Threat Protection ruleset.`,
-      level: 10,
-      ruleId: '80200',
-      rule: 'Web Threat Shield Domain Blocked',
-      agent: 'Webroot-DNS-Gateway',
-      Mitre: 'T1071'
-    });
-
-    stats.totalAlerts += 1;
-
-    res.json({ success: true, dnsLog: newLog, totalLogs: dnsQueryLogs.length });
+    return notImplemented(res, 'Webroot DNS blocking');
   });
 
   app.get('/api/webroot/threat-intel/hashes', (req, res) => {
@@ -1582,20 +1254,11 @@ async function startServer() {
     const match = threatIntelHashes.find(h => h.md5.toLowerCase() === query || h.sha256.toLowerCase() === query);
 
     if (match) {
-      res.json({ matchFound: true, threatData: match });
+      res.json({ matchFound: true, threatData: match, source: 'local-database' });
     } else {
-      // Return dynamic lookup result
-      const isSuspect = query.length === 32 || query.length === 64;
-      const dynamicResult = {
-        id: `hash-dyn-${Date.now()}`,
-        md5: query.length === 32 ? query : 'd41d8cd98f00b204e9800998ecf8427e',
-        sha256: query.length === 64 ? query : 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-        fileName: 'Queried_Binary_Inspection.exe',
-        classification: isSuspect ? 'Adware / PUA' : 'Clean Certified',
-        reputationScore: isSuspect ? 45 : 0,
-        firstSeen: new Date().toISOString().split('T')[0]
-      };
-      res.json({ matchFound: false, threatData: dynamicResult });
+      // No external reputation service is connected; an unknown hash is
+      // unknown, not "clean" or "suspect".
+      res.json({ matchFound: false, threatData: null, configured: false, source: 'none' });
     }
   });
 
@@ -1645,12 +1308,12 @@ fi
 # Detect Local IP
 IP_ADDR="\$(hostname -I 2>/dev/null | awk '{print \$1}' || echo "")"
 if [ -z "\$IP_ADDR" ]; then
-  IP_ADDR="\$(ip route get 1.1.1.1 2>/dev/null | awk '{print \$7}' || echo "127.0.0.1")"
+  IP_ADDR="\$(ip route get 1.1.1.1 2>/dev/null | awk '{print \$7}' || echo "")"
 fi
 
 # Hardware stats
-CPU_CORES="\$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "4")"
-RAM_TOTAL="\$(free -h 2>/dev/null | awk '/^Mem:/ {print \$2}' || echo "8GB")"
+CPU_CORES="\$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "")"
+RAM_TOTAL="\$(free -h 2>/dev/null | awk '/^Mem:/ {print \$2}' || echo "")"
 
 echo "[+] Hostname: \$HOSTNAME"
 echo "[+] Operating System: \$OS_PRETTY"
@@ -1666,7 +1329,7 @@ PAYLOAD=\$(cat <<EOF
   "ip": "\$IP_ADDR",
   "os": "\$OS_PRETTY",
   "key": "\$REG_KEY",
-  "version": "4.4.1",
+  "version": "",
   "status": "Active",
   "hardware": {
     "cores": "\$CPU_CORES",
@@ -1683,7 +1346,7 @@ RESPONSE=\$(curl -s -X POST "\$SERVER_URL/api/agents/enroll" \\
 
 AGENT_ID=\$(echo "\$RESPONSE" | grep -o '"agentId":"[^"]*' | cut -d'"' -f4 || echo "")
 if [ -z "\$AGENT_ID" ]; then
-  AGENT_ID=\$(echo "\$RESPONSE" | grep -o '"id":"[^"]*' | cut -d'"' -f4 || echo "001")
+  AGENT_ID=\$(echo "\$RESPONSE" | grep -o '"id":"[^"]*' | cut -d'"' -f4 || echo "")
 fi
 
 mkdir -p /etc/eyeofhorus 2>/dev/null || sudo mkdir -p /etc/eyeofhorus 2>/dev/null || true
@@ -1698,9 +1361,10 @@ sudo cp /tmp/eoh_agent.conf "\$CONF_FILE" 2>/dev/null || cp /tmp/eoh_agent.conf 
 
 echo ""
 echo "========================================================"
-echo " [✓] EYE OF HORUS AGENT ENROLLED & ACTIVE!             "
+echo " [✓] EYE OF HORUS AGENT ENROLLMENT RECORDED            "
 echo " [✓] Assigned Agent ID: \$AGENT_ID                      "
-echo " [✓] Live Telemetry & Vulnerability Scanning Engaged   "
+echo " [!] No persistent agent daemon was installed by this   "
+echo "     script; heartbeat/inventory require a real agent.  "
 echo "========================================================"
 echo ""
 `);
@@ -1729,11 +1393,11 @@ $osName = if ($osInfo) { "$($osInfo.Caption) (Build $($osInfo.BuildNumber))" } e
 $ipAddress = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | 
     Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | 
     Select-Object -First 1).IPAddress
-if (-not $ipAddress) { $ipAddress = "127.0.0.1" }
+if (-not $ipAddress) { $ipAddress = "" }
 
 $cpu = (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1)
-$cores = if ($cpu) { $cpu.NumberOfCores } else { 4 }
-$ramBytes = if ($osInfo) { $osInfo.TotalVisibleMemorySize * 1024 } else { 8589934592 }
+$cores = if ($cpu) { $cpu.NumberOfCores } else { "" }
+$ramBytes = if ($osInfo) { $osInfo.TotalVisibleMemorySize * 1024 } else { 0 }
 $ramGB = [math]::Round($ramBytes / 1GB, 1)
 
 Write-Host "[+] Hostname: $hostname" -ForegroundColor White
@@ -1749,7 +1413,7 @@ $payload = @{
     ip = $ipAddress
     os = $osName
     key = $RegistrationKey
-    version = "4.4.1"
+    version = ""
     status = "Active"
     hardware = @{
         cores = $cores
@@ -1760,7 +1424,7 @@ $payload = @{
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $response = Invoke-RestMethod -Uri "$Server/api/agents/enroll" -Method Post -Body $payload -ContentType "application/json" -Headers @{ "x-agent-key" = $RegistrationKey }
-    $agentId = if ($response.agentId) { $response.agentId } elseif ($response.agent.id) { $response.agent.id } else { "001" }
+    $agentId = if ($response.agentId) { $response.agentId } elseif ($response.agent.id) { $response.agent.id } else { "" }
 
     $installDir = "C:\\Program Files\\EyeOfHorus"
     if (-not (Test-Path $installDir)) {
@@ -1771,9 +1435,10 @@ try {
 
     Write-Host ""
     Write-Host "========================================================" -ForegroundColor Green
-    Write-Host " [✓] EYE OF HORUS WINDOWS AGENT ENROLLED & ACTIVE!     " -ForegroundColor Green
+    Write-Host " [✓] EYE OF HORUS WINDOWS AGENT ENROLLMENT RECORDED    " -ForegroundColor Green
     Write-Host " [✓] Assigned Agent ID: $agentId                       " -ForegroundColor White
-    Write-Host " [✓] Live Telemetry & Vulnerability Scanning Engaged   " -ForegroundColor White
+    Write-Host " [!] No persistent agent daemon was installed by this   " -ForegroundColor Yellow
+    Write-Host "     script; heartbeat/inventory require a real agent.  " -ForegroundColor Yellow
     Write-Host "========================================================" -ForegroundColor Green
     Write-Host ""
 } catch {
@@ -1785,31 +1450,7 @@ try {
 
   // Inventory
   app.get('/api/agents/:id/inventory', (req, res) => {
-    const id = req.params.id;
-    if (inventories[id]) {
-      res.json(inventories[id]);
-    } else {
-      const defaultInv = {
-        hardware: [
-          { type: 'CPU', name: 'Virtual CPU @ 2.60GHz', cores: 4, threads: 8, total: '2.6GHz', used: '15%' },
-          { type: 'RAM', name: 'System RAM', cores: '-', threads: '-', total: '16GB', used: '4.1GB' },
-          { type: 'Disk', name: '/dev/sda1', cores: '-', threads: '-', total: '120GB', used: '32GB' }
-        ],
-        network: [
-          { interface: 'eth0', type: 'ethernet', address: '192.168.1.150', mac: '02:42:ac:11:00:02', gateway: '192.168.1.1' }
-        ],
-        packages: [
-          { name: 'openssh-server', version: '1:8.9p1-3ubuntu0.1', vendor: 'Ubuntu' },
-          { name: 'eyeofhorus-agent', version: '4.4.1', vendor: 'EyeOfHorus' }
-        ],
-        processes: [
-          { pid: '1', name: 'systemd', state: 'sleeping', user: 'root', priority: '20' },
-          { pid: '204', name: 'eoh-agentd', state: 'running', user: 'root', priority: '15' }
-        ]
-      };
-      inventories[id] = defaultInv;
-      res.json(defaultInv);
-    }
+    res.json(inventories[req.params.id] || { hardware: [], network: [], packages: [], processes: [] });
   });
 
   app.post('/api/agents/:id/inventory', (req, res) => {
@@ -1858,12 +1499,12 @@ try {
   app.get('/api/rules', (req, res) => res.json(rules));
   app.post('/api/rules', (req, res) => {
     const newRule = {
-      id: req.body.id || String(Math.floor(1000 + Math.random() * 90000)),
-      level: Number(req.body.level) || 5,
-      description: req.body.description || 'Custom detection rule',
-      group: req.body.group || 'syslog,custom',
-      status: 'Enabled',
-      category: req.body.category || 'General Security'
+      id: req.body.id || `rule-${Date.now()}`,
+      level: Number(req.body.level) || 0,
+      description: req.body.description || '',
+      group: req.body.group || '',
+      status: req.body.status || 'Enabled',
+      category: req.body.category || ''
     };
     rules.unshift(newRule);
     res.status(201).json(newRule);
@@ -1883,11 +1524,11 @@ try {
   app.post('/api/decoders', (req, res) => {
     const newDecoder = {
       id: `dec-${Date.now()}`,
-      name: req.body.name || 'custom-decoder',
-      type: req.body.type || 'syslog',
-      parent: req.body.parent || 'root',
-      description: req.body.description || 'Custom log parser',
-      status: 'Active'
+      name: req.body.name || '',
+      type: req.body.type || '',
+      parent: req.body.parent || '',
+      description: req.body.description || '',
+      status: req.body.status || 'Active'
     };
     decoders.push(newDecoder);
     res.status(201).json(newDecoder);
@@ -1898,9 +1539,9 @@ try {
   app.post('/api/cdb', (req, res) => {
     const newList = {
       id: `cdb-${Date.now()}`,
-      name: req.body.name || 'custom-list',
+      name: req.body.name || '',
       entriesCount: req.body.entries ? req.body.entries.length : 0,
-      description: req.body.description || 'Custom lookup list',
+      description: req.body.description || '',
       entries: req.body.entries || []
     };
     cdbLists.push(newList);
@@ -1910,61 +1551,30 @@ try {
   // DevTools / Testing / Threat Simulation
   app.post('/api/devtools/test-log', (req, res) => {
     const { logLine } = req.body;
-    let matchedRule = rules[0];
-    if (logLine?.toLowerCase().includes('ssh') || logLine?.toLowerCase().includes('failed password')) {
-      matchedRule = rules.find(r => r.id === '5710') || rules[0];
-    } else if (logLine?.toLowerCase().includes('vssadmin') || logLine?.toLowerCase().includes('shadow')) {
-      matchedRule = rules.find(r => r.id === '9001') || rules[0];
-    } else if (logLine?.toLowerCase().includes('nmap') || logLine?.toLowerCase().includes('scan')) {
-      matchedRule = rules.find(r => r.id === '4001') || rules[0];
-    }
-
+    const line = String(logLine || '');
+    // Fields are extracted from the supplied line itself; there is no
+    // decoder/rule engine, so nothing is claimed to have matched.
+    const extractedFields: Record<string, any> = {};
+    const ipMatch = line.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/);
+    if (ipMatch) extractedFields.srcip = ipMatch[0];
+    const userMatch = line.match(/for (?:invalid user )?(\S+)/) || line.match(/user[= ]([^\s]+)/i);
+    if (userMatch) extractedFields.user = userMatch[1];
+    const portMatch = line.match(/\bport (\d+)\b/i);
+    if (portMatch) extractedFields.port = Number(portMatch[1]);
     res.json({
       timestamp: new Date().toISOString(),
       rawLog: logLine,
-      decoderMatched: 'sshd-decoder',
-      extractedFields: {
-        srcip: '198.51.100.22',
-        user: 'root',
-        action: 'authentication_failed',
-        port: 22
-      },
-      ruleMatched: matchedRule,
-      triggeredAlert: true
+      configured: false,
+      source: 'none',
+      decoderMatched: null,
+      extractedFields,
+      ruleMatched: null,
+      triggeredAlert: false
     });
   });
 
   app.post('/api/devtools/simulate-threat', (req, res) => {
-    const threatTypes = [
-      { tactic: 'Credential Access', technique: 'T1110', rule: 'SSHD Brute Force Attack', desc: '50 failed root SSH logins from 203.0.113.45', level: 12, ruleId: '5710' },
-      { tactic: 'Execution', technique: 'T1059', rule: 'Suspicious PowerShell Execution', desc: 'Encoded Command executed from temp directory', level: 13, ruleId: '9001' },
-      { tactic: 'Initial Access', technique: 'T1190', rule: 'Web Exploitation Attempt', desc: 'SQL Injection payload detected in HTTP GET params', level: 11, ruleId: '1005' }
-    ];
-
-    const threat = threatTypes[Math.floor(Math.random() * threatTypes.length)];
-    const targetAgent = agents[Math.floor(Math.random() * agents.length)] || agents[0];
-
-    const newAlert = {
-      id: String(Date.now()),
-      time: new Date().toTimeString().split(' ')[0],
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: targetAgent.id,
-      agentName: targetAgent.name,
-      technique: threat.technique,
-      tactic: threat.tactic,
-      description: threat.desc,
-      level: threat.level,
-      ruleId: threat.ruleId,
-      rule: threat.rule,
-      agent: targetAgent.name,
-      Mitre: threat.technique
-    };
-
-    securityAlerts.unshift(newAlert);
-    stats.totalAlerts += 1;
-    if (newAlert.level >= 12) stats.level12Alerts += 1;
-
-    res.json({ success: true, alert: newAlert });
+    return notImplemented(res, 'Threat simulation');
   });
 
   // Configuration
@@ -2031,13 +1641,13 @@ try {
 
   app.post('/api/cases', (req, res) => {
     const newCase = {
-      id: `CASE-${Math.floor(100 + Math.random() * 900)}`,
-      title: req.body.title || 'New Security Incident Case',
-      priority: req.body.priority || 'HIGH',
+      id: `CASE-${Date.now()}`,
+      title: req.body.title || '',
+      priority: req.body.priority || '',
       status: req.body.status || 'OPEN',
-      owner: req.body.owner || 'Gustavo Almanza',
-      slaTimer: '60 mins remaining',
-      description: req.body.description || 'Incident case opened for investigation.'
+      owner: req.body.owner || (req as any).auth?.email || '',
+      slaTimer: req.body.slaTimer || '',
+      description: req.body.description || ''
     };
     cases.unshift(newCase);
     res.status(201).json(newCase);
@@ -2064,75 +1674,45 @@ try {
   app.post('/api/soar/playbooks/:id/execute', (req, res) => {
     const pb = soarPlaybooks.find(p => p.id === req.params.id);
     if (!pb) return res.status(404).json({ error: 'Playbook not found' });
-
-    pb.executionsCount = (pb.executionsCount || 0) + 1;
-
-    // Trigger alert
-    const newAlert = {
-      id: String(Date.now()),
-      time: new Date().toTimeString().split(' ')[0],
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: '001',
-      agentName: 'ubuntu-web-prod',
-      technique: 'T1071',
-      tactic: 'SOAR Automation',
-      description: `[SOAR PLAYBOOK EXECUTION] '${pb.name}' executed by Operator. Action taken: ${pb.action}`,
-      level: 10,
-      ruleId: '90400',
-      rule: 'SOAR Playbook Triggered',
-      agent: 'ubuntu-web-prod',
-      Mitre: 'T1071'
-    };
-    securityAlerts.unshift(newAlert);
-    stats.totalAlerts += 1;
-
-    res.json({ success: true, playbook: pb, alert: newAlert });
+    return notImplemented(res, 'SOAR playbook execution');
   });
 
-  // Oracle AI Assistant Endpoint (Powered by Gemini or Threat Intelligence Engine)
+  // Oracle AI Assistant: answered by Gemini when GEMINI_API_KEY is set.
+  // Without a key (or if the call fails) it says so -- it never invents
+  // an analysis, hosts, scores, or actions taken.
   app.post('/api/oracle/chat', async (req, res) => {
     const { query } = req.body;
     if (!query) return res.status(400).json({ error: 'Query is required' });
 
     const ai = getAiClient();
-    if (ai) {
-      try {
-        const systemPrompt = `You are Horus Oracle, an elite AI Security Assistant for the Cyverax Eye of Horus Cybersecurity Platform (a unified SIEM, XDR, Wazuh, Huntress, and Webroot threat response platform).
-Current platform status:
-- Total Alerts: ${stats.totalAlerts}
-- Critical Level 12+ Alerts: ${stats.level12Alerts}
-- Monitored Agents: ${agents.map(a => `${a.name} (${a.ip}, ${a.os})`).join(', ')}
-- Top Security Threats: ${securityAlerts.slice(0, 3).map(a => `${a.rule}: ${a.description}`).join('; ')}
+    if (!ai) {
+      return res.json({
+        reply: 'Horus Oracle is not configured: set GEMINI_API_KEY on the server to enable AI answers. No analysis was generated.',
+        configured: false,
+        source: 'none'
+      });
+    }
+    try {
+      const systemPrompt = `You are Horus Oracle, an AI security assistant for the Eye of Horus platform.
+Current platform status (only data actually stored):
+- Total Alerts: ${securityAlerts.length}
+- Critical Level 12+ Alerts: ${securityAlerts.filter(a => Number(a.level) >= 12).length}
+- Registered Agents: ${agents.length ? agents.map(a => `${a.name} (${a.ip || 'no IP reported'}, ${a.os || 'OS not reported'})`).join(', ') : 'none'}
+- Most recent alerts: ${securityAlerts.slice(0, 3).map(a => `${a.rule}: ${a.description}`).join('; ') || 'none'}
 
-Provide a concise, professional, expert cybersecurity analysis, threat hunting guidance, or remediation command for the operator.`;
-
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: `${systemPrompt}\n\nOperator Query: ${query}`
-        });
-
-        const reply = response.text || 'Horus Oracle threat analysis complete. All security boundaries maintained.';
-        return res.json({ reply });
-      } catch (err) {
-        console.warn('Gemini API call failed, falling back to local threat engine:', err);
+Do not claim integrations, scans, blocks, or containment that are not in the data above. Provide concise cybersecurity guidance for the operator.`;
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: `${systemPrompt}\n\nOperator Query: ${query}`
+      });
+      if (!response.text) {
+        return res.status(502).json({ error: 'Gemini returned an empty response.', configured: true, source: 'gemini' });
       }
+      return res.json({ reply: response.text, configured: true, source: 'gemini' });
+    } catch (err) {
+      console.warn('Gemini API call failed:', err);
+      return res.status(502).json({ error: 'Gemini API call failed; no analysis was generated.', configured: true, source: 'gemini' });
     }
-
-    // Intelligent local fallback response
-    let reply = `[Horus Oracle AI Threat Engine]: Analysis for query "${query}":\n`;
-    if (query.toLowerCase().includes('incident') || query.toLowerCase().includes('attack') || query.toLowerCase().includes('killchain')) {
-      reply += `Cross-domain threat correlation identified 5 active stages in the attack graph. Host win-dc-primary experienced PowerShell encoded execution (T1059) and LSASS credential dumping attempts. Active response automatically isolated the host and revoked active user tokens.`;
-    } else if (query.toLowerCase().includes('wazuh') || query.toLowerCase().includes('sca') || query.toLowerCase().includes('cis')) {
-      reply += `Wazuh Security Configuration Assessment (SCA) verified 94% compliance across Ubuntu and Windows clusters. Remediations recommended for pam_pwhistory settings on ubuntu-web-prod and PowerShell script block logging on win-dc-primary.`;
-    } else if (query.toLowerCase().includes('huntress') || query.toLowerCase().includes('foothold') || query.toLowerCase().includes('canary')) {
-      reply += `Huntress Persistent Footholds scanner detected a suspicious RunOnce registry entry on win-dc-primary (T1547.001). Ransomware Canary honeypot file traps are currently ARMED and monitoring for unauthorized file encryption.`;
-    } else if (query.toLowerCase().includes('webroot') || query.toLowerCase().includes('dns') || query.toLowerCase().includes('shield')) {
-      reply += `Webroot Threat Shield actively blocked DNS resolution for malicious C2 domains ('malicious-c2-botnet.ru') and credential theft phishing URLs. Global threat intel hash database contains 3 core signatures synced.`;
-    } else {
-      reply += `System telemetry indicates normal operational status across 10,000 endpoint capacity. ${stats.totalAlerts} total events logged with ${stats.level12Alerts} critical incidents contained. Active defenses (FIM, XDR, SCA, DNS Shield) operational.`;
-    }
-
-    res.json({ reply });
   });
 
   // =========================================================================
@@ -2178,12 +1758,12 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
   app.post('/api/horus-search/saved-queries', (req, res) => {
     const newQ = {
       id: `hql-q${Date.now()}`,
-      name: req.body.name || 'Untitled Saved Query',
-      description: req.body.description || 'Custom HQL query',
-      query: req.body.query || 'FROM endpoint.events | LIMIT 50',
-      category: req.body.category || 'Threat Hunting',
-      author: req.body.author || 'Security Analyst',
-      lastRun: 'Just now'
+      name: req.body.name || '',
+      description: req.body.description || '',
+      query: req.body.query || '',
+      category: req.body.category || '',
+      author: req.body.author || (req as any).auth?.email || '',
+      lastRun: ''
     };
     hqlSavedQueries.unshift(newQ);
     res.status(201).json(newQ);
@@ -2200,12 +1780,12 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
     const item = {
       id: `tl-${Date.now()}`,
       timestamp: req.body.timestamp || new Date().toTimeString().split(' ')[0],
-      source: req.body.source || 'endpoint',
-      summary: req.body.summary || 'Investigative observation added to timeline',
-      entity: req.body.entity || 'Host / User',
-      mitreTactic: req.body.mitreTactic || 'Execution',
-      mitreTechnique: req.body.mitreTechnique || 'T1059',
-      severity: req.body.severity || 'MEDIUM',
+      source: req.body.source || '',
+      summary: req.body.summary || '',
+      entity: req.body.entity || '',
+      mitreTactic: req.body.mitreTactic || '',
+      mitreTechnique: req.body.mitreTechnique || '',
+      severity: req.body.severity || '',
       pinned: req.body.pinned !== false,
       notes: req.body.notes || ''
     };
@@ -2240,24 +1820,24 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
   app.post('/api/horus-detections', (req, res) => {
     const newRule = {
       id: `hr-${Date.now()}`,
-      ruleId: `HORUS-CUST-${Math.floor(1000 + Math.random() * 9000)}`,
-      version: '1.0.0',
-      name: req.body.name || 'New Custom Detection Rule',
-      author: req.body.author || 'SOC Analyst',
-      description: req.body.description || 'Custom detection query',
-      ruleType: req.body.ruleType || 'query',
-      severity: req.body.severity || 'HIGH',
-      riskScore: req.body.riskScore || 75,
-      confidence: req.body.confidence || 90,
+      ruleId: req.body.ruleId || `HORUS-CUST-${Date.now()}`,
+      version: req.body.version || '1.0.0',
+      name: req.body.name || '',
+      author: req.body.author || (req as any).auth?.email || '',
+      description: req.body.description || '',
+      ruleType: req.body.ruleType || '',
+      severity: req.body.severity || '',
+      riskScore: req.body.riskScore ?? null,
+      confidence: req.body.confidence ?? null,
       status: req.body.status || 'Development',
       enabled: req.body.enabled !== false,
-      mitre: req.body.mitre || { tactic: 'Execution', technique: 'T1059' },
-      query: req.body.query || 'FROM endpoint.events | WHERE process.name == "powershell.exe"',
-      schedule: req.body.schedule || 'Every 5 minutes',
-      lookback: req.body.lookback || '15m',
-      investigationGuide: req.body.investigationGuide || ['1. Review process lineage', '2. Verify user context', '3. Search fleet'],
-      responseActions: req.body.responseActions || ['Isolate Host', 'Revoke Credentials'],
-      yamlCode: req.body.yamlCode || `id: HORUS-CUST-001\nname: ${req.body.name || 'Custom Rule'}`,
+      mitre: req.body.mitre || { tactic: '', technique: '' },
+      query: req.body.query || '',
+      schedule: req.body.schedule || '',
+      lookback: req.body.lookback || '',
+      investigationGuide: req.body.investigationGuide || [],
+      responseActions: req.body.responseActions || [],
+      yamlCode: req.body.yamlCode || '',
       lastModified: new Date().toISOString().split('T')[0]
     };
     detectionRules.unshift(newRule);
@@ -2291,8 +1871,8 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
   app.post('/api/suppression-rules', (req, res) => {
     const newSup = {
       id: `sup-${Date.now()}`,
-      name: req.body.name || 'New Suppression Rule',
-      field: req.body.field || 'process',
+      name: req.body.name || '',
+      field: req.body.field || '',
       value: req.body.value || '',
       active: true,
       suppressedEventsCount: 0,
@@ -2306,13 +1886,13 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
   app.post('/api/exceptions', (req, res) => {
     const newExc = {
       id: `exc-${Date.now()}`,
-      title: req.body.title || 'Security Exception',
-      scope: req.body.scope || 'Trusted Hash',
+      title: req.body.title || '',
+      scope: req.body.scope || '',
       targetValue: req.body.targetValue || '',
-      owner: req.body.owner || 'Security Officer',
-      reason: req.body.reason || 'Authorized business application',
+      owner: req.body.owner || (req as any).auth?.email || '',
+      reason: req.body.reason || '',
       createdTime: new Date().toISOString().split('T')[0],
-      expiration: req.body.expiration || '2026-12-31',
+      expiration: req.body.expiration || '',
       status: ((req.body.status || 'Active') as 'Active' | 'Revoked' | 'Expired')
     };
     securityExceptions.unshift(newExc);
@@ -2327,48 +1907,17 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
   app.get('/api/live-query/packs', (req, res) => res.json(liveQueryPacks));
 
   app.post('/api/live-query/execute', (req, res) => {
-    const { query, targetAgents } = req.body;
-    const selected = targetAgents && targetAgents.length > 0 ? targetAgents : ['win-dc-primary', 'ubuntu-web-prod'];
-    
-    // Simulate real Osquery responses based on query
-    let rows: any[] = [];
-    const qLower = String(query || '').toLowerCase();
-
-    if (qLower.includes('process')) {
-      rows = [
-        { pid: 4892, name: 'powershell.exe', path: 'C:\\Windows\\System32\\powershell.exe', cmdline: 'powershell.exe -NonI -W Hidden -enc SQBFAFg...', username: 'svc-backup', remote_address: '198.51.100.89', remote_port: 8080 },
-        { pid: 6112, name: 'rundll32.exe', path: 'C:\\Windows\\System32\\rundll32.exe', cmdline: 'rundll32.exe comsvcs.dll, MiniDump 720 C:\\Windows\\Temp\\lsass.dmp', username: 'SYSTEM', remote_address: '127.0.0.1', remote_port: 0 },
-        { pid: 720, name: 'lsass.exe', path: 'C:\\Windows\\System32\\lsass.exe', cmdline: 'C:\\Windows\\system32\\lsass.exe', username: 'SYSTEM', remote_address: '-', remote_port: 0 },
-        { pid: 1044, name: 'vssadmin.exe', path: 'C:\\Windows\\System32\\vssadmin.exe', cmdline: 'vssadmin.exe delete shadows /all /quiet', username: 'Administrator', remote_address: '-', remote_port: 0 }
-      ];
-    } else if (qLower.includes('listening_ports') || qLower.includes('port')) {
-      rows = [
-        { port: 22, address: '0.0.0.0', protocol: 'TCP', pid: 1102, process_name: 'sshd' },
-        { port: 445, address: '0.0.0.0', protocol: 'TCP', pid: 4, process_name: 'System (SMB2)' },
-        { port: 3389, address: '0.0.0.0', protocol: 'TCP', pid: 1420, process_name: 'TermService (RDP)' },
-        { port: 5985, address: '0.0.0.0', protocol: 'TCP', pid: 2840, process_name: 'wsmprovhost.exe (WinRM)' }
-      ];
-    } else if (qLower.includes('startup') || qLower.includes('scheduled_tasks')) {
-      rows = [
-        { name: 'OneDrive Update Helper', path: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', command: 'C:\\Users\\svc-backup\\AppData\\Local\\Temp\\update.vbs', enabled: 1 },
-        { name: 'Nightly Backup Sync', action: 'powershell.exe -ExecutionPolicy Bypass -File C:\\Scripts\\backup.ps1', path: '\\Microsoft\\Windows\\Maintenance\\', enabled: 1 }
-      ];
-    } else {
-      rows = [
-        { key: 'os_version', value: 'Windows Server 2022 Datacenter Build 20348' },
-        { key: 'uptime_seconds', value: 894210 },
-        { key: 'cpu_usage_pct', value: '44.8%' },
-        { key: 'active_sessions', value: '2 (svc-backup, admin.root)' }
-      ];
-    }
-
-    res.json({
-      id: `lqr-${Date.now()}`,
-      query: query || 'SELECT * FROM processes;',
-      targetAgents: selected,
-      executedAt: new Date().toLocaleTimeString(),
-      status: 'Completed',
-      rows
+    return res.status(501).json({
+      success: false,
+      configured: false,
+      source: 'none',
+      id: null,
+      query: req.body.query || '',
+      targetAgents: Array.isArray(req.body.targetAgents) ? req.body.targetAgents : [],
+      executedAt: null,
+      status: 'Not executed',
+      rows: [],
+      error: 'Live query is not implemented: no osquery/agent query channel is connected.'
     });
   });
 
@@ -2380,8 +1929,7 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
   app.post('/api/attack-discovery/:id/contain', (req, res) => {
     const story = attackDiscoveryStories.find(s => s.id === req.params.id);
     if (!story) return res.status(404).json({ error: 'Story not found' });
-    story.status = 'Contained';
-    res.json({ success: true, story });
+    return notImplemented(res, 'Attack containment');
   });
 
   app.get('/api/ml-anomalies', (req, res) => res.json(mlAnomalies));
@@ -2392,12 +1940,14 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
   app.get('/api/data-health', (req, res) => {
     res.json({
       sources: logSourceHealth,
+      configured: logSourceHealth.length > 0,
+      source: logSourceHealth.length > 0 ? 'local-database' : 'none',
       summary: {
-        totalEventsPerSec: 5480,
-        totalGbPerDay: 754.1,
-        activeConnectors: 3,
-        failingConnectors: 1,
-        avgPipelineLatencyMs: 14
+        totalEventsPerSec: 0,
+        totalGbPerDay: 0,
+        activeConnectors: logSourceHealth.filter((s: any) => s.status === 'HEALTHY').length,
+        failingConnectors: logSourceHealth.filter((s: any) => s.status && s.status !== 'HEALTHY').length,
+        avgPipelineLatencyMs: 0
       }
     });
   });
@@ -2409,10 +1959,19 @@ Provide a concise, professional, expert cybersecurity analysis, threat hunting g
     if (!rawLog) return res.status(400).json({ error: 'rawLog string is required' });
 
     const ai = getAiClient();
-    if (ai) {
-      try {
-        const prompt = `You are a cybersecurity log parsing engine. Parse the following raw security log and map it into the Horus Security Common Schema (HSC) JSON format:
-HSC fields to extract:
+    if (!ai) {
+      return res.status(501).json({
+        success: false,
+        configured: false,
+        source: 'none',
+        parsedHsc: null,
+        error: 'AI log parsing is not configured: set GEMINI_API_KEY on the server. No fields were invented.'
+      });
+    }
+    try {
+      const prompt = `You are a cybersecurity log parsing engine. Parse the following raw security log and map it into the Horus Security Common Schema (HSC) JSON format.
+Only include fields and values actually present in the log; omit anything not present instead of guessing.
+HSC fields to extract when present:
 - event: { category, action, outcome, dataset, severity }
 - host: { name, ip, os }
 - user: { name, domain, role }
@@ -2425,33 +1984,19 @@ Raw log:
 ${rawLog}
 
 Return strictly a valid JSON object representing the HSC mapping.`;
-
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: prompt
-        });
-
-        const text = response.text?.replace(/```json|```/g, '').trim();
-        if (text) {
-          const parsed = JSON.parse(text);
-          return res.json({ success: true, parsedHsc: parsed });
-        }
-      } catch (err) {
-        console.warn('AI Log Parsing fallback:', err);
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: prompt
+      });
+      const text = response.text?.replace(/```json|```/g, '').trim();
+      if (!text) {
+        return res.status(502).json({ success: false, configured: true, source: 'gemini', parsedHsc: null, error: 'Gemini returned an empty response.' });
       }
+      return res.json({ success: true, configured: true, source: 'gemini', parsedHsc: JSON.parse(text) });
+    } catch (err) {
+      console.warn('AI log parsing failed:', err);
+      return res.status(502).json({ success: false, configured: true, source: 'gemini', parsedHsc: null, error: 'Gemini log parsing failed; no fields were invented.' });
     }
-
-    // Intelligent Regex fallback parser
-    res.json({
-      success: true,
-      parsedHsc: {
-        event: { category: 'authentication', action: 'user_login', outcome: rawLog.includes('fail') ? 'failure' : 'success', dataset: 'syslog.auth', severity: 6 },
-        host: { name: 'win-dc-primary', ip: '10.0.1.10' },
-        user: { name: 'admin.root', domain: 'CYVERAX' },
-        source: { ip: '185.220.101.45', port: 51240 },
-        threat: { indicator: 'brute_force_rdp', technique: 'T1110', tactic: 'Credential Access' }
-      }
-    });
   });
 
   // =========================================================================
@@ -2489,22 +2034,20 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   });
 
   app.get('/api/threats/pulse', (req, res) => {
-    try {
-      const pulse = realThreatFeedService.generateDynamicPulse();
-      res.json(pulse);
-    } catch (e: any) {
-      res.status(500).json({ error: 'Failed to generate pulse', details: e.message });
+    const pulse = realThreatFeedService.generateDynamicPulse();
+    if (!pulse) {
+      return res.json({ pulse: null, configured: true, source: 'none', error: 'No threat feed data has been fetched yet.' });
     }
+    res.json(pulse);
   });
 
   app.post('/api/threats/refresh', async (req, res) => {
-    try {
-      await realThreatFeedService.refreshFeeds();
-      const stats = realThreatFeedService.getAttackStats();
-      res.json({ success: true, stats });
-    } catch (e: any) {
-      res.status(500).json({ error: 'Failed to refresh feeds', details: e.message });
+    const result = await realThreatFeedService.refreshFeeds();
+    const stats = realThreatFeedService.getAttackStats();
+    if (!result.ok) {
+      return res.status(502).json({ success: false, error: result.error || 'Threat feed refresh failed.', stats });
     }
+    res.json({ success: true, stats });
   });
 
 

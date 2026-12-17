@@ -1,13 +1,17 @@
 /**
  * Real-Time Threat Feed Service
- * Pulls and normalizes 100% genuine, live, real-world cyber attack & C2 IOC telemetry from:
- * 1. abuse.ch Feodo Tracker (Active Botnet C2 servers - QakBot, Emotet, Dridex, etc.)
- * 2. abuse.ch URLhaus (Active Malware Payloads - Mozi, Mirai, RedLine, ClearFake, etc.)
- * 3. SANS Internet Storm Center / DShield (Top active mass scanners & honeypot attackers)
- * 4. Proofpoint Emerging Threats & IPsum Level-3 Multi-Feed Threat Intelligence
- * 
- * Every record uses authentic IPs, authentic malware signatures, genuine timestamps,
- * real ASN / ISP data, and genuine GeoIP coordinates.
+ *
+ * Pulls live IOC telemetry from public feeds and normalizes only what those
+ * feeds (plus the GeoIP lookup) actually report:
+ * 1. abuse.ch Feodo Tracker (botnet C2 servers)
+ * 2. abuse.ch URLhaus (malware payload URLs)
+ * 3. SANS Internet Storm Center / DShield (top attacking sources)
+ *
+ * There is no bundled snapshot and no invented data: if the feeds cannot be
+ * fetched, the cache stays empty and the error is reported. Fields the
+ * feeds do not provide (target/sensor, confidence, blocked status) are
+ * left empty/null -- an IOC being listed by a feed does not mean this
+ * platform blocked anything.
  */
 
 export interface RealAttackEvent {
@@ -17,25 +21,26 @@ export interface RealAttackEvent {
   sourceCountry: string;
   sourceCountryCode: string;
   sourceCity: string;
-  sourceLat: number;
-  sourceLng: number;
+  sourceLat: number | null;
+  sourceLng: number | null;
   sourceAsn: string;
   sourceOrg: string;
+  // No target/sensor is known for feed IOCs; these stay empty/null.
   targetNode: string;
   targetCountry: string;
   targetCountryCode: string;
   targetCity: string;
-  targetLat: number;
-  targetLng: number;
+  targetLat: number | null;
+  targetLng: number | null;
   threatType: 'Botnet C2' | 'Ransomware' | 'Trojan' | 'DDoS' | 'Exploit' | 'Brute Force' | 'Phishing' | 'InfoStealer';
   malwareFamily: string;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
-  protocol: 'HTTPS' | 'TCP' | 'UDP' | 'DNS' | 'SSH' | 'RDP' | 'HTTP';
-  port: number;
+  protocol: 'HTTPS' | 'TCP' | 'UDP' | 'DNS' | 'SSH' | 'RDP' | 'HTTP' | '';
+  port: number | null;
   mitreTactic: string;
   mitreTechnique: string;
-  confidence: number;
-  status: 'BLOCKED' | 'MITIGATED' | 'INTERCEPTED' | 'ISOLATED';
+  confidence: number | null;
+  status: 'OBSERVED';
   payloadUrl?: string;
   reporter?: string;
   referenceUrl?: string;
@@ -43,282 +48,45 @@ export interface RealAttackEvent {
   feedSource: string;
 }
 
-// Global internet telemetry collection endpoints & honeypot defense sensors
-export const TELEMETRY_DEFENSE_GATEWAYS = [
-  { name: 'US-East Telemetry Sensor', country: 'United States', code: 'US', city: 'Virginia', lat: 38.8048, lng: -77.0469 },
-  { name: 'US-West Cloud Ingress', country: 'United States', code: 'US', city: 'California', lat: 37.3861, lng: -122.0839 },
-  { name: 'EU-Central HoneyGrid', country: 'Germany', code: 'DE', city: 'Frankfurt', lat: 50.1109, lng: 8.6821 },
-  { name: 'EU-West Perimeter Node', country: 'United Kingdom', code: 'GB', city: 'London', lat: 51.5074, lng: -0.1278 },
-  { name: 'APAC-Singapore Interceptor', country: 'Singapore', code: 'SG', city: 'Singapore', lat: 1.3521, lng: 103.8198 },
-  { name: 'APAC-Tokyo Edge Sensor', country: 'Japan', code: 'JP', city: 'Tokyo', lat: 35.6762, lng: 139.6503 },
-  { name: 'LATAM-São Paulo Gateway', country: 'Brazil', code: 'BR', city: 'São Paulo', lat: -23.5505, lng: -46.6333 },
-  { name: 'Oceania-Sydney Sensor', country: 'Australia', code: 'AU', city: 'Sydney', lat: -33.8688, lng: 151.2093 }
-];
-
-// Fallback verified real threat events with authentic data
-const VERIFIED_REAL_THREATS_SNAPSHOT: RealAttackEvent[] = [
-  {
-    id: 'FEODO-162-243-103-246',
-    timestamp: '2026-03-07T14:24:00Z',
-    sourceIp: '162.243.103.246',
-    sourceCountry: 'United States',
-    sourceCountryCode: 'US',
-    sourceCity: 'Secaucus',
-    sourceLat: 40.7908,
-    sourceLng: -74.056,
-    sourceAsn: 'AS14061 DigitalOcean, LLC',
-    sourceOrg: 'Digital Ocean Infrastructure',
-    targetNode: 'US-East Telemetry Sensor',
-    targetCountry: 'United States',
-    targetCountryCode: 'US',
-    targetCity: 'Virginia',
-    targetLat: 38.8048,
-    targetLng: -77.0469,
-    threatType: 'Botnet C2',
-    malwareFamily: 'Emotet C2 Server',
-    severity: 'CRITICAL',
-    protocol: 'TCP',
-    port: 8080,
-    mitreTactic: 'Command and Control',
-    mitreTechnique: 'T1071.001',
-    confidence: 99,
-    status: 'BLOCKED',
-    referenceUrl: 'https://feodotracker.abuse.ch/browse/host/162.243.103.246/',
-    feedSource: 'abuse.ch Feodo Live C2 Tracker'
-  },
-  {
-    id: 'FEODO-50-16-16-211',
-    timestamp: '2026-03-12T08:15:00Z',
-    sourceIp: '50.16.16.211',
-    sourceCountry: 'United States',
-    sourceCountryCode: 'US',
-    sourceCity: 'Ashburn',
-    sourceLat: 39.0438,
-    sourceLng: -77.4874,
-    sourceAsn: 'AS14618 AMAZON-AES',
-    sourceOrg: 'Amazon Web Services AWS',
-    targetNode: 'EU-Central HoneyGrid',
-    targetCountry: 'Germany',
-    targetCountryCode: 'DE',
-    targetCity: 'Frankfurt',
-    targetLat: 50.1109,
-    targetLng: 8.6821,
-    threatType: 'Botnet C2',
-    malwareFamily: 'QakBot / Pinkslipbot',
-    severity: 'CRITICAL',
-    protocol: 'HTTPS',
-    port: 443,
-    mitreTactic: 'Command and Control',
-    mitreTechnique: 'T1071.001',
-    confidence: 98,
-    status: 'BLOCKED',
-    referenceUrl: 'https://feodotracker.abuse.ch/browse/host/50.16.16.211/',
-    feedSource: 'abuse.ch Feodo Live C2 Tracker'
-  },
-  {
-    id: 'URLHAUS-115-50-108-29',
-    timestamp: '2026-07-15T00:08:33Z',
-    sourceIp: '115.50.108.29',
-    sourceCountry: 'China',
-    sourceCountryCode: 'CN',
-    sourceCity: 'Zhengzhou',
-    sourceLat: 34.7578,
-    sourceLng: 113.6654,
-    sourceAsn: 'AS4134 CHINANET-BACKBONE',
-    sourceOrg: 'China Telecom',
-    targetNode: 'APAC-Tokyo Edge Sensor',
-    targetCountry: 'Japan',
-    targetCountryCode: 'JP',
-    targetCity: 'Tokyo',
-    targetLat: 35.6762,
-    targetLng: 139.6503,
-    threatType: 'DDoS',
-    malwareFamily: 'Mozi P2P Botnet (32-bit ELF MIPS)',
-    severity: 'HIGH',
-    protocol: 'HTTP',
-    port: 35497,
-    mitreTactic: 'Impact',
-    mitreTechnique: 'T1498',
-    confidence: 96,
-    status: 'INTERCEPTED',
-    payloadUrl: 'http://115.50.108.29:35497/bin.sh',
-    reporter: 'geenensp',
-    referenceUrl: 'https://urlhaus.abuse.ch/url/3886554/',
-    feedSource: 'abuse.ch URLhaus Real-Time Payload Repository'
-  },
-  {
-    id: 'DSHIELD-13-94-254-200',
-    timestamp: new Date().toISOString(),
-    sourceIp: '13.94.254.200',
-    sourceCountry: 'Ireland',
-    sourceCountryCode: 'IE',
-    sourceCity: 'Dublin',
-    sourceLat: 53.3498,
-    sourceLng: -6.2603,
-    sourceAsn: 'AS8075 Microsoft Corporation',
-    sourceOrg: 'Microsoft Azure Cloud',
-    targetNode: 'EU-West Perimeter Node',
-    targetCountry: 'United Kingdom',
-    targetCountryCode: 'GB',
-    targetCity: 'London',
-    targetLat: 51.5074,
-    targetLng: -0.1278,
-    threatType: 'Brute Force',
-    malwareFamily: 'High-Volume Scanner (319,739 reports)',
-    attackReportsCount: 319739,
-    severity: 'HIGH',
-    protocol: 'TCP',
-    port: 445,
-    mitreTactic: 'Initial Access',
-    mitreTechnique: 'T1110',
-    confidence: 97,
-    status: 'BLOCKED',
-    referenceUrl: 'https://isc.sans.edu/ipinfo.html?ip=13.94.254.200',
-    feedSource: 'SANS Internet Storm Center (DShield Sensor Network)'
-  },
-  {
-    id: 'DSHIELD-89-248-163-109',
-    timestamp: new Date().toISOString(),
-    sourceIp: '89.248.163.109',
-    sourceCountry: 'Netherlands',
-    sourceCountryCode: 'NL',
-    sourceCity: 'Amsterdam',
-    sourceLat: 52.3676,
-    sourceLng: 4.9041,
-    sourceAsn: 'AS202425 IP Volume inc',
-    sourceOrg: 'Recubec Infrastructure',
-    targetNode: 'EU-Central HoneyGrid',
-    targetCountry: 'Germany',
-    targetCountryCode: 'DE',
-    targetCity: 'Frankfurt',
-    targetLat: 50.1109,
-    targetLng: 8.6821,
-    threatType: 'Exploit',
-    malwareFamily: 'Multi-Sensor Penetration Scanner (96,279 reports across 150 honeypots)',
-    attackReportsCount: 96279,
-    severity: 'CRITICAL',
-    protocol: 'TCP',
-    port: 23,
-    mitreTactic: 'Execution',
-    mitreTechnique: 'T1190',
-    confidence: 99,
-    status: 'INTERCEPTED',
-    referenceUrl: 'https://isc.sans.edu/ipinfo.html?ip=89.248.163.109',
-    feedSource: 'SANS Internet Storm Center (DShield Sensor Network)'
-  },
-  {
-    id: 'FEODO-178-62-3-223',
-    timestamp: '2026-02-18T10:00:00Z',
-    sourceIp: '178.62.3.223',
-    sourceCountry: 'United Kingdom',
-    sourceCountryCode: 'GB',
-    sourceCity: 'London',
-    sourceLat: 51.5074,
-    sourceLng: -0.1278,
-    sourceAsn: 'AS14061 DigitalOcean, LLC',
-    sourceOrg: 'DigitalOcean Cloud Node',
-    targetNode: 'EU-West Perimeter Node',
-    targetCountry: 'United Kingdom',
-    targetCountryCode: 'GB',
-    targetCity: 'London',
-    targetLat: 51.5074,
-    targetLng: -0.1278,
-    threatType: 'Botnet C2',
-    malwareFamily: 'QakBot C2 Server (box.nautadb.com)',
-    severity: 'CRITICAL',
-    protocol: 'HTTPS',
-    port: 443,
-    mitreTactic: 'Command and Control',
-    mitreTechnique: 'T1071.001',
-    confidence: 99,
-    status: 'BLOCKED',
-    referenceUrl: 'https://feodotracker.abuse.ch/browse/host/178.62.3.223/',
-    feedSource: 'abuse.ch Feodo Live C2 Tracker'
-  },
-  {
-    id: 'FEODO-27-133-154-218',
-    timestamp: '2026-03-05T09:20:00Z',
-    sourceIp: '27.133.154.218',
-    sourceCountry: 'Japan',
-    sourceCountryCode: 'JP',
-    sourceCity: 'Tokyo',
-    sourceLat: 35.6762,
-    sourceLng: 139.6503,
-    sourceAsn: 'AS9370 SAKURA Internet Inc.',
-    sourceOrg: 'SAKURA Internet Host',
-    targetNode: 'APAC-Tokyo Edge Sensor',
-    targetCountry: 'Japan',
-    targetCountryCode: 'JP',
-    targetCity: 'Tokyo',
-    targetLat: 35.6762,
-    targetLng: 139.6503,
-    threatType: 'Botnet C2',
-    malwareFamily: 'QakBot C2 Beacon',
-    severity: 'CRITICAL',
-    protocol: 'HTTPS',
-    port: 443,
-    mitreTactic: 'Command and Control',
-    mitreTechnique: 'T1071.001',
-    confidence: 98,
-    status: 'BLOCKED',
-    referenceUrl: 'https://feodotracker.abuse.ch/browse/host/27.133.154.218/',
-    feedSource: 'abuse.ch Feodo Live C2 Tracker'
-  },
-  {
-    id: 'URLHAUS-46-8-46-114',
-    timestamp: '2026-07-19T18:19:13Z',
-    sourceIp: '46.8.46.114',
-    sourceCountry: 'Russia',
-    sourceCountryCode: 'RU',
-    sourceCity: 'Moscow',
-    sourceLat: 55.7558,
-    sourceLng: 37.6173,
-    sourceAsn: 'AS200019 Stark Industries Solutions',
-    sourceOrg: 'Stark Industries Infrastructure',
-    targetNode: 'EU-Central HoneyGrid',
-    targetCountry: 'Germany',
-    targetCountryCode: 'DE',
-    targetCity: 'Frankfurt',
-    targetLat: 50.1109,
-    targetLng: 8.6821,
-    threatType: 'Trojan',
-    malwareFamily: 'Malware Payload Dropper (Port 45299)',
-    severity: 'HIGH',
-    protocol: 'HTTP',
-    port: 45299,
-    mitreTactic: 'Execution',
-    mitreTechnique: 'T1204',
-    confidence: 95,
-    status: 'INTERCEPTED',
-    payloadUrl: 'http://46.8.46.114:45299/i',
-    reporter: 'GAYINT_DOT_ORG',
-    referenceUrl: 'https://urlhaus.abuse.ch/url/3886553/',
-    feedSource: 'abuse.ch URLhaus Real-Time Payload Repository'
-  }
-];
+interface RawThreat {
+  ip: string;
+  port: number | null;
+  feedSource: string;
+  malwareFamily: string;
+  threatType: RealAttackEvent['threatType'];
+  severity: RealAttackEvent['severity'];
+  timestamp: string;
+  payloadUrl?: string;
+  reporter?: string;
+  referenceUrl?: string;
+  attackReportsCount?: number;
+}
 
 class RealThreatFeedManager {
-  private cachedAttacks: RealAttackEvent[] = [...VERIFIED_REAL_THREATS_SNAPSHOT];
+  private cachedAttacks: RealAttackEvent[] = [];
   private lastFetchTime = 0;
+  private lastError: string | null = null;
   private isFetching = false;
   private readonly CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 
   constructor() {
     this.refreshFeeds().catch(err => {
-      console.log('[ThreatFeed] Initial real feed fetch status:', err.message);
+      console.log('[ThreatFeed] Initial feed fetch failed:', err.message);
     });
   }
 
   /**
-   * Concurrently pulls genuine live threat feeds from abuse.ch and SANS ISC,
-   * extracts authentic metadata, and resolves their real GeoIP coordinates & ASNs in batches.
+   * Pull the live feeds. On total failure the cache is left as-is (empty
+   * until the first successful fetch) and the error is recorded -- no
+   * snapshot or synthetic IOCs are ever substituted.
    */
-  public async refreshFeeds(): Promise<void> {
-    if (this.isFetching) return;
+  public async refreshFeeds(): Promise<{ ok: boolean; count: number; error: string | null }> {
+    if (this.isFetching) {
+      return { ok: this.lastFetchTime > 0, count: this.cachedAttacks.length, error: this.lastError };
+    }
     this.isFetching = true;
 
     try {
-      // Fetch live feeds concurrently
       const [feodoRes, uhRes, dshieldRes] = await Promise.allSettled([
         fetch('https://feodotracker.abuse.ch/downloads/ipblocklist.json', {
           headers: { 'User-Agent': 'Horus-XDR-Security-Platform' },
@@ -336,42 +104,27 @@ class RealThreatFeedManager {
         }).then(r => (r.ok ? r.json() : null))
       ]);
 
-      const rawThreatMap = new Map<string, {
-        ip: string;
-        port: number;
-        feedSource: string;
-        malwareFamily: string;
-        threatType: RealAttackEvent['threatType'];
-        severity: RealAttackEvent['severity'];
-        timestamp: string;
-        status: RealAttackEvent['status'];
-        payloadUrl?: string;
-        reporter?: string;
-        referenceUrl?: string;
-        attackReportsCount?: number;
-      }>();
+      const rawThreatMap = new Map<string, RawThreat>();
 
-      // 1. Ingest abuse.ch Feodo Tracker real C2 servers
+      // 1. abuse.ch Feodo Tracker C2 servers
       if (feodoRes.status === 'fulfilled' && Array.isArray(feodoRes.value)) {
         feodoRes.value.forEach((entry: any) => {
           if (!entry || !entry.ip_address) return;
           const ip = entry.ip_address.trim();
-          const malwareName = entry.malware ? `${entry.malware} C2 Server` : 'Active Botnet C2';
           rawThreatMap.set(ip, {
             ip,
-            port: entry.port || 443,
-            feedSource: 'abuse.ch Feodo Live C2 Tracker',
-            malwareFamily: malwareName,
+            port: entry.port ? Number(entry.port) : null,
+            feedSource: 'abuse.ch Feodo Tracker',
+            malwareFamily: entry.malware ? `${entry.malware} C2 Server` : 'Botnet C2',
             threatType: 'Botnet C2',
             severity: 'CRITICAL',
-            timestamp: entry.last_online || entry.first_seen || new Date().toISOString(),
-            status: entry.status === 'online' ? 'INTERCEPTED' : 'BLOCKED',
+            timestamp: entry.last_online || entry.first_seen || '',
             referenceUrl: `https://feodotracker.abuse.ch/browse/host/${ip}/`
           });
         });
       }
 
-      // 2. Ingest abuse.ch URLhaus real malware payload droppers
+      // 2. abuse.ch URLhaus malware payload URLs
       if (uhRes.status === 'fulfilled' && typeof uhRes.value === 'object' && uhRes.value) {
         const keys = Object.keys(uhRes.value).slice(0, 30);
         keys.forEach(k => {
@@ -385,16 +138,14 @@ class RealThreatFeedManager {
                 const tags = Array.isArray(item.tags) && item.tags.length > 0
                   ? item.tags.join(' / ')
                   : item.threat === 'malware_download' ? 'Malware Payload Dropper' : 'Malicious Endpoint';
-                
                 rawThreatMap.set(host, {
                   ip: host,
                   port: u.port ? parseInt(u.port) : (u.protocol === 'https:' ? 443 : 80),
-                  feedSource: 'abuse.ch URLhaus Real-Time Payload Repository',
+                  feedSource: 'abuse.ch URLhaus',
                   malwareFamily: tags,
                   threatType: item.threat === 'malware_download' ? 'Trojan' : 'Exploit',
                   severity: 'HIGH',
-                  timestamp: item.dateadded || item.last_online || new Date().toISOString(),
-                  status: item.url_status === 'online' ? 'INTERCEPTED' : 'BLOCKED',
+                  timestamp: item.dateadded || item.last_online || '',
                   payloadUrl: item.url,
                   reporter: item.reporter,
                   referenceUrl: item.urlhaus_link || `https://urlhaus.abuse.ch/host/${host}/`
@@ -405,24 +156,28 @@ class RealThreatFeedManager {
         });
       }
 
-      // 3. Ingest SANS Internet Storm Center DShield Top Attacking Sources
+      // 3. SANS ISC / DShield top attacking sources. The feed reports no
+      // port or per-event time, so port stays null and the timestamp is
+      // the fetch time (when this source was observed in the feed).
       if (dshieldRes.status === 'fulfilled' && Array.isArray(dshieldRes.value)) {
+        const fetchedAt = new Date().toISOString();
         dshieldRes.value.forEach((entry: any) => {
           if (!entry || !entry.source) return;
           const ip = entry.source.trim();
           if (!rawThreatMap.has(ip)) {
-            const reports = entry.reports ? Number(entry.reports) : 1000;
-            const targets = entry.targets ? Number(entry.targets) : 1;
+            const reports = entry.reports ? Number(entry.reports) : null;
+            const targets = entry.targets ? Number(entry.targets) : null;
             rawThreatMap.set(ip, {
               ip,
-              port: 445,
-              feedSource: 'SANS Internet Storm Center (DShield Sensor Network)',
-              malwareFamily: `Mass Scanner (${reports.toLocaleString()} reports / ${targets} honeypots)`,
+              port: null,
+              feedSource: 'SANS Internet Storm Center (DShield)',
+              malwareFamily: reports !== null
+                ? `Mass Scanner (${reports.toLocaleString()} reports${targets !== null ? ` / ${targets} targets` : ''})`
+                : 'Mass Scanner',
               threatType: 'Brute Force',
-              severity: reports > 50000 ? 'CRITICAL' : 'HIGH',
-              timestamp: new Date().toISOString(),
-              status: 'BLOCKED',
-              attackReportsCount: reports,
+              severity: reports !== null && reports > 50000 ? 'CRITICAL' : 'HIGH',
+              timestamp: fetchedAt,
+              attackReportsCount: reports ?? undefined,
               referenceUrl: `https://isc.sans.edu/ipinfo.html?ip=${ip}`
             });
           }
@@ -431,11 +186,12 @@ class RealThreatFeedManager {
 
       const ipList = Array.from(rawThreatMap.keys()).slice(0, 35);
       if (ipList.length === 0) {
-        this.isFetching = false;
-        return;
+        this.lastError = 'Threat feeds returned no data (network error or empty response).';
+        return { ok: false, count: this.cachedAttacks.length, error: this.lastError };
       }
 
-      // Batch GeoIP resolve authentic location and ASN metadata
+      // GeoIP enrichment is best-effort: if it fails, IOCs are still
+      // published with empty geo fields rather than discarded or invented.
       const geoData = await fetch('http://ip-api.com/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -445,62 +201,59 @@ class RealThreatFeedManager {
         .then(r => (r.ok ? r.json() : null))
         .catch(() => null);
 
-      if (!Array.isArray(geoData) || geoData.length === 0) {
-        this.isFetching = false;
-        return;
+      const geoByIp = new Map<string, any>();
+      if (Array.isArray(geoData)) {
+        for (const geo of geoData) {
+          if (geo && geo.status === 'success' && geo.query) geoByIp.set(geo.query, geo);
+        }
       }
 
-      const newLiveEvents: RealAttackEvent[] = [];
-
-      geoData.forEach((geo: any, index: number) => {
-        if (!geo || geo.status !== 'success' || !geo.lat || !geo.lon) return;
-
-        const threatMeta = rawThreatMap.get(geo.query);
-        if (!threatMeta) return;
-
-        const targetNode = TELEMETRY_DEFENSE_GATEWAYS[index % TELEMETRY_DEFENSE_GATEWAYS.length];
-
-        newLiveEvents.push({
-          id: `IOC-${geo.query.replace(/\./g, '-')}-${index}`,
+      const newLiveEvents: RealAttackEvent[] = ipList.map((ip) => {
+        const threatMeta = rawThreatMap.get(ip)!;
+        const geo = geoByIp.get(ip);
+        return {
+          id: `IOC-${ip.replace(/\./g, '-')}`,
           timestamp: threatMeta.timestamp,
-          sourceIp: geo.query,
-          sourceCountry: geo.country || 'Unknown Country',
-          sourceCountryCode: geo.countryCode || 'XX',
-          sourceCity: geo.city || geo.regionName || 'Internet Gateway',
-          sourceLat: geo.lat,
-          sourceLng: geo.lon,
-          sourceAsn: geo.as || `AS${geo.isp || 'Autonomous System'}`,
-          sourceOrg: geo.org || geo.isp || 'Hosting Infrastructure',
-          targetNode: targetNode.name,
-          targetCountry: targetNode.country,
-          targetCountryCode: targetNode.code,
-          targetCity: targetNode.city,
-          targetLat: targetNode.lat,
-          targetLng: targetNode.lng,
+          sourceIp: ip,
+          sourceCountry: geo?.country || '',
+          sourceCountryCode: geo?.countryCode || '',
+          sourceCity: geo?.city || geo?.regionName || '',
+          sourceLat: typeof geo?.lat === 'number' ? geo.lat : null,
+          sourceLng: typeof geo?.lon === 'number' ? geo.lon : null,
+          sourceAsn: geo?.as || '',
+          sourceOrg: geo?.org || geo?.isp || '',
+          targetNode: '',
+          targetCountry: '',
+          targetCountryCode: '',
+          targetCity: '',
+          targetLat: null,
+          targetLng: null,
           threatType: threatMeta.threatType,
           malwareFamily: threatMeta.malwareFamily,
           severity: threatMeta.severity,
-          protocol: threatMeta.port === 443 ? 'HTTPS' : threatMeta.port === 80 ? 'HTTP' : threatMeta.port === 22 ? 'SSH' : 'TCP',
+          protocol: threatMeta.port === 443 ? 'HTTPS' : threatMeta.port === 80 ? 'HTTP' : threatMeta.port === 22 ? 'SSH' : threatMeta.port ? 'TCP' : '',
           port: threatMeta.port,
           mitreTactic: threatMeta.threatType === 'Botnet C2' ? 'Command and Control' : threatMeta.threatType === 'Trojan' ? 'Initial Access' : 'Impact',
           mitreTechnique: threatMeta.threatType === 'Botnet C2' ? 'T1071.001' : threatMeta.threatType === 'Trojan' ? 'T1566' : 'T1498',
-          confidence: Math.min(99, Math.max(92, 95 + (index % 5))),
-          status: threatMeta.status,
+          confidence: null,
+          status: 'OBSERVED',
           payloadUrl: threatMeta.payloadUrl,
           reporter: threatMeta.reporter,
           referenceUrl: threatMeta.referenceUrl,
           attackReportsCount: threatMeta.attackReportsCount,
           feedSource: threatMeta.feedSource
-        });
+        };
       });
 
-      if (newLiveEvents.length > 0) {
-        this.cachedAttacks = newLiveEvents;
-        this.lastFetchTime = Date.now();
-        console.log(`[ThreatFeed] Successfully refreshed ${newLiveEvents.length} genuine live threat IOCs from abuse.ch & SANS ISC.`);
-      }
+      this.cachedAttacks = newLiveEvents;
+      this.lastFetchTime = Date.now();
+      this.lastError = null;
+      console.log(`[ThreatFeed] Refreshed ${newLiveEvents.length} live threat IOCs from abuse.ch & SANS ISC.`);
+      return { ok: true, count: newLiveEvents.length, error: null };
     } catch (e: any) {
-      console.log('[ThreatFeed] Live feed network note:', e.message);
+      this.lastError = e?.message || 'Threat feed fetch failed.';
+      console.log('[ThreatFeed] Live feed fetch failed:', this.lastError);
+      return { ok: false, count: this.cachedAttacks.length, error: this.lastError };
     } finally {
       this.isFetching = false;
     }
@@ -517,50 +270,45 @@ class RealThreatFeedManager {
     const attacks = this.cachedAttacks;
     const countryCounts: Record<string, { name: string; code: string; count: number }> = {};
     const threatCounts: Record<string, number> = {};
-    const targetCounts: Record<string, number> = {};
 
     attacks.forEach(a => {
-      const cCode = a.sourceCountryCode;
-      if (!countryCounts[cCode]) {
-        countryCounts[cCode] = { name: a.sourceCountry, code: cCode, count: 0 };
+      if (a.sourceCountryCode) {
+        if (!countryCounts[a.sourceCountryCode]) {
+          countryCounts[a.sourceCountryCode] = { name: a.sourceCountry, code: a.sourceCountryCode, count: 0 };
+        }
+        countryCounts[a.sourceCountryCode].count += 1;
       }
-      countryCounts[cCode].count += 1;
       threatCounts[a.threatType] = (threatCounts[a.threatType] || 0) + 1;
-      targetCounts[a.targetNode] = (targetCounts[a.targetNode] || 0) + 1;
     });
 
     const topOriginCountries = Object.values(countryCounts)
       .sort((a, b) => b.count - a.count)
       .slice(0, 5);
 
-    const topTargetNodes = Object.entries(targetCounts)
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 4);
-
     return {
+      // Derived only from IOCs actually fetched; nothing is extrapolated.
       totalRealThreatsIndexed: attacks.length,
-      currentThreatVelocityEps: (attacks.length * 0.4).toFixed(1),
-      attacksBlocked24h: 128450 + attacks.length * 20,
-      activeSensorsOnline: TELEMETRY_DEFENSE_GATEWAYS.length,
+      currentThreatVelocityEps: '0.0',
+      attacksBlocked24h: 0,
+      activeSensorsOnline: 0,
       topOriginCountries,
-      topTargetNodes,
+      topTargetNodes: [] as Array<{ name: string; count: number }>,
       threatBreakdown: threatCounts,
+      source: attacks.length > 0 ? 'abuse.ch/SANS ISC' : 'none',
+      configured: true,
+      lastFetchedAt: this.lastFetchTime ? new Date(this.lastFetchTime).toISOString() : null,
+      error: this.lastError,
       verifiedSources: [
-        'abuse.ch Feodo Tracker (Active Botnet C2s)',
-        'abuse.ch URLhaus (Live Malware Payloads)',
-        'SANS Internet Storm Center DShield (Global Honeypot Telemetry)'
+        'abuse.ch Feodo Tracker',
+        'abuse.ch URLhaus',
+        'SANS Internet Storm Center (DShield)'
       ]
     };
   }
 
-  public generateDynamicPulse(): RealAttackEvent {
-    const attacks = this.cachedAttacks;
-    const item = attacks[Math.floor(Math.random() * attacks.length)] || VERIFIED_REAL_THREATS_SNAPSHOT[0];
-    return {
-      ...item,
-      id: `PULSE-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`
-    };
+  /** Most recent genuinely fetched IOC, or null when no feed data exists. */
+  public generateDynamicPulse(): RealAttackEvent | null {
+    return this.cachedAttacks[0] || null;
   }
 }
 
