@@ -36,7 +36,7 @@ import { HorusDataPlatformView } from './components/views/HorusDataPlatformView'
 import { HorusContentPacksView } from './components/views/HorusContentPacksView';
 
 import { api } from './services/api';
-import { auth, onAuthStateChanged, signOut, subscribeToAgents } from './services/firebase';
+import { fetchCurrentUser, logout } from './services/auth';
 import { DashboardData } from './types';
 
 export default function App() {
@@ -63,7 +63,7 @@ export default function App() {
     return (localStorage.getItem('eoh_theme_mode') as 'dark' | 'light' | 'auto') || 'dark';
   });
 
-  // Session is established only by Firebase Auth (see onAuthStateChanged below).
+  // Session is established only by the server (see fetchCurrentUser below).
   // A value in localStorage alone must never grant access.
   const [currentUser, setCurrentUser] = useState<{ email: string; name: string; uid?: string } | null>(null);
   const [isAuthChecking, setIsAuthChecking] = useState(true);
@@ -96,36 +96,19 @@ export default function App() {
     return () => mediaQuery.removeEventListener('change', handleSystemChange);
   }, [themeMode]);
 
-  // Monitor Firebase Auth state
+  // Validate any stored session token against the server on load.
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      if (firebaseUser && firebaseUser.email) {
-        const u = {
-          email: firebaseUser.email,
-          name: firebaseUser.displayName || firebaseUser.email.split('@')[0],
-          uid: firebaseUser.uid
-        };
-        setCurrentUser(u);
-        localStorage.setItem('eoh_operator_user', JSON.stringify(u));
-      } else {
-        // No real Firebase session (or no email on it): no access, and clear
-        // any stale/fabricated local session left by older builds.
-        setCurrentUser(null);
-        localStorage.removeItem('eoh_operator_user');
-      }
+    let cancelled = false;
+    fetchCurrentUser().then((user) => {
+      if (cancelled) return;
+      setCurrentUser(user);
       setIsAuthChecking(false);
     });
-
-    return () => unsubscribe();
+    return () => { cancelled = true; };
   }, []);
 
   const handleLogout = async () => {
-    try {
-      await signOut(auth);
-    } catch (e) {
-      console.error(e);
-    }
-    localStorage.removeItem('eoh_operator_user');
+    await logout();
     setCurrentUser(null);
   };
 
@@ -192,31 +175,14 @@ export default function App() {
   useEffect(() => {
     if (currentUser) {
       reloadData();
-
-      // Real-time synchronization for security agents across laptop / home / cloud sessions
-      const unsubscribeAgents = subscribeToAgents((firestoreAgents) => {
-        if (firestoreAgents && firestoreAgents.length > 0) {
-          setData(prev => {
-            const currentAgents: any[] = prev.agents || [];
-            const agentMap = new Map<string, any>();
-            currentAgents.forEach(a => { if (a?.id) agentMap.set(String(a.id), a); });
-            firestoreAgents.forEach(f => {
-              if (f?.id) {
-                const id = String(f.id);
-                agentMap.set(id, { ...(agentMap.get(id) || {}), ...f });
-              }
-            });
-            return {
-              ...prev,
-              agents: Array.from(agentMap.values())
-            };
-          });
-        }
-      });
-
-      return () => {
-        if (unsubscribeAgents) unsubscribeAgents();
-      };
+      // Agents live in the server database now; refresh periodically so
+      // enrollments from other sessions/hosts show up without a reload.
+      const interval = setInterval(() => {
+        api.getAgents()
+          .then((agents) => setData(prev => ({ ...prev, agents })))
+          .catch(() => undefined);
+      }, 30000);
+      return () => clearInterval(interval);
     }
   }, [currentUser, reloadData]);
 

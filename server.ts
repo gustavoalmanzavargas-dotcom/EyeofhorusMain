@@ -25,6 +25,15 @@ import {
 import { realThreatFeedService } from './services/realThreatFeedService';
 import { initDb } from './server/db/index';
 import { loadState, persistState, type StateSnapshot } from './server/db/stateStore';
+import {
+  verifyCredentials,
+  createAuthUser,
+  findAuthUserByEmail,
+  findAuthUserById,
+  issueToken,
+  verifyToken,
+  seedAdminFromEnv,
+} from './server/auth';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -32,10 +41,13 @@ const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
 // ---------------------------------------------------------------------------
 // API authentication, CORS, and secret handling
 //
-// Every /api/* route requires a Firebase ID token
-// (Authorization: Bearer <token>) verified against Google's public JWKS for
-// FIREBASE_PROJECT_ID, except:
-//   - GET /api/health (public liveness probe, no data), and
+// Every /api/* route requires a server-issued session token
+// (Authorization: Bearer <JWT> from POST /api/auth/login; local accounts
+// with argon2-hashed passwords in the database -- see server/auth.ts),
+// except:
+//   - GET /api/health (public liveness probe, no data),
+//   - POST /api/auth/login and /api/auth/register (register is gated:
+//     off unless ALLOW_PUBLIC_SIGNUP=true or the email is allowlisted), and
 //   - agent endpoints (enroll / heartbeat / inventory / installer scripts),
 //     which accept the existing per-agent registration key via the
 //     `x-agent-key` header (enroll also accepts the legacy body `key` field
@@ -46,16 +58,14 @@ const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
 // CORS is same-origin by default; cross-origin browser access must be
 // allowlisted explicitly via CORS_ORIGINS (comma-separated origins).
 // ---------------------------------------------------------------------------
-const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'notional-emblem-vf6jr';
-const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const AGENT_ENROLLMENT_KEY = process.env.AGENT_ENROLLMENT_KEY || '';
-// Optional operator allowlist. The Firebase project allows self sign-up, so
-// without this any Firebase account would pass authentication. Set
-// ALLOWED_USER_EMAILS (and/or ALLOWED_USER_UIDS) to the operator account(s).
+// Optional operator allowlist. When set, only these accounts may use the
+// API (and may self-register). ALLOWED_USER_UIDS matches local account IDs.
 const ALLOWED_USER_EMAILS = (process.env.ALLOWED_USER_EMAILS || '')
   .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
 const ALLOWED_USER_UIDS = (process.env.ALLOWED_USER_UIDS || '')
   .split(',').map((u) => u.trim()).filter(Boolean);
+const ALLOW_PUBLIC_SIGNUP = /^(1|true|yes)$/i.test(process.env.ALLOW_PUBLIC_SIGNUP || '');
 const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
   .split(',').map((o) => o.trim()).filter(Boolean);
 if (process.env.NODE_ENV !== 'production') {
@@ -131,55 +141,6 @@ function mergeIntegrations(current: any, update: any): any {
 function sanitizeSystemConfig(config: any): any {
   return { ...config, webhookUrl: maskSecret(config?.webhookUrl) };
 }
-
-// --- Firebase ID token verification (RS256 against Google's JWKS) ---
-let jwksCache: { keys: any[]; expiresAt: number } | null = null;
-
-async function fetchFirebaseJwks(force = false): Promise<any[]> {
-  if (!force && jwksCache && jwksCache.expiresAt > Date.now()) return jwksCache.keys;
-  const res = await fetch(FIREBASE_JWKS_URL);
-  if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
-  const body: any = await res.json();
-  const maxAge = Number(/max-age=(\d+)/.exec(res.headers.get('cache-control') || '')?.[1] || 3600);
-  jwksCache = { keys: body.keys || [], expiresAt: Date.now() + maxAge * 1000 };
-  return jwksCache.keys;
-}
-
-function base64UrlJson(segment: string): any {
-  return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
-}
-
-async function verifyFirebaseIdToken(token: string): Promise<any> {
-  const parts = token.split('.');
-  if (parts.length !== 3) throw new Error('Malformed token');
-  const header = base64UrlJson(parts[0]);
-  const payload = base64UrlJson(parts[1]);
-  if (header.alg !== 'RS256' || !header.kid) throw new Error('Unexpected token header');
-  const now = Math.floor(Date.now() / 1000);
-  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) throw new Error('Bad issuer');
-  if (payload.aud !== FIREBASE_PROJECT_ID) throw new Error('Bad audience');
-  if (!payload.sub || typeof payload.sub !== 'string') throw new Error('Missing subject');
-  if (typeof payload.exp !== 'number' || payload.exp < now - 30) throw new Error('Token expired');
-  if (typeof payload.iat !== 'number' || payload.iat > now + 30) throw new Error('Token issued in the future');
-
-  let keys = await fetchFirebaseJwks();
-  let jwk = keys.find((k) => k.kid === header.kid);
-  if (!jwk) { // key rotation: refetch once
-    keys = await fetchFirebaseJwks(true);
-    jwk = keys.find((k) => k.kid === header.kid);
-  }
-  if (!jwk) throw new Error('Unknown signing key');
-  const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' } as any);
-  const valid = crypto.verify(
-    'RSA-SHA256',
-    Buffer.from(`${parts[0]}.${parts[1]}`),
-    publicKey,
-    Buffer.from(parts[2], 'base64url')
-  );
-  if (!valid) throw new Error('Bad signature');
-  return payload;
-}
-
 
 // Lazy initialize Gemini API client
 let aiClient: GoogleGenAI | null = null;
@@ -482,6 +443,16 @@ async function initStateFromDb() {
     await saveState();
     console.log('[Eyeofhorus] Database initialized with current state.');
   }
+  const seededAdmin = await seedAdminFromEnv();
+  if (seededAdmin) ensureDirectoryUser(seededAdmin, 'r1');
+}
+
+// Keep the Users directory (Admin > Users) in step with auth accounts.
+function ensureDirectoryUser(account: { id: string; email: string; name: string }, roleId: string) {
+  if (!users.some((u) => String(u.email || '').toLowerCase() === account.email.toLowerCase())) {
+    users.push({ id: account.id, name: account.name, email: account.email, roleId });
+    saveState();
+  }
 }
 
 async function startServer() {
@@ -519,6 +490,7 @@ async function startServer() {
   // Authentication for every /api/* route (see notes at top of file).
   app.use('/api', async (req: any, res: any, next: any) => {
     if (req.method === 'GET' && req.path === '/health') return next();
+    if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
 
     const agentKey = req.get('x-agent-key') || '';
     const isAgentRoute =
@@ -546,16 +518,18 @@ async function startServer() {
     const bearer = /^Bearer\s+(.+)$/i.exec(authHeader)?.[1];
     if (!bearer) {
       res.setHeader('WWW-Authenticate', 'Bearer');
-      return res.status(401).json({ error: 'Unauthorized: Firebase ID token required' });
+      return res.status(401).json({ error: 'Unauthorized: session token required' });
     }
     try {
-      const payload = await verifyFirebaseIdToken(bearer.trim());
+      const payload = await verifyToken(bearer.trim());
+      const account = await findAuthUserById(payload.sub);
+      if (!account || account.disabled) throw new Error('Account no longer active');
       if ((ALLOWED_USER_EMAILS.length || ALLOWED_USER_UIDS.length) &&
-          !ALLOWED_USER_UIDS.includes(payload.sub) &&
-          !ALLOWED_USER_EMAILS.includes(String(payload.email || '').toLowerCase())) {
+          !ALLOWED_USER_UIDS.includes(account.id) &&
+          !ALLOWED_USER_EMAILS.includes(account.email.toLowerCase())) {
         return res.status(403).json({ error: 'Forbidden: account is not an authorized operator' });
       }
-      req.auth = { uid: payload.sub, email: payload.email || null };
+      req.auth = { uid: account.id, email: account.email, role: account.role };
       return next();
     } catch {
       res.setHeader('WWW-Authenticate', 'Bearer');
@@ -596,6 +570,76 @@ async function startServer() {
   // Health
   app.get('/api/health', (req, res) => {
     res.json({ status: 'ok', time: new Date().toISOString(), server: systemConfig.serverName });
+  });
+
+  // --- Local operator authentication ---
+  const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+  function loginRateLimited(key: string): boolean {
+    const now = Date.now();
+    const entry = loginAttempts.get(key);
+    if (!entry || entry.resetAt < now) {
+      loginAttempts.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
+      return false;
+    }
+    entry.count += 1;
+    return entry.count > 20;
+  }
+
+  app.post('/api/auth/login', async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+    if (loginRateLimited(`${req.ip}:${email}`)) {
+      return res.status(429).json({ error: 'Too many failed attempts. Please wait a moment and try again.' });
+    }
+    const account = await verifyCredentials(email, password);
+    if (!account) {
+      return res.status(401).json({ error: 'Invalid security credentials. Please check your email and password.' });
+    }
+    if ((ALLOWED_USER_EMAILS.length || ALLOWED_USER_UIDS.length) &&
+        !ALLOWED_USER_UIDS.includes(account.id) &&
+        !ALLOWED_USER_EMAILS.includes(account.email.toLowerCase())) {
+      return res.status(403).json({ error: 'Forbidden: account is not an authorized operator' });
+    }
+    const token = await issueToken(account);
+    res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: account.role } });
+  });
+
+  app.post('/api/auth/register', async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const name = String(req.body?.name || '').trim();
+    if (!ALLOW_PUBLIC_SIGNUP && !ALLOWED_USER_EMAILS.includes(email)) {
+      return res.status(403).json({
+        error: 'Registration is disabled. Please contact your administrator for an operator account.',
+      });
+    }
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (password.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    }
+    if (await findAuthUserByEmail(email)) {
+      return res.status(409).json({ error: 'An operator account with this email address already exists.' });
+    }
+    const account = await createAuthUser({ email, password, name: name || undefined, role: 'operator' });
+    ensureDirectoryUser(account, 'r2');
+    const token = await issueToken(account);
+    res.status(201).json({ token, user: { email: account.email, name: account.name, uid: account.id, role: account.role } });
+  });
+
+  app.get('/api/auth/me', async (req: any, res) => {
+    const account = await findAuthUserById(req.auth?.uid || '');
+    if (!account) return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
+    res.json({ user: { email: account.email, name: account.name, uid: account.id, role: account.role } });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    // Stateless JWT session: the client discards the token.
+    res.json({ success: true });
   });
 
   // Dashboard
