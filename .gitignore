@@ -18,6 +18,10 @@ dist-ssr
 
 # Runtime persistence (local SQLite database / legacy JSON state)
 data/
+
+# Database backups (contain password/API-key hashes -- never commit)
+backups/
+*.dump
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal

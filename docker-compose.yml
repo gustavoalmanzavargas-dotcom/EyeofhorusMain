@@ -1,4 +1,15 @@
-# Development / testing databases for Eyeofhorus.
+# Eyeofhorus: production-style app + PostgreSQL, plus dev/test databases.
+#
+# Full stack (app + PostgreSQL, the recommended deployment):
+#   JWT_SECRET="$(openssl rand -base64 48)" \
+#   ADMIN_EMAIL=you@example.com ADMIN_PASSWORD='<strong password>' \
+#   docker compose up -d --build
+#   # then open http://localhost:3000
+# The app refuses to boot in production without JWT_SECRET (see README).
+# Set POSTGRES_PASSWORD to a real secret for anything beyond local use;
+# the defaults below are development-only.
+#
+# Databases only (for local development against `npm run dev`):
 #
 # PostgreSQL (primary, recommended):
 #   docker compose up -d postgres
@@ -13,18 +24,59 @@
 #   docker compose --profile mysql up -d mysql
 #   DATABASE_URL=mysql://eyeofhorus:eyeofhorus@localhost:3306/eyeofhorus npm run dev
 #
-# These credentials are for local development only -- never use them in
-# production. With no DATABASE_URL set, the app uses a local SQLite file.
+# Default credentials are for local development only -- never use them
+# in production. Database ports are bound to 127.0.0.1 only; the app
+# reaches PostgreSQL over the internal Compose network. With no DATABASE_URL set, `npm run dev` uses SQLite.
 
 services:
+  app:
+    build: .
+    image: eyeofhorus:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      # PostgreSQL is the primary database. To use SQL Server / MySQL /
+      # SQLite instead, override DATABASE_URL (see .env.example) and start
+      # the matching profile service.
+      DATABASE_URL: postgres://eyeofhorus:${POSTGRES_PASSWORD:-eyeofhorus}@postgres:5432/eyeofhorus
+      # Required in production; generate with: openssl rand -base64 48
+      JWT_SECRET: ${JWT_SECRET:-}
+      # First admin, seeded on boot if the account does not exist yet.
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_NAME: ${ADMIN_NAME:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      AGENT_ENROLLMENT_KEY: ${AGENT_ENROLLMENT_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      # Set to 1 only behind a reverse proxy you control (see README).
+      TRUST_PROXY: ${TRUST_PROXY:-}
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    volumes:
+      # Only used if DATABASE_URL is switched to a SQLite file.
+      - eyeofhorus-data:/app/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
   postgres:
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: eyeofhorus
       POSTGRES_USER: eyeofhorus
-      POSTGRES_PASSWORD: eyeofhorus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-eyeofhorus}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - eyeofhorus-postgres:/var/lib/postgresql/data
     healthcheck:
@@ -40,7 +92,7 @@ services:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: "Eyeofhorus_Dev1"
     ports:
-      - "1433:1433"
+      - "127.0.0.1:1433:1433"
     volumes:
       - eyeofhorus-mssql:/var/opt/mssql
 
@@ -53,7 +105,7 @@ services:
       MYSQL_PASSWORD: eyeofhorus
       MYSQL_ROOT_PASSWORD: eyeofhorus-root
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     volumes:
       - eyeofhorus-mysql:/var/lib/mysql
     healthcheck:
@@ -63,6 +115,7 @@ services:
       retries: 10
 
 volumes:
+  eyeofhorus-data:
   eyeofhorus-postgres:
   eyeofhorus-mssql:
   eyeofhorus-mysql:

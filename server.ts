@@ -3,7 +3,6 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import {
   hscEvents,
@@ -34,6 +33,14 @@ import {
   verifyToken,
   seedAdminFromEnv,
 } from './server/auth';
+import {
+  validateProductionEnv,
+  installHardening,
+  readinessHandler,
+  apiNotFound,
+  errorHandler,
+  installGracefulShutdown,
+} from './server/hardening';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -456,8 +463,12 @@ function ensureDirectoryUser(account: { id: string; email: string; name: string 
 }
 
 async function startServer() {
+  validateProductionEnv();
   await initStateFromDb();
   const app = express();
+  // Security headers, structured logging, rate limiting, body size limits
+  // (includes the JSON/urlencoded parsers) -- see server/hardening.ts.
+  installHardening(app);
   app.use(cors({
     origin: (origin, callback) => {
       // Same-origin / non-browser requests send no Origin (or one the
@@ -468,7 +479,6 @@ async function startServer() {
     },
     credentials: false,
   }));
-  app.use(express.json());
 
   // Write-through persistence: after any successful mutating /api request,
   // store the full state snapshot in the database before the response is
@@ -489,7 +499,7 @@ async function startServer() {
 
   // Authentication for every /api/* route (see notes at top of file).
   app.use('/api', async (req: any, res: any, next: any) => {
-    if (req.method === 'GET' && req.path === '/health') return next();
+    if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready')) return next();
     if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
 
     const agentKey = req.get('x-agent-key') || '';
@@ -571,6 +581,9 @@ async function startServer() {
   app.get('/api/health', (req, res) => {
     res.json({ status: 'ok', time: new Date().toISOString(), server: systemConfig.serverName });
   });
+
+  // Readiness: process is up AND the database answers (see hardening.ts).
+  app.get('/api/ready', readinessHandler);
 
   // --- Local operator authentication ---
   const loginAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -2509,8 +2522,14 @@ Return strictly a valid JSON object representing the HSC mapping.`;
 
 
 
+  // Unknown API routes get a JSON 404, not the SPA shell.
+  app.use('/api', apiNotFound);
+
   // Vite middleware in development
   if (process.env.NODE_ENV !== 'production') {
+    // Lazy import: vite is a devDependency and must not be required by the
+    // production bundle (the Docker image prunes devDependencies).
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa'
@@ -2524,11 +2543,16 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  // Final error handler: generic client responses, internals in logs only.
+  app.use(errorHandler);
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
+  installGracefulShutdown(server);
 }
 
 startServer().catch(err => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', err instanceof Error ? err.message : err);
+  process.exit(1);
 });
