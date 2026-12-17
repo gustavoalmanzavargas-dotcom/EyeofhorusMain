@@ -5,7 +5,7 @@
 # Apple Developer ID.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.2.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.3.0)"
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"
 STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/payload/opt/eyeofhorus-agent/yara" "$STAGE/payload/Library/LaunchDaemons"
