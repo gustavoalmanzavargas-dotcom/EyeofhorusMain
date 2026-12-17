@@ -66,6 +66,11 @@ import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
   resetAgentChannel, enrichAgent,
 } from './server/agentChannel';
+import {
+  getNeuralState, setNeuralState, clearNeuralState, triageAlert, escalate,
+  neuralEnabled, anomalyScan,
+} from './server/neural/engine';
+import { registerNeuralRoutes } from './server/neural/routes';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -439,6 +444,7 @@ function snapshotState(): StateSnapshot {
       compliance: getComplianceState(),
       ingestionCounters,
       agentChannel: serializeAgentChannel(),
+      neural: getNeuralState(),
     },
   };
 }
@@ -561,6 +567,7 @@ function applyState(snapshot: StateSnapshot) {
     }
   }
   if (kv.agentChannel) restoreAgentChannel(kv.agentChannel);
+  if (kv.neural) setNeuralState(kv.neural);
 }
 
 /** Write the current in-memory state through to the database. */
@@ -652,6 +659,17 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
     existing.count = (existing.count || 1) + 1;
     existing.lastSeen = new Date().toISOString();
     existing.eventIds = [...(existing.eventIds || []), event.id].slice(-50);
+    // Repeat storms re-score: white noise that keeps firing can cross into
+    // escalation territory (severity 7+), and only then is it dispatched.
+    if (neuralEnabled() && existing.status !== 'New' &&
+        (existing.count === 20 || existing.count === 100)) {
+      const decision = triageAlert(existing, event);
+      if (decision.action === 'escalate') {
+        escalate(existing, decision, { dedupedCount: existing.count })
+          .then((rec) => { existing.deliveries = rec.deliveries; saveState(); })
+          .catch(() => {});
+      }
+    }
     return { alert: existing, deduped: true };
   }
   const createdAt = new Date().toISOString();
@@ -689,10 +707,22 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
     cases.unshift(c);
     alert.caseId = c.id;
   }
-  // Real outbound delivery (webhook/Slack/Teams/PagerDuty/Jira/email).
-  dispatchAlert(alert, systemConfig, integrationsConfig)
-    .then((results) => { alert.deliveries = results; if (results.length) saveState(); })
-    .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; });
+  // Neural engine severity/triage (server/neural/): severity 1-6 is
+  // auto-handled by the AI with audit (no outbound noise), 7+ escalates to
+  // Gustavo with full context over every configured channel. With
+  // NEURAL_ENABLED=false the pre-neural dispatch behavior is preserved.
+  if (neuralEnabled()) {
+    const decision = triageAlert(alert, event);
+    if (decision.action === 'escalate') {
+      escalate(alert, decision, { eventId: event.id })
+        .then((rec) => { alert.deliveries = rec.deliveries; saveState(); })
+        .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; });
+    }
+  } else {
+    dispatchAlert(alert, systemConfig, integrationsConfig)
+      .then((results) => { alert.deliveries = results; if (results.length) saveState(); })
+      .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; });
+  }
   return { alert, deduped: false };
 }
 
@@ -943,9 +973,15 @@ async function startServer() {
       const scopes: string[] = record.scopes?.length ? record.scopes : ['ingest'];
       const isIngestRoute = req.method === 'POST' &&
         ['/security-events', '/wazuh/ingest', '/ingest/events'].includes(req.path);
-      if (!isIngestRoute) return res.status(403).json({ error: 'Forbidden: API keys may only ingest events' });
-      if (!scopes.includes('ingest') && !scopes.includes('*'))
+      const isNeuralRoute = req.method === 'POST' &&
+        ['/neural/triage', '/neural/triage/batch', '/neural/score/event',
+         '/neural/score/file', '/neural/score/batch'].includes(req.path);
+      if (!isIngestRoute && !isNeuralRoute)
+        return res.status(403).json({ error: 'Forbidden: API keys may only ingest events and call neural triage/scoring' });
+      if (isIngestRoute && !scopes.includes('ingest') && !scopes.includes('*'))
         return res.status(403).json({ error: 'Forbidden: API key lacks the ingest scope' });
+      if (isNeuralRoute && !scopes.includes('neural') && !scopes.includes('ingest') && !scopes.includes('*'))
+        return res.status(403).json({ error: 'Forbidden: API key lacks the neural scope' });
       record.lastUsed = new Date().toISOString();
       req.auth = { apiKey: true, apiKeyName: record.name, scopes, role: 'api-key' };
       req.instanceId = record.instanceId || 'default';
@@ -1060,6 +1096,7 @@ async function startServer() {
     inventories = {};
     clearComplianceState();
     resetAgentChannel();
+    clearNeuralState();
     for (const collection of [hscEvents, hqlSavedQueries, timelineItems, entityProfiles,
       detectionRules, suppressionRules, securityExceptions, eventFilters, liveQueryPacks,
       attackDiscoveryStories, mlAnomalies, logSourceHealth, dataLifecycles, securityContentPacks]) {
@@ -2354,11 +2391,14 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   });
 
   app.get('/api/ml-anomalies', (req: any, res) => {
-    // Statistical baseline detection over real data — labeled as such,
-    // not presented as a trained ML model.
+    // Statistical baseline (labelled as such) + neural-engine isolation
+    // forest over per-entity behavioral vectors when enough telemetry
+    // exists. Each result carries its method; nothing is fabricated.
     const anomalies = statisticalAnomalies(scoped(req, hscEvents), scoped(req, securityAlerts));
-    mlAnomalies.length = 0; mlAnomalies.push(...anomalies as any[]);
-    res.json(anomalies);
+    const neural = neuralEnabled() ? anomalyScan() : { anomalies: [] as any[] };
+    const merged = [...neural.anomalies, ...anomalies];
+    mlAnomalies.length = 0; mlAnomalies.push(...merged as any[]);
+    res.json(merged);
   });
 
   // =========================================================================
@@ -2616,6 +2656,23 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getCases: () => cases,
     getAlerts: () => securityAlerts,
     getInstances: () => instances,
+  });
+
+  // Neural engine + AI white-noise triage (server/neural/): inference,
+  // training pipeline, feedback loop, uniform triage API for ticketing and
+  // other Cyverax Nova software. Operator/API-key authenticated above.
+  registerNeuralRoutes(app, {
+    getAlerts: () => securityAlerts,
+    getEvents: () => hscEvents,
+    getCases: () => cases,
+    getIpLists: () => ipLists,
+    getThreatHashes: () => threatIntelHashes,
+    getSystemConfig: () => systemConfig,
+    getIntegrations: () => integrationsConfig,
+    saveState,
+    dispatchAlert,
+    sendWebhook,
+    getAiClient,
   });
 
   // Unknown API routes get a JSON 404, not the SPA shell.
