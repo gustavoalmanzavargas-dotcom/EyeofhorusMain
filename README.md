@@ -32,6 +32,63 @@ The current builds are for authorized development and testing. Production, comme
 
 ## 📦 Getting Started
 
+### One-click installers (v0.1.0)
+
+The fastest way to run Eyeofhorus: download an installer from the
+[v0.1.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.1.0).
+Each installer is fully self-contained — **PostgreSQL is always bundled
+and installed with the app**, along with the Node.js runtime, so there
+are no prerequisites and nothing is downloaded at install time. The
+installer generates per-install database and session secrets, asks you
+to create the first admin account, installs Eyeofhorus as a service,
+and opens the web UI at <http://localhost:3000> (app port **3000**).
+The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
+reachable from the network.
+
+**Windows** — download `eyeofhorus-0.1.0-windows-x64-setup.exe` and
+double-click it. Approve the administrator prompt, create the first
+admin account when asked, and finish the wizard; program files go to
+`%ProgramFiles%\Eyeofhorus`, data and configuration to
+`%ProgramData%\Eyeofhorus`, and Eyeofhorus runs as Windows services
+that start on boot, with a Start Menu shortcut to the web UI. Control
+the services from the Windows Services console. To uninstall, use
+**Settings → Apps → Eyeofhorus** (or the uninstaller in the Start Menu
+folder) and choose whether to keep or remove the data in
+`%ProgramData%\Eyeofhorus`.
+
+**Linux** (x86_64, glibc) — download
+`eyeofhorus-0.1.0-linux-x64.tar.gz`, extract it, and run the installer:
+
+```bash
+tar -xzf eyeofhorus-0.1.0-linux-x64.tar.gz
+cd eyeofhorus-0.1.0-linux-x64
+sudo ./install.sh            # system install + systemd services
+# or, without root:  ./install.sh --prefix ~/eyeofhorus
+```
+
+A system install puts program files in `/opt/eyeofhorus`, the
+PostgreSQL data in `/var/lib/eyeofhorus`, and configuration/secrets in
+`/etc/eyeofhorus/eyeofhorus.env` (mode 600); a `--prefix` install keeps
+everything under that one directory. Control it with
+`/opt/eyeofhorus/bin/eyeofhorusctl status|start|stop|restart|logs`
+(systemd installs also respond to
+`systemctl status eyeofhorus eyeofhorus-postgres`). Uninstall with
+`sudo /opt/eyeofhorus/uninstall.sh`, which asks whether to keep or
+remove the data (`--keep-data` / `--remove-data`); keeping the data
+lets a later reinstall pick up where you left off. Re-running the
+installer upgrades in place and keeps existing data and secrets. See
+[`installer/linux/README.md`](installer/linux/README.md) for options
+(custom ports, non-interactive admin creation, no-systemd mode).
+
+> **Verification status:** the Linux installer has been live-tested
+> end to end (install, sign-in, service control, uninstall). The
+> Windows installer has been built and its contents inspected, but
+> still needs a test run on a real Windows machine — please report any
+> issues you hit.
+
+Prefer to run it yourself? Docker Compose, your own database, and
+bare-metal options follow below.
+
 ### Supported databases
 
 | Database | Status | Connection |
