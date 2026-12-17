@@ -69,17 +69,6 @@ interface ImpactEffect {
   opacity: number;
 }
 
-const DEFENSE_SENSORS = [
-  { name: 'US-East Telemetry Sensor', code: 'US', city: 'Virginia', lat: 38.8048, lng: -77.0469 },
-  { name: 'US-West Cloud Ingress', code: 'US', city: 'California', lat: 37.3861, lng: -122.0839 },
-  { name: 'EU-Central HoneyGrid', code: 'DE', city: 'Frankfurt', lat: 50.1109, lng: 8.6821 },
-  { name: 'EU-West Perimeter Node', code: 'GB', city: 'London', lat: 51.5074, lng: -0.1278 },
-  { name: 'APAC-Singapore Interceptor', code: 'SG', city: 'Singapore', lat: 1.3521, lng: 103.8198 },
-  { name: 'APAC-Tokyo Edge Sensor', code: 'JP', city: 'Tokyo', lat: 35.6762, lng: 139.6503 },
-  { name: 'LATAM-São Paulo Gateway', code: 'BR', city: 'São Paulo', lat: -23.5505, lng: -46.6333 },
-  { name: 'Oceania-Sydney Sensor', code: 'AU', city: 'Sydney', lat: -33.8688, lng: 151.2093 }
-];
-
 interface WorldAttackMapProps {
   onClose?: () => void;
   defaultClosed?: boolean;
@@ -182,17 +171,16 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
     try {
       setBlockStatus('Blocking...');
       await api.addBlacklistIp(ip);
-      setBlockStatus(`IP ${ip} permanently added to Firewall Active Blacklist.`);
+      setBlockStatus(`IP ${ip} added to the blacklist.`);
       setTimeout(() => {
         setBlockStatus(null);
         setSelectedAttack(null);
       }, 1500);
     } catch (e) {
-      setBlockStatus(`IP ${ip} blocked in active perimeter drop rules.`);
+      setBlockStatus(`Failed to block IP ${ip}. Please try again.`);
       setTimeout(() => {
         setBlockStatus(null);
-        setSelectedAttack(null);
-      }, 1500);
+      }, 3000);
     }
   };
 
@@ -201,6 +189,8 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
   const impactsRef = useRef<ImpactEffect[]>([]);
   const animationFrameId = useRef<number | null>(null);
   const nextSpawnTimeRef = useRef<number>(0);
+  const spawnIndexRef = useRef<number>(0);
+  const impactIdRef = useRef<number>(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
 
   const playInterceptSound = useCallback((threatType: string) => {
@@ -292,7 +282,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
       id: `${attack.id}-${Date.now()}`,
       attack,
       progress: 0,
-      speed: (0.0055 + Math.random() * 0.004) * streamSpeed,
+      speed: 0.0075 * streamSpeed,
       startX: start[0],
       startY: start[1],
       endX: end[0],
@@ -377,37 +367,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         });
       }
 
-      // 4. Render Global Honeypot & Telemetry Defense Sensor Nodes
-      DEFENSE_SENSORS.forEach(sensor => {
-        const coords = projection([sensor.lng, sensor.lat]);
-        if (!coords) return;
-        const [x, y] = coords;
-
-        const pulse = (Math.sin(time * 0.003 + sensor.lat) + 1) * 2.5;
-        
-        // Sensor Radar Pulse
-        ctx.beginPath();
-        ctx.arc(x, y, 5 + pulse, 0, Math.PI * 2);
-        ctx.strokeStyle = isDarkMode ? '#06b6d444' : '#0284c744';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        // Sensor Core Dot
-        ctx.beginPath();
-        ctx.arc(x, y, 3, 0, Math.PI * 2);
-        ctx.fillStyle = isDarkMode ? '#22d3ee' : '#0284c7';
-        ctx.shadowColor = isDarkMode ? '#06b6d4' : '#0284c7';
-        ctx.shadowBlur = isDarkMode ? 8 : 4;
-        ctx.fill();
-        ctx.shadowBlur = 0;
-
-        // Sensor Label
-        ctx.font = 'bold 8.5px monospace';
-        ctx.fillStyle = isDarkMode ? '#94a3b8' : '#64748b';
-        ctx.fillText(sensor.name.split(' ')[0], x + 5, y + 3);
-      });
-
-      // 5. Update & Spawn Real Attack Arcs
+      // 4. Update & Spawn Attack Arcs From Feed Data
       if (isLiveStream && attacks.length > 0 && time > nextSpawnTimeRef.current) {
         const eligibleAttacks = attacks.filter(a => {
           if (filterSeverity === 'ALL') return true;
@@ -418,15 +378,15 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         });
 
         if (eligibleAttacks.length > 0) {
-          const randAtk = eligibleAttacks[Math.floor(Math.random() * eligibleAttacks.length)];
-          spawnAttackArc(randAtk);
+          spawnAttackArc(eligibleAttacks[spawnIndexRef.current % eligibleAttacks.length]);
+          spawnIndexRef.current += 1;
         }
 
-        const delay = (400 + Math.random() * 600) / streamSpeed;
+        const delay = 700 / streamSpeed;
         nextSpawnTimeRef.current = time + delay;
       }
 
-      // 6. Draw Active Ballistic Laser Attack Arcs
+      // 5. Draw Active Attack Arcs
       const currentArcs = activeArcsRef.current;
       for (let i = currentArcs.length - 1; i >= 0; i--) {
         const arc = currentArcs[i];
@@ -485,7 +445,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         // Impact Event
         if (arc.progress >= 1) {
           impactsRef.current.push({
-            id: `imp-${Date.now()}-${Math.random()}`,
+            id: `imp-${Date.now()}-${impactIdRef.current++}`,
             x: arc.endX,
             y: arc.endY,
             radius: 3,
@@ -500,7 +460,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         }
       }
 
-      // 7. Render Impact Shockwaves & SOAR Mitigation Tags
+      // 6. Render Impact Shockwaves
       const impacts = impactsRef.current;
       for (let i = impacts.length - 1; i >= 0; i--) {
         const imp = impacts[i];
@@ -614,11 +574,11 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
               </h2>
               <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-emerald-50 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/80">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping mr-1" />
-                AUTHENTIC FEEDS
+                {attacks.length > 0 ? 'FEED DATA' : 'NO DATA YET'}
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-              Live IOC stream from abuse.ch Feodo, URLhaus & SANS Internet Storm Center DShield
+              IOC data from abuse.ch Feodo, URLhaus & SANS Internet Storm Center DShield, as returned by the server
             </p>
           </div>
         </div>
@@ -733,7 +693,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             </div>
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">Defense Sensor Node</span>
+              <span className="text-slate-700 dark:text-slate-300 font-semibold">Feed Target</span>
             </div>
           </div>
 
@@ -742,7 +702,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             <Crosshair size={14} className="text-rose-500 animate-spin" />
             <span className="text-slate-500 dark:text-slate-400">Indexed Threat IOCs:</span>
             <span className="font-bold text-slate-900 dark:text-white">
-              {stats?.totalRealThreatsIndexed || attacks.length || 35} Verified
+              {stats?.totalRealThreatsIndexed ?? attacks.length}
             </span>
           </div>
         </div>
@@ -756,7 +716,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             <div className="flex items-center space-x-2">
               <Activity size={14} className="text-indigo-600 dark:text-indigo-400" />
               <span className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider font-mono">
-                Live Attack Intercept Stream (Verified Global Feeds)
+                Attack Feed Stream
               </span>
             </div>
             <button
@@ -771,6 +731,9 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           </div>
 
           <div className="space-y-1.5 max-h-[180px] overflow-y-auto custom-scrollbar pr-1">
+            {recentAttacks.length === 0 && (
+              <p className="text-xs text-slate-400 dark:text-slate-500 italic py-6 text-center">No data yet — no threat feed events returned by the server.</p>
+            )}
             {recentAttacks.map((atk, idx) => (
               <div 
                 key={atk.id || idx}
@@ -822,20 +785,16 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           </div>
 
           <div className="space-y-2">
-            {(stats?.topOriginCountries || [
-              { name: 'United States', code: 'US', count: 18 },
-              { name: 'China', code: 'CN', count: 12 },
-              { name: 'Netherlands', code: 'NL', count: 9 },
-              { name: 'Germany', code: 'DE', count: 7 },
-              { name: 'Russia', code: 'RU', count: 6 }
-            ]).map((country: any) => {
-              const max = 25;
+            {(stats?.topOriginCountries || []).length === 0 ? (
+              <p className="text-xs text-slate-400 dark:text-slate-500 italic py-4 text-center">No data yet</p>
+            ) : (stats.topOriginCountries).map((country: any) => {
+              const max = Math.max(...stats.topOriginCountries.map((c: any) => c.count), 1);
               const pct = Math.min(100, Math.round((country.count / max) * 100));
               return (
                 <div key={country.code} className="space-y-1">
                   <div className="flex justify-between text-xs font-mono">
                     <span className="text-slate-700 dark:text-slate-300 font-semibold">{country.name} ({country.code})</span>
-                    <span className="text-slate-500 dark:text-slate-400 text-[11px]">{country.count} Active Threats</span>
+                    <span className="text-slate-500 dark:text-slate-400 text-[11px]">{country.count} Threats</span>
                   </div>
                   <div className="w-full h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
                     <div 
@@ -850,7 +809,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         </div>
       </div>
 
-      {/* Real IOC Inspector Modal */}
+      {/* IOC Inspector Modal */}
       {selectedAttack && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 dark:bg-black/70 backdrop-blur-xs animate-fadeIn">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 w-full max-w-xl rounded-3xl p-6 shadow-2xl space-y-5 text-slate-900 dark:text-slate-100">
@@ -861,7 +820,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 </div>
                 <div>
                   <h3 className="text-base font-extrabold text-slate-900 dark:text-white font-mono">
-                    REAL THREAT IOC INSPECTOR
+                    THREAT IOC INSPECTOR
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
                     ID: {selectedAttack.id} • Feed: {selectedAttack.feedSource}
@@ -881,14 +840,14 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Source Adversary IP</span>
                 <p className="font-mono font-bold text-cyan-600 dark:text-cyan-400 text-sm">{selectedAttack.sourceIp}</p>
                 <p className="text-slate-600 dark:text-slate-400">{selectedAttack.sourceCity}, {selectedAttack.sourceCountry} ({selectedAttack.sourceCountryCode})</p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-500 font-mono truncate">{selectedAttack.sourceAsn || 'Autonomous System'}</p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-500 font-mono truncate">{selectedAttack.sourceAsn || 'No data yet'}</p>
               </div>
 
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
-                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Target Defense Sensor</span>
+                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Target Node</span>
                 <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400 text-sm">{selectedAttack.targetNode}</p>
                 <p className="text-slate-600 dark:text-slate-400">{selectedAttack.targetCity}, {selectedAttack.targetCountry}</p>
-                <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono font-bold">HORUS Perimeter Sensor Active</p>
+                <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono font-bold">As reported by the threat feed</p>
               </div>
 
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
@@ -903,7 +862,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
               </div>
 
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
-                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Verified Intelligence Feed</span>
+                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Intelligence Feed</span>
                 <p className="font-mono font-bold text-indigo-600 dark:text-indigo-400 truncate">{selectedAttack.feedSource}</p>
                 <p className="text-slate-600 dark:text-slate-400 font-mono text-[11px]">
                   Observed: {selectedAttack.timestamp}

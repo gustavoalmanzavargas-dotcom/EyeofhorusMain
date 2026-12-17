@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, CheckCircle, Bell, ChevronDown, RefreshCw, AlertTriangle, Shield, Server, Bug, X, LogOut, Sun, Moon, Monitor, Globe, Activity, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Search, CheckCircle, Bell, ChevronDown, RefreshCw, AlertTriangle, Shield, Server, Bug, X, LogOut, Sun, Moon, Monitor, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { api } from '../services/api';
 
 interface HeaderProps {
@@ -31,21 +31,18 @@ export const Header: React.FC<HeaderProps> = ({
   
   const [profileOpen, setProfileOpen] = useState(false);
   const [themeOpen, setThemeOpen] = useState(false);
-  const [tenantOpen, setTenantOpen] = useState(false);
-  const [selectedTenant, setSelectedTenant] = useState('US-East-1 Prod');
 
   const searchRef = useRef<HTMLDivElement>(null);
   const notifRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
   const themeRef = useRef<HTMLDivElement>(null);
-  const tenantRef = useRef<HTMLDivElement>(null);
 
   const userInitials = currentUser?.name
     ? currentUser.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase()
-    : (currentUser?.email ? currentUser.email.substring(0, 2).toUpperCase() : 'OP');
+    : (currentUser?.email ? currentUser.email.substring(0, 2).toUpperCase() : '—');
 
-  const userName = currentUser?.name || (currentUser?.email ? currentUser.email.split('@')[0] : 'Security Operator');
-  const userEmail = currentUser?.email || 'operator@cyverax.com';
+  const userName = currentUser?.name || (currentUser?.email ? currentUser.email.split('@')[0] : 'No data yet');
+  const userEmail = currentUser?.email || 'No data yet';
 
   // Close dropdowns when clicking outside
   useEffect(() => {
@@ -61,9 +58,6 @@ export const Header: React.FC<HeaderProps> = ({
       }
       if (themeRef.current && !themeRef.current.contains(event.target as Node)) {
         setThemeOpen(false);
-      }
-      if (tenantRef.current && !tenantRef.current.contains(event.target as Node)) {
-        setTenantOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -98,7 +92,7 @@ export const Header: React.FC<HeaderProps> = ({
   const fetchNotifications = async () => {
     try {
       const alerts = await api.getSecurityEvents({ level: 12 });
-      setAlertsList(alerts);
+      setAlertsList(Array.isArray(alerts) ? alerts : []);
     } catch (e) {
       console.error(e);
     }
@@ -118,7 +112,7 @@ export const Header: React.FC<HeaderProps> = ({
     <header className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-slate-800 dark:text-gray-100 z-30 transition-all duration-300 ease-in-out select-none">
       <div className="flex items-center justify-between h-16 px-4 md:px-6">
         
-        {/* Left Section: Sidebar Toggle, Tenant Selector & Global Search */}
+        {/* Left Section: Sidebar Toggle & Global Search */}
         <div className="flex items-center space-x-3 md:space-x-4">
           
           {/* Sidebar Toggle Button */}
@@ -131,38 +125,6 @@ export const Header: React.FC<HeaderProps> = ({
               {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
             </button>
           )}
-
-          {/* Tenant / Environment Dropdown */}
-          <div className="relative" ref={tenantRef}>
-            <button
-              onClick={() => setTenantOpen(!tenantOpen)}
-              className="hidden lg:flex items-center gap-2 px-3 py-1.5 bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl text-xs font-bold text-slate-700 dark:text-gray-300 hover:border-indigo-500 transition-all shadow-xs"
-            >
-              <Globe size={14} className="text-indigo-500 dark:text-indigo-400" />
-              <span>{selectedTenant}</span>
-              <ChevronDown size={12} className="text-gray-500" />
-            </button>
-
-            {tenantOpen && (
-              <div className="absolute top-10 left-0 w-52 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-xl p-2 z-50 text-xs space-y-1">
-                <div className="px-2 py-1 text-[10px] uppercase font-mono font-bold text-slate-400 dark:text-gray-500">Active Tenant Cluster</div>
-                {['US-East-1 Prod', 'EMEA-West Staging', 'GovCloud Isolated'].map((t) => (
-                  <button
-                    key={t}
-                    onClick={() => { setSelectedTenant(t); setTenantOpen(false); }}
-                    className={`w-full text-left px-3 py-2 rounded-xl font-medium transition-colors flex items-center justify-between ${
-                      selectedTenant === t 
-                        ? 'bg-indigo-500/10 dark:bg-indigo-600/20 text-indigo-600 dark:text-indigo-400 font-bold' 
-                        : 'text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800'
-                    }`}
-                  >
-                    <span>{t}</span>
-                    {selectedTenant === t && <CheckCircle size={12} className="text-indigo-600 dark:text-indigo-400" />}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
 
           {/* Search Input with Live Dropdown */}
           <div className="relative" ref={searchRef}>
@@ -258,17 +220,9 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         </div>
 
-        {/* Right Section: Ingestion SLA, Theme Switcher, Notifications, Profile */}
+        {/* Right Section: Theme Switcher, Notifications, Profile */}
         <div className="flex items-center space-x-3 md:space-x-4">
           
-          {/* Real-time Ingestion Stream Metrics */}
-          <div className="hidden xl:flex items-center gap-2 px-3 py-1 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-xl text-xs font-mono shadow-xs">
-            <Activity size={14} className="text-emerald-500 dark:text-emerald-400 animate-pulse" />
-            <span className="text-slate-500 dark:text-gray-400 text-[11px]">EPS: <strong className="text-slate-900 dark:text-white">4.2k</strong></span>
-            <span className="text-slate-300 dark:text-gray-700">|</span>
-            <span className="text-slate-500 dark:text-gray-400 text-[11px]">Latency: <strong className="text-emerald-600 dark:text-emerald-400">12ms</strong></span>
-          </div>
-
           {/* Theme Switcher Dropdown (Dark, Light, Auto System) */}
           <div className="relative" ref={themeRef}>
             <button
@@ -340,7 +294,7 @@ export const Header: React.FC<HeaderProps> = ({
                     alertsList.slice(0, 5).map(alert => (
                       <div key={alert.id} className="p-2.5 bg-red-50/50 dark:bg-gray-950/80 rounded-xl border border-red-200 dark:border-red-500/20 space-y-1">
                         <div className="flex justify-between text-xs">
-                          <span className="font-bold text-red-600 dark:text-red-400">{alert.rule || 'Security Breach'}</span>
+                          <span className="font-bold text-red-600 dark:text-red-400">{alert.rule || '—'}</span>
                           <span className="text-slate-400 dark:text-gray-500 font-mono text-[10px]">{alert.time}</span>
                         </div>
                         <p className="text-xs text-slate-600 dark:text-gray-300 line-clamp-2">{alert.description}</p>
@@ -372,14 +326,12 @@ export const Header: React.FC<HeaderProps> = ({
                 <div className="px-3 py-2 border-b border-slate-100 dark:border-gray-800">
                   <p className="font-bold text-slate-900 dark:text-white truncate">{userName}</p>
                   <p className="text-slate-400 dark:text-gray-400 text-[10px] truncate font-mono">{userEmail}</p>
-                  <span className="mt-1 inline-block px-2 py-0.5 rounded text-[9px] font-bold bg-amber-500/10 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-300 dark:border-amber-500/30">Cyverax Platinum</span>
                 </div>
                 <button 
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('myAccount'); }}
                   className="w-full text-left px-3 py-2 text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl transition-colors font-bold text-amber-600 dark:text-amber-400 flex items-center justify-between"
                 >
-                  <span>My Account & Memberships</span>
-                  <span className="text-[9px] bg-amber-500/20 px-1.5 py-0.5 rounded font-mono uppercase">Platinum</span>
+                  <span>My Account</span>
                 </button>
                 <button 
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('branding'); }}

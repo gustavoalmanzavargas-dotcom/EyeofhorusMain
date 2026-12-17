@@ -1,14 +1,12 @@
 import React, { useState } from 'react';
-import { Code, Play, ShieldAlert, Terminal, Cpu, CheckCircle2, RefreshCw } from 'lucide-react';
+import { Code, Terminal, RefreshCw } from 'lucide-react';
 import { PageHeader, Card } from '../UI';
 import { api } from '../../services/api';
 
-export const DevToolsView: React.FC<{ onThreatSimulated?: () => void }> = ({ onThreatSimulated }) => {
-  const [logInput, setLogInput] = useState('Oct 27 10:42:15 ubuntu-web-prod sshd[4012]: Failed password for invalid user root from 198.51.100.22 port 49210 ssh2');
+export const DevToolsView: React.FC = () => {
+  const [logInput, setLogInput] = useState('');
   const [testResult, setTestResult] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [simulating, setSimulating] = useState(false);
-  const [simNotification, setSimNotification] = useState<string | null>(null);
 
   const handleTestLog = async () => {
     setIsLoading(true);
@@ -22,53 +20,9 @@ export const DevToolsView: React.FC<{ onThreatSimulated?: () => void }> = ({ onT
     }
   };
 
-  const handleSimulateThreat = async () => {
-    setSimulating(true);
-    setSimNotification(null);
-    try {
-      const res = await api.simulateThreat();
-      setSimNotification(`Threat Event Triggered! Rule "${res.alert?.rule}" on Agent "${res.alert?.agentName}". Dashboard updated.`);
-      if (onThreatSimulated) onThreatSimulated();
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setSimulating(false);
-    }
-  };
-
   return (
     <div className="p-8 space-y-8">
       <PageHeader title="Developer & Security Testing Suite" />
-
-      {/* Threat Simulator Section */}
-      <Card className="border border-indigo-200 dark:border-indigo-500/30 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="space-y-2">
-            <div className="flex items-center space-x-2">
-              <ShieldAlert className="text-red-400" size={24} />
-              <h3 className="text-xl font-bold text-white">Live Threat Simulation Engine</h3>
-            </div>
-            <p className="text-sm text-indigo-100 max-w-2xl">
-              Transmit a real-time simulated security breach (SSH brute force, ransomware pattern, or web shell upload) directly into the Eye of Horus backend and database data feeds.
-            </p>
-          </div>
-          <button 
-            onClick={handleSimulateThreat}
-            disabled={simulating}
-            className="bg-red-600 hover:bg-red-700 text-white font-bold py-3 px-6 rounded-full flex items-center justify-center shadow-lg hover:shadow-red-500/20 transition-all shrink-0 disabled:opacity-50"
-          >
-            <Play size={18} className="mr-2 fill-current" />
-            {simulating ? 'Simulating Threat...' : 'Inject Threat Alert'}
-          </button>
-        </div>
-
-        {simNotification && (
-          <div className="mt-4 p-3 bg-emerald-900/60 border border-emerald-500/40 text-emerald-200 rounded-xl text-sm flex items-center font-medium">
-            <CheckCircle2 size={18} className="mr-2 shrink-0 text-emerald-400" />
-            <span>{simNotification}</span>
-          </div>
-        )}
-      </Card>
 
       {/* Log Evaluation Sandbox */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">

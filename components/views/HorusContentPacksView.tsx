@@ -19,7 +19,7 @@ export const HorusContentPacksView: React.FC = () => {
   const loadPacks = async () => {
     try {
       const data = await api.getContentPacks();
-      setPacks(data);
+      setPacks(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error(e);
     }
@@ -30,7 +30,7 @@ export const HorusContentPacksView: React.FC = () => {
       const newStatus = !pack.installed;
       await api.toggleContentPack(pack.id, newStatus);
       setPacks(prev => prev.map(p => p.id === pack.id ? { ...p, installed: newStatus } : p));
-      setNotification(`${pack.name} ${newStatus ? 'installed & synchronized with Detection Engine' : 'uninstalled'}.`);
+      setNotification(`${pack.name} ${newStatus ? 'marked installed' : 'marked uninstalled'}.`);
       setTimeout(() => setNotification(null), 3500);
     } catch (e) {
       console.error(e);
@@ -69,6 +69,9 @@ export const HorusContentPacksView: React.FC = () => {
 
       {/* Packs Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        {filteredPacks.length === 0 && (
+          <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — no content packs returned by the server.</Card>
+        )}
         {filteredPacks.map((pack) => (
           <Card key={pack.id} className="p-6 space-y-4 flex flex-col justify-between">
             <div className="space-y-3">
@@ -77,7 +80,7 @@ export const HorusContentPacksView: React.FC = () => {
                   {pack.category}
                 </span>
                 <span className="flex items-center gap-1 text-[11px] font-bold text-emerald-500">
-                  <ShieldCheck size={14} /> Cyverax Verified (v{pack.version})
+                  <ShieldCheck size={14} /> v{pack.version}
                 </span>
               </div>
 
@@ -108,7 +111,7 @@ export const HorusContentPacksView: React.FC = () => {
 
             <div className="pt-4 border-t border-slate-100 dark:border-gray-800 flex items-center justify-between">
               <span className={`text-xs font-bold ${pack.installed ? 'text-emerald-500' : 'text-slate-400'}`}>
-                {pack.installed ? 'Installed & Active' : 'Available in Catalog'}
+                {pack.installed ? 'Installed' : 'Available in Catalog'}
               </span>
 
               <button

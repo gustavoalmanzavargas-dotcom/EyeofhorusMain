@@ -142,26 +142,20 @@ export default function App() {
         api.getCdbLists().catch(() => [])
       ]);
 
+      const asArray = (v: any) => (Array.isArray(v) ? v : []);
       setData({
-        dashboard: dashboard || {
-          stats: { totalAlerts: 0, level12Alerts: 0, authFailure: 0 },
-          alertsEvolution: [],
-          mitreAttck: [],
-          topAgents: [],
-          topAgentsEvolution: [],
-          securityAlerts: securityEvents
-        },
-        securityEvents,
-        vulnerabilities,
-        fim,
-        mitre,
-        agents,
-        users,
-        roles,
-        policies,
-        rules,
-        decoders,
-        cdb
+        dashboard: dashboard || null,
+        securityEvents: asArray(securityEvents),
+        vulnerabilities: asArray(vulnerabilities),
+        fim: asArray(fim),
+        mitre: asArray(mitre),
+        agents: asArray(agents),
+        users: asArray(users),
+        roles: asArray(roles),
+        policies: asArray(policies),
+        rules: asArray(rules),
+        decoders: asArray(decoders),
+        cdb: asArray(cdb)
       });
       setErrorMsg(null);
     } catch (err: any) {
@@ -308,7 +302,7 @@ export default function App() {
       case 'cdb':
         return <CdbListsView data={data.cdb || []} onRefresh={reloadData} />;
       case 'devtools':
-        return <DevToolsView onThreatSimulated={reloadData} />;
+        return <DevToolsView />;
       case 'myAccount':
         return <MyAccountView currentUser={currentUser} />;
       case 'branding':

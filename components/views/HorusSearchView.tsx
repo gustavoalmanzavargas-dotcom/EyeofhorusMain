@@ -46,7 +46,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
   const loadSavedQueries = async () => {
     try {
       const q = await api.getSavedQueries();
-      setSavedQueries(q);
+      setSavedQueries(Array.isArray(q) ? q : []);
     } catch (e) {
       console.error(e);
     }
@@ -59,7 +59,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
         severity: selectedSeverity === 'all' ? undefined : selectedSeverity,
         search: discoverFilter || undefined
       });
-      setEventsList(evts);
+      setEventsList(Array.isArray(evts) ? evts : []);
     } catch (e) {
       console.error(e);
     }
@@ -94,12 +94,12 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
           executeHql(generated);
         } else {
           setQueryInput(`FROM endpoint.events\n| WHERE threat.indicator CONTAINS "${aiPrompt.replace(/"/g, '')}"\n| SORT timestamp DESC`);
-          setAiMessage('Synthesized targeted HQL query.');
+          setAiMessage('The AI reply did not contain an HQL block; a basic query was built from your prompt.');
           executeHql();
         }
       }
     } catch (e) {
-      setAiMessage('Generated default heuristic query.');
+      setAiMessage('AI query generation failed. Please try again, or configure the AI integration on the server.');
     } finally {
       setIsAiGenerating(false);
     }
@@ -120,11 +120,11 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
       await api.addTimelineItem({
         timestamp: evt.event.time || '14:00:00',
         source: evt.event.category || 'endpoint',
-        summary: `HSC Observation: ${evt.event.action} on ${evt.host?.name || 'Endpoint'} by ${evt.user?.name || 'User'}`,
-        entity: evt.host?.name || evt.user?.name || 'Endpoint',
-        mitreTactic: evt.threat?.tactic || 'Execution',
-        mitreTechnique: evt.threat?.technique || 'T1059',
-        severity: evt.risk?.severity || 'HIGH',
+        summary: `HSC Observation: ${evt.event.action} on ${evt.host?.name || 'No data yet'} by ${evt.user?.name || 'No data yet'}`,
+        entity: evt.host?.name || evt.user?.name || '',
+        mitreTactic: evt.threat?.tactic || '',
+        mitreTechnique: evt.threat?.technique || '',
+        severity: evt.risk?.severity || '',
         pinned: true,
         notes: `Extracted from Horus Search: ${evt.process?.command_line || evt.dns?.question || 'Security record'}`
       });
@@ -229,7 +229,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                     <span className="ml-2 font-bold text-gray-200 uppercase tracking-widest text-[10px]">HQL Execution Console</span>
                   </div>
                   <div className="flex items-center gap-3">
-                    <span className="text-[11px] text-gray-500">Schema: HSC v2.4</span>
+                    <span className="text-[11px] text-gray-500">Schema: HSC</span>
                     <button
                       onClick={() => executeHql()}
                       disabled={isExecuting}
@@ -273,7 +273,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                     <span className="text-indigo-600 dark:text-indigo-400 font-bold">{hqlResult.totalHits} Matches Found</span>
                     <span>Execution Latency: {hqlResult.executionTimeMs} ms</span>
                   </div>
-                  <span>Dataset: Normalized HSC Cluster</span>
+                  <span>Dataset: Normalized HSC</span>
                 </div>
               )}
 
@@ -481,14 +481,14 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                         </span>
                       </td>
                       <td className="py-3 px-4 font-mono text-slate-700 dark:text-gray-300">
-                        {evt.host?.name || 'Cloud Workload'}
+                        {evt.host?.name || 'No data yet'}
                         <div className="text-[10px] text-slate-400">{evt.host?.ip || ''}</div>
                       </td>
                       <td className="py-3 px-4 text-slate-700 dark:text-gray-300">
-                        {evt.user?.name || 'SYSTEM'}
+                        {evt.user?.name || 'No data yet'}
                       </td>
                       <td className="py-3 px-4 font-mono text-[11px] text-slate-600 dark:text-gray-300 max-w-xs truncate">
-                        {evt.process?.name || evt.dns?.question || evt.file?.name || 'N/A'}
+                        {evt.process?.name || evt.dns?.question || evt.file?.name || 'No data yet'}
                       </td>
                       <td className="py-3 px-4">
                         {evt.threat?.technique ? (
@@ -543,7 +543,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
               </div>
               <div>
                 <div className="text-[10px] uppercase font-bold text-slate-400">Severity</div>
-                <div className="font-bold text-red-500">{selectedEvent.risk?.severity || 'HIGH'} ({selectedEvent.risk?.score || 80})</div>
+                <div className="font-bold text-red-500">{selectedEvent.risk?.severity || 'No data yet'} ({selectedEvent.risk?.score ?? 'No data yet'})</div>
               </div>
             </div>
 
@@ -551,10 +551,10 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
             <div className="bg-slate-100 dark:bg-gray-900 p-4 rounded-xl space-y-2 border border-slate-200 dark:border-gray-800">
               <div className="text-[11px] font-black uppercase text-slate-700 dark:text-gray-300">Entity Associations (HSC Normalized)</div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-mono">
-                <div><span className="text-slate-400">host.name:</span> <strong className="text-slate-800 dark:text-white">{selectedEvent.host?.name || 'N/A'}</strong></div>
-                <div><span className="text-slate-400">host.ip:</span> <strong className="text-slate-800 dark:text-white">{selectedEvent.host?.ip || 'N/A'}</strong></div>
-                <div><span className="text-slate-400">user.name:</span> <strong className="text-slate-800 dark:text-white">{selectedEvent.user?.name || 'N/A'}</strong></div>
-                <div><span className="text-slate-400">threat.technique:</span> <strong className="text-amber-500">{selectedEvent.threat?.technique || 'N/A'}</strong></div>
+                <div><span className="text-slate-400">host.name:</span> <strong className="text-slate-800 dark:text-white">{selectedEvent.host?.name || 'No data yet'}</strong></div>
+                <div><span className="text-slate-400">host.ip:</span> <strong className="text-slate-800 dark:text-white">{selectedEvent.host?.ip || 'No data yet'}</strong></div>
+                <div><span className="text-slate-400">user.name:</span> <strong className="text-slate-800 dark:text-white">{selectedEvent.user?.name || 'No data yet'}</strong></div>
+                <div><span className="text-slate-400">threat.technique:</span> <strong className="text-amber-500">{selectedEvent.threat?.technique || 'No data yet'}</strong></div>
                 {selectedEvent.process?.command_line && (
                   <div className="md:col-span-2"><span className="text-slate-400">process.command_line:</span> <strong className="text-emerald-500 break-all">{selectedEvent.process.command_line}</strong></div>
                 )}

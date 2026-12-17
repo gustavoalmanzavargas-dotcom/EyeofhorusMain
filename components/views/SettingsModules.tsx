@@ -7,15 +7,15 @@ import { ApiKey, SystemConfig } from '../../types';
 
 export const ConfigurationView: React.FC = () => {
   const [config, setConfig] = useState<SystemConfig>({
-    serverName: 'EyeOfHorus-Primary-01',
+    serverName: '',
     alertThresholdLevel: 7,
     autoAcknowledgeLowLevel: false,
     logRetentionDays: 90,
     syslogPort: 514,
-    webhookUrl: 'https://hooks.slack.com/services/T00/B00/X000000',
-    webhookEnabled: true,
-    emailNotifications: true,
-    adminEmail: 'security-alerts@company.com'
+    webhookUrl: '',
+    webhookEnabled: false,
+    emailNotifications: false,
+    adminEmail: ''
   });
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState(false);
@@ -152,7 +152,7 @@ export const ApiView: React.FC = () => {
   const [copied, setCopied] = useState(false);
 
   const loadKeys = () => {
-    api.getApiKeys().then(setKeys).catch(console.error);
+    api.getApiKeys().then((data) => setKeys(Array.isArray(data) ? data : [])).catch(console.error);
   };
 
   useEffect(() => {
@@ -222,10 +222,10 @@ export const ApiView: React.FC = () => {
           {`curl -X POST "${window.location.origin}/api/security-events" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "agentName": "production-k8s-node-01",
+    "agentName": "<agent-name>",
     "ruleId": "1005",
-    "rule": "Web shell detected",
-    "description": "Suspicious PHP script executed",
+    "rule": "<rule-name>",
+    "description": "<event-description>",
     "level": 14,
     "technique": "T1190",
     "tactic": "Initial Access"

@@ -33,7 +33,7 @@ export const HorusDetectionsView: React.FC = () => {
   const loadRules = async () => {
     try {
       const data = await api.getHorusDetectionRules();
-      setRules(data);
+      setRules(Array.isArray(data) ? data : []);
       if (data.length > 0) setSelectedRule(data[0]);
     } catch (e) {
       console.error(e);
@@ -148,7 +148,7 @@ export const HorusDetectionsView: React.FC = () => {
                 </div>
                 <h4 className="text-xs font-bold text-slate-900 dark:text-white line-clamp-2">{r.name}</h4>
                 <div className="flex items-center justify-between mt-2.5 pt-2 border-t border-slate-100 dark:border-gray-800 text-[10px] font-mono text-slate-400">
-                  <span>{r.mitre?.technique || 'T1059'}</span>
+                  <span>{r.mitre?.technique || 'No data yet'}</span>
                   <span className={`font-bold ${
                     r.severity === 'CRITICAL' ? 'text-red-500' : r.severity === 'HIGH' ? 'text-amber-500' : 'text-slate-500'
                   }`}>
@@ -215,12 +215,12 @@ export const HorusDetectionsView: React.FC = () => {
                 <div className="p-4 bg-gray-950 border border-emerald-500/40 rounded-2xl space-y-2 text-xs font-mono text-emerald-400">
                   <div className="flex items-center justify-between font-bold text-emerald-300">
                     <span className="flex items-center gap-1.5">
-                      <CheckCircle size={14} /> Rule Simulation Finished: {testResult.matchedEvents} Historical Events Matched
+                      <CheckCircle size={14} /> Rule Test Finished: {testResult.matchedEvents} Historical Events Matched
                     </span>
                     <button onClick={() => setTestResult(null)} className="text-emerald-500 hover:text-white">Dismiss</button>
                   </div>
                   <div className="text-[11px] text-gray-400">
-                    Simulation evaluated HQL logic against the last 24 hours of HSC normalized telemetry.
+                    Test result returned by the server.
                   </div>
                 </div>
               )}

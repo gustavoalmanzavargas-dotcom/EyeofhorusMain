@@ -123,7 +123,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
             <NavItem icon={<Clock size={15} className="text-cyan-400" />} text="Investigation Timeline" viewId="horusTimeline" />
             <NavItem icon={<ShieldAlert size={15} className="text-red-400" />} text="Attack Discovery & ML" viewId="horusAttackDiscovery" />
             <NavItem icon={<Users size={15} className="text-purple-400" />} text="Entity Analytics & UEBA" viewId="horusEntityAnalytics" />
-            <NavItem icon={<Cpu size={15} className="text-emerald-400" />} text="Live Query (Osquery)" viewId="horusLiveQuery" />
+            <NavItem icon={<Cpu size={15} className="text-emerald-400" />} text="Live Query" viewId="horusLiveQuery" />
             <NavItem icon={<Wrench size={15} className="text-amber-400" />} text="Detections & Code" viewId="horusDetections" />
             <NavItem icon={<Sliders size={15} className="text-blue-400" />} text="Suppression & Filters" viewId="horusSuppression" />
             <NavItem icon={<BarChart2 size={15} className="text-pink-400" />} text="Horus Visualize" viewId="horusVisualize" />
@@ -135,9 +135,9 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
             <NavItem icon={<BarChart2 size={15} />} text="Security Events" viewId="securityEvents" />
             <NavItem icon={<FileCheck size={15} />} text="File Integrity (FIM)" viewId="fim" />
             <NavItem icon={<Target size={15} />} text="MITRE ATT&CK Matrix" viewId="mitre" />
-            <NavItem icon={<CheckSquare size={15} />} text="SCA CIS Hardening (Wazuh)" viewId="wazuhSca" />
-            <NavItem icon={<Zap size={15} />} text="Footholds & Canaries (Huntress)" viewId="huntress" />
-            <NavItem icon={<Globe size={15} />} text="Web & DNS Shield (Webroot)" viewId="webroot" />
+            <NavItem icon={<CheckSquare size={15} />} text="SCA CIS Hardening" viewId="wazuhSca" />
+            <NavItem icon={<Zap size={15} />} text="Footholds & Canaries" viewId="huntress" />
+            <NavItem icon={<Globe size={15} />} text="Web & DNS Shield" viewId="webroot" />
         </NavGroup>
 
         <NavGroup title="AGENTS & FLEET" icon={<Server size={16} />} moduleKey="agents">
@@ -161,7 +161,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
         </NavGroup>
 
         <NavGroup title="ADMIN & SETTINGS" icon={<Settings size={16} />} moduleKey="settings">
-            <NavItem icon={<Award size={15} className="text-amber-400" />} text="My Account & Memberships" viewId="myAccount" />
+            <NavItem icon={<Award size={15} className="text-amber-400" />} text="My Account" viewId="myAccount" />
             <NavItem icon={<Shield size={15} className="text-indigo-400" />} text="Branding & Whitelabel" viewId="branding" />
             <NavItem icon={<Network size={15} />} text="Integrations & LDAPS" viewId="integrations" />
             <NavItem icon={<FileText size={15} />} text="System Config" viewId="configuration" />

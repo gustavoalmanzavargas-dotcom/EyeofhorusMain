@@ -10,16 +10,16 @@ export const IntegrationsView: React.FC = () => {
 
   // LDAPS Form State
   const [ldapsConfig, setLdapsConfig] = useState({
-    serverUrl: 'ldaps://dc01.cyverax.internal',
+    serverUrl: '',
     port: '636',
-    bindDn: 'CN=SIEM-Service,OU=ServiceAccounts,DC=cyverax,DC=com',
-    bindPassword: '••••••••••••••••',
-    baseDn: 'OU=Employees,DC=cyverax,DC=com',
-    userSearchFilter: '(&(objectClass=user)(sAMAccountName={0}))',
-    groupSearchFilter: '(&(objectClass=group)(member={0}))',
+    bindDn: '',
+    bindPassword: '',
+    baseDn: '',
+    userSearchFilter: '',
+    groupSearchFilter: '',
     sslMode: 'require_tls',
     syncSchedule: 'every_30m',
-    enabled: true
+    enabled: false
   });
 
   const [testingLdaps, setTestingLdaps] = useState(false);
@@ -27,45 +27,50 @@ export const IntegrationsView: React.FC = () => {
 
   // SAML Form State
   const [samlConfig, setSamlConfig] = useState({
-    idpEntityId: 'https://okta.cyverax.com/app/exk1293847/sso/saml',
-    ssoUrl: 'https://okta.cyverax.com/app/exk1293847/sso/saml/login',
-    issuer: 'urn:eyeofhorus:siem:cyverax-prod',
-    certificate: '-----BEGIN CERTIFICATE-----\nMIIDdzCCAl2gAwIBAgIU...\n-----END CERTIFICATE-----',
-    scimEnabled: true,
-    enabled: true
+    idpEntityId: '',
+    ssoUrl: '',
+    issuer: '',
+    certificate: '',
+    scimEnabled: false,
+    enabled: false
   });
   const [testingSaml, setTestingSaml] = useState(false);
   const [samlTestResult, setSamlTestResult] = useState<{ success: boolean; message: string } | null>(null);
 
   // Jira State
   const [jiraConfig, setJiraConfig] = useState({
-    siteUrl: 'https://cyverax-sec.atlassian.net',
-    userEmail: 'security-ops@cyverax.com',
-    apiToken: '••••••••••••••••••••••••••••••••',
-    projectKey: 'SEC',
-    issueType: 'Incident',
+    siteUrl: '',
+    userEmail: '',
+    apiToken: '',
+    projectKey: '',
+    issueType: '',
     minAlertLevel: '12',
-    autoTicket: true
+    autoTicket: false
   });
   const [testingJira, setTestingJira] = useState(false);
   const [jiraTestResult, setJiraTestResult] = useState<{ success: boolean; message: string } | null>(null);
 
   // Chat Webhooks State
   const [chatConfig, setChatConfig] = useState({
-    slackWebhook: 'https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX',
-    teamsWebhook: 'https://cyverax.webhook.office.com/webhookb2/123456...',
-    pagerdutyKey: 'pd_live_992019a84b12',
+    slackWebhook: '',
+    teamsWebhook: '',
+    pagerdutyKey: '',
     minAlertLevel: '10',
-    enabled: true
+    enabled: false
   });
 
   // Syslog State
   const [syslogConfig, setSyslogConfig] = useState({
-    forwardHost: 'syslog.cyverax.internal',
+    forwardHost: '',
     port: '514',
     protocol: 'TLS',
     format: 'RFC5424',
-    enabled: true
+    enabled: false
+  });
+
+  const [cloudConfig, setCloudConfig] = useState({
+    awsRoleArn: '',
+    gcpSubscription: ''
   });
 
   const [savedSuccess, setSavedSuccess] = useState<string | null>(null);
@@ -77,11 +82,12 @@ export const IntegrationsView: React.FC = () => {
       try {
         const config = await api.getIntegrations();
         if (config) {
-          if (config.ldaps) setLdapsConfig(config.ldaps);
-          if (config.saml) setSamlConfig(config.saml);
-          if (config.jira) setJiraConfig(config.jira);
-          if (config.chat) setChatConfig(config.chat);
-          if (config.syslog) setSyslogConfig(config.syslog);
+          if (config.ldaps) setLdapsConfig(prev => ({ ...prev, ...config.ldaps }));
+          if (config.saml) setSamlConfig(prev => ({ ...prev, ...config.saml }));
+          if (config.jira) setJiraConfig(prev => ({ ...prev, ...config.jira }));
+          if (config.chat) setChatConfig(prev => ({ ...prev, ...config.chat }));
+          if (config.syslog) setSyslogConfig(prev => ({ ...prev, ...config.syslog }));
+          if (config.cloud) setCloudConfig(prev => ({ ...prev, ...config.cloud }));
         }
       } catch (err) {
         console.error("Failed to load integrations config:", err);
@@ -91,52 +97,30 @@ export const IntegrationsView: React.FC = () => {
   }, []);
 
   const handleTestLdaps = () => {
-    setTestingLdaps(true);
-    setLdapsTestResult(null);
-    setTimeout(() => {
-      setTestingLdaps(false);
-      if (ldapsConfig.serverUrl.includes('ldaps://')) {
-        setLdapsTestResult({
-          success: true,
-          message: 'LDAPS TLS handshake successful. Domain Controller verified.',
-          details: {
-            latency: '18ms',
-            tlsVersion: 'TLS 1.3 (ECDHE-RSA-AES256-GCM-SHA384)',
-            usersFound: 1420,
-            groupsFound: 84
-          }
-        });
-      } else {
-        setLdapsTestResult({
-          success: false,
-          message: 'Connection failed: LDAPS requires a valid ldaps:// URI and port 636.'
-        });
-      }
-    }, 1200);
+    setLdapsTestResult({
+      success: false,
+      message: ldapsConfig.serverUrl
+        ? 'Server-side LDAPS connection test is not available yet. Save the configuration to store it.'
+        : 'Configure integration first: enter an LDAPS server URL.'
+    });
   };
 
   const handleTestSaml = () => {
-    setTestingSaml(true);
-    setSamlTestResult(null);
-    setTimeout(() => {
-      setTestingSaml(false);
-      setSamlTestResult({
-        success: true,
-        message: 'Okta / SAML 2.0 Identity Provider metadata parsed & X.509 signature valid.'
-      });
-    }, 1000);
+    setSamlTestResult({
+      success: false,
+      message: samlConfig.idpEntityId
+        ? 'Server-side SAML metadata verification is not available yet. Save the configuration to store it.'
+        : 'Configure integration first: enter the identity provider details.'
+    });
   };
 
   const handleTestJira = () => {
-    setTestingJira(true);
-    setJiraTestResult(null);
-    setTimeout(() => {
-      setTestingJira(false);
-      setJiraTestResult({
-        success: true,
-        message: 'Jira Service Management REST API connected. Project SEC verified.'
-      });
-    }, 1100);
+    setJiraTestResult({
+      success: false,
+      message: jiraConfig.siteUrl
+        ? 'Server-side Jira connection test is not available yet. Save the configuration to store it.'
+        : 'Configure integration first: enter the Jira site URL.'
+    });
   };
 
   const handleSaveAll = async (moduleName: string) => {
@@ -147,9 +131,10 @@ export const IntegrationsView: React.FC = () => {
         saml: samlConfig,
         jira: jiraConfig,
         chat: chatConfig,
-        syslog: syslogConfig
+        syslog: syslogConfig,
+        cloud: cloudConfig
       });
-      setSavedSuccess(`${moduleName} integration settings saved & synchronized across Eye of Horus cluster.`);
+      setSavedSuccess(`${moduleName} integration settings saved.`);
       setTimeout(() => setSavedSuccess(null), 4000);
     } catch (err) {
       console.error("Failed to save integrations:", err);
@@ -168,20 +153,20 @@ export const IntegrationsView: React.FC = () => {
             <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
               Enterprise Suite
             </span>
-            <span className="text-xs font-mono text-gray-400">Identity & Connectors v4.4</span>
+            <span className="text-xs font-mono text-gray-400">Identity & Connectors</span>
           </div>
           <h1 className="text-2xl font-black text-white dark:text-white tracking-tight flex items-center gap-2">
             Enterprise Integrations
           </h1>
           <p className="text-xs text-gray-300 dark:text-gray-300 mt-1 max-w-2xl">
-            Configure enterprise directory services (LDAP/LDAPS), Single Sign-On (SAML 2.0), ITSM auto-ticketing, log forwarders, and real-time alert webhooks.
+            Configure directory services (LDAP/LDAPS), Single Sign-On (SAML 2.0), ITSM ticketing, log forwarders, and alert webhooks. Settings are stored on the server; a connector only runs once it is configured and enabled server-side.
           </p>
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
           <div className="px-3 py-2 bg-emerald-950/60 border border-emerald-500/40 rounded-xl text-emerald-400 text-xs font-bold flex items-center gap-2">
             <CheckCircle2 size={16} />
-            <span>Integrations Engine: Active</span>
+            <span>Configure integration</span>
           </div>
         </div>
       </div>
@@ -333,7 +318,7 @@ export const IntegrationsView: React.FC = () => {
                 onChange={(e) => setLdapsConfig({ ...ldapsConfig, syncSchedule: e.target.value })}
                 className="w-full bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 font-semibold"
               >
-                <option value="every_15m">Real-time Delta Sync (Every 15 min)</option>
+                <option value="every_15m">Every 15 minutes</option>
                 <option value="every_30m">Every 30 minutes</option>
                 <option value="every_1h">Hourly</option>
                 <option value="daily">Daily Midnight Full Sync</option>
@@ -561,9 +546,9 @@ export const IntegrationsView: React.FC = () => {
           <div className="border-b border-gray-800 pb-4">
             <h2 className="text-lg font-bold text-white flex items-center gap-2">
               <MessageSquare className="text-indigo-400" size={20} />
-              Real-Time Alert Webhooks (Slack, MS Teams, PagerDuty)
+              Alert Webhooks (Slack, MS Teams, PagerDuty)
             </h2>
-            <p className="text-xs text-gray-400">Stream critical security events directly into SOC team chat channels and on-call paging platforms.</p>
+            <p className="text-xs text-gray-400">Configure webhook destinations for security event notifications.</p>
           </div>
 
           <div className="space-y-4">
@@ -686,11 +671,13 @@ export const IntegrationsView: React.FC = () => {
               <p className="text-xs text-gray-400">Ingest SQS / S3 CloudTrail log streams using cross-account IAM role assume.</p>
               <input
                 type="text"
-                placeholder="arn:aws:iam::123456789012:role/EyeOfHorusSIEM"
+                value={cloudConfig.awsRoleArn}
+                onChange={(e) => setCloudConfig(prev => ({ ...prev, awsRoleArn: e.target.value }))}
+                placeholder="arn:aws:iam::<account-id>:role/<role-name>"
                 className="w-full bg-gray-900 border border-gray-800 rounded-xl px-3 py-2 text-xs text-white font-mono"
               />
               <button onClick={() => handleSaveAll('AWS CloudTrail')} className="w-full py-2 bg-amber-600 hover:bg-amber-500 text-white font-bold rounded-xl text-xs">
-                Connect AWS CloudTrail
+                Save AWS Settings
               </button>
             </div>
 
@@ -702,11 +689,13 @@ export const IntegrationsView: React.FC = () => {
               <p className="text-xs text-gray-400">Connect GCP Pub/Sub subscription to stream Stackdriver / Security Command Center logs.</p>
               <input
                 type="text"
-                placeholder="projects/cyverax-prod/subscriptions/siem-stream"
+                value={cloudConfig.gcpSubscription}
+                onChange={(e) => setCloudConfig(prev => ({ ...prev, gcpSubscription: e.target.value }))}
+                placeholder="projects/<project>/subscriptions/<subscription>"
                 className="w-full bg-gray-900 border border-gray-800 rounded-xl px-3 py-2 text-xs text-white font-mono"
               />
               <button onClick={() => handleSaveAll('GCP Audit Sink')} className="w-full py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs">
-                Connect GCP Pub/Sub
+                Save GCP Settings
               </button>
             </div>
           </div>

@@ -34,10 +34,10 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
         return () => observer.disconnect();
     }, []);
 
-    const StatCard = ({ title, value, color }: { title: string, value: number, color: string }) => (
+    const StatCard = ({ title, value, color }: { title: string, value?: number, color: string }) => (
         <div className="text-center py-2">
           <p className="text-xs text-slate-500 dark:text-gray-400 uppercase tracking-wider mb-1 font-bold">{title}</p>
-          <p className={`text-3xl font-extrabold ${color}`}>{value?.toLocaleString() || 0}</p>
+          <p className={`text-3xl font-extrabold ${color}`}>{value === undefined || value === null ? 'No data yet' : value.toLocaleString()}</p>
         </div>
     );
     
@@ -66,7 +66,11 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                 <Card className="min-h-[400px]">
                     <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">Alerts Level Evolution</h3>
-                    <ResponsiveContainer width="100%" height={300}>
+                    {(!data?.alertsEvolution || data.alertsEvolution.length === 0) ? (
+
+                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent to start collecting alerts.</div>
+
+                    ) : (                    <ResponsiveContainer width="100%" height={300}>
                         <LineChart data={data?.alertsEvolution}>
                             <CartesianGrid strokeDasharray="3 3" stroke="#cbd5e1" className="dark:stroke-gray-800" vertical={false} />
                             <XAxis dataKey="name" stroke="#64748b" tick={{fontSize: 12}} />
@@ -84,10 +88,16 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                             <Line type="monotone" dataKey="count" stroke="#6366f1" strokeWidth={3} dot={{ r: 4, fill: '#6366f1', strokeWidth: 0 }} activeDot={{ r: 6, fill: '#4f46e5' }} />
                         </LineChart>
                     </ResponsiveContainer>
+
+                    )}
                 </Card>
                 <Card className="min-h-[400px]">
                     <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">MITRE ATT&CK Framework</h3>
-                    <ResponsiveContainer width="100%" height={300}>
+                    {(!data?.mitreAttck || data.mitreAttck.length === 0) ? (
+
+                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent to start collecting alerts.</div>
+
+                    ) : (                    <ResponsiveContainer width="100%" height={300}>
                         <RadialBarChart 
                             cx="50%" 
                             cy="50%" 
@@ -113,13 +123,19 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                             />
                         </RadialBarChart>
                     </ResponsiveContainer>
+
+                    )}
                 </Card>
             </div>
             
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                 <Card className="min-h-[400px]">
                     <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">Top 5 Agents by Volume</h3>
-                     <ResponsiveContainer width="100%" height={300}>
+                    {(!data?.topAgents || data.topAgents.length === 0) ? (
+
+                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent to start collecting alerts.</div>
+
+                    ) : (                     <ResponsiveContainer width="100%" height={300}>
                         <PieChart>
                             <Pie 
                                 data={data?.topAgents} 
@@ -146,10 +162,16 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                              }} itemStyle={{ color: isDarkMode ? '#fff' : '#0f172a' }} />
                         </PieChart>
                     </ResponsiveContainer>
+
+                    )}
                 </Card>
                 <Card className="min-h-[400px]">
                     <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">Agents Activity Evolution</h3>
-                    <ResponsiveContainer width="100%" height={300}>
+                    {(!data?.topAgentsEvolution || data.topAgentsEvolution.length === 0) ? (
+
+                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent to start collecting alerts.</div>
+
+                    ) : (                    <ResponsiveContainer width="100%" height={300}>
                         <BarChart data={data?.topAgentsEvolution}>
                             <CartesianGrid strokeDasharray="3 3" stroke="#cbd5e1" className="dark:stroke-gray-800" vertical={false} />
                             <XAxis dataKey="name" stroke="#64748b" tick={{fontSize: 12}} />
@@ -167,6 +189,8 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                             ))}
                         </BarChart>
                     </ResponsiveContainer>
+
+                    )}
                 </Card>
             </div>
 

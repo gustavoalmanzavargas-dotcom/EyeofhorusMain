@@ -20,7 +20,7 @@ export const HorusEntityAnalyticsView: React.FC = () => {
   const loadProfiles = async () => {
     try {
       const data = await api.getEntityProfiles();
-      setProfiles(data);
+      setProfiles(Array.isArray(data) ? data : []);
       if (data.length > 0) setSelectedEntity(data[0]);
     } catch (e) {
       console.error(e);
@@ -76,6 +76,9 @@ export const HorusEntityAnalyticsView: React.FC = () => {
           <h3 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-gray-400">
             Entities Ranked by Risk Score
           </h3>
+          {filteredProfiles.length === 0 && (
+            <p className="text-xs text-slate-400 dark:text-gray-500 italic py-8 text-center">No data yet — connect an agent.</p>
+          )}
           {filteredProfiles.map((p) => (
             <div
               key={p.id}

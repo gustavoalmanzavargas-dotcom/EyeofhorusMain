@@ -20,7 +20,7 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
   const fetchSca = async () => {
     try {
       const res = await api.getScaPolicies();
-      setPolicies(res);
+      setPolicies(Array.isArray(res) ? res : []);
     } catch (e) {
       console.error(e);
     } finally {
@@ -51,13 +51,13 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
 
   return (
     <div className="p-8 space-y-6">
-      <PageHeader title="Wazuh SCA - CIS Hardening & Security Configuration Assessment">
+      <PageHeader title="SCA - CIS Hardening & Security Configuration Assessment">
         <div className="flex items-center space-x-3">
           <button 
             onClick={handleExportWazuhXml} 
             className="bg-slate-800 hover:bg-slate-900 text-white font-bold py-2 px-4 rounded-xl flex items-center shadow-md text-xs transition-transform hover:scale-105"
           >
-            <Download size={16} className="mr-2 text-indigo-400" /> Export Wazuh XML Rules
+            <Download size={16} className="mr-2 text-indigo-400" /> Export XML Rules
           </button>
 
           <button 
@@ -72,6 +72,9 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
       </PageHeader>
 
       {/* SCA Policy Overview Cards */}
+      {policies.length === 0 && (
+        <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent and run a scan.</Card>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {policies.map((pol) => (
           <div key={pol.id} className="p-6 bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl space-y-4">
@@ -173,8 +176,8 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
         api.getPersistentFootholds(),
         api.getRansomwareCanaries()
       ]);
-      setFootholds(fh);
-      setCanaries(cn);
+      setFootholds(Array.isArray(fh) ? fh : []);
+      setCanaries(Array.isArray(cn) ? cn : []);
     } catch (e) {
       console.error(e);
     }
@@ -195,20 +198,9 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
     }
   };
 
-  const handleTriggerCanaryTest = async (id: string) => {
-    try {
-      const res = await api.triggerCanaryTest(id);
-      setActionMessage(`🚨 CANARY TRIGGERED! Endpoint ${res.canary.agentName} network isolated and ransomware process killed.`);
-      fetchData();
-      if (onRefresh) onRefresh();
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
   return (
     <div className="p-8 space-y-6">
-      <PageHeader title="Huntress EDR - Persistent Footholds & Ransomware Canary Traps" />
+      <PageHeader title="Persistent Footholds & Ransomware Canary Traps" />
 
       {actionMessage && (
         <div className="p-4 bg-emerald-50 dark:bg-emerald-950/80 border border-emerald-300 dark:border-emerald-800 rounded-2xl flex items-center space-x-3 text-emerald-900 dark:text-emerald-200 text-xs font-bold shadow-md animate-fade-in">
@@ -240,7 +232,7 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
       {activeTab === 'footholds' ? (
         <div className="space-y-4">
           <p className="text-xs text-slate-600 dark:text-gray-300 font-medium">
-            Huntress Persistent Foothold Inspector scans Windows Registry Run keys, Scheduled Tasks, Startup Folders, and Linux Cron / Systemd units for hidden malware mechanisms.
+            Persistent footholds returned by the server are listed below. Connect an agent to collect this data.
           </p>
 
           <Table<PersistentFoothold>
@@ -281,11 +273,11 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
       ) : (
         <div className="space-y-4">
           <p className="text-xs text-slate-600 dark:text-gray-300 font-medium">
-            Ransomware Canary Traps deploy honeypot files across strategic file directories. If any unauthorized process or ransomware attempts to encrypt or alter canary files, Eye of Horus triggers instant process termination and host network lockdown.
+            Ransomware canary traps returned by the server are listed below. Connect an agent to collect this data.
           </p>
 
           <Table<RansomwareCanary>
-            headers={['Host Agent', 'Honeypot Trap File Path', 'Trap Type', 'Status', 'Last Verification', 'Simulation Test']}
+            headers={['Host Agent', 'Honeypot Trap File Path', 'Trap Type', 'Status', 'Last Verification']}
             data={canaries}
             renderRow={(cn) => (
               <tr key={cn.id} className="border-b border-slate-100 dark:border-gray-800 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors">
@@ -302,14 +294,6 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
                   </span>
                 </td>
                 <td className="p-3 text-xs font-mono text-slate-500">{cn.lastChecked}</td>
-                <td className="p-3">
-                  <button 
-                    onClick={() => handleTriggerCanaryTest(cn.id)}
-                    className="bg-amber-600 hover:bg-amber-700 text-white font-bold px-3 py-1.5 rounded-xl text-xs flex items-center shadow-xs transition-transform hover:scale-105"
-                  >
-                    <Zap size={14} className="mr-1" /> Simulate Attack
-                  </button>
-                </td>
               </tr>
             )}
           />
@@ -336,8 +320,8 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
         api.getDnsLogs(),
         api.getThreatIntelHashes()
       ]);
-      setDnsLogs(dns);
-      setThreatHashes(hashes);
+      setDnsLogs(Array.isArray(dns) ? dns : []);
+      setThreatHashes(Array.isArray(hashes) ? hashes : []);
     } catch (e) {
       console.error(e);
     }
@@ -373,7 +357,7 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
 
   return (
     <div className="p-8 space-y-6">
-      <PageHeader title="Webroot Shield - Web Threat Shield, DNS Filtering & Threat Intel Hash Database" />
+      <PageHeader title="Web Threat Shield, DNS Filtering & Threat Intel Hash Database" />
 
       {/* Tabs */}
       <div className="flex space-x-2 border-b border-slate-200 dark:border-gray-800 pb-2">
@@ -399,7 +383,7 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
         <div className="space-y-6">
           {/* Add Domain Form */}
           <div className="p-6 bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl space-y-3">
-            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">Block Domain on Webroot Web Threat Shield</h3>
+            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">Block Domain on Web Threat Shield</h3>
             <form onSubmit={handleBlockDomain} className="flex gap-3">
               <input 
                 type="text" 
@@ -441,7 +425,7 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
         <div className="space-y-6">
           {/* Lookup Form */}
           <div className="p-6 bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl space-y-4">
-            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">Real-Time Threat Intelligence File Hash Lookup (MD5 / SHA256)</h3>
+            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">Threat Intelligence File Hash Lookup (MD5 / SHA256)</h3>
             <form onSubmit={handleHashLookup} className="flex gap-3">
               <input 
                 type="text" 

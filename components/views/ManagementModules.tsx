@@ -255,11 +255,11 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
               <span>Active Response IP Blacklist</span>
             </div>
             <span className="px-3 py-1 bg-red-500/20 text-red-600 dark:text-red-400 text-xs font-black rounded-full border border-red-500/30">
-              {ipLists.blacklist.length} Blocked IPs
+              {ipLists.blacklist.length} Blacklisted IPs
             </span>
           </div>
           <p className="text-xs text-slate-600 dark:text-gray-300 font-medium">
-            IP addresses listed here trigger instant level-12 SIEM alerts and active firewall drops across all deployed agents.
+            IP addresses listed here are stored on the server blacklist.
           </p>
 
           <form onSubmit={handleAddBlacklist} className="flex gap-2">

@@ -109,11 +109,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               </span>
               <span className="text-[10px] text-amber-500 font-bold">•</span>
               <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold uppercase">
-                ENTERPRISE CONSOLE
+                SECURITY CONSOLE
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 pt-0.5 max-w-xs mx-auto">
-              Unified Enterprise SIEM & XDR Threat Intelligence Platform
+              Security operations console
             </p>
           </div>
         </div>
@@ -212,7 +212,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         {/* Footer info */}
         <div className="pt-2 text-center text-[11px] text-slate-500 flex items-center justify-center space-x-1">
           <Shield size={12} className="text-amber-500 dark:text-amber-400" />
-          <span>Cyverax Eye of Horus Platform v5.0</span>
+          <span>Cyverax Eye of Horus</span>
         </div>
       </div>
     </div>
