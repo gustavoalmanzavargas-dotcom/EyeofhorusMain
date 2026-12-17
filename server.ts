@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import {
@@ -25,6 +26,158 @@ import { realThreatFeedService } from './services/realThreatFeedService';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
+
+// ---------------------------------------------------------------------------
+// API authentication, CORS, and secret handling
+//
+// Every /api/* route requires a Firebase ID token
+// (Authorization: Bearer <token>) verified against Google's public JWKS for
+// FIREBASE_PROJECT_ID, except:
+//   - GET /api/health (public liveness probe, no data), and
+//   - agent endpoints (enroll / heartbeat / inventory / installer scripts),
+//     which accept the existing per-agent registration key via the
+//     `x-agent-key` header (enroll also accepts the legacy body `key` field
+//     the installer scripts already send). A shared enrollment key can be
+//     configured with AGENT_ENROLLMENT_KEY for hosts that were not
+//     pre-registered in the UI; without a matching per-agent key or that
+//     env var, enrollment fails closed with 401.
+// CORS is same-origin by default; cross-origin browser access must be
+// allowlisted explicitly via CORS_ORIGINS (comma-separated origins).
+// ---------------------------------------------------------------------------
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'notional-emblem-vf6jr';
+const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const AGENT_ENROLLMENT_KEY = process.env.AGENT_ENROLLMENT_KEY || '';
+// Optional operator allowlist. The Firebase project allows self sign-up, so
+// without this any Firebase account would pass authentication. Set
+// ALLOWED_USER_EMAILS (and/or ALLOWED_USER_UIDS) to the operator account(s).
+const ALLOWED_USER_EMAILS = (process.env.ALLOWED_USER_EMAILS || '')
+  .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+const ALLOWED_USER_UIDS = (process.env.ALLOWED_USER_UIDS || '')
+  .split(',').map((u) => u.trim()).filter(Boolean);
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
+  .split(',').map((o) => o.trim()).filter(Boolean);
+if (process.env.NODE_ENV !== 'production') {
+  CORS_ORIGINS.push('http://localhost:3000', 'http://localhost:5173');
+}
+const SECRET_MASK = '••••••••';
+
+function generateSecret(prefix: string, bytes = 24): string {
+  return `${prefix}${crypto.randomBytes(bytes).toString('base64url')}`;
+}
+
+function timingSafeEqualStr(a: unknown, b: unknown): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function maskSecret(value: unknown): string {
+  return typeof value === 'string' && value ? SECRET_MASK : '';
+}
+
+// Agents: never expose the registration key in list/read responses. The full
+// key is returned exactly once, when an authenticated user creates the agent.
+function sanitizeAgent(agent: any): any {
+  if (!agent || typeof agent !== 'object') return agent;
+  const { key, ...rest } = agent;
+  return { ...rest, key: key ? `${String(key).substring(0, 8)}…` : '' };
+}
+
+// API keys: only a SHA-256 hash is stored; list responses are masked. The
+// plaintext token is returned exactly once, at creation time.
+function sanitizeApiKey(record: any): any {
+  if (!record || typeof record !== 'object') return record;
+  const { token, tokenHash, ...rest } = record;
+  return { ...rest, token: maskSecret(token || tokenHash) };
+}
+
+const INTEGRATION_SECRET_FIELDS: Record<string, string[]> = {
+  ldaps: ['bindPassword'],
+  saml: ['certificate'],
+  jira: ['apiToken'],
+  chat: ['slackWebhook', 'teamsWebhook', 'pagerdutyKey'],
+};
+
+function sanitizeIntegrations(config: any): any {
+  const copy = JSON.parse(JSON.stringify(config || {}));
+  for (const [section, fields] of Object.entries(INTEGRATION_SECRET_FIELDS)) {
+    if (!copy[section]) continue;
+    for (const field of fields) copy[section][field] = maskSecret(copy[section][field]);
+  }
+  return copy;
+}
+
+// Merge an integrations update without letting the masked/empty values the
+// UI round-trips overwrite a stored secret. A non-empty, unmasked value is
+// treated as a deliberate replacement.
+function mergeIntegrations(current: any, update: any): any {
+  const merged: any = { ...current };
+  for (const [section, values] of Object.entries(update || {})) {
+    if (!values || typeof values !== 'object') { merged[section] = values; continue; }
+    merged[section] = { ...(current?.[section] || {}), ...(values as any) };
+    for (const field of INTEGRATION_SECRET_FIELDS[section] || []) {
+      const incoming = (values as any)[field];
+      if (!incoming || incoming === SECRET_MASK || /^•+$/.test(String(incoming))) {
+        merged[section][field] = current?.[section]?.[field] || '';
+      }
+    }
+  }
+  return merged;
+}
+
+function sanitizeSystemConfig(config: any): any {
+  return { ...config, webhookUrl: maskSecret(config?.webhookUrl) };
+}
+
+// --- Firebase ID token verification (RS256 against Google's JWKS) ---
+let jwksCache: { keys: any[]; expiresAt: number } | null = null;
+
+async function fetchFirebaseJwks(force = false): Promise<any[]> {
+  if (!force && jwksCache && jwksCache.expiresAt > Date.now()) return jwksCache.keys;
+  const res = await fetch(FIREBASE_JWKS_URL);
+  if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
+  const body: any = await res.json();
+  const maxAge = Number(/max-age=(\d+)/.exec(res.headers.get('cache-control') || '')?.[1] || 3600);
+  jwksCache = { keys: body.keys || [], expiresAt: Date.now() + maxAge * 1000 };
+  return jwksCache.keys;
+}
+
+function base64UrlJson(segment: string): any {
+  return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<any> {
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('Malformed token');
+  const header = base64UrlJson(parts[0]);
+  const payload = base64UrlJson(parts[1]);
+  if (header.alg !== 'RS256' || !header.kid) throw new Error('Unexpected token header');
+  const now = Math.floor(Date.now() / 1000);
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) throw new Error('Bad issuer');
+  if (payload.aud !== FIREBASE_PROJECT_ID) throw new Error('Bad audience');
+  if (!payload.sub || typeof payload.sub !== 'string') throw new Error('Missing subject');
+  if (typeof payload.exp !== 'number' || payload.exp < now - 30) throw new Error('Token expired');
+  if (typeof payload.iat !== 'number' || payload.iat > now + 30) throw new Error('Token issued in the future');
+
+  let keys = await fetchFirebaseJwks();
+  let jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) { // key rotation: refetch once
+    keys = await fetchFirebaseJwks(true);
+    jwk = keys.find((k) => k.kid === header.kid);
+  }
+  if (!jwk) throw new Error('Unknown signing key');
+  const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' } as any);
+  const valid = crypto.verify(
+    'RSA-SHA256',
+    Buffer.from(`${parts[0]}.${parts[1]}`),
+    publicKey,
+    Buffer.from(parts[2], 'base64url')
+  );
+  if (!valid) throw new Error('Bad signature');
+  return payload;
+}
+
 
 // Lazy initialize Gemini API client
 let aiClient: GoogleGenAI | null = null;
@@ -73,6 +226,7 @@ function ensurePersistenceDir() {
 }
 
 function loadPersistedAgents() {
+  let rotatedPlaceholderKeys = false;
   try {
     ensurePersistenceDir();
     if (fs.existsSync(AGENTS_PERSISTENCE_FILE)) {
@@ -80,12 +234,23 @@ function loadPersistedAgents() {
       const loaded = JSON.parse(content);
       if (Array.isArray(loaded) && loaded.length > 0) {
         agents = loaded;
+        // Rotate the well-known placeholder keys that shipped in the repo so
+        // they can no longer be used to enroll/heartbeat as a seeded agent.
+        const placeholderKeys = new Set([
+          'eoh_reg_prod_web01', 'eoh_reg_dc_prod02', 'eoh_reg_macos_03', 'eoh_reg_default'
+        ]);
+        for (const a of agents) {
+          if (placeholderKeys.has(a.key)) { a.key = generateSecret('eoh_reg_'); rotatedPlaceholderKeys = true; }
+        }
       }
     }
     if (fs.existsSync(INVENTORIES_PERSISTENCE_FILE)) {
       const content = fs.readFileSync(INVENTORIES_PERSISTENCE_FILE, 'utf8');
       inventories = JSON.parse(content) || {};
     }
+    // Persist rotated keys only after inventories are loaded, so the save
+    // does not overwrite them with the initial empty object.
+    if (rotatedPlaceholderKeys) savePersistedAgents();
   } catch (e) {
     console.warn('Error reading persisted agents file:', e);
   }
@@ -101,7 +266,7 @@ function loadPersistedAgents() {
         version: '4.4.1',
         status: 'Active',
         dateAdded: '2026-08-01',
-        key: 'eoh_reg_prod_web01',
+        key: generateSecret('eoh_reg_'),
         lastSeen: new Date().toISOString()
       },
       {
@@ -112,7 +277,7 @@ function loadPersistedAgents() {
         version: '4.4.1',
         status: 'Active',
         dateAdded: '2026-08-02',
-        key: 'eoh_reg_dc_prod02',
+        key: generateSecret('eoh_reg_'),
         lastSeen: new Date().toISOString()
       },
       {
@@ -123,7 +288,7 @@ function loadPersistedAgents() {
         version: '4.4.1',
         status: 'Active',
         dateAdded: '2026-08-05',
-        key: 'eoh_reg_macos_03',
+        key: generateSecret('eoh_reg_'),
         lastSeen: new Date().toISOString()
       }
     ];
@@ -221,7 +386,7 @@ let systemConfig = {
   autoAcknowledgeLowLevel: false,
   logRetentionDays: 90,
   syslogPort: 514,
-  webhookUrl: '',
+  webhookUrl: process.env.WEBHOOK_URL || '',
   webhookEnabled: false,
   emailNotifications: false,
   adminEmail: 'admin@cyverax.com'
@@ -234,7 +399,7 @@ let integrationsConfig = {
     serverUrl: 'ldaps://dc01.cyverax.internal',
     port: '636',
     bindDn: 'CN=SIEM-Service,OU=ServiceAccounts,DC=cyverax,DC=com',
-    bindPassword: '••••••••••••••••',
+    bindPassword: process.env.LDAPS_BIND_PASSWORD || '',
     baseDn: 'OU=Employees,DC=cyverax,DC=com',
     userSearchFilter: '(&(objectClass=user)(sAMAccountName={0}))',
     groupSearchFilter: '(&(objectClass=group)(member={0}))',
@@ -246,23 +411,23 @@ let integrationsConfig = {
     idpEntityId: 'https://okta.cyverax.com/app/exk1293847/sso/saml',
     ssoUrl: 'https://okta.cyverax.com/app/exk1293847/sso/saml/login',
     issuer: 'urn:eyeofhorus:siem:cyverax-prod',
-    certificate: '-----BEGIN CERTIFICATE-----\nMIIDdzCCAl2gAwIBAgIU...\n-----END CERTIFICATE-----',
+    certificate: process.env.SAML_IDP_CERTIFICATE || '',
     scimEnabled: true,
     enabled: true
   },
   jira: {
     siteUrl: 'https://cyverax-sec.atlassian.net',
     userEmail: 'security-ops@cyverax.com',
-    apiToken: '••••••••••••••••••••••••••••••••',
+    apiToken: process.env.JIRA_API_TOKEN || '',
     projectKey: 'SEC',
     issueType: 'Incident',
     minAlertLevel: '12',
     autoTicket: true
   },
   chat: {
-    slackWebhook: 'https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX',
-    teamsWebhook: 'https://cyverax.webhook.office.com/webhookb2/123456...',
-    pagerdutyKey: 'pd_live_992019a84b12',
+    slackWebhook: process.env.SLACK_WEBHOOK_URL || '',
+    teamsWebhook: process.env.TEAMS_WEBHOOK_URL || '',
+    pagerdutyKey: process.env.PAGERDUTY_KEY || '',
     minAlertLevel: '10',
     enabled: true
   },
@@ -279,8 +444,64 @@ let inventories: Record<string, any> = {};
 
 async function startServer() {
   const app = express();
-  app.use(cors());
+  app.use(cors({
+    origin: (origin, callback) => {
+      // Same-origin / non-browser requests send no Origin (or one the
+      // browser does not gate on CORS); cross-origin browser access must
+      // be allowlisted via CORS_ORIGINS.
+      if (!origin || CORS_ORIGINS.includes(origin)) return callback(null, true);
+      return callback(null, false);
+    },
+    credentials: false,
+  }));
   app.use(express.json());
+
+  // Authentication for every /api/* route (see notes at top of file).
+  app.use('/api', async (req: any, res: any, next: any) => {
+    if (req.method === 'GET' && req.path === '/health') return next();
+
+    const agentKey = req.get('x-agent-key') || '';
+    const isAgentRoute =
+      (req.method === 'POST' && req.path === '/agents/enroll') ||
+      (req.method === 'POST' && /^\/agents\/[^/]+\/heartbeat$/.test(req.path)) ||
+      (/^\/agents\/[^/]+\/inventory$/.test(req.path)) ||
+      (req.method === 'GET' && (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1'));
+
+    if (isAgentRoute) {
+      const presented = agentKey || (req.path === '/agents/enroll' ? req.body?.key : '') || '';
+      const inventoryOrHeartbeatId = /^\/agents\/([^/]+)\/(?:heartbeat|inventory)$/.exec(req.path)?.[1];
+      const matchesGlobal = !!AGENT_ENROLLMENT_KEY && timingSafeEqualStr(presented, AGENT_ENROLLMENT_KEY);
+      const matchesAgent = inventoryOrHeartbeatId
+        ? agents.some((a) => (a.id === inventoryOrHeartbeatId || a.name === inventoryOrHeartbeatId) && timingSafeEqualStr(presented, a.key))
+        : agents.some((a) => timingSafeEqualStr(presented, a.key));
+      if (matchesGlobal || matchesAgent) {
+        req.auth = { agent: true, viaGlobalKey: matchesGlobal && !matchesAgent };
+        return next();
+      }
+      // Fall through to Bearer auth so a signed-in operator (and the UI's
+      // inventory calls) can use these routes too.
+    }
+
+    const authHeader = req.get('authorization') || '';
+    const bearer = /^Bearer\s+(.+)$/i.exec(authHeader)?.[1];
+    if (!bearer) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      return res.status(401).json({ error: 'Unauthorized: Firebase ID token required' });
+    }
+    try {
+      const payload = await verifyFirebaseIdToken(bearer.trim());
+      if ((ALLOWED_USER_EMAILS.length || ALLOWED_USER_UIDS.length) &&
+          !ALLOWED_USER_UIDS.includes(payload.sub) &&
+          !ALLOWED_USER_EMAILS.includes(String(payload.email || '').toLowerCase())) {
+        return res.status(403).json({ error: 'Forbidden: account is not an authorized operator' });
+      }
+      req.auth = { uid: payload.sub, email: payload.email || null };
+      return next();
+    } catch {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
+    }
+  });
 
   // REST API Routes
 
@@ -702,7 +923,7 @@ async function startServer() {
   loadPersistedAgents();
 
   app.get('/api/agents', (req, res) => {
-    res.json(agents);
+    res.json(agents.map(sanitizeAgent));
   });
 
   // Live Agent Enrollment from Bash / PowerShell script
@@ -711,7 +932,11 @@ async function startServer() {
     const resolvedName = name || hostname || `host-${Date.now().toString().slice(-4)}`;
     const resolvedIp = ip || `192.168.1.${Math.floor(Math.random() * 200 + 10)}`;
     const resolvedOs = os || 'Linux Host';
-    const resolvedKey = key || `eoh_reg_${Math.random().toString(36).substring(2, 10)}`;
+    // Auth middleware already verified the presented key. If the shared
+    // enrollment key was used, mint a fresh per-agent key instead of
+    // storing the shared secret on the agent record.
+    const presentedKey = (req as any).auth?.viaGlobalKey ? '' : (key || req.get('x-agent-key') || '');
+    const resolvedKey = presentedKey || generateSecret('eoh_reg_');
 
     // Check if agent with same name or key already exists
     let existingIndex = agents.findIndex(a => 
@@ -802,7 +1027,7 @@ async function startServer() {
       agentName: assignedAgent.name,
       technique: 'T1082',
       tactic: 'Agent Enrollment',
-      description: `[LIVE AGENT ENROLLED] Endpoint "${assignedAgent.name}" (${assignedAgent.ip}) enrolled and verified under key ${resolvedKey.substring(0, 8)}...`,
+      description: `[LIVE AGENT ENROLLED] Endpoint "${assignedAgent.name}" (${assignedAgent.ip}) enrolled and verified.`,
       level: 3,
       ruleId: '80100',
       rule: 'Endpoint Agent Registration Succeeded',
@@ -812,7 +1037,7 @@ async function startServer() {
 
     res.status(201).json({
       success: true,
-      agent: assignedAgent,
+      agent: sanitizeAgent(assignedAgent),
       agentId: assignedAgent.id,
       message: 'Agent successfully enrolled & active',
       scanResult
@@ -832,7 +1057,7 @@ async function startServer() {
   });
 
   app.post('/api/agents', (req, res) => {
-    const registrationKey = `eoh_reg_${Math.random().toString(36).substring(2, 10)}`;
+    const registrationKey = generateSecret('eoh_reg_');
     const newAgent = {
       id: `00${agents.length + 1}`,
       name: req.body.name || `agent-${Date.now().toString().slice(-4)}`,
@@ -880,15 +1105,16 @@ async function startServer() {
     }
     const scanResult = runAgentSystemScan(agent);
     savePersistedAgents();
-    res.json({ success: true, scanResult, agent });
+    res.json({ success: true, scanResult, agent: sanitizeAgent(agent) });
   });
 
   app.put('/api/agents/:id', (req, res) => {
     const idx = agents.findIndex(a => a.id === req.params.id);
     if (idx !== -1) {
-      agents[idx] = { ...agents[idx], ...req.body, lastSeen: new Date().toISOString() };
+      const { key: _ignoredKey, id: _ignoredId, ...updates } = req.body || {};
+      agents[idx] = { ...agents[idx], ...updates, lastSeen: new Date().toISOString() };
       savePersistedAgents();
-      res.json(agents[idx]);
+      res.json(sanitizeAgent(agents[idx]));
     } else {
       res.status(404).json({ error: 'Agent not found' });
     }
@@ -926,7 +1152,7 @@ async function startServer() {
     stats.totalAlerts += 1;
     if (isolate) stats.level12Alerts += 1;
 
-    res.json({ success: true, agent, alert });
+    res.json({ success: true, agent: sanitizeAgent(agent), alert });
   });
 
   app.post('/api/agents/:id/xdr-action', (req, res) => {
@@ -987,7 +1213,7 @@ async function startServer() {
     securityAlerts.unshift(alert);
     stats.totalAlerts += 1;
 
-    res.json({ success: true, action, target, agent, alert });
+    res.json({ success: true, action, target, agent: sanitizeAgent(agent), alert });
   });
 
   // IP Blacklist & Whitelist Routes
@@ -1290,7 +1516,7 @@ echo "       👁️ EYE OF HORUS DEFENSE PLATFORM AGENT          "
 echo "========================================================"
 
 SERVER_URL="\${EOH_SERVER:-http://localhost:3000}"
-REG_KEY="\${EOH_KEY:-eoh_reg_default}"
+REG_KEY="\${EOH_KEY:-}"
 
 # Strip trailing slashes
 SERVER_URL="\${SERVER_URL%/}"
@@ -1349,6 +1575,7 @@ EOF
 
 RESPONSE=\$(curl -s -X POST "\$SERVER_URL/api/agents/enroll" \\
   -H "Content-Type: application/json" \\
+  -H "x-agent-key: \$REG_KEY" \\
   -d "\$PAYLOAD" || echo "")
 
 AGENT_ID=\$(echo "\$RESPONSE" | grep -o '"agentId":"[^"]*' | cut -d'"' -f4 || echo "")
@@ -1381,7 +1608,7 @@ echo ""
     res.send(`# Eye of Horus Security Agent Live Installer for Windows PowerShell
 Param(
     [string]$Server = "http://localhost:3000",
-    [string]$RegistrationKey = "eoh_reg_default"
+    [string]$RegistrationKey = ""
 )
 
 $Server = $Server.TrimEnd('/')
@@ -1429,7 +1656,7 @@ $payload = @{
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $response = Invoke-RestMethod -Uri "$Server/api/agents/enroll" -Method Post -Body $payload -ContentType "application/json"
+    $response = Invoke-RestMethod -Uri "$Server/api/agents/enroll" -Method Post -Body $payload -ContentType "application/json" -Headers @{ "x-agent-key" = $RegistrationKey }
     $agentId = if ($response.agentId) { $response.agentId } elseif ($response.agent.id) { $response.agent.id } else { "001" }
 
     $installDir = "C:\\Program Files\\EyeOfHorus"
@@ -1638,34 +1865,39 @@ try {
   });
 
   // Configuration
-  app.get('/api/config', (req, res) => res.json(systemConfig));
+  app.get('/api/config', (req, res) => res.json(sanitizeSystemConfig(systemConfig)));
   app.put('/api/config', (req, res) => {
-    systemConfig = { ...systemConfig, ...req.body };
-    res.json(systemConfig);
+    const { webhookUrl, ...rest } = req.body || {};
+    systemConfig = { ...systemConfig, ...rest };
+    if (webhookUrl && webhookUrl !== SECRET_MASK && !/^•+$/.test(String(webhookUrl))) {
+      systemConfig.webhookUrl = webhookUrl;
+    }
+    res.json(sanitizeSystemConfig(systemConfig));
   });
 
   // Enterprise Integrations (LDAPS, SAML, Jira, Webhooks, Syslog)
-  app.get('/api/integrations', (req, res) => res.json(integrationsConfig));
+  app.get('/api/integrations', (req, res) => res.json(sanitizeIntegrations(integrationsConfig)));
   app.put('/api/integrations', (req, res) => {
-    integrationsConfig = { ...integrationsConfig, ...req.body };
-    res.json(integrationsConfig);
+    integrationsConfig = mergeIntegrations(integrationsConfig, req.body);
+    res.json(sanitizeIntegrations(integrationsConfig));
   });
 
   // API Keys
-  app.get('/api/api-keys', (req, res) => res.json(apiKeys));
+  app.get('/api/api-keys', (req, res) => res.json(apiKeys.map(sanitizeApiKey)));
   app.post('/api/api-keys', (req, res) => {
-    const rawToken = `eoh_live_${Math.random().toString(36).substring(2, 12)}${Math.random().toString(36).substring(2, 12)}`;
+    const rawToken = generateSecret('eoh_live_', 32);
     const newKey = {
-      id: `key-${Date.now()}`,
+      id: `key-${crypto.randomUUID()}`,
       name: req.body.name || 'New API Key',
       prefix: `${rawToken.substring(0, 12)}...`,
       created: new Date().toISOString().split('T')[0],
       lastUsed: 'Never',
       status: 'Active',
-      token: rawToken
+      // Only the hash is stored; the plaintext below is shown once.
+      tokenHash: crypto.createHash('sha256').update(rawToken).digest('hex')
     };
     apiKeys.unshift(newKey);
-    res.status(201).json(newKey);
+    res.status(201).json({ ...sanitizeApiKey(newKey), token: rawToken });
   });
 
   app.delete('/api/api-keys/:id', (req, res) => {
@@ -1678,7 +1910,7 @@ try {
     const q = String(req.query.q || '').toLowerCase();
     if (!q) return res.json({ agents: [], alerts: [], rules: [], vulnerabilities: [] });
 
-    const matchedAgents = agents.filter(a => a.name.toLowerCase().includes(q) || a.ip.includes(q) || a.id.includes(q));
+    const matchedAgents = agents.filter(a => a.name.toLowerCase().includes(q) || a.ip.includes(q) || a.id.includes(q)).map(sanitizeAgent);
     const matchedAlerts = securityAlerts.filter(a => a.description.toLowerCase().includes(q) || a.rule.toLowerCase().includes(q) || a.ruleId.includes(q));
     const matchedRules = rules.filter(r => r.id.includes(q) || r.description.toLowerCase().includes(q) || r.category.toLowerCase().includes(q));
     const matchedVulns = vulnerabilities.filter(v => v.cve.toLowerCase().includes(q) || v.package.toLowerCase().includes(q));

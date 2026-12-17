@@ -3,12 +3,26 @@ import {
   ScaPolicy, PersistentFoothold, RansomwareCanary, DnsQueryLog, ThreatIntelHash
 } from '../types';
 import { 
+  auth,
   getAgentsFromFirestore, 
   saveAgentToFirestore, 
   deleteAgentFromFirestore 
 } from './firebase';
 
 const API_BASE = '/api';
+
+// Attach the signed-in user's Firebase ID token to every API call; the
+// server requires it on all /api/* routes except GET /api/health.
+async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+  } catch (e) {
+    console.warn('Could not get Firebase ID token for API call:', e);
+  }
+  return fetch(input, { ...init, headers });
+}
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -21,12 +35,12 @@ async function handleResponse<T>(res: Response): Promise<T> {
 export const api = {
   // Health
   async getHealth() {
-    return handleResponse<{ status: string; time: string; server: string }>(await fetch(`${API_BASE}/health`));
+    return handleResponse<{ status: string; time: string; server: string }>(await authFetch(`${API_BASE}/health`));
   },
 
   // Dashboard
   async getDashboard(): Promise<DashboardData> {
-    return handleResponse<DashboardData>(await fetch(`${API_BASE}/dashboard`));
+    return handleResponse<DashboardData>(await authFetch(`${API_BASE}/dashboard`));
   },
 
   // Security Events
@@ -36,11 +50,11 @@ export const api = {
     if (params?.agent) query.append('agent', params.agent);
     if (params?.search) query.append('search', params.search);
     const url = `${API_BASE}/security-events${query.toString() ? `?${query.toString()}` : ''}`;
-    return handleResponse<Alert[]>(await fetch(url));
+    return handleResponse<Alert[]>(await authFetch(url));
   },
 
   async createSecurityEvent(alertData: Partial<Alert>): Promise<Alert> {
-    return handleResponse<Alert>(await fetch(`${API_BASE}/security-events`, {
+    return handleResponse<Alert>(await authFetch(`${API_BASE}/security-events`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(alertData)
@@ -48,18 +62,18 @@ export const api = {
   },
 
   async deleteSecurityEvent(id: string) {
-    return handleResponse<{ success: boolean }>(await fetch(`${API_BASE}/security-events/${id}`, {
+    return handleResponse<{ success: boolean }>(await authFetch(`${API_BASE}/security-events/${id}`, {
       method: 'DELETE'
     }));
   },
 
   // Vulnerabilities
   async getVulnerabilities(): Promise<Vulnerability[]> {
-    return handleResponse<Vulnerability[]>(await fetch(`${API_BASE}/vulnerabilities`));
+    return handleResponse<Vulnerability[]>(await authFetch(`${API_BASE}/vulnerabilities`));
   },
 
   async createVulnerability(vuln: Partial<Vulnerability>): Promise<Vulnerability> {
-    return handleResponse<Vulnerability>(await fetch(`${API_BASE}/vulnerabilities`, {
+    return handleResponse<Vulnerability>(await authFetch(`${API_BASE}/vulnerabilities`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(vuln)
@@ -67,7 +81,7 @@ export const api = {
   },
 
   async updateVulnerability(id: string, updates: Partial<Vulnerability>): Promise<Vulnerability> {
-    return handleResponse<Vulnerability>(await fetch(`${API_BASE}/vulnerabilities/${id}`, {
+    return handleResponse<Vulnerability>(await authFetch(`${API_BASE}/vulnerabilities/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates)
@@ -76,11 +90,11 @@ export const api = {
 
   // FIM
   async getFimEvents(): Promise<FimEvent[]> {
-    return handleResponse<FimEvent[]>(await fetch(`${API_BASE}/fim`));
+    return handleResponse<FimEvent[]>(await authFetch(`${API_BASE}/fim`));
   },
 
   async createFimEvent(fim: Partial<FimEvent>): Promise<FimEvent> {
-    return handleResponse<FimEvent>(await fetch(`${API_BASE}/fim`, {
+    return handleResponse<FimEvent>(await authFetch(`${API_BASE}/fim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(fim)
@@ -89,14 +103,14 @@ export const api = {
 
   // MITRE
   async getMitre(): Promise<MitreItem[]> {
-    return handleResponse<MitreItem[]>(await fetch(`${API_BASE}/mitre`));
+    return handleResponse<MitreItem[]>(await authFetch(`${API_BASE}/mitre`));
   },
 
   // Agents
   async getAgents(): Promise<Agent[]> {
     let serverAgents: Agent[] = [];
     try {
-      serverAgents = await handleResponse<Agent[]>(await fetch(`${API_BASE}/agents`));
+      serverAgents = await handleResponse<Agent[]>(await authFetch(`${API_BASE}/agents`));
     } catch (e) {
       console.warn('Backend /api/agents unreachable, fallback:', e);
     }
@@ -143,7 +157,7 @@ export const api = {
   },
 
   async createAgent(agent: Partial<Agent>): Promise<Agent> {
-    const created = await handleResponse<Agent>(await fetch(`${API_BASE}/agents`, {
+    const created = await handleResponse<Agent>(await authFetch(`${API_BASE}/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(agent)
@@ -153,7 +167,7 @@ export const api = {
   },
 
   async updateAgent(id: string, updates: Partial<Agent>): Promise<Agent> {
-    const updated = await handleResponse<Agent>(await fetch(`${API_BASE}/agents/${id}`, {
+    const updated = await handleResponse<Agent>(await authFetch(`${API_BASE}/agents/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates)
@@ -163,7 +177,7 @@ export const api = {
   },
 
   async deleteAgent(id: string) {
-    const res = await handleResponse<{ success: boolean }>(await fetch(`${API_BASE}/agents/${id}`, {
+    const res = await handleResponse<{ success: boolean }>(await authFetch(`${API_BASE}/agents/${id}`, {
       method: 'DELETE'
     }));
     await deleteAgentFromFirestore(id);
@@ -171,13 +185,13 @@ export const api = {
   },
 
   async scanAgent(id: string) {
-    return handleResponse<{ success: boolean; scanResult: any; agent: Agent }>(await fetch(`${API_BASE}/agents/${id}/scan`, {
+    return handleResponse<{ success: boolean; scanResult: any; agent: Agent }>(await authFetch(`${API_BASE}/agents/${id}/scan`, {
       method: 'POST'
     }));
   },
 
   async isolateAgent(id: string, isolate: boolean) {
-    return handleResponse<{ success: boolean; agent: Agent; alert: any }>(await fetch(`${API_BASE}/agents/${id}/isolate`, {
+    return handleResponse<{ success: boolean; agent: Agent; alert: any }>(await authFetch(`${API_BASE}/agents/${id}/isolate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ isolate })
@@ -185,7 +199,7 @@ export const api = {
   },
 
   async executeXdrAction(id: string, action: string, target?: string) {
-    return handleResponse<{ success: boolean; action: string; target?: string; agent: Agent; alert: any }>(await fetch(`${API_BASE}/agents/${id}/xdr-action`, {
+    return handleResponse<{ success: boolean; action: string; target?: string; agent: Agent; alert: any }>(await authFetch(`${API_BASE}/agents/${id}/xdr-action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, target })
@@ -194,11 +208,11 @@ export const api = {
 
   // IP Blacklist & Whitelist
   async getIpLists(): Promise<IpLists> {
-    return handleResponse<IpLists>(await fetch(`${API_BASE}/ip-lists`));
+    return handleResponse<IpLists>(await authFetch(`${API_BASE}/ip-lists`));
   },
 
   async addBlacklistIp(ip: string): Promise<IpLists> {
-    return handleResponse<IpLists>(await fetch(`${API_BASE}/ip-lists/blacklist`, {
+    return handleResponse<IpLists>(await authFetch(`${API_BASE}/ip-lists/blacklist`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ip })
@@ -206,13 +220,13 @@ export const api = {
   },
 
   async removeBlacklistIp(ip: string): Promise<IpLists> {
-    return handleResponse<IpLists>(await fetch(`${API_BASE}/ip-lists/blacklist/${encodeURIComponent(ip)}`, {
+    return handleResponse<IpLists>(await authFetch(`${API_BASE}/ip-lists/blacklist/${encodeURIComponent(ip)}`, {
       method: 'DELETE'
     }));
   },
 
   async addWhitelistIp(ip: string): Promise<IpLists> {
-    return handleResponse<IpLists>(await fetch(`${API_BASE}/ip-lists/whitelist`, {
+    return handleResponse<IpLists>(await authFetch(`${API_BASE}/ip-lists/whitelist`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ip })
@@ -220,24 +234,24 @@ export const api = {
   },
 
   async removeWhitelistIp(ip: string): Promise<IpLists> {
-    return handleResponse<IpLists>(await fetch(`${API_BASE}/ip-lists/whitelist/${encodeURIComponent(ip)}`, {
+    return handleResponse<IpLists>(await authFetch(`${API_BASE}/ip-lists/whitelist/${encodeURIComponent(ip)}`, {
       method: 'DELETE'
     }));
   },
 
   // Wazuh SCA & Syslog Ingestion
   async getScaPolicies(): Promise<ScaPolicy[]> {
-    return handleResponse<ScaPolicy[]>(await fetch(`${API_BASE}/wazuh/sca`));
+    return handleResponse<ScaPolicy[]>(await authFetch(`${API_BASE}/wazuh/sca`));
   },
 
   async runScaScan(): Promise<{ success: boolean; scaPolicies: ScaPolicy[] }> {
-    return handleResponse<{ success: boolean; scaPolicies: ScaPolicy[] }>(await fetch(`${API_BASE}/wazuh/sca/scan`, {
+    return handleResponse<{ success: boolean; scaPolicies: ScaPolicy[] }>(await authFetch(`${API_BASE}/wazuh/sca/scan`, {
       method: 'POST'
     }));
   },
 
   async ingestWazuhLog(data: { rawLog?: string; agentName?: string; level?: number; ruleId?: string; ruleDescription?: string }) {
-    return handleResponse<{ success: boolean; alert: Alert }>(await fetch(`${API_BASE}/wazuh/ingest`, {
+    return handleResponse<{ success: boolean; alert: Alert }>(await authFetch(`${API_BASE}/wazuh/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
@@ -246,32 +260,32 @@ export const api = {
 
   // Huntress Persistent Footholds & Ransomware Canaries
   async getPersistentFootholds(): Promise<PersistentFoothold[]> {
-    return handleResponse<PersistentFoothold[]>(await fetch(`${API_BASE}/huntress/footholds`));
+    return handleResponse<PersistentFoothold[]>(await authFetch(`${API_BASE}/huntress/footholds`));
   },
 
   async quarantineFoothold(id: string): Promise<{ success: boolean; foothold: PersistentFoothold; alert: Alert }> {
-    return handleResponse<{ success: boolean; foothold: PersistentFoothold; alert: Alert }>(await fetch(`${API_BASE}/huntress/footholds/${id}/quarantine`, {
+    return handleResponse<{ success: boolean; foothold: PersistentFoothold; alert: Alert }>(await authFetch(`${API_BASE}/huntress/footholds/${id}/quarantine`, {
       method: 'POST'
     }));
   },
 
   async getRansomwareCanaries(): Promise<RansomwareCanary[]> {
-    return handleResponse<RansomwareCanary[]>(await fetch(`${API_BASE}/huntress/canaries`));
+    return handleResponse<RansomwareCanary[]>(await authFetch(`${API_BASE}/huntress/canaries`));
   },
 
   async triggerCanaryTest(id: string): Promise<{ success: boolean; canary: RansomwareCanary; alert: Alert; agentIsolated: boolean }> {
-    return handleResponse<{ success: boolean; canary: RansomwareCanary; alert: Alert; agentIsolated: boolean }>(await fetch(`${API_BASE}/huntress/canaries/${id}/trigger-test`, {
+    return handleResponse<{ success: boolean; canary: RansomwareCanary; alert: Alert; agentIsolated: boolean }>(await authFetch(`${API_BASE}/huntress/canaries/${id}/trigger-test`, {
       method: 'POST'
     }));
   },
 
   // Webroot Web Threat Shield, DNS & Threat Intel
   async getDnsLogs(): Promise<DnsQueryLog[]> {
-    return handleResponse<DnsQueryLog[]>(await fetch(`${API_BASE}/webroot/dns-logs`));
+    return handleResponse<DnsQueryLog[]>(await authFetch(`${API_BASE}/webroot/dns-logs`));
   },
 
   async blockDnsDomain(domain: string, category?: string): Promise<{ success: boolean; dnsLog: DnsQueryLog }> {
-    return handleResponse<{ success: boolean; dnsLog: DnsQueryLog }>(await fetch(`${API_BASE}/webroot/dns-block`, {
+    return handleResponse<{ success: boolean; dnsLog: DnsQueryLog }>(await authFetch(`${API_BASE}/webroot/dns-block`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ domain, category })
@@ -279,11 +293,11 @@ export const api = {
   },
 
   async getThreatIntelHashes(): Promise<ThreatIntelHash[]> {
-    return handleResponse<ThreatIntelHash[]>(await fetch(`${API_BASE}/webroot/threat-intel/hashes`));
+    return handleResponse<ThreatIntelHash[]>(await authFetch(`${API_BASE}/webroot/threat-intel/hashes`));
   },
 
   async lookupThreatHash(hash: string): Promise<{ matchFound: boolean; threatData: ThreatIntelHash }> {
-    return handleResponse<{ matchFound: boolean; threatData: ThreatIntelHash }>(await fetch(`${API_BASE}/webroot/threat-intel/lookup`, {
+    return handleResponse<{ matchFound: boolean; threatData: ThreatIntelHash }>(await authFetch(`${API_BASE}/webroot/threat-intel/lookup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ hash })
@@ -292,11 +306,11 @@ export const api = {
 
 
   async getAgentInventory(agentId: string): Promise<InventoryData> {
-    return handleResponse<InventoryData>(await fetch(`${API_BASE}/agents/${agentId}/inventory`));
+    return handleResponse<InventoryData>(await authFetch(`${API_BASE}/agents/${agentId}/inventory`));
   },
 
   async addInventoryItem(agentId: string, category: 'hardware' | 'network' | 'packages' | 'processes', item: any): Promise<InventoryData> {
-    return handleResponse<InventoryData>(await fetch(`${API_BASE}/agents/${agentId}/inventory`, {
+    return handleResponse<InventoryData>(await authFetch(`${API_BASE}/agents/${agentId}/inventory`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ category, item })
@@ -305,11 +319,11 @@ export const api = {
 
   // Users & Admin
   async getUsers(): Promise<User[]> {
-    return handleResponse<User[]>(await fetch(`${API_BASE}/users`));
+    return handleResponse<User[]>(await authFetch(`${API_BASE}/users`));
   },
 
   async createUser(user: Partial<User>): Promise<User> {
-    return handleResponse<User>(await fetch(`${API_BASE}/users`, {
+    return handleResponse<User>(await authFetch(`${API_BASE}/users`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(user)
@@ -317,17 +331,17 @@ export const api = {
   },
 
   async deleteUser(id: string) {
-    return handleResponse<{ success: boolean }>(await fetch(`${API_BASE}/users/${id}`, {
+    return handleResponse<{ success: boolean }>(await authFetch(`${API_BASE}/users/${id}`, {
       method: 'DELETE'
     }));
   },
 
   async getRoles(): Promise<Role[]> {
-    return handleResponse<Role[]>(await fetch(`${API_BASE}/roles`));
+    return handleResponse<Role[]>(await authFetch(`${API_BASE}/roles`));
   },
 
   async createRole(role: Partial<Role>): Promise<Role> {
-    return handleResponse<Role>(await fetch(`${API_BASE}/roles`, {
+    return handleResponse<Role>(await authFetch(`${API_BASE}/roles`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(role)
@@ -335,11 +349,11 @@ export const api = {
   },
 
   async getPolicies(): Promise<Policy[]> {
-    return handleResponse<Policy[]>(await fetch(`${API_BASE}/policies`));
+    return handleResponse<Policy[]>(await authFetch(`${API_BASE}/policies`));
   },
 
   async createPolicy(policy: Partial<Policy>): Promise<Policy> {
-    return handleResponse<Policy>(await fetch(`${API_BASE}/policies`, {
+    return handleResponse<Policy>(await authFetch(`${API_BASE}/policies`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(policy)
@@ -348,11 +362,11 @@ export const api = {
 
   // Rules
   async getRules() {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/rules`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/rules`));
   },
 
   async createRule(rule: any) {
-    return handleResponse<any>(await fetch(`${API_BASE}/rules`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/rules`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule)
@@ -360,7 +374,7 @@ export const api = {
   },
 
   async updateRule(id: string, updates: any) {
-    return handleResponse<any>(await fetch(`${API_BASE}/rules/${id}`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/rules/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates)
@@ -369,11 +383,11 @@ export const api = {
 
   // Decoders
   async getDecoders() {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/decoders`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/decoders`));
   },
 
   async createDecoder(decoder: any) {
-    return handleResponse<any>(await fetch(`${API_BASE}/decoders`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/decoders`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(decoder)
@@ -382,11 +396,11 @@ export const api = {
 
   // CDB Lists
   async getCdbLists() {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/cdb`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/cdb`));
   },
 
   async createCdbList(list: any) {
-    return handleResponse<any>(await fetch(`${API_BASE}/cdb`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/cdb`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(list)
@@ -395,7 +409,7 @@ export const api = {
 
   // DevTools & Simulation
   async testLog(logLine: string) {
-    return handleResponse<any>(await fetch(`${API_BASE}/devtools/test-log`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/devtools/test-log`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ logLine })
@@ -403,18 +417,18 @@ export const api = {
   },
 
   async simulateThreat() {
-    return handleResponse<any>(await fetch(`${API_BASE}/devtools/simulate-threat`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/devtools/simulate-threat`, {
       method: 'POST'
     }));
   },
 
   // Configuration
   async getConfig() {
-    return handleResponse<any>(await fetch(`${API_BASE}/config`));
+    return handleResponse<any>(await authFetch(`${API_BASE}/config`));
   },
 
   async updateConfig(config: any) {
-    return handleResponse<any>(await fetch(`${API_BASE}/config`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/config`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config)
@@ -423,11 +437,11 @@ export const api = {
 
   // Enterprise Integrations (LDAPS, SAML, Jira, Webhooks, Syslog)
   async getIntegrations() {
-    return handleResponse<any>(await fetch(`${API_BASE}/integrations`));
+    return handleResponse<any>(await authFetch(`${API_BASE}/integrations`));
   },
 
   async updateIntegrations(integrations: any) {
-    return handleResponse<any>(await fetch(`${API_BASE}/integrations`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/integrations`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(integrations)
@@ -436,11 +450,11 @@ export const api = {
 
   // API Keys
   async getApiKeys() {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/api-keys`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/api-keys`));
   },
 
   async createApiKey(name: string) {
-    return handleResponse<any>(await fetch(`${API_BASE}/api-keys`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/api-keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name })
@@ -448,7 +462,7 @@ export const api = {
   },
 
   async deleteApiKey(id: string) {
-    return handleResponse<{ success: boolean }>(await fetch(`${API_BASE}/api-keys/${id}`, {
+    return handleResponse<{ success: boolean }>(await authFetch(`${API_BASE}/api-keys/${id}`, {
       method: 'DELETE'
     }));
   },
@@ -460,16 +474,16 @@ export const api = {
       alerts: Alert[];
       rules: any[];
       vulnerabilities: Vulnerability[];
-    }>(await fetch(`${API_BASE}/search?q=${encodeURIComponent(q)}`));
+    }>(await authFetch(`${API_BASE}/search?q=${encodeURIComponent(q)}`));
   },
 
   // SOC Cases
   async getCases(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/cases`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/cases`));
   },
 
   async createCase(c: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/cases`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/cases`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(c)
@@ -477,7 +491,7 @@ export const api = {
   },
 
   async updateCase(id: string, updates: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/cases/${id}`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/cases/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates)
@@ -485,25 +499,25 @@ export const api = {
   },
 
   async deleteCase(id: string): Promise<{ success: boolean }> {
-    return handleResponse<{ success: boolean }>(await fetch(`${API_BASE}/cases/${id}`, {
+    return handleResponse<{ success: boolean }>(await authFetch(`${API_BASE}/cases/${id}`, {
       method: 'DELETE'
     }));
   },
 
   // SOAR Playbooks
   async getPlaybooks(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/soar/playbooks`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/soar/playbooks`));
   },
 
   async executePlaybook(id: string): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/soar/playbooks/${id}/execute`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/soar/playbooks/${id}/execute`, {
       method: 'POST'
     }));
   },
 
   // Oracle AI Assistant
   async askOracle(query: string): Promise<{ reply: string }> {
-    return handleResponse<{ reply: string }>(await fetch(`${API_BASE}/oracle/chat`, {
+    return handleResponse<{ reply: string }>(await authFetch(`${API_BASE}/oracle/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query })
@@ -514,7 +528,7 @@ export const api = {
   // HORUS SEARCH & HQL ENGINE (54, 55, 56)
   // =========================================================================
   async executeHqlQuery(query: string): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/horus-search/hql`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/horus-search/hql`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query })
@@ -527,15 +541,15 @@ export const api = {
     if (params?.category) q.append('category', params.category);
     if (params?.severity) q.append('severity', params.severity);
     if (params?.limit) q.append('limit', String(params.limit));
-    return handleResponse<any[]>(await fetch(`${API_BASE}/horus-search/events?${q.toString()}`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/horus-search/events?${q.toString()}`));
   },
 
   async getSavedQueries(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/horus-search/saved-queries`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/horus-search/saved-queries`));
   },
 
   async saveHqlQuery(queryObj: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/horus-search/saved-queries`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/horus-search/saved-queries`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(queryObj)
@@ -546,11 +560,11 @@ export const api = {
   // HORUS TIMELINE INVESTIGATION (57)
   // =========================================================================
   async getTimeline(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/timeline`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/timeline`));
   },
 
   async updateTimelineItem(id: string, updates: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/timeline/${id}`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/timeline/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates)
@@ -558,7 +572,7 @@ export const api = {
   },
 
   async addTimelineItem(item: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/timeline`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/timeline`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(item)
@@ -569,18 +583,18 @@ export const api = {
   // ENTITY ANALYTICS & UEBA (58)
   // =========================================================================
   async getEntityProfiles(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/entity-analytics`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/entity-analytics`));
   },
 
   // =========================================================================
   // HORUS DETECTION RULES & DETECTION-AS-CODE (59, 60, 84)
   // =========================================================================
   async getHorusDetectionRules(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/horus-detections`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/horus-detections`));
   },
 
   async updateHorusDetectionRule(id: string, updates: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/horus-detections/${id}`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/horus-detections/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates)
@@ -588,7 +602,7 @@ export const api = {
   },
 
   async createHorusDetectionRule(rule: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/horus-detections`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/horus-detections`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule)
@@ -596,7 +610,7 @@ export const api = {
   },
 
   async testDetectionRule(id: string): Promise<{ matchedEvents: number; sampleMatches: any[] }> {
-    return handleResponse<{ matchedEvents: number; sampleMatches: any[] }>(await fetch(`${API_BASE}/horus-detections/${id}/test`, {
+    return handleResponse<{ matchedEvents: number; sampleMatches: any[] }>(await authFetch(`${API_BASE}/horus-detections/${id}/test`, {
       method: 'POST'
     }));
   },
@@ -605,11 +619,11 @@ export const api = {
   // SUPPRESSION, EXCEPTIONS & FILTERING (61, 62, 63)
   // =========================================================================
   async getSuppressionRules(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/suppression-rules`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/suppression-rules`));
   },
 
   async createSuppressionRule(rule: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/suppression-rules`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/suppression-rules`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule)
@@ -617,11 +631,11 @@ export const api = {
   },
 
   async getSecurityExceptions(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/exceptions`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/exceptions`));
   },
 
   async createSecurityException(exc: any): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/exceptions`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/exceptions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(exc)
@@ -629,18 +643,18 @@ export const api = {
   },
 
   async getEventFilters(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/event-filters`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/event-filters`));
   },
 
   // =========================================================================
   // LIVE ENDPOINT QUERY (OSQUERY) (64)
   // =========================================================================
   async getLiveQueryPacks(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/live-query/packs`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/live-query/packs`));
   },
 
   async executeLiveQuery(query: string, targetAgents: string[]): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/live-query/execute`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/live-query/execute`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, targetAgents })
@@ -651,32 +665,32 @@ export const api = {
   // ATTACK DISCOVERY & ML ANALYTICS (66, 67)
   // =========================================================================
   async getAttackDiscoveryStories(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/attack-discovery`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/attack-discovery`));
   },
 
   async containAttackStory(id: string): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/attack-discovery/${id}/contain`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/attack-discovery/${id}/contain`, {
       method: 'POST'
     }));
   },
 
   async getMlAnomalies(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/ml-anomalies`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/ml-anomalies`));
   },
 
   // =========================================================================
   // LOG DATA HEALTH & LIFECYCLE (70, 71, 72, 73, 74)
   // =========================================================================
   async getDataHealth(): Promise<{ sources: any[]; summary: any }> {
-    return handleResponse<{ sources: any[]; summary: any }>(await fetch(`${API_BASE}/data-health`));
+    return handleResponse<{ sources: any[]; summary: any }>(await authFetch(`${API_BASE}/data-health`));
   },
 
   async getDataLifecycles(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/data-lifecycle`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/data-lifecycle`));
   },
 
   async parseLogWithAi(rawLog: string): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/schema/parse-log`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/schema/parse-log`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rawLog })
@@ -687,11 +701,11 @@ export const api = {
   // CONTENT PACKS & MARKETPLACE (85, 86)
   // =========================================================================
   async getContentPacks(): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/content-packs`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/content-packs`));
   },
 
   async toggleContentPack(id: string, installed: boolean): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/content-packs/${id}/toggle`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/content-packs/${id}/toggle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ installed })
@@ -702,26 +716,26 @@ export const api = {
   // REAL-TIME WORLD ATTACK MAP & LIVE THREAT INTELLIGENCE
   // =========================================================================
   async getRealtimeAttacks(limit: number = 40): Promise<any[]> {
-    return handleResponse<any[]>(await fetch(`${API_BASE}/threats/realtime-attacks?limit=${limit}`));
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/threats/realtime-attacks?limit=${limit}`));
   },
 
   async getThreatStats(): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/threats/stats`));
+    return handleResponse<any>(await authFetch(`${API_BASE}/threats/stats`));
   },
 
   async getThreatPulse(): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/threats/pulse`));
+    return handleResponse<any>(await authFetch(`${API_BASE}/threats/pulse`));
   },
 
   async refreshThreatFeeds(): Promise<any> {
-    return handleResponse<any>(await fetch(`${API_BASE}/threats/refresh`, {
+    return handleResponse<any>(await authFetch(`${API_BASE}/threats/refresh`, {
       method: 'POST'
     }));
   },
 
   // Reset all runtime logs and telemetry state
   async resetData(): Promise<{ success: boolean; message: string }> {
-    return handleResponse<{ success: boolean; message: string }>(await fetch(`${API_BASE}/reset-data`, {
+    return handleResponse<{ success: boolean; message: string }>(await authFetch(`${API_BASE}/reset-data`, {
       method: 'POST'
     }));
   }
