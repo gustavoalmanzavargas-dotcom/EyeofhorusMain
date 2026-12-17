@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sparkles, Sun, Moon, Monitor } from 'lucide-react';
+import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
-import { auth, signInWithEmailAndPassword, createUserWithEmailAndPassword, googleProvider, signInWithPopup } from '../services/firebase';
+import { auth, signInWithEmailAndPassword, createUserWithEmailAndPassword, googleProvider, signInWithPopup, signOut } from '../services/firebase';
 
 interface LoginViewProps {
   onLoginSuccess: (user: { email: string; name: string; uid?: string }) => void;
@@ -29,75 +29,73 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
     }
   };
 
+  const describeAuthError = (err: any): string => {
+    switch (err?.code) {
+      case 'auth/invalid-credential':
+      case 'auth/user-not-found':
+      case 'auth/wrong-password':
+        return 'Invalid security credentials. Please check your email and password.';
+      case 'auth/email-already-in-use':
+        return 'An operator account with this email address already exists.';
+      case 'auth/weak-password':
+        return 'Password must be at least 6 characters long.';
+      case 'auth/invalid-email':
+        return 'Please enter a valid email address.';
+      case 'auth/user-disabled':
+        return 'This operator account has been disabled.';
+      case 'auth/too-many-requests':
+        return 'Too many failed attempts. Please wait a moment and try again.';
+      case 'auth/operation-not-allowed':
+        return 'This sign-in method is not enabled. Please contact your administrator.';
+      case 'auth/network-request-failed':
+        return 'Network error. Please check your connection and try again.';
+      case 'auth/popup-blocked':
+        return 'The sign-in popup was blocked. Please allow popups for this site and try again.';
+      case 'auth/popup-closed-by-user':
+      case 'auth/cancelled-popup-request':
+        return 'Google sign-in was cancelled.';
+      case 'auth/unauthorized-domain':
+        return 'This domain is not authorized for Google sign-in. Please contact your administrator.';
+      default:
+        return 'Authentication failed. Please check your credentials and try again.';
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    const operatorEmail = email.trim();
+    if (!operatorEmail) {
+      setError('Please enter your email address.');
+      return;
+    }
+    if (!password) {
+      setError('Please enter your password.');
+      return;
+    }
+    const operatorName = displayName.trim() || operatorEmail.split('@')[0];
+
     setLoading(true);
-
-    const operatorEmail = email || 'operator@cyverax.com';
-    const operatorName = displayName.trim() || (email ? email.split('@')[0] : 'Security Operator');
-
     try {
-      if (isSignUp) {
-        try {
-          const userCredential = await createUserWithEmailAndPassword(auth, operatorEmail, password);
-          onLoginSuccess({ email: userCredential.user.email || operatorEmail, name: operatorName, uid: userCredential.user.uid });
-        } catch (createErr: any) {
-          if (createErr.code === 'auth/operation-not-allowed' || createErr.message?.includes('operation-not-allowed')) {
-            onLoginSuccess({ email: operatorEmail, name: operatorName, uid: 'op-' + Date.now() });
-            return;
-          }
-          throw createErr;
-        }
-      } else {
-        try {
-          const userCredential = await signInWithEmailAndPassword(auth, operatorEmail, password);
-          const name = userCredential.user.displayName || operatorName;
-          onLoginSuccess({ email: userCredential.user.email || operatorEmail, name, uid: userCredential.user.uid });
-        } catch (signInErr: any) {
-          if (signInErr.code === 'auth/operation-not-allowed' || signInErr.message?.includes('operation-not-allowed')) {
-            onLoginSuccess({ email: operatorEmail, name: operatorName, uid: 'op-' + Date.now() });
-            return;
-          }
-          if (signInErr.code === 'auth/user-not-found' || signInErr.code === 'auth/invalid-credential') {
-            try {
-              const userCredential = await createUserWithEmailAndPassword(auth, operatorEmail, password);
-              onLoginSuccess({ email: userCredential.user.email || operatorEmail, name: operatorName, uid: userCredential.user.uid });
-              return;
-            } catch (createErr: any) {
-              if (createErr.code === 'auth/operation-not-allowed' || createErr.message?.includes('operation-not-allowed')) {
-                onLoginSuccess({ email: operatorEmail, name: operatorName, uid: 'op-' + Date.now() });
-                return;
-              }
-              throw signInErr;
-            }
-          }
-          throw signInErr;
-        }
-      }
-    } catch (err: any) {
-      console.warn('Firebase Auth error handled gracefully:', err);
-      if (err.code === 'auth/operation-not-allowed' || err.message?.includes('operation-not-allowed')) {
-        onLoginSuccess({
-          email: operatorEmail,
-          name: operatorName,
-          uid: 'operator-' + Math.random().toString(36).substring(2, 9)
-        });
+      // Sign-up only happens in Register mode; sign-in never creates an account.
+      const userCredential = isSignUp
+        ? await createUserWithEmailAndPassword(auth, operatorEmail, password)
+        : await signInWithEmailAndPassword(auth, operatorEmail, password);
+      const user = userCredential.user;
+      if (!user.email) {
+        await signOut(auth).catch(() => undefined);
+        setError('Authentication failed. No email address was returned for this account.');
         return;
       }
-      if (err.code === 'auth/invalid-credential' || err.code === 'auth/wrong-password') {
-        setError('Invalid security credentials. Please check your email and password.');
-      } else if (err.code === 'auth/email-already-in-use') {
-        setError('An operator account with this email address already exists.');
-      } else if (err.code === 'auth/weak-password') {
-        setError('Password must be at least 6 characters long.');
-      } else {
-        onLoginSuccess({
-          email: operatorEmail,
-          name: operatorName,
-          uid: 'operator-' + Math.random().toString(36).substring(2, 9)
-        });
-      }
+      onLoginSuccess({
+        email: user.email,
+        name: user.displayName || operatorName,
+        uid: user.uid
+      });
+    } catch (err: any) {
+      console.warn('Firebase Auth error:', err?.code || err);
+      setError(describeAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -109,71 +107,19 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
     try {
       const result = await signInWithPopup(auth, googleProvider);
       const user = result.user;
+      if (!user.email) {
+        await signOut(auth).catch(() => undefined);
+        setError('Authentication failed. No email address was returned for this account.');
+        return;
+      }
       onLoginSuccess({
-        email: user.email || 'operator@cyverax.com',
-        name: user.displayName || 'Security Operator',
+        email: user.email,
+        name: user.displayName || user.email.split('@')[0],
         uid: user.uid
       });
     } catch (err: any) {
-      console.warn('Google Auth error handled gracefully:', err);
-      if (err.code === 'auth/operation-not-allowed' || err.code === 'auth/popup-blocked' || err.code === 'auth/unauthorized-domain' || err.message?.includes('operation-not-allowed')) {
-        onLoginSuccess({
-          email: 'operator@cyverax.com',
-          name: 'Google Workspace Operator',
-          uid: 'google-workspace-uid'
-        });
-        return;
-      }
-      if (err.code !== 'auth/popup-closed-by-user') {
-        onLoginSuccess({
-          email: 'operator@cyverax.com',
-          name: 'Google Workspace Operator',
-          uid: 'google-workspace-uid'
-        });
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleQuickAdminLogin = async () => {
-    setLoading(true);
-    setError(null);
-    const adminEmail = 'admin@cyverax.com';
-    const adminPass = 'CyveraxSec2026!';
-    try {
-      try {
-        const userCredential = await signInWithEmailAndPassword(auth, adminEmail, adminPass);
-        const name = userCredential.user.displayName || 'Security Administrator';
-        onLoginSuccess({
-          email: userCredential.user.email || adminEmail,
-          name,
-          uid: userCredential.user.uid
-        });
-        return;
-      } catch (e: any) {
-        if (e.code === 'auth/operation-not-allowed' || e.message?.includes('operation-not-allowed')) {
-          onLoginSuccess({
-            email: adminEmail,
-            name: 'Security Administrator',
-            uid: 'admin-sec-uid'
-          });
-          return;
-        }
-        const userCredential = await createUserWithEmailAndPassword(auth, adminEmail, adminPass);
-        onLoginSuccess({
-          email: userCredential.user.email || adminEmail,
-          name: 'Security Administrator',
-          uid: userCredential.user.uid
-        });
-      }
-    } catch (err: any) {
-      console.warn('Quick admin auth fallback handled:', err);
-      onLoginSuccess({
-        email: adminEmail,
-        name: 'Security Administrator',
-        uid: 'admin-sec-uid'
-      });
+      console.warn('Google Auth error:', err?.code || err);
+      setError(describeAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -347,15 +293,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <path fill="#34A853" d="M12 23c3.2 0 6-1.1 8-3l-3.7-2.9c-1.1.7-2.5 1.2-4.3 1.2-3 0-5.5-2.1-6.4-5.2L1.9 16C3.7 19.7 7.5 23 12 23z"/>
             </svg>
             Google Workspace OAuth
-          </button>
-
-          <button
-            type="button"
-            onClick={handleQuickAdminLogin}
-            className="w-full bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-bold py-2.5 px-4 rounded-xl flex items-center justify-center text-xs transition-all hover:scale-[1.01]"
-          >
-            <Sparkles size={14} className="mr-2 text-amber-500 dark:text-amber-400" />
-            Quick Administrator Sign In
           </button>
         </div>
 

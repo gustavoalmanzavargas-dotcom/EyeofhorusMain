@@ -63,10 +63,9 @@ export default function App() {
     return (localStorage.getItem('eoh_theme_mode') as 'dark' | 'light' | 'auto') || 'dark';
   });
 
-  const [currentUser, setCurrentUser] = useState<{ email: string; name: string; uid?: string } | null>(() => {
-    const saved = localStorage.getItem('eoh_operator_user');
-    return saved ? JSON.parse(saved) : null;
-  });
+  // Session is established only by Firebase Auth (see onAuthStateChanged below).
+  // A value in localStorage alone must never grant access.
+  const [currentUser, setCurrentUser] = useState<{ email: string; name: string; uid?: string } | null>(null);
   const [isAuthChecking, setIsAuthChecking] = useState(true);
 
   // Sync theme to document element
@@ -100,14 +99,19 @@ export default function App() {
   // Monitor Firebase Auth state
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      if (firebaseUser) {
+      if (firebaseUser && firebaseUser.email) {
         const u = {
-          email: firebaseUser.email || 'operator@eyeofhorus.sec',
-          name: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Security Operator',
+          email: firebaseUser.email,
+          name: firebaseUser.displayName || firebaseUser.email.split('@')[0],
           uid: firebaseUser.uid
         };
         setCurrentUser(u);
         localStorage.setItem('eoh_operator_user', JSON.stringify(u));
+      } else {
+        // No real Firebase session (or no email on it): no access, and clear
+        // any stale/fabricated local session left by older builds.
+        setCurrentUser(null);
+        localStorage.removeItem('eoh_operator_user');
       }
       setIsAuthChecking(false);
     });
