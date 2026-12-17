@@ -7,12 +7,12 @@ import { api } from '../../services/api';
 
 export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () => void }> = ({ data, roles, onRefresh }) => {
     const [isModalOpen, setIsModalOpen] = useState(false);
-    const [newUser, setNewUser] = useState({ name: '', email: '', roleId: roles[0]?.id || '' });
+    const [newUser, setNewUser] = useState({ name: '', email: '', password: '', roleId: roles[0]?.id || '' });
 
     const handleAddUser = async () => {
         await api.createUser(newUser);
         setIsModalOpen(false);
-        setNewUser({ name: '', email: '', roleId: roles[0]?.id || '' });
+        setNewUser({ name: '', email: '', password: '', roleId: roles[0]?.id || '' });
         if (onRefresh) onRefresh();
     };
 
@@ -56,6 +56,7 @@ export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () =
                 <div className="space-y-4">
                     <input type="text" placeholder="Full Name" value={newUser.name} onChange={e => setNewUser({...newUser, name: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
                     <input type="email" placeholder="Email Address" value={newUser.email} onChange={e => setNewUser({...newUser, email: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
+                    <input type="password" placeholder="Password (min 8 characters)" value={newUser.password} onChange={e => setNewUser({...newUser, password: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
                     <select value={newUser.roleId} onChange={e => setNewUser({...newUser, roleId: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm">
                         {roles.map(role => <option key={role.id} value={role.id}>{role.name}</option>)}
                     </select>

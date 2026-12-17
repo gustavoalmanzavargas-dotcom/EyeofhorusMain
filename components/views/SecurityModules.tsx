@@ -29,7 +29,7 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
     };
 
     const handleAcknowledge = async (id: string) => {
-        await api.deleteSecurityEvent(id);
+        await api.acknowledgeSecurityEvent(id);
         setSelectedAlert(null);
         if (onRefresh) onRefresh();
     };

@@ -27,6 +27,9 @@ export const Header: React.FC<HeaderProps> = ({
   const [showSearchDropdown, setShowSearchDropdown] = useState(false);
 
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [instances, setInstances] = useState<any[]>([]);
+  const [instanceId, setInstanceId] = useState(() => localStorage.getItem('eoh-instance-id') || 'default');
+  useEffect(() => { api.getInstances().then((list) => setInstances(Array.isArray(list) ? list : [])).catch(() => {}); }, []);
   const [alertsList, setAlertsList] = useState<any[]>([]);
   
   const [profileOpen, setProfileOpen] = useState(false);
@@ -91,11 +94,17 @@ export const Header: React.FC<HeaderProps> = ({
   // Load notifications (level >= 12 alerts)
   const fetchNotifications = async () => {
     try {
-      const alerts = await api.getSecurityEvents({ level: 12 });
-      setAlertsList(Array.isArray(alerts) ? alerts : []);
+      const data = await api.getNotifications();
+      const list = Array.isArray(data?.notifications) ? data.notifications : [];
+      setAlertsList(list.filter((a: any) => !a.read));
     } catch (e) {
       console.error(e);
     }
+  };
+
+  const clearNotifications = async () => {
+    try { await api.markNotificationsRead(); } catch (e) { console.error(e); }
+    setAlertsList([]);
   };
 
   useEffect(() => {
@@ -267,6 +276,14 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </div>
 
+          {instances.length > 1 && (
+            <select value={instanceId} title="Instance"
+              onChange={(e) => { setInstanceId(e.target.value); localStorage.setItem('eoh-instance-id', e.target.value); window.location.reload(); }}
+              className="bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-2 py-2 text-xs font-bold text-slate-700 dark:text-gray-300">
+              {instances.map((i: any) => <option key={i.id} value={i.id}>{i.name}</option>)}
+            </select>
+          )}
+
           {/* Notifications Bell */}
           <div className="relative" ref={notifRef}>
             <button 
@@ -286,7 +303,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center">
                     <AlertTriangle size={14} className="text-red-500 dark:text-red-400 mr-2" /> Critical Alerts ({alertsList.length})
                   </span>
-                  <button onClick={() => setAlertsList([])} className="text-[11px] text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white">Clear</button>
+                  <button onClick={clearNotifications} className="text-[11px] text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white">Clear</button>
                 </div>
 
                 <div className="max-h-64 overflow-y-auto space-y-2">

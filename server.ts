@@ -32,7 +32,22 @@ import {
   issueToken,
   verifyToken,
   seedAdminFromEnv,
+  listAuthUsers,
+  updateAuthUser,
+  deleteAuthUser,
+  setAuthUserPasswordById,
+  getMfaState,
+  setMfaSecret,
 } from './server/auth';
+import {
+  normalizeEvent, parseSyslog, parseWazuh, applyDecoders, cdbMatches,
+  suppressionReason, ruleMatches, inferMitre, levelToSeverity, severityToLevel,
+  incidentGraph, attackStories, statisticalAnomalies, entityAnalytics,
+  slaFields, parseDurationMs, getField,
+} from './server/siem/engine';
+import { dispatchAlert, testChannel, sendWebhook } from './server/siem/alerting';
+import { startSyslog, syslogStatus } from './server/siem/syslog';
+import { generateTotpSecret, verifyTotp, otpauthUrl } from './server/siem/totp';
 import {
   validateProductionEnv,
   installHardening,
@@ -120,6 +135,7 @@ const INTEGRATION_SECRET_FIELDS: Record<string, string[]> = {
   saml: ['certificate'],
   jira: ['apiToken'],
   chat: ['slackWebhook', 'teamsWebhook', 'pagerdutyKey'],
+  email: ['password'],
 };
 
 function sanitizeIntegrations(config: any): any {
@@ -282,6 +298,13 @@ let systemConfig = {
 
 let apiKeys: any[] = [];
 
+// Multi-instance (tenant) model: every operational record carries an
+// instanceId; 'default' is the original single-instance deployment.
+let instances: any[] = [{ id: 'default', name: 'Default Instance', description: 'Primary instance', createdAt: new Date().toISOString(), status: 'Active' }];
+let auditLog: any[] = [];
+let notificationReads: any[] = [];
+let ingestionCounters: any = { total: 0, bytes: 0, suppressed: 0, filtered: 0, parserErrors: 0, bySource: {}, startedAt: new Date().toISOString(), lastEventAt: null };
+
 let integrationsConfig = {
   ldaps: {
     serverUrl: '',
@@ -325,6 +348,15 @@ let integrationsConfig = {
     protocol: 'TLS',
     format: 'RFC5424',
     enabled: false
+  },
+  email: {
+    host: process.env.SMTP_HOST || '',
+    port: process.env.SMTP_PORT || '587',
+    secure: false,
+    username: process.env.SMTP_USER || '',
+    password: process.env.SMTP_PASSWORD || '',
+    from: '',
+    to: ''
   }
 };
 
@@ -377,6 +409,9 @@ function snapshotState(): StateSnapshot {
       logSourceHealth,
       dataLifecycles,
       securityContentPacks,
+      instances,
+      auditLog,
+      notificationReads,
     },
     kv: {
       dashboard: { stats, alertsEvolution, mitreAttck, topAgents, topAgentsEvolution },
@@ -385,6 +420,7 @@ function snapshotState(): StateSnapshot {
       integrationsConfig,
       inventories,
       compliance: getComplianceState(),
+      ingestionCounters,
     },
   };
 }
@@ -415,10 +451,13 @@ function applyState(snapshot: StateSnapshot) {
   for (const key of Object.keys(c)) c[key] = withoutLegacySeeds(c[key]) as any;
   // Collections with no creation/ingestion path in the current API could
   // only have been populated by seed/demo data in older builds.
-  for (const key of ['mitreItems', 'soarPlaybooks', 'scaPolicies', 'persistentFootholds',
-    'ransomwareCanaries', 'dnsQueryLogs', 'threatIntelHashes', 'hscEvents', 'entityProfiles',
-    'eventFilters', 'liveQueryPacks', 'attackDiscoveryStories', 'mlAnomalies',
-    'logSourceHealth', 'dataLifecycles', 'securityContentPacks']) {
+  // Only collections still without any producer are zeroed (seed-era data).
+  // hscEvents/soarPlaybooks/entityProfiles/attackDiscoveryStories/
+  // mlAnomalies/logSourceHealth/dataLifecycles/eventFilters now have real
+  // ingestion/computation paths and must survive restarts.
+  for (const key of ['mitreItems', 'scaPolicies', 'persistentFootholds',
+    'ransomwareCanaries', 'dnsQueryLogs', 'threatIntelHashes',
+    'liveQueryPacks', 'securityContentPacks']) {
     if (Array.isArray(c[key])) c[key] = [];
   }
   if (Array.isArray(c.agents)) agents = c.agents;
@@ -454,6 +493,11 @@ function applyState(snapshot: StateSnapshot) {
   replaceArrayContents(logSourceHealth, c.logSourceHealth);
   replaceArrayContents(dataLifecycles, c.dataLifecycles);
   replaceArrayContents(securityContentPacks, c.securityContentPacks);
+  if (Array.isArray(c.instances) && c.instances.length) instances = c.instances;
+  if (!instances.some((i) => i.id === 'default'))
+    instances.unshift({ id: 'default', name: 'Default Instance', description: 'Primary instance', createdAt: new Date().toISOString(), status: 'Active' });
+  if (Array.isArray(c.auditLog)) auditLog = c.auditLog;
+  if (Array.isArray(c.notificationReads)) notificationReads = c.notificationReads;
 
   const kv = snapshot.kv || {};
   if (kv.dashboard) {
@@ -465,7 +509,7 @@ function applyState(snapshot: StateSnapshot) {
   }
   if (kv.ipLists) ipLists = kv.ipLists;
   if (kv.systemConfig) systemConfig = { ...systemConfig, ...kv.systemConfig };
-  if (kv.integrationsConfig) integrationsConfig = kv.integrationsConfig;
+  if (kv.integrationsConfig) integrationsConfig = { ...integrationsConfig, ...kv.integrationsConfig };
   // Scrub the exact invented defaults older builds persisted, so an
   // existing database does not keep presenting them as configuration.
   const inventedDefaults = new Set([
@@ -486,6 +530,7 @@ function applyState(snapshot: StateSnapshot) {
   scrubInvented(systemConfig);
   scrubInvented(integrationsConfig);
   if (kv.compliance) setComplianceState(kv.compliance);
+  if (kv.ingestionCounters) ingestionCounters = { ...ingestionCounters, ...kv.ingestionCounters };
   if (kv.inventories) {
     inventories = kv.inventories;
     // securityPosture/registry were only ever written by the removed
@@ -525,6 +570,275 @@ function ensureDirectoryUser(account: { id: string; email: string; name: string 
     users.push({ id: account.id, name: account.name, email: account.email, roleId });
     saveState();
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// SIEM pipeline + SOC loop + RBAC + multi-instance wiring.
+// Engine/alerting/syslog/TOTP live in server/siem/*; this section binds
+// them to the in-memory collections above.
+// ---------------------------------------------------------------------------
+const normalizeRole = (role: any): string => {
+  const r = String(role || 'operator').toLowerCase();
+  if (r === 'admin' || r === 'administrator') return 'admin';
+  if (r === 'viewer' || r === 'auditor' || r === 'read-only' || r === 'readonly') return 'viewer';
+  return 'operator'; // operator / analyst / legacy values
+};
+const roleIdToRole = (roleId: string, role?: string) =>
+  role ? normalizeRole(role) : roleId === 'r1' ? 'admin' : roleId === 'r3' ? 'viewer' : 'operator';
+const roleToRoleId = (role: string) => role === 'admin' ? 'r1' : role === 'viewer' ? 'r3' : 'r2';
+const recordInstance = (r: any) => r?.instanceId || 'default';
+const inScope = (req: any, r: any) =>
+  req.instanceId === 'all'
+    ? (!req.allowedInstances || req.allowedInstances.includes(recordInstance(r)))
+    : recordInstance(r) === (req.instanceId || 'default');
+const scoped = (req: any, list: any[]) => list.filter((r) => inScope(req, r));
+
+function audit(req: any, action: string, detail = '') {
+  auditLog.unshift({
+    id: `audit-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
+    actor: req?.auth?.email || (req?.auth?.apiKey ? `api-key:${req.auth.apiKeyName || ''}` : req?.auth?.agent ? 'agent' : 'system'),
+    role: req?.auth?.role || '', action, detail,
+    method: req?.method || '', path: req?.path || '', instanceId: req?.instanceId || 'default',
+  });
+  if (auditLog.length > 2000) auditLog.length = 2000;
+}
+
+function pruneRetention(): { eventsRemoved: number; alertsRemoved: number } {
+  const days = Number(systemConfig.logRetentionDays) || 0;
+  if (!days || days <= 0) return { eventsRemoved: 0, alertsRemoved: 0 };
+  const cutoff = Date.now() - days * 864e5;
+  const beforeE = hscEvents.length, beforeA = securityAlerts.length;
+  for (let i = hscEvents.length - 1; i >= 0; i--)
+    if (Date.parse(hscEvents[i].timestamp) < cutoff) hscEvents.splice(i, 1);
+  securityAlerts = securityAlerts.filter((a) =>
+    Date.parse(String(a.timestamp || '').replace(' ', 'T')) >= cutoff ||
+    !/closed|resolved/i.test(a.status || ''));
+  return { eventsRemoved: beforeE - hscEvents.length, alertsRemoved: beforeA - securityAlerts.length };
+}
+
+function createAlertFromEvent(event: any, ruleInfo: any): any {
+  const level = Number(ruleInfo.level ?? event.level) || 0;
+  const mitre = {
+    technique: ruleInfo.technique || event.threat?.technique || '',
+    tactic: ruleInfo.tactic || event.threat?.tactic || '',
+  };
+  if (!mitre.technique) Object.assign(mitre, inferMitre(`${event.message} ${ruleInfo.rule || ''}`));
+  // Dedupe: same rule + host + user within 5 minutes increments the alert.
+  const dedupeKey = `${recordInstance(event)}|${ruleInfo.ruleId || ruleInfo.rule}|${event.host?.name || ''}|${event.user?.name || ''}`;
+  const existing = securityAlerts.find((a) => a.dedupeKey === dedupeKey &&
+    Date.now() - Date.parse(a.lastSeen || a.timestamp) < 5 * 60 * 1000 &&
+    !/closed|resolved/i.test(a.status || ''));
+  if (existing) {
+    existing.count = (existing.count || 1) + 1;
+    existing.lastSeen = new Date().toISOString();
+    existing.eventIds = [...(existing.eventIds || []), event.id].slice(-50);
+    return { alert: existing, deduped: true };
+  }
+  const createdAt = new Date().toISOString();
+  const autoAck = systemConfig.autoAcknowledgeLowLevel && level < 7;
+  const alert: any = {
+    id: `alert-${crypto.randomUUID()}`,
+    time: createdAt.slice(11, 19), timestamp: createdAt.replace('T', ' ').slice(0, 19),
+    createdAt, lastSeen: createdAt, count: 1, dedupeKey, eventIds: [event.id],
+    instanceId: recordInstance(event),
+    agentId: event.agentId || '', agentName: event.agentName || event.host?.name || '',
+    agent: event.agentName || event.host?.name || '',
+    user: event.user?.name || '', srcip: event.source_ip || '',
+    indicator: event.threat?.indicator || '',
+    technique: mitre.technique, tactic: mitre.tactic, Mitre: mitre.technique,
+    description: event.message || ruleInfo.description || '',
+    level, severity: levelToSeverity(level),
+    ruleId: String(ruleInfo.ruleId || ''), rule: ruleInfo.rule || 'Ingested event',
+    status: autoAck ? 'Acknowledged' : 'New',
+    acknowledgedBy: autoAck ? 'auto-acknowledge (low level)' : '',
+    acknowledgedAt: autoAck ? createdAt : null,
+    assignee: '', notes: [], auditTrail: [{ timestamp: createdAt, actor: 'system', action: 'created', detail: ruleInfo.rule || '' }],
+    deliveries: [],
+    ...slaFields(level, createdAt, autoAck ? 'Acknowledged' : 'New'),
+  };
+  securityAlerts.unshift(alert);
+  // Auto-case from critical alerts (one open case per dedupe key).
+  if (level >= 12 && !cases.some((c) => c.dedupeKey === dedupeKey && !/closed|resolved/i.test(c.status || ''))) {
+    const c: any = {
+      id: `CASE-${Date.now()}`, title: `[Auto] ${alert.rule} on ${alert.agentName || 'unknown host'}`,
+      priority: 'CRITICAL', status: 'OPEN', owner: '', description: alert.description,
+      createdAt, instanceId: alert.instanceId, alertIds: [alert.id], dedupeKey,
+      notes: [], auditTrail: [{ timestamp: createdAt, actor: 'system', action: 'auto-created from critical alert', detail: alert.id }],
+    };
+    Object.assign(c, slaFields('CRITICAL', createdAt, 'OPEN'));
+    cases.unshift(c);
+    alert.caseId = c.id;
+  }
+  // Real outbound delivery (webhook/Slack/Teams/PagerDuty/Jira/email).
+  dispatchAlert(alert, systemConfig, integrationsConfig)
+    .then((results) => { alert.deliveries = results; if (results.length) saveState(); })
+    .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; });
+  return { alert, deduped: false };
+}
+
+/** Full ingestion pipeline: normalize -> decoders -> CDB -> filters ->
+ *  suppression/exceptions -> HSC store -> rule engine -> alerts. */
+function ingestEvent(rawInput: any, opts: { source: string; instanceId?: string; remoteIp?: string; explicitAlert?: boolean }) {
+  const instanceId = opts.instanceId || 'default';
+  const event = normalizeEvent(rawInput, { source: opts.source, instanceId, remoteIp: opts.remoteIp });
+  ingestionCounters.total += 1;
+  ingestionCounters.bytes += Buffer.byteLength(JSON.stringify(rawInput || {}));
+  ingestionCounters.lastEventAt = new Date().toISOString();
+  const src = ingestionCounters.bySource[opts.source] ||= { count: 0, bytes: 0, lastEventAt: null, parserErrors: 0 };
+  src.count += 1; src.bytes += Buffer.byteLength(JSON.stringify(rawInput || {})); src.lastEventAt = ingestionCounters.lastEventAt;
+
+  applyDecoders(event, decoders.filter((d) => recordInstance(d) === instanceId || !d.instanceId));
+  event.cdbMatches = cdbMatches(event, cdbLists.filter((c) => recordInstance(c) === instanceId || !c.instanceId));
+  const blacklisted = event.cdbMatches.some((n: string) => /blacklist|blocklist|denylist/i.test(n)) ||
+    (event.source_ip && ipLists.blacklist.includes(event.source_ip));
+  const whitelisted = event.source_ip && ipLists.whitelist.includes(event.source_ip);
+  if (blacklisted && !whitelisted) {
+    event.level = Math.max(event.level, 12);
+    event.event.severity = event.level;
+    event.risk = { score: Math.min(100, event.level * 7), severity: levelToSeverity(event.level) };
+    event.threat.tactic = event.threat.tactic || 'Initial Access';
+  }
+
+  // Event filters (storage reduction): matching events are dropped+counted.
+  for (const f of eventFilters as any[]) {
+    if (f.status && /disabled/i.test(f.status)) continue;
+    if (recordInstance(f) !== instanceId && f.instanceId) continue;
+    const m = /^([\w.]+)\s*(==|contains)\s*(.+)$/i.exec(String(f.condition || ''));
+    if (m && String(getField(event, m[1]) ?? '').toLowerCase() ===
+        (m[2].toLowerCase() === 'contains' ? String(getField(event, m[1]) ?? '').toLowerCase() : m[3].trim().toLowerCase()) &&
+        (m[2].toLowerCase() !== 'contains' || String(getField(event, m[1]) ?? '').toLowerCase().includes(m[3].trim().toLowerCase()))) {
+      ingestionCounters.filtered += 1;
+      f.filteredCount = (f.filteredCount || 0) + 1;
+      return { event, alerts: [], filtered: true, suppressed: false };
+    }
+  }
+
+  const reason = whitelisted ? 'whitelist' :
+    suppressionReason(event,
+      suppressionRules.filter((r: any) => recordInstance(r) === instanceId || !r.instanceId),
+      securityExceptions.filter((r: any) => recordInstance(r) === instanceId || !r.instanceId));
+  hscEvents.unshift(event);
+  if (hscEvents.length > 50000) hscEvents.length = 50000;
+  if (reason) {
+    event.suppressed = true; event.suppressionReason = reason;
+    ingestionCounters.suppressed += 1;
+    return { event, alerts: [], filtered: false, suppressed: true, suppressionReason: reason };
+  }
+
+  const alerts: any[] = [];
+  const allRules = [
+    ...rules.filter((r) => recordInstance(r) === instanceId || !r.instanceId)
+      .map((r) => ({ ...r, _kind: 'rule', ruleId: r.ruleId || r.id, rule: r.rule || r.description || r.name || '' })),
+    ...detectionRules.filter((r: any) => (recordInstance(r) === instanceId || !r.instanceId) &&
+      !/development/i.test(r.status || ''))
+      .map((r: any) => ({ ...r, _kind: 'detection', level: r.level ?? severityToLevel(r.severity),
+        ruleId: r.ruleId || r.id, rule: r.name, technique: r.mitre?.technique, tactic: r.mitre?.tactic })),
+  ];
+  for (const rule of allRules) {
+    let matched = false;
+    try { matched = ruleMatches(rule, event); } catch { matched = false; }
+    // Detection rules may carry an HQL query instead of a condition.
+    if (!matched && rule._kind === 'detection' && rule.query && !rule.condition && !rule.matchField) {
+      try { matched = evaluateHqlQuery(rule.query, [event]).totalHits > 0; } catch { matched = false; }
+    }
+    if (!matched) continue;
+    // Threshold/correlation: require N matching events in the window.
+    const threshold = rule.threshold;
+    if (threshold?.count > 1) {
+      const windowMs = (threshold.windowMinutes || 5) * 60000;
+      const groupVal = threshold.field ? getField(event, threshold.field) : null;
+      const recent = hscEvents.filter((e: any) => recordInstance(e) === instanceId &&
+        Date.now() - Date.parse(e.timestamp) <= windowMs &&
+        (!threshold.field || getField(e, threshold.field) === groupVal) &&
+        (() => { try { return ruleMatches(rule, e); } catch { return false; } })());
+      if (recent.length < threshold.count) continue;
+    }
+    alerts.push(createAlertFromEvent(event, rule).alert);
+  }
+  // No rule matched: an explicitly-posted alert, a blacklisted source, or
+  // an event at/above the configured alert threshold still becomes an alert.
+  if (!alerts.length && (opts.explicitAlert || blacklisted ||
+      event.level >= Number(systemConfig.alertThresholdLevel ?? 7))) {
+    alerts.push(createAlertFromEvent(event, {
+      level: event.level, ruleId: event.ruleId, rule: event.rule || `${opts.source} event`,
+      technique: event.threat?.technique, tactic: event.threat?.tactic,
+    }).alert);
+  }
+  pruneRetention();
+  return { event, alerts, filtered: false, suppressed: false };
+}
+
+/** Run one scheduled detection rule over its lookback window. */
+function runDetectionRule(rule: any): { matched: number; alertsCreated: number } {
+  const instanceId = recordInstance(rule);
+  const lookbackMs = parseDurationMs(rule.lookback, 3600e3);
+  const windowEvents = hscEvents.filter((e: any) => recordInstance(e) === instanceId &&
+    Date.now() - Date.parse(e.timestamp) <= lookbackMs && !e.suppressed);
+  let matchedEvents: any[] = [];
+  if (rule.query) {
+    try {
+      const ids = new Set(evaluateHqlQuery(rule.query, windowEvents).rows.map((r: any) => r.raw?.id));
+      matchedEvents = windowEvents.filter((e: any) => ids.has(e.id));
+    } catch { matchedEvents = []; }
+  } else {
+    matchedEvents = windowEvents.filter((e: any) => { try { return ruleMatches(rule, e); } catch { return false; } });
+  }
+  const seen = new Set(rule.lastAlertedEventIds || []);
+  const fresh = matchedEvents.filter((e: any) => !seen.has(e.id));
+  let alertsCreated = 0;
+  const thresholdCount = rule.threshold?.count || 1;
+  if (fresh.length && matchedEvents.length >= thresholdCount) {
+    for (const e of fresh.slice(0, 20)) {
+      createAlertFromEvent(e, {
+        level: rule.level ?? severityToLevel(rule.severity), ruleId: rule.ruleId || rule.id,
+        rule: rule.name || rule.rule, technique: rule.mitre?.technique, tactic: rule.mitre?.tactic,
+      });
+      alertsCreated += 1;
+    }
+  }
+  rule.lastRunAt = new Date().toISOString();
+  rule.lastMatchedCount = matchedEvents.length;
+  rule.lastAlertedEventIds = [...seen, ...fresh.map((e: any) => e.id)].slice(-500);
+  return { matched: matchedEvents.length, alertsCreated };
+}
+
+function syslogMessageHandler(line: string, remoteIp: string, transport: 'udp' | 'tcp') {
+    try {
+      const parsed = parseSyslog(line);
+      const level = parsed.priority != null ? Math.max(0, 15 - (parsed.priority % 8) * 2) : 0;
+      const result = ingestEvent({
+        message: parsed.message, raw: line, host: parsed.host, agentName: parsed.host,
+        app: parsed.app, level, rule: parsed.app ? `syslog:${parsed.app}` : 'syslog',
+        timestamp: parsed.timestamp,
+      }, { source: `syslog-${transport}`, instanceId: (systemConfig as any).syslogInstanceId || 'default', remoteIp });
+      if (result.alerts.length) saveState();
+      else saveState();
+    } catch (e) {
+      ingestionCounters.parserErrors += 1;
+      console.warn('[Eyeofhorus] Syslog ingest error:', e);
+    }
+}
+
+function startSiemBackgroundJobs() {
+  const syslogPort = Number(process.env.SYSLOG_PORT || systemConfig.syslogPort || 514);
+  startSyslog(syslogPort, syslogMessageHandler)
+    .catch((e) => console.warn('[Eyeofhorus] Syslog start failed:', e));
+
+  const intervalMs = Number(process.env.DETECTION_INTERVAL_MS || 60000);
+  const timer = setInterval(() => {
+    let changed = false;
+    for (const rule of detectionRules as any[]) {
+      if (rule.enabled === false || /development/i.test(rule.status || '')) continue;
+      const everyMs = parseDurationMs(rule.schedule, 0);
+      if (!everyMs) continue;
+      if (rule.lastRunAt && Date.now() - Date.parse(rule.lastRunAt) < everyMs) continue;
+      try { runDetectionRule(rule); changed = true; } catch (e) { console.warn('[Eyeofhorus] Detection run failed:', e); }
+    }
+    const pruned = pruneRetention();
+    if (changed || pruned.eventsRemoved || pruned.alertsRemoved) saveState();
+  }, Math.max(5000, intervalMs));
+  timer.unref?.();
 }
 
 async function startServer() {
@@ -589,6 +903,29 @@ async function startServer() {
       // inventory calls) can use these routes too.
     }
 
+    // Ingestion API keys: x-api-key header or Bearer eoh_live_… token.
+    // Hash-checked against stored keys; scopes + instance are enforced.
+    const presentedApiKey = req.get('x-api-key') ||
+      (/^Bearer\s+(eoh_live_\S+)$/i.exec(req.get('authorization') || '')?.[1] || '');
+    if (presentedApiKey) {
+      const hash = crypto.createHash('sha256').update(presentedApiKey).digest('hex');
+      const record = apiKeys.find((k) => k.tokenHash &&
+        crypto.timingSafeEqual(Buffer.from(k.tokenHash), Buffer.from(hash)));
+      if (!record || /revoked|disabled/i.test(record.status || '')) {
+        return res.status(401).json({ error: 'Unauthorized: invalid or revoked API key' });
+      }
+      const scopes: string[] = record.scopes?.length ? record.scopes : ['ingest'];
+      const isIngestRoute = req.method === 'POST' &&
+        ['/security-events', '/wazuh/ingest', '/ingest/events'].includes(req.path);
+      if (!isIngestRoute) return res.status(403).json({ error: 'Forbidden: API keys may only ingest events' });
+      if (!scopes.includes('ingest') && !scopes.includes('*'))
+        return res.status(403).json({ error: 'Forbidden: API key lacks the ingest scope' });
+      record.lastUsed = new Date().toISOString();
+      req.auth = { apiKey: true, apiKeyName: record.name, scopes, role: 'api-key' };
+      req.instanceId = record.instanceId || 'default';
+      return next();
+    }
+
     const authHeader = req.get('authorization') || '';
     const bearer = /^Bearer\s+(.+)$/i.exec(authHeader)?.[1];
     if (!bearer) {
@@ -604,7 +941,45 @@ async function startServer() {
           !ALLOWED_USER_EMAILS.includes(account.email.toLowerCase())) {
         return res.status(403).json({ error: 'Forbidden: account is not an authorized operator' });
       }
-      req.auth = { uid: account.id, email: account.email, role: account.role };
+      const role = normalizeRole(account.role);
+      req.auth = { uid: account.id, email: account.email, role, instanceIds: account.instanceIds || [] };
+      // Multi-instance scoping: admin may select any instance (or 'all');
+      // other roles are confined to their assigned instances.
+      const requested = req.get('x-instance-id') || req.query?.instanceId || '';
+      if (role === 'admin') {
+        req.instanceId = requested || 'default';
+      } else {
+        const allowed = account.instanceIds?.length ? account.instanceIds : ['default'];
+        if (requested && requested !== 'all' && !allowed.includes(requested))
+          return res.status(403).json({ error: 'Forbidden: no access to that instance' });
+        if (requested === 'all' && allowed.length === 1) req.instanceId = allowed[0];
+        else if (requested === 'all') req.instanceId = 'all';
+        else req.instanceId = requested || allowed[0];
+        // 'all' for a non-admin still only spans assigned instances:
+        if (req.instanceId === 'all') req.allowedInstances = allowed;
+      }
+      // RBAC enforcement per route.
+      const method = req.method, path = req.path;
+      const selfService = ['/auth/logout', '/auth/change-password'].includes(path) ||
+        path.startsWith('/auth/mfa/');
+      if (role === 'viewer' && method !== 'GET' && !selfService)
+        return res.status(403).json({ error: 'Forbidden: viewer role is read-only' });
+      if (role !== 'admin') {
+        const adminOnly =
+          path === '/reset-data' || path === '/audit-log' ||
+          path.startsWith('/users') || path.startsWith('/roles') || path.startsWith('/policies') ||
+          path.startsWith('/api-keys') || path.startsWith('/instances') && method !== 'GET' ||
+          (path === '/config' && method !== 'GET') ||
+          (path === '/integrations' && method !== 'GET') ||
+          path.startsWith('/alerting/test') || path.startsWith('/integrations/test') ||
+          (method === 'DELETE' && (path.startsWith('/agents/') || path.startsWith('/security-events/') ||
+            path.startsWith('/cases/') || path.startsWith('/rules/') || path.startsWith('/decoders/') ||
+            path.startsWith('/cdb/') || path.startsWith('/soar/')));
+        if (adminOnly) return res.status(403).json({ error: 'Forbidden: administrator role required' });
+      }
+      if (method !== 'GET') {
+        res.on('finish', () => { audit(req, `${method} ${path}`, `status ${res.statusCode}`); saveState(); });
+      }
       return next();
     } catch {
       res.setHeader('WWW-Authenticate', 'Bearer');
@@ -615,7 +990,10 @@ async function startServer() {
   // REST API Routes
 
   // Reset / Clear Data
-  app.post('/api/reset-data', (req, res) => {
+  app.post('/api/reset-data', (req: any, res) => {
+    if (req.body?.confirm !== 'RESET')
+      return res.status(400).json({ error: 'Confirmation required: send { "confirm": "RESET" } to wipe telemetry data.' });
+    audit(req, 'reset-data', 'telemetry wipe confirmed');
     stats = { totalAlerts: 0, level12Alerts: 0, authFailure: 0 };
     alertsEvolution = [];
     mitreAttck = [];
@@ -628,7 +1006,6 @@ async function startServer() {
     mitreItems = [];
     cases = [];
     soarPlaybooks = [];
-    users = [];
     rules = [];
     decoders = [];
     cdbLists = [];
@@ -645,7 +1022,8 @@ async function startServer() {
       attackDiscoveryStories, mlAnomalies, logSourceHealth, dataLifecycles, securityContentPacks]) {
       collection.length = 0;
     }
-    res.json({ success: true, message: 'All telemetry logs and runtime events reset successfully.' });
+    ingestionCounters = { total: 0, bytes: 0, suppressed: 0, filtered: 0, parserErrors: 0, bySource: {}, startedAt: new Date().toISOString(), lastEventAt: null };
+    res.json({ success: true, message: 'Telemetry logs and runtime events reset. User accounts, instances and API keys were kept.' });
   });
 
   // Health
@@ -687,8 +1065,15 @@ async function startServer() {
         !ALLOWED_USER_EMAILS.includes(account.email.toLowerCase())) {
       return res.status(403).json({ error: 'Forbidden: account is not an authorized operator' });
     }
+    const mfa = await getMfaState(account.id);
+    if (mfa.enabled) {
+      const code = String(req.body?.totpCode || req.body?.mfaCode || '');
+      if (!code) return res.status(401).json({ error: 'MFA code required', mfaRequired: true });
+      if (!mfa.secret || !verifyTotp(mfa.secret, code))
+        return res.status(401).json({ error: 'Invalid MFA code', mfaRequired: true });
+    }
     const token = await issueToken(account);
-    res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: account.role } });
+    res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: mfa.enabled } });
   });
 
   app.post('/api/auth/register', async (req, res) => {
@@ -709,7 +1094,7 @@ async function startServer() {
     if (await findAuthUserByEmail(email)) {
       return res.status(409).json({ error: 'An operator account with this email address already exists.' });
     }
-    const account = await createAuthUser({ email, password, name: name || undefined, role: 'operator' });
+    const account = await createAuthUser({ email, password, name: name || undefined, role: 'operator', instanceIds: ['default'] });
     ensureDirectoryUser(account, 'r2');
     const token = await issueToken(account);
     res.status(201).json({ token, user: { email: account.email, name: account.name, uid: account.id, role: account.role } });
@@ -718,7 +1103,44 @@ async function startServer() {
   app.get('/api/auth/me', async (req: any, res) => {
     const account = await findAuthUserById(req.auth?.uid || '');
     if (!account) return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
-    res.json({ user: { email: account.email, name: account.name, uid: account.id, role: account.role } });
+    res.json({ user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: !!account.mfaEnabled } });
+  });
+
+  app.post('/api/auth/change-password', async (req: any, res) => {
+    const { currentPassword, newPassword } = req.body || {};
+    if (!newPassword || String(newPassword).length < 8)
+      return res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+    const account = await verifyCredentials(req.auth.email, String(currentPassword || ''));
+    if (!account) return res.status(401).json({ error: 'Current password is incorrect.' });
+    await setAuthUserPasswordById(req.auth.uid, String(newPassword));
+    audit(req, 'auth.change-password');
+    res.json({ success: true });
+  });
+
+  app.post('/api/auth/mfa/enroll', async (req: any, res) => {
+    const secret = generateTotpSecret();
+    await setMfaSecret(req.auth.uid, secret, false);
+    res.json({ secret, otpauthUrl: otpauthUrl(secret, req.auth.email),
+      message: 'Scan with an authenticator app, then confirm with a code to enable MFA.' });
+  });
+  app.post('/api/auth/mfa/confirm', async (req: any, res) => {
+    const mfa = await getMfaState(req.auth.uid);
+    if (!mfa.secret) return res.status(400).json({ error: 'No MFA enrollment in progress.' });
+    if (!verifyTotp(mfa.secret, String(req.body?.code || '')))
+      return res.status(401).json({ error: 'Invalid MFA code.' });
+    await setMfaSecret(req.auth.uid, mfa.secret, true);
+    audit(req, 'auth.mfa.enabled');
+    res.json({ success: true, mfaEnabled: true });
+  });
+  app.post('/api/auth/mfa/disable', async (req: any, res) => {
+    const account = await verifyCredentials(req.auth.email, String(req.body?.password || ''));
+    if (!account) return res.status(401).json({ error: 'Password is incorrect.' });
+    const mfa = await getMfaState(req.auth.uid);
+    if (mfa.enabled && (!mfa.secret || !verifyTotp(mfa.secret, String(req.body?.code || ''))))
+      return res.status(401).json({ error: 'Invalid MFA code.' });
+    await setMfaSecret(req.auth.uid, null, false);
+    audit(req, 'auth.mfa.disabled');
+    res.json({ success: true, mfaEnabled: false });
   });
 
   app.post('/api/auth/logout', (req, res) => {
@@ -726,86 +1148,129 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  // Dashboard: every figure is derived from alerts actually stored;
-  // there are no seeded or extrapolated counters.
-  app.get('/api/dashboard', (req, res) => {
+  // Dashboard: every figure is derived from alerts actually stored in the
+  // caller's instance scope; there are no seeded or extrapolated counters.
+  app.get('/api/dashboard', (req: any, res) => {
+    const alerts = scoped(req, securityAlerts);
     const byTactic = new Map<string, number>();
     const byAgent = new Map<string, number>();
-    const byMonth = new Map<string, number>();
-    for (const alert of securityAlerts) {
+    const byDay = new Map<string, number>();
+    const evolution = new Map<string, Record<string, any>>();
+    for (const alert of alerts) {
       if (alert.tactic) byTactic.set(alert.tactic, (byTactic.get(alert.tactic) || 0) + 1);
       const agentName = alert.agentName || alert.agent;
       if (agentName) byAgent.set(agentName, (byAgent.get(agentName) || 0) + 1);
       const when = alert.timestamp ? new Date(String(alert.timestamp).replace(' ', 'T')) : null;
       if (when && !isNaN(when.getTime())) {
-        const month = when.toLocaleString('en-US', { month: 'short' });
-        byMonth.set(month, (byMonth.get(month) || 0) + 1);
+        const day = when.toISOString().slice(0, 10);
+        byDay.set(day, (byDay.get(day) || 0) + 1);
+        if (agentName) {
+          const row = evolution.get(day) || { name: day };
+          row[agentName] = (row[agentName] || 0) + 1;
+          evolution.set(day, row);
+        }
       }
     }
+    const topAgentNames = [...byAgent].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([n]) => n);
     res.json({
       stats: {
-        totalAlerts: securityAlerts.length,
-        level12Alerts: securityAlerts.filter(a => Number(a.level) >= 12).length,
-        authFailure: securityAlerts.filter(a =>
+        totalAlerts: alerts.length,
+        level12Alerts: alerts.filter(a => Number(a.level) >= 12).length,
+        authFailure: alerts.filter(a =>
           String(a.technique || '').startsWith('T1110') ||
           /failed (password|login|logon)|authentication_failed/i.test(`${a.description || ''} ${a.rule || ''}`)
         ).length
       },
-      alertsEvolution: Array.from(byMonth, ([name, count]) => ({ name, count })),
+      alertsEvolution: [...byDay].sort().map(([name, count]) => ({ name, count })),
       mitreAttck: Array.from(byTactic, ([name, value]) => ({ name, value })),
-      topAgents: Array.from(byAgent, ([name, value]) => ({ name, value }))
-        .sort((a, b) => b.value - a.value),
-      topAgentsEvolution: [],
-      securityAlerts
+      topAgents: Array.from(byAgent, ([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value),
+      topAgentsEvolution: [...evolution.values()].sort((a, b) => a.name.localeCompare(b.name))
+        .map(row => { const out: any = { name: row.name }; for (const n of topAgentNames) out[n] = row[n] || 0; return out; }),
+      securityAlerts: alerts,
+      instanceId: req.instanceId,
     });
   });
 
-  // Security Events
-  app.get('/api/security-events', (req, res) => {
-    const { level, agent, search } = req.query;
-    let filtered = [...securityAlerts];
-    if (level) {
-      filtered = filtered.filter(a => a.level >= Number(level));
-    }
-    if (agent) {
-      filtered = filtered.filter(a => a.agentName?.toLowerCase().includes(String(agent).toLowerCase()) || a.agentId === agent);
-    }
+  // Security Events (alerts). Ingestion runs the full SIEM pipeline;
+  // acknowledgement preserves the evidence record.
+  app.get('/api/security-events', (req: any, res) => {
+    const { level, agent, search, status } = req.query;
+    let filtered = scoped(req, securityAlerts);
+    if (level) filtered = filtered.filter(a => a.level >= Number(level));
+    if (agent) filtered = filtered.filter(a => a.agentName?.toLowerCase().includes(String(agent).toLowerCase()) || a.agentId === agent);
+    if (status) filtered = filtered.filter(a => String(a.status || 'New').toLowerCase() === String(status).toLowerCase());
     if (search) {
       const q = String(search).toLowerCase();
-      filtered = filtered.filter(a => 
-        a.description.toLowerCase().includes(q) || 
-        a.rule.toLowerCase().includes(q) || 
-        a.technique.toLowerCase().includes(q) ||
-        a.tactic.toLowerCase().includes(q)
-      );
+      filtered = filtered.filter(a =>
+        String(a.description || '').toLowerCase().includes(q) ||
+        String(a.rule || '').toLowerCase().includes(q) ||
+        String(a.technique || '').toLowerCase().includes(q) ||
+        String(a.tactic || '').toLowerCase().includes(q));
     }
     res.json(filtered);
   });
 
-  app.post('/api/security-events', (req, res) => {
-    const newAlert = {
-      id: String(Date.now()),
-      time: new Date().toTimeString().split(' ')[0],
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      agentId: req.body.agentId || '',
-      agentName: req.body.agentName || '',
-      technique: req.body.technique || '',
-      tactic: req.body.tactic || '',
-      description: req.body.description || '',
-      level: Number(req.body.level) || 0,
-      ruleId: req.body.ruleId || '',
-      rule: req.body.rule || '',
-      agent: req.body.agentName || '',
-      Mitre: req.body.technique || ''
-    };
-    securityAlerts.unshift(newAlert);
-    stats.totalAlerts += 1;
-    if (newAlert.level >= 12) stats.level12Alerts += 1;
-    res.status(201).json(newAlert);
+  const ingestHandler = (source: string) => (req: any, res: any) => {
+    const body = req.body || {};
+    const items = Array.isArray(body.events) ? body.events : [body];
+    const results = items.map((item: any) => ingestEvent(item, {
+      source, instanceId: req.instanceId || item.instanceId || 'default',
+      remoteIp: req.ip, explicitAlert: source === 'rest',
+    }));
+    saveState();
+    const first = results[0];
+    if (Array.isArray(body.events))
+      return res.status(201).json({ ingested: results.length,
+        alerts: results.flatMap(r => r.alerts), suppressed: results.filter(r => r.suppressed).length,
+        filtered: results.filter(r => r.filtered).length });
+    if (first.suppressed)
+      return res.status(202).json({ suppressed: true, reason: first.suppressionReason, event: first.event });
+    if (first.filtered)
+      return res.status(202).json({ filtered: true, event: first.event });
+    // Back-compat: single-event REST ingest returns the alert record.
+    return res.status(201).json(first.alerts[0] ? { ...first.alerts[0], eventId: first.event.id, alerts: first.alerts }
+      : { event: first.event, alerts: [] });
+  };
+  app.post('/api/security-events', ingestHandler('rest'));
+  app.post('/api/ingest/events', ingestHandler('rest'));
+
+  const findAlert = (req: any) => securityAlerts.find(a => a.id === req.params.id && inScope(req, a));
+  app.post('/api/security-events/:id/acknowledge', (req: any, res) => {
+    const alert = findAlert(req);
+    if (!alert) return res.status(404).json({ error: 'Alert not found' });
+    alert.status = req.body?.status || 'Acknowledged';
+    alert.acknowledgedBy = req.auth?.email || '';
+    alert.acknowledgedAt = new Date().toISOString();
+    if (req.body?.assignee !== undefined) alert.assignee = req.body.assignee;
+    if (req.body?.note) (alert.notes ||= []).push({ timestamp: alert.acknowledgedAt, author: req.auth?.email || '', text: String(req.body.note) });
+    (alert.auditTrail ||= []).push({ timestamp: alert.acknowledgedAt, actor: req.auth?.email || '', action: 'acknowledged', detail: alert.status });
+    Object.assign(alert, slaFields(alert.level, alert.createdAt || alert.timestamp, alert.status));
+    audit(req, 'alert.acknowledge', alert.id);
+    res.json(alert);
+  });
+  app.patch('/api/security-events/:id', (req: any, res) => {
+    const alert = findAlert(req);
+    if (!alert) return res.status(404).json({ error: 'Alert not found' });
+    for (const field of ['status', 'assignee']) if (req.body?.[field] !== undefined) alert[field] = req.body[field];
+    if (req.body?.note) (alert.notes ||= []).push({ timestamp: new Date().toISOString(), author: req.auth?.email || '', text: String(req.body.note) });
+    (alert.auditTrail ||= []).push({ timestamp: new Date().toISOString(), actor: req.auth?.email || '', action: 'updated', detail: JSON.stringify({ status: alert.status, assignee: alert.assignee }) });
+    res.json(alert);
+  });
+  app.post('/api/security-events/:id/notes', (req: any, res) => {
+    const alert = findAlert(req);
+    if (!alert) return res.status(404).json({ error: 'Alert not found' });
+    if (!req.body?.text) return res.status(400).json({ error: 'text is required' });
+    (alert.notes ||= []).push({ timestamp: new Date().toISOString(), author: req.auth?.email || '', text: String(req.body.text) });
+    res.status(201).json(alert);
   });
 
-  app.delete('/api/security-events/:id', (req, res) => {
-    securityAlerts = securityAlerts.filter(a => a.id !== req.params.id);
+  app.delete('/api/security-events/:id', (req: any, res) => {
+    // Admin-only (RBAC middleware): deleting destroys evidence, so the
+    // normal triage path is acknowledge, above.
+    const before = securityAlerts.length;
+    securityAlerts = securityAlerts.filter(a => !(a.id === req.params.id && inScope(req, a)));
+    if (securityAlerts.length === before) return res.status(404).json({ error: 'Alert not found' });
+    audit(req, 'alert.delete', req.params.id);
     res.json({ success: true });
   });
 
@@ -858,9 +1323,9 @@ async function startServer() {
   });
 
   // MITRE: derived from alerts actually stored, grouped by tactic/technique.
-  app.get('/api/mitre', (req, res) => {
+  app.get('/api/mitre', (req: any, res) => {
     const grouped = new Map<string, any>();
-    for (const alert of securityAlerts) {
+    for (const alert of scoped(req, securityAlerts)) {
       if (!alert.tactic && !alert.technique) continue;
       const key = `${alert.tactic || ''}|${alert.technique || ''}`;
       const existing = grouped.get(key);
@@ -902,8 +1367,8 @@ async function startServer() {
 
   // Agents
 
-  app.get('/api/agents', (req, res) => {
-    res.json(agents.map(sanitizeAgent));
+  app.get('/api/agents', (req: any, res) => {
+    res.json(scoped(req, agents).map(sanitizeAgent));
   });
 
   // Live Agent Enrollment from Bash / PowerShell script
@@ -923,10 +1388,15 @@ async function startServer() {
     const resolvedKey = presentedKey || generateSecret('eoh_reg_');
 
     // Check if agent with same name or key already exists
-    let existingIndex = agents.findIndex(a => 
-      (a.name && a.name.toLowerCase() === resolvedName.toLowerCase()) || 
-      (a.key && a.key === resolvedKey)
+    let existingIndex = agents.findIndex(a =>
+      (a.key && presentedKey && a.key === presentedKey) ||
+      ((req as any).auth?.viaGlobalKey && a.name && a.name.toLowerCase() === resolvedName.toLowerCase())
     );
+    // Agent enrollment is bound to an instance: a pre-registered agent
+    // keeps its instance; a global-key enrollment may name one explicitly.
+    const enrollInstanceId = existingIndex !== -1
+      ? (agents[existingIndex].instanceId || 'default')
+      : (instances.some((i) => i.id === req.body.instanceId) ? req.body.instanceId : 'default');
 
     let assignedAgent: any;
 
@@ -937,6 +1407,7 @@ async function startServer() {
         os: resolvedOs,
         status: 'Active',
         version: version || agents[existingIndex].version || '',
+        instanceId: enrollInstanceId,
         lastSeen: new Date().toISOString()
       };
       assignedAgent = agents[existingIndex];
@@ -951,6 +1422,7 @@ async function startServer() {
         status: 'Active',
         dateAdded: new Date().toISOString().split('T')[0],
         key: resolvedKey,
+        instanceId: enrollInstanceId,
         lastSeen: new Date().toISOString()
       };
       agents.unshift(assignedAgent);
@@ -1000,7 +1472,9 @@ async function startServer() {
       ruleId: '80100',
       rule: 'Endpoint Agent Registration Succeeded',
       agent: assignedAgent.name,
-      Mitre: ''
+      Mitre: '',
+      instanceId: enrollInstanceId, status: 'New', count: 1,
+      createdAt: new Date().toISOString(),
     });
 
     res.status(201).json({
@@ -1024,7 +1498,7 @@ async function startServer() {
     res.json({ success: true, status: 'Active', lastSeen: agent.lastSeen });
   });
 
-  app.post('/api/agents', (req, res) => {
+  app.post('/api/agents', (req: any, res) => {
     if (!req.body.name) {
       return res.status(400).json({ error: 'name is required to register an agent.' });
     }
@@ -1039,6 +1513,8 @@ async function startServer() {
       status: 'Never connected',
       dateAdded: new Date().toISOString().split('T')[0],
       key: registrationKey,
+      instanceId: instances.some((i) => i.id === req.body.instanceId) ? req.body.instanceId
+        : (req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default'),
       lastSeen: null as string | null
     };
     agents.unshift(newAgent);
@@ -1190,32 +1666,16 @@ async function startServer() {
     });
   });
 
-  app.post('/api/wazuh/ingest', (req, res) => {
-    const { rawLog, agentName, level, ruleId, ruleDescription } = req.body;
-    const nowTime = new Date().toTimeString().split(' ')[0];
-    const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-
-    const alert = {
-      id: String(Date.now()),
-      time: nowTime,
-      timestamp,
-      agentId: req.body.agentId || '',
-      agentName: agentName || '',
-      technique: req.body.technique || '',
-      tactic: req.body.tactic || '',
-      description: rawLog || ruleDescription || '',
-      level: Number(level) || 0,
-      ruleId: ruleId || '',
-      rule: ruleDescription || '',
-      agent: agentName || '',
-      Mitre: req.body.technique || ''
-    };
-
-    securityAlerts.unshift(alert);
-    stats.totalAlerts += 1;
-    if (alert.level >= 12) stats.level12Alerts += 1;
-
-    res.json({ success: true, alert, totalAlerts: securityAlerts.length });
+  app.post('/api/wazuh/ingest', (req: any, res) => {
+    const parsed = parseWazuh(req.body || {});
+    const result = ingestEvent(parsed, {
+      source: 'wazuh', instanceId: req.instanceId || 'default', remoteIp: req.ip,
+      explicitAlert: Number(parsed.level) > 0,
+    });
+    saveState();
+    res.json({ success: true, suppressed: result.suppressed, filtered: result.filtered,
+      event: result.event, alert: result.alerts[0] || null, alerts: result.alerts,
+      totalAlerts: scoped(req, securityAlerts).length });
   });
 
   app.get('/api/wazuh/rules/export', (req, res) => {
@@ -1487,16 +1947,79 @@ try {
     }
   });
 
-  // User Management
-  app.get('/api/users', (req, res) => res.json(users));
-  app.post('/api/users', (req, res) => {
-    const newUser = { id: `u${Date.now()}`, name: req.body.name, email: req.body.email, roleId: req.body.roleId || 'r2' };
-    users.push(newUser);
-    res.status(201).json(newUser);
+  // User Management: directory rows are backed by real auth accounts.
+  // Add User creates a login; disable/delete blocks sign-in. (Admin-only
+  // via RBAC middleware.)
+  app.get('/api/users', async (req: any, res) => {
+    const accounts = await listAuthUsers();
+    res.json(accounts.map((a) => {
+      const dir = users.find((u) => u.id === a.id || String(u.email || '').toLowerCase() === a.email);
+      return { id: a.id, name: a.name, email: a.email, role: a.role,
+        roleId: dir?.roleId || roleToRoleId(normalizeRole(a.role)),
+        disabled: a.disabled, mfaEnabled: !!a.mfaEnabled,
+        instanceIds: a.instanceIds?.length ? a.instanceIds : ['default'], createdAt: a.createdAt };
+    }));
   });
-  app.delete('/api/users/:id', (req, res) => {
-    users = users.filter(u => u.id !== req.params.id);
-    res.json({ success: true });
+  app.post('/api/users', async (req: any, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+      return res.status(400).json({ error: 'A valid email address is required.' });
+    if (password.length < 8)
+      return res.status(400).json({ error: 'A password of at least 8 characters is required to create a login.' });
+    if (await findAuthUserByEmail(email))
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    const role = roleIdToRole(req.body?.roleId || 'r2', req.body?.role);
+    const instanceIds = Array.isArray(req.body?.instanceIds) && req.body.instanceIds.length
+      ? req.body.instanceIds.filter((id: string) => instances.some((i) => i.id === id)) : ['default'];
+    const account = await createAuthUser({ email, password, name: req.body?.name || undefined, role, instanceIds });
+    const record = { id: account.id, name: account.name, email, roleId: roleToRoleId(role), role, instanceIds };
+    users.push(record);
+    audit(req, 'user.create', `${email} (${role})`);
+    res.status(201).json(record);
+  });
+  app.put('/api/users/:id', async (req: any, res) => {
+    const target = await findAuthUserById(req.params.id) ||
+      (await listAuthUsers()).find((a) => a.email === String(users.find((u) => u.id === req.params.id)?.email || '').toLowerCase());
+    if (!target) return res.status(404).json({ error: 'User not found' });
+    const patch: any = {};
+    if (req.body?.name !== undefined) patch.name = req.body.name;
+    if (req.body?.role !== undefined || req.body?.roleId !== undefined)
+      patch.role = roleIdToRole(req.body?.roleId || '', req.body?.role);
+    if (req.body?.disabled !== undefined) patch.disabled = !!req.body.disabled;
+    if (Array.isArray(req.body?.instanceIds))
+      patch.instanceIds = req.body.instanceIds.filter((id: string) => instances.some((i) => i.id === id));
+    if (target.id === req.auth.uid && (patch.disabled || (patch.role && patch.role !== 'admin')))
+      return res.status(400).json({ error: 'You cannot disable or demote your own admin account.' });
+    const updated = await updateAuthUser(target.id, patch);
+    if (req.body?.password) {
+      if (String(req.body.password).length < 8)
+        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      await setAuthUserPasswordById(target.id, String(req.body.password));
+    }
+    const dir = users.find((u) => u.id === target.id);
+    if (dir && updated) Object.assign(dir, { name: updated.name, role: updated.role,
+      roleId: roleToRoleId(normalizeRole(updated.role)), instanceIds: updated.instanceIds });
+    audit(req, 'user.update', target.email);
+    res.json({ id: updated?.id, name: updated?.name, email: updated?.email, role: updated?.role,
+      roleId: roleToRoleId(normalizeRole(updated?.role)), disabled: updated?.disabled,
+      instanceIds: updated?.instanceIds?.length ? updated.instanceIds : ['default'] });
+  });
+  app.delete('/api/users/:id', async (req: any, res) => {
+    const accounts = await listAuthUsers();
+    const target = accounts.find((a) => a.id === req.params.id) ||
+      accounts.find((a) => a.email === String(users.find((u) => u.id === req.params.id)?.email || '').toLowerCase());
+    if (target) {
+      if (target.id === req.auth.uid)
+        return res.status(400).json({ error: 'You cannot delete your own account.' });
+      if (normalizeRole(target.role) === 'admin' &&
+          accounts.filter((a) => normalizeRole(a.role) === 'admin' && !a.disabled).length <= 1)
+        return res.status(400).json({ error: 'Cannot delete the last active administrator.' });
+      await deleteAuthUser(target.id); // login is now impossible
+      audit(req, 'user.delete', target.email);
+    }
+    users = users.filter(u => u.id !== req.params.id && u.email !== target?.email);
+    res.json({ success: true, loginRemoved: !!target });
   });
 
   // Roles
@@ -1515,81 +2038,107 @@ try {
     res.status(201).json(newPolicy);
   });
 
-  // Rules
-  app.get('/api/rules', (req, res) => res.json(rules));
-  app.post('/api/rules', (req, res) => {
+  // Rules (real match conditions evaluated by the ingestion engine)
+  app.get('/api/rules', (req: any, res) => res.json(scoped(req, rules)));
+  app.post('/api/rules', (req: any, res) => {
     const newRule = {
-      id: req.body.id || `rule-${Date.now()}`,
+      ...req.body,
+      id: req.body.id || `rule-${crypto.randomUUID()}`,
       level: Number(req.body.level) || 0,
       description: req.body.description || '',
       group: req.body.group || '',
       status: req.body.status || 'Enabled',
-      category: req.body.category || ''
+      category: req.body.category || '',
+      condition: req.body.condition || (req.body.matchField
+        ? { field: req.body.matchField, operator: req.body.matchOperator || '==', value: req.body.matchValue } : null),
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
     };
     rules.unshift(newRule);
     res.status(201).json(newRule);
   });
-  app.put('/api/rules/:id', (req, res) => {
-    const idx = rules.findIndex(r => r.id === req.params.id);
-    if (idx !== -1) {
-      rules[idx] = { ...rules[idx], ...req.body };
-      res.json(rules[idx]);
-    } else {
-      res.status(404).json({ error: 'Rule not found' });
-    }
+  app.put('/api/rules/:id', (req: any, res) => {
+    const idx = rules.findIndex(r => r.id === req.params.id && inScope(req, r));
+    if (idx !== -1) { rules[idx] = { ...rules[idx], ...req.body, id: rules[idx].id }; res.json(rules[idx]); }
+    else res.status(404).json({ error: 'Rule not found' });
+  });
+  app.delete('/api/rules/:id', (req: any, res) => {
+    const before = rules.length;
+    rules = rules.filter(r => !(r.id === req.params.id && inScope(req, r)));
+    if (rules.length === before) return res.status(404).json({ error: 'Rule not found' });
+    res.json({ success: true });
   });
 
-  // Decoders
-  app.get('/api/decoders', (req, res) => res.json(decoders));
-  app.post('/api/decoders', (req, res) => {
+  // Decoders (applied during ingestion normalization)
+  app.get('/api/decoders', (req: any, res) => res.json(scoped(req, decoders)));
+  app.post('/api/decoders', (req: any, res) => {
     const newDecoder = {
-      id: `dec-${Date.now()}`,
-      name: req.body.name || '',
-      type: req.body.type || '',
-      parent: req.body.parent || '',
-      description: req.body.description || '',
-      status: req.body.status || 'Active'
+      ...req.body,
+      id: `dec-${crypto.randomUUID()}`,
+      name: req.body.name || '', type: req.body.type || '', parent: req.body.parent || '',
+      description: req.body.description || '', status: req.body.status || 'Active',
+      pattern: req.body.pattern || '', prematch: req.body.prematch || '',
+      extract: req.body.extract || null, category: req.body.category || '',
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
     };
     decoders.push(newDecoder);
     res.status(201).json(newDecoder);
   });
+  app.put('/api/decoders/:id', (req: any, res) => {
+    const idx = decoders.findIndex(d => d.id === req.params.id && inScope(req, d));
+    if (idx === -1) return res.status(404).json({ error: 'Decoder not found' });
+    decoders[idx] = { ...decoders[idx], ...req.body, id: decoders[idx].id };
+    res.json(decoders[idx]);
+  });
+  app.delete('/api/decoders/:id', (req: any, res) => {
+    decoders = decoders.filter(d => !(d.id === req.params.id && inScope(req, d)));
+    res.json({ success: true });
+  });
 
-  // CDB Lists
-  app.get('/api/cdb', (req, res) => res.json(cdbLists));
-  app.post('/api/cdb', (req, res) => {
+  // CDB Lists (consulted during ingestion)
+  app.get('/api/cdb', (req: any, res) => res.json(scoped(req, cdbLists)));
+  app.post('/api/cdb', (req: any, res) => {
+    const entries = Array.isArray(req.body.entries) ? req.body.entries : [];
     const newList = {
-      id: `cdb-${Date.now()}`,
-      name: req.body.name || '',
-      entriesCount: req.body.entries ? req.body.entries.length : 0,
-      description: req.body.description || '',
-      entries: req.body.entries || []
+      id: `cdb-${crypto.randomUUID()}`, name: req.body.name || '',
+      entriesCount: entries.length, description: req.body.description || '', entries,
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
     };
     cdbLists.push(newList);
     res.status(201).json(newList);
   });
+  app.put('/api/cdb/:id', (req: any, res) => {
+    const idx = cdbLists.findIndex(c => c.id === req.params.id && inScope(req, c));
+    if (idx === -1) return res.status(404).json({ error: 'CDB list not found' });
+    cdbLists[idx] = { ...cdbLists[idx], ...req.body, id: cdbLists[idx].id };
+    cdbLists[idx].entriesCount = (cdbLists[idx].entries || []).length;
+    res.json(cdbLists[idx]);
+  });
+  app.delete('/api/cdb/:id', (req: any, res) => {
+    cdbLists = cdbLists.filter(c => !(c.id === req.params.id && inScope(req, c)));
+    res.json({ success: true });
+  });
 
   // DevTools / Testing / Threat Simulation
-  app.post('/api/devtools/test-log', (req, res) => {
-    const { logLine } = req.body;
-    const line = String(logLine || '');
-    // Fields are extracted from the supplied line itself; there is no
-    // decoder/rule engine, so nothing is claimed to have matched.
-    const extractedFields: Record<string, any> = {};
-    const ipMatch = line.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/);
-    if (ipMatch) extractedFields.srcip = ipMatch[0];
-    const userMatch = line.match(/for (?:invalid user )?(\S+)/) || line.match(/user[= ]([^\s]+)/i);
-    if (userMatch) extractedFields.user = userMatch[1];
-    const portMatch = line.match(/\bport (\d+)\b/i);
-    if (portMatch) extractedFields.port = Number(portMatch[1]);
+  app.post('/api/devtools/test-log', (req: any, res) => {
+    const line = String(req.body?.logLine || '');
+    const parsed = parseSyslog(line);
+    const event = normalizeEvent({ message: parsed.message, raw: line, host: parsed.host },
+      { source: 'devtools', instanceId: req.instanceId === 'all' ? 'default' : req.instanceId });
+    const decoderMatched = applyDecoders(event, scoped(req, decoders));
+    event.cdbMatches = cdbMatches(event, scoped(req, cdbLists));
+    const matchedRules = [...scoped(req, rules), ...(detectionRules as any[]).filter((r) => inScope(req, r))]
+      .filter((r) => { try { return ruleMatches(r, event); } catch { return false; } })
+      .map((r) => ({ id: r.id, ruleId: r.ruleId || r.id, name: r.name || r.description || r.rule || '', level: r.level ?? null }));
+    const extractedFields: Record<string, any> = { ...(event.fields || {}) };
+    if (event.source_ip) extractedFields.srcip = event.source_ip;
+    if (event.user?.name) extractedFields.user = event.user.name;
+    if (event.host?.name) extractedFields.host = event.host.name;
     res.json({
-      timestamp: new Date().toISOString(),
-      rawLog: logLine,
-      configured: false,
-      source: 'none',
-      decoderMatched: null,
-      extractedFields,
-      ruleMatched: null,
-      triggeredAlert: false
+      timestamp: new Date().toISOString(), rawLog: line, configured: true, source: 'local-engine',
+      decoderMatched, extractedFields,
+      ruleMatched: matchedRules[0] || null, matchedRules,
+      cdbMatches: event.cdbMatches,
+      triggeredAlert: matchedRules.length > 0, event,
     });
   });
 
@@ -1597,15 +2146,23 @@ try {
     return notImplemented(res, 'Threat simulation');
   });
 
-  // Configuration
-  app.get('/api/config', (req, res) => res.json(sanitizeSystemConfig(systemConfig)));
-  app.put('/api/config', (req, res) => {
+  // Configuration: settings are applied, not just persisted (syslog port
+  // rebinds the listener, retention prunes, threshold/auto-ack/webhook are
+  // read by the ingestion/alerting pipeline on every event).
+  app.get('/api/config', (req, res) => res.json({ ...sanitizeSystemConfig(systemConfig), syslogStatus: syslogStatus() }));
+  app.put('/api/config', async (req: any, res) => {
     const { webhookUrl, ...rest } = req.body || {};
+    const oldPort = Number(systemConfig.syslogPort);
     systemConfig = { ...systemConfig, ...rest };
     if (webhookUrl && webhookUrl !== SECRET_MASK && !/^•+$/.test(String(webhookUrl))) {
       systemConfig.webhookUrl = webhookUrl;
     }
-    res.json(sanitizeSystemConfig(systemConfig));
+    let syslog = syslogStatus();
+    if (Number(systemConfig.syslogPort) !== oldPort)
+      syslog = await startSyslog(Number(systemConfig.syslogPort), syslogMessageHandler);
+    const pruned = pruneRetention();
+    audit(req, 'config.update', `syslogPort=${systemConfig.syslogPort} threshold=${systemConfig.alertThresholdLevel}`);
+    res.json({ ...sanitizeSystemConfig(systemConfig), syslogStatus: syslog, retentionPruned: pruned });
   });
 
   // Enterprise Integrations (LDAPS, SAML, Jira, Webhooks, Syslog)
@@ -1614,10 +2171,20 @@ try {
     integrationsConfig = mergeIntegrations(integrationsConfig, req.body);
     res.json(sanitizeIntegrations(integrationsConfig));
   });
+  // Honest test-send: performs a real delivery and reports the result.
+  const alertingTest = async (req: any, res: any) => {
+    const channel = String(req.body?.channel || req.params?.channel || 'webhook');
+    const result = await testChannel(channel, systemConfig, integrationsConfig);
+    audit(req, 'alerting.test', `${channel}: ${result.ok ? 'delivered' : result.error || 'failed'}`);
+    res.status(result.configured ? 200 : 400).json(result);
+  };
+  app.post('/api/alerting/test', alertingTest);
+  app.post('/api/integrations/test', alertingTest);
+  app.post('/api/integrations/test/:channel', alertingTest);
 
   // API Keys
   app.get('/api/api-keys', (req, res) => res.json(apiKeys.map(sanitizeApiKey)));
-  app.post('/api/api-keys', (req, res) => {
+  app.post('/api/api-keys', (req: any, res) => {
     const rawToken = generateSecret('eoh_live_', 32);
     const newKey = {
       id: `key-${crypto.randomUUID()}`,
@@ -1626,6 +2193,9 @@ try {
       created: new Date().toISOString().split('T')[0],
       lastUsed: 'Never',
       status: 'Active',
+      scopes: Array.isArray(req.body.scopes) && req.body.scopes.length ? req.body.scopes : ['ingest'],
+      instanceId: instances.some((i) => i.id === req.body.instanceId) ? req.body.instanceId
+        : ((req as any).instanceId && (req as any).instanceId !== 'all' ? (req as any).instanceId : 'default'),
       // Only the hash is stored; the plaintext below is shown once.
       tokenHash: crypto.createHash('sha256').update(rawToken).digest('hex')
     };
@@ -1633,19 +2203,27 @@ try {
     res.status(201).json({ ...sanitizeApiKey(newKey), token: rawToken });
   });
 
+  app.put('/api/api-keys/:id', (req: any, res) => {
+    const key = apiKeys.find(k => k.id === req.params.id);
+    if (!key) return res.status(404).json({ error: 'API key not found' });
+    if (req.body?.status) key.status = req.body.status;
+    if (Array.isArray(req.body?.scopes)) key.scopes = req.body.scopes;
+    if (req.body?.name) key.name = req.body.name;
+    res.json(sanitizeApiKey(key));
+  });
   app.delete('/api/api-keys/:id', (req, res) => {
     apiKeys = apiKeys.filter(k => k.id !== req.params.id);
     res.json({ success: true });
   });
 
   // Global Search
-  app.get('/api/search', (req, res) => {
+  app.get('/api/search', (req: any, res) => {
     const q = String(req.query.q || '').toLowerCase();
     if (!q) return res.json({ agents: [], alerts: [], rules: [], vulnerabilities: [] });
 
-    const matchedAgents = agents.filter(a => a.name.toLowerCase().includes(q) || a.ip.includes(q) || a.id.includes(q)).map(sanitizeAgent);
-    const matchedAlerts = securityAlerts.filter(a => a.description.toLowerCase().includes(q) || a.rule.toLowerCase().includes(q) || a.ruleId.includes(q));
-    const matchedRules = rules.filter(r => r.id.includes(q) || r.description.toLowerCase().includes(q) || r.category.toLowerCase().includes(q));
+    const matchedAgents = scoped(req as any, agents).filter(a => String(a.name||'').toLowerCase().includes(q) || String(a.ip||'').includes(q) || String(a.id||'').includes(q)).map(sanitizeAgent);
+    const matchedAlerts = scoped(req, securityAlerts).filter(a => String(a.description||'').toLowerCase().includes(q) || String(a.rule||'').toLowerCase().includes(q) || String(a.ruleId||'').includes(q));
+    const matchedRules = scoped(req, rules).filter(r => String(r.id||'').includes(q) || String(r.description||'').toLowerCase().includes(q) || String(r.category||'').toLowerCase().includes(q));
     const matchedVulns = vulnerabilities.filter(v => v.cve.toLowerCase().includes(q) || v.package.toLowerCase().includes(q));
 
     res.json({
@@ -1656,45 +2234,126 @@ try {
     });
   });
 
-  // SOC Cases Management
-  app.get('/api/cases', (req, res) => res.json(cases));
+  // SOC Cases Management (SLA computed from priority + creation time)
+  const withSla = (c: any) => ({ ...c, ...slaFields(c.priority || 'MEDIUM', c.createdAt || new Date().toISOString(), c.status) });
+  app.get('/api/cases', (req: any, res) => res.json(scoped(req, cases).map(withSla)));
 
-  app.post('/api/cases', (req, res) => {
-    const newCase = {
+  app.post('/api/cases', (req: any, res) => {
+    const createdAt = new Date().toISOString();
+    const newCase: any = {
       id: `CASE-${Date.now()}`,
-      title: req.body.title || '',
-      priority: req.body.priority || '',
+      title: req.body.title || '', priority: req.body.priority || 'MEDIUM',
       status: req.body.status || 'OPEN',
-      owner: req.body.owner || (req as any).auth?.email || '',
-      slaTimer: req.body.slaTimer || '',
-      description: req.body.description || ''
+      owner: req.body.owner || req.auth?.email || '',
+      description: req.body.description || '', createdAt,
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
+      alertIds: Array.isArray(req.body.alertIds) ? req.body.alertIds : [],
+      notes: [], auditTrail: [{ timestamp: createdAt, actor: req.auth?.email || '', action: 'created', detail: '' }],
     };
+    Object.assign(newCase, slaFields(newCase.priority, createdAt, newCase.status));
     cases.unshift(newCase);
-    res.status(201).json(newCase);
+    res.status(201).json(withSla(newCase));
   });
 
-  app.put('/api/cases/:id', (req, res) => {
-    const idx = cases.findIndex(c => c.id === req.params.id);
-    if (idx !== -1) {
-      cases[idx] = { ...cases[idx], ...req.body };
-      res.json(cases[idx]);
-    } else {
-      res.status(404).json({ error: 'Case not found' });
-    }
+  app.put('/api/cases/:id', (req: any, res) => {
+    const idx = cases.findIndex(c => c.id === req.params.id && inScope(req, c));
+    if (idx === -1) return res.status(404).json({ error: 'Case not found' });
+    const { id: _id, ...updates } = req.body || {};
+    cases[idx] = { ...cases[idx], ...updates };
+    if (req.body?.note) (cases[idx].notes ||= []).push(
+      { timestamp: new Date().toISOString(), author: req.auth?.email || '', text: String(req.body.note) });
+    (cases[idx].auditTrail ||= []).push({ timestamp: new Date().toISOString(),
+      actor: req.auth?.email || '', action: 'updated', detail: String(req.body?.status || '') });
+    res.json(withSla(cases[idx]));
   });
 
-  app.delete('/api/cases/:id', (req, res) => {
-    cases = cases.filter(c => c.id !== req.params.id);
+  app.delete('/api/cases/:id', (req: any, res) => {
+    cases = cases.filter(c => !(c.id === req.params.id && inScope(req, c)));
     res.json({ success: true });
   });
 
-  // SOAR Playbooks
-  app.get('/api/soar/playbooks', (req, res) => res.json(soarPlaybooks));
+  // SOAR Playbooks: CRUD + execution of real actions (create alert/case,
+  // acknowledge alert, webhook delivery). Agent commands report honestly
+  // when no agent command channel is connected for that agent.
+  app.get('/api/soar/playbooks', (req: any, res) => res.json(scoped(req, soarPlaybooks)));
+  app.post('/api/soar/playbooks', (req: any, res) => {
+    const pb = {
+      id: `pb-${crypto.randomUUID()}`, name: req.body.name || 'Untitled playbook',
+      description: req.body.description || '', trigger: req.body.trigger || 'manual',
+      actions: Array.isArray(req.body.actions) ? req.body.actions : [],
+      enabled: req.body.enabled !== false, executions: [],
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
+      createdAt: new Date().toISOString(), createdBy: req.auth?.email || '',
+    };
+    soarPlaybooks.unshift(pb);
+    res.status(201).json(pb);
+  });
+  app.put('/api/soar/playbooks/:id', (req: any, res) => {
+    const idx = soarPlaybooks.findIndex(p => p.id === req.params.id && inScope(req, p));
+    if (idx === -1) return res.status(404).json({ error: 'Playbook not found' });
+    soarPlaybooks[idx] = { ...soarPlaybooks[idx], ...req.body, id: soarPlaybooks[idx].id };
+    res.json(soarPlaybooks[idx]);
+  });
+  app.delete('/api/soar/playbooks/:id', (req: any, res) => {
+    soarPlaybooks = soarPlaybooks.filter(p => !(p.id === req.params.id && inScope(req, p)));
+    res.json({ success: true });
+  });
 
-  app.post('/api/soar/playbooks/:id/execute', (req, res) => {
-    const pb = soarPlaybooks.find(p => p.id === req.params.id);
+  app.post('/api/soar/playbooks/:id/execute', async (req: any, res) => {
+    const pb = soarPlaybooks.find(p => p.id === req.params.id && inScope(req, p));
     if (!pb) return res.status(404).json({ error: 'Playbook not found' });
-    return notImplemented(res, 'SOAR playbook execution');
+    if (pb.enabled === false) return res.status(400).json({ error: 'Playbook is disabled' });
+    const instanceId = recordInstance(pb);
+    const results: any[] = [];
+    for (const action of pb.actions || []) {
+      try {
+        if (action.type === 'create_alert') {
+          const r = ingestEvent({ message: action.message || `SOAR playbook "${pb.name}" executed`,
+            level: Number(action.level) || 10, rule: action.rule || pb.name, agentName: action.agentName || req.body?.agentName || '' },
+            { source: 'soar', instanceId, explicitAlert: true });
+          results.push({ type: action.type, ok: true, alertId: r.alerts[0]?.id || null });
+        } else if (action.type === 'create_case') {
+          const createdAt = new Date().toISOString();
+          const c: any = { id: `CASE-${Date.now()}`, title: action.title || `[SOAR] ${pb.name}`,
+            priority: action.priority || 'HIGH', status: 'OPEN', owner: action.owner || req.auth?.email || '',
+            description: action.description || '', createdAt, instanceId, alertIds: req.body?.alertId ? [req.body.alertId] : [],
+            notes: [], auditTrail: [{ timestamp: createdAt, actor: req.auth?.email || '', action: 'created by SOAR playbook', detail: pb.id }] };
+          Object.assign(c, slaFields(c.priority, createdAt, 'OPEN'));
+          cases.unshift(c);
+          results.push({ type: action.type, ok: true, caseId: c.id });
+        } else if (action.type === 'acknowledge_alert') {
+          const alert = securityAlerts.find(a => a.id === (action.alertId || req.body?.alertId) && recordInstance(a) === instanceId);
+          if (!alert) results.push({ type: action.type, ok: false, error: 'Alert not found' });
+          else {
+            alert.status = 'Acknowledged'; alert.acknowledgedBy = req.auth?.email || 'soar';
+            alert.acknowledgedAt = new Date().toISOString();
+            (alert.auditTrail ||= []).push({ timestamp: alert.acknowledgedAt, actor: 'soar', action: 'acknowledged', detail: pb.name });
+            results.push({ type: action.type, ok: true, alertId: alert.id });
+          }
+        } else if (action.type === 'webhook') {
+          const url = action.url || systemConfig.webhookUrl;
+          const delivery = await sendWebhook(url || '', { id: pb.id, level: Number(action.level) || 10,
+            rule: pb.name, description: action.message || 'SOAR playbook executed', agentName: '', technique: '' });
+          results.push({ type: action.type, ok: delivery.ok, delivery });
+        } else if (action.type === 'agent_command') {
+          const agent = agents.find(a => (a.id === action.agentId || a.name === action.agentName) && recordInstance(a) === instanceId);
+          if (!agent) results.push({ type: action.type, ok: false, error: 'Agent not found in this instance' });
+          else if (!agent.commandChannel)
+            results.push({ type: action.type, ok: false, configured: false,
+              error: 'No agent command channel is connected for this agent; command was not sent.' });
+          else results.push({ type: action.type, ok: false, configured: false, error: 'Agent command dispatch is handled by the agent workstream channel.' });
+        } else {
+          results.push({ type: action.type || 'unknown', ok: false, error: `Unsupported action type "${action.type}"` });
+        }
+      } catch (e: any) {
+        results.push({ type: action.type, ok: false, error: String(e?.message || e) });
+      }
+    }
+    const execution = { id: `exec-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
+      actor: req.auth?.email || '', results, ok: results.every(r => r.ok) };
+    (pb.executions ||= []).unshift(execution);
+    audit(req, 'soar.execute', `${pb.name}: ${results.filter(r => r.ok).length}/${results.length} actions ok`);
+    res.json({ success: execution.ok, playbookId: pb.id, execution, results });
   });
 
   // Oracle AI Assistant: answered by Gemini when GEMINI_API_KEY is set.
@@ -1738,18 +2397,15 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   // =========================================================================
   // 54, 55, 56. HORUS SEARCH ENGINE, HQL & DISCOVER
   // =========================================================================
-  app.post('/api/horus-search/hql', (req, res) => {
+  app.post('/api/horus-search/hql', (req: any, res) => {
     const { query } = req.body;
-    if (!query) {
-      return res.status(400).json({ error: 'Query string is required' });
-    }
-    const result = evaluateHqlQuery(query);
-    res.json(result);
+    if (!query) return res.status(400).json({ error: 'Query string is required' });
+    res.json(evaluateHqlQuery(query, scoped(req, hscEvents)));
   });
 
-  app.get('/api/horus-search/events', (req, res) => {
+  app.get('/api/horus-search/events', (req: any, res) => {
     const { search, category, severity, limit } = req.query;
-    let list = [...hscEvents];
+    let list = scoped(req, hscEvents);
 
     if (category) {
       list = list.filter(e => e.event.category === category);
@@ -1760,7 +2416,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     if (search) {
       const q = String(search).toLowerCase();
       list = list.filter(e => 
-        e.event.action.toLowerCase().includes(q) ||
+        String(e.event.action || '').toLowerCase().includes(q) || String(e.message || '').toLowerCase().includes(q) ||
         (e.host?.name && e.host.name.toLowerCase().includes(q)) ||
         (e.user?.name && e.user.name.toLowerCase().includes(q)) ||
         (e.threat?.indicator && e.threat.indicator.toLowerCase().includes(q)) ||
@@ -1771,11 +2427,11 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     res.json(list.slice(0, lim));
   });
 
-  app.get('/api/horus-search/saved-queries', (req, res) => {
-    res.json(hqlSavedQueries);
+  app.get('/api/horus-search/saved-queries', (req: any, res) => {
+    res.json(scoped(req, hqlSavedQueries));
   });
 
-  app.post('/api/horus-search/saved-queries', (req, res) => {
+  app.post('/api/horus-search/saved-queries', (req: any, res) => {
     const newQ = {
       id: `hql-q${Date.now()}`,
       name: req.body.name || '',
@@ -1783,7 +2439,8 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       query: req.body.query || '',
       category: req.body.category || '',
       author: req.body.author || (req as any).auth?.email || '',
-      lastRun: ''
+      lastRun: '',
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
     };
     hqlSavedQueries.unshift(newQ);
     res.status(201).json(newQ);
@@ -1826,18 +2483,21 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   // =========================================================================
   // 58. ENTITY ANALYTICS / UEBA
   // =========================================================================
-  app.get('/api/entity-analytics', (req, res) => {
-    res.json(entityProfiles);
+  app.get('/api/entity-analytics', (req: any, res) => {
+    // Computed from real stored events/alerts (statistical risk scoring).
+    const profiles = entityAnalytics(scoped(req, hscEvents), scoped(req, securityAlerts));
+    entityProfiles.length = 0; entityProfiles.push(...profiles);
+    res.json(profiles);
   });
 
   // =========================================================================
   // 59, 60, 84. DETECTION RULE LIBRARY & DETECTION-AS-CODE
   // =========================================================================
-  app.get('/api/horus-detections', (req, res) => {
-    res.json(detectionRules);
+  app.get('/api/horus-detections', (req: any, res) => {
+    res.json(scoped(req, detectionRules));
   });
 
-  app.post('/api/horus-detections', (req, res) => {
+  app.post('/api/horus-detections', (req: any, res) => {
     const newRule = {
       id: `hr-${Date.now()}`,
       ruleId: req.body.ruleId || `HORUS-CUST-${Date.now()}`,
@@ -1858,14 +2518,19 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       investigationGuide: req.body.investigationGuide || [],
       responseActions: req.body.responseActions || [],
       yamlCode: req.body.yamlCode || '',
+      condition: req.body.condition || (req.body.matchField
+        ? { field: req.body.matchField, operator: req.body.matchOperator || '==', value: req.body.matchValue } : null),
+      threshold: req.body.threshold || null,
+      level: req.body.level ?? null,
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
       lastModified: new Date().toISOString().split('T')[0]
     };
     detectionRules.unshift(newRule);
     res.status(201).json(newRule);
   });
 
-  app.put('/api/horus-detections/:id', (req, res) => {
-    const idx = detectionRules.findIndex(r => r.id === req.params.id);
+  app.put('/api/horus-detections/:id', (req: any, res) => {
+    const idx = detectionRules.findIndex(r => r.id === req.params.id && inScope(req, r));
     if (idx !== -1) {
       detectionRules[idx] = { ...detectionRules[idx], ...req.body, lastModified: new Date().toISOString().split('T')[0] };
       res.json(detectionRules[idx]);
@@ -1874,52 +2539,106 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     }
   });
 
-  app.post('/api/horus-detections/:id/test', (req, res) => {
-    const rule = detectionRules.find(r => r.id === req.params.id);
+  app.post('/api/horus-detections/:id/test', (req: any, res) => {
+    const rule: any = detectionRules.find(r => r.id === req.params.id && inScope(req, r));
     if (!rule) return res.status(404).json({ error: 'Rule not found' });
-    const matchRes = evaluateHqlQuery(rule.query);
-    res.json({
-      matchedEvents: matchRes.totalHits,
-      sampleMatches: matchRes.rows.slice(0, 5)
-    });
+    const events = scoped(req, hscEvents);
+    if (rule.query) {
+      const matchRes = evaluateHqlQuery(rule.query, events);
+      return res.json({ matchedEvents: matchRes.totalHits, sampleMatches: matchRes.rows.slice(0, 5) });
+    }
+    const matched = events.filter((e: any) => { try { return ruleMatches(rule, e); } catch { return false; } });
+    res.json({ matchedEvents: matched.length, sampleMatches: matched.slice(0, 5) });
+  });
+  app.post('/api/horus-detections/:id/run', (req: any, res) => {
+    const rule: any = detectionRules.find(r => r.id === req.params.id && inScope(req, r));
+    if (!rule) return res.status(404).json({ error: 'Rule not found' });
+    const result = runDetectionRule(rule);
+    audit(req, 'detection.run', `${rule.name || rule.id}: ${result.matched} matched, ${result.alertsCreated} alerts`);
+    res.json({ success: true, ...result, lastRunAt: rule.lastRunAt });
   });
 
   // =========================================================================
   // 61, 62, 63. SUPPRESSION, EXCEPTIONS & EVENT FILTERING
   // =========================================================================
-  app.get('/api/suppression-rules', (req, res) => res.json(suppressionRules));
-  app.post('/api/suppression-rules', (req, res) => {
+  app.get('/api/suppression-rules', (req: any, res) => res.json(scoped(req, suppressionRules)));
+  app.post('/api/suppression-rules', (req: any, res) => {
     const newSup = {
-      id: `sup-${Date.now()}`,
-      name: req.body.name || '',
-      field: req.body.field || '',
-      value: req.body.value || '',
-      active: true,
-      suppressedEventsCount: 0,
-      lastSuppressed: 'Never'
+      id: `sup-${crypto.randomUUID()}`, name: req.body.name || '',
+      field: req.body.field || '', value: req.body.value || '',
+      active: req.body.active !== false, expiration: req.body.expiration || '',
+      suppressedEventsCount: 0, lastSuppressed: 'Never',
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
     };
-    suppressionRules.unshift(newSup);
+    suppressionRules.unshift(newSup as any);
     res.status(201).json(newSup);
   });
-
-  app.get('/api/exceptions', (req, res) => res.json(securityExceptions));
-  app.post('/api/exceptions', (req, res) => {
-    const newExc = {
-      id: `exc-${Date.now()}`,
-      title: req.body.title || '',
-      scope: req.body.scope || '',
-      targetValue: req.body.targetValue || '',
-      owner: req.body.owner || (req as any).auth?.email || '',
-      reason: req.body.reason || '',
-      createdTime: new Date().toISOString().split('T')[0],
-      expiration: req.body.expiration || '',
-      status: ((req.body.status || 'Active') as 'Active' | 'Revoked' | 'Expired')
-    };
-    securityExceptions.unshift(newExc);
-    res.status(201).json(newExc);
+  app.put('/api/suppression-rules/:id', (req: any, res) => {
+    const idx = suppressionRules.findIndex(r => r.id === req.params.id && inScope(req, r));
+    if (idx === -1) return res.status(404).json({ error: 'Suppression rule not found' });
+    suppressionRules[idx] = { ...suppressionRules[idx], ...req.body, id: suppressionRules[idx].id };
+    res.json(suppressionRules[idx]);
+  });
+  app.delete('/api/suppression-rules/:id', (req: any, res) => {
+    for (let i = suppressionRules.length - 1; i >= 0; i--)
+      if (suppressionRules[i].id === req.params.id && inScope(req, suppressionRules[i])) suppressionRules.splice(i, 1);
+    res.json({ success: true });
   });
 
-  app.get('/api/event-filters', (req, res) => res.json(eventFilters));
+  app.get('/api/exceptions', (req: any, res) => {
+    for (const e of securityExceptions as any[])
+      if (e.expiration && Date.parse(e.expiration) < Date.now() && !/revoked/i.test(e.status || '')) e.status = 'Expired';
+    res.json(scoped(req, securityExceptions));
+  });
+  app.post('/api/exceptions', (req: any, res) => {
+    const newExc = {
+      id: `exc-${crypto.randomUUID()}`, title: req.body.title || '',
+      scope: req.body.scope || '', targetValue: req.body.targetValue || '',
+      field: req.body.field || '',
+      owner: req.body.owner || (req as any).auth?.email || '',
+      reason: req.body.reason || '', createdTime: new Date().toISOString().split('T')[0],
+      expiration: req.body.expiration || '',
+      status: ((req.body.status || 'Active') as 'Active' | 'Revoked' | 'Expired'),
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
+    };
+    securityExceptions.unshift(newExc as any);
+    res.status(201).json(newExc);
+  });
+  app.put('/api/exceptions/:id', (req: any, res) => {
+    const idx = securityExceptions.findIndex(r => r.id === req.params.id && inScope(req, r));
+    if (idx === -1) return res.status(404).json({ error: 'Exception not found' });
+    securityExceptions[idx] = { ...securityExceptions[idx], ...req.body, id: securityExceptions[idx].id };
+    res.json(securityExceptions[idx]);
+  });
+  app.delete('/api/exceptions/:id', (req: any, res) => {
+    for (let i = securityExceptions.length - 1; i >= 0; i--)
+      if (securityExceptions[i].id === req.params.id && inScope(req, securityExceptions[i])) securityExceptions.splice(i, 1);
+    res.json({ success: true });
+  });
+
+  app.get('/api/event-filters', (req: any, res) => res.json(scoped(req, eventFilters)));
+  app.post('/api/event-filters', (req: any, res) => {
+    const filter = {
+      id: `ef-${crypto.randomUUID()}`, name: req.body.name || '',
+      dataSource: req.body.dataSource || '', condition: req.body.condition || '',
+      estimatedReductionGbDay: 0, filteredCount: 0,
+      status: req.body.status || 'Active',
+      instanceId: req.body.instanceId || (req.instanceId !== 'all' ? req.instanceId : 'default'),
+    };
+    eventFilters.unshift(filter as any);
+    res.status(201).json(filter);
+  });
+  app.put('/api/event-filters/:id', (req: any, res) => {
+    const idx = eventFilters.findIndex(r => r.id === req.params.id && inScope(req, r));
+    if (idx === -1) return res.status(404).json({ error: 'Event filter not found' });
+    eventFilters[idx] = { ...eventFilters[idx], ...req.body, id: eventFilters[idx].id };
+    res.json(eventFilters[idx]);
+  });
+  app.delete('/api/event-filters/:id', (req: any, res) => {
+    for (let i = eventFilters.length - 1; i >= 0; i--)
+      if (eventFilters[i].id === req.params.id && inScope(req, eventFilters[i])) eventFilters.splice(i, 1);
+    res.json({ success: true });
+  });
 
   // =========================================================================
   // 64. HORUS LIVE QUERY (OSQUERY ENDPOINT INTERROGATION)
@@ -1944,35 +2663,108 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   // =========================================================================
   // 66. ATTACK DISCOVERY & 67. ML SECURITY ANALYTICS
   // =========================================================================
-  app.get('/api/attack-discovery', (req, res) => res.json(attackDiscoveryStories));
-
-  app.post('/api/attack-discovery/:id/contain', (req, res) => {
-    const story = attackDiscoveryStories.find(s => s.id === req.params.id);
-    if (!story) return res.status(404).json({ error: 'Story not found' });
-    return notImplemented(res, 'Attack containment');
+  app.get('/api/attack-discovery', (req: any, res) => {
+    const stories = attackStories(scoped(req, securityAlerts), attackDiscoveryStories);
+    attackDiscoveryStories.length = 0; attackDiscoveryStories.push(...stories as any[]);
+    res.json(stories);
+  });
+  app.get('/api/incident-graph', (req: any, res) => {
+    res.json(incidentGraph(scoped(req, securityAlerts)));
   });
 
-  app.get('/api/ml-anomalies', (req, res) => res.json(mlAnomalies));
+  app.post('/api/attack-discovery/:id/contain', (req: any, res) => {
+    const stories = attackStories(scoped(req, securityAlerts), attackDiscoveryStories);
+    const story: any = stories.find(s => s.id === req.params.id);
+    if (!story) return res.status(404).json({ error: 'Story not found' });
+    // Real containment bookkeeping: open a case and acknowledge the linked
+    // alerts. Endpoint isolation itself needs an agent command channel and
+    // is reported as not performed rather than claimed.
+    const createdAt = new Date().toISOString();
+    const c: any = { id: `CASE-${Date.now()}`, title: `[Attack discovery] ${story.title}`,
+      priority: story.confidence === 'CRITICAL' ? 'CRITICAL' : 'HIGH', status: 'OPEN',
+      owner: req.auth?.email || '', description: story.summary, createdAt,
+      instanceId: req.instanceId === 'all' ? 'default' : req.instanceId,
+      alertIds: story.alertIds || [], notes: [],
+      auditTrail: [{ timestamp: createdAt, actor: req.auth?.email || '', action: 'created from attack discovery', detail: story.id }] };
+    Object.assign(c, slaFields(c.priority, createdAt, 'OPEN'));
+    cases.unshift(c);
+    for (const alert of securityAlerts.filter(a => (story.alertIds || []).includes(a.id))) {
+      alert.status = 'Acknowledged'; alert.acknowledgedBy = req.auth?.email || '';
+      alert.acknowledgedAt = createdAt; alert.caseId = c.id;
+    }
+    story.status = 'Investigating';
+    attackDiscoveryStories.length = 0; attackDiscoveryStories.push(...stories as any[]);
+    audit(req, 'attack-discovery.contain', story.id);
+    res.json({ success: true, story, case: c, endpointIsolation: {
+      performed: false, configured: false,
+      error: 'Endpoint isolation requires a connected agent command channel; no host was isolated.' } });
+  });
+
+  app.get('/api/ml-anomalies', (req: any, res) => {
+    // Statistical baseline detection over real data — labeled as such,
+    // not presented as a trained ML model.
+    const anomalies = statisticalAnomalies(scoped(req, hscEvents), scoped(req, securityAlerts));
+    mlAnomalies.length = 0; mlAnomalies.push(...anomalies as any[]);
+    res.json(anomalies);
+  });
 
   // =========================================================================
   // 73. DATA INGESTION HEALTH, 74. LIFECYCLE & 72. AI LOG PARSER
   // =========================================================================
-  app.get('/api/data-health', (req, res) => {
+  app.get('/api/data-health', (req: any, res) => {
+    const events = scoped(req, hscEvents);
+    const now = Date.now();
+    const lastMinute = events.filter(e => now - Date.parse(e.timestamp) <= 60000).length;
+    const uptimeSec = Math.max(1, (now - Date.parse(ingestionCounters.startedAt)) / 1000);
+    const sources = Object.entries(ingestionCounters.bySource).map(([name, c]: [string, any]) => ({
+      id: name, name, category: name,
+      eventsPerSec: Math.round((c.count / uptimeSec) * 1000) / 1000,
+      gbPerDay: Math.round((c.bytes / uptimeSec) * 86400 / 1e9 * 10000) / 10000,
+      lastEventTime: c.lastEventAt || '',
+      status: c.lastEventAt && now - Date.parse(c.lastEventAt) < 15 * 60000 ? 'HEALTHY' : 'DELAYED',
+      parserErrors: c.parserErrors || 0, queueDepth: '0',
+      totalEvents: c.count,
+    }));
+    logSourceHealth.length = 0; logSourceHealth.push(...sources as any[]);
     res.json({
-      sources: logSourceHealth,
-      configured: logSourceHealth.length > 0,
-      source: logSourceHealth.length > 0 ? 'local-database' : 'none',
+      sources, configured: sources.length > 0,
+      source: sources.length > 0 ? 'local-database' : 'none',
+      syslog: syslogStatus(),
+      counters: ingestionCounters,
+      storedEvents: events.length, storedAlerts: scoped(req, securityAlerts).length,
       summary: {
-        totalEventsPerSec: 0,
-        totalGbPerDay: 0,
-        activeConnectors: logSourceHealth.filter((s: any) => s.status === 'HEALTHY').length,
-        failingConnectors: logSourceHealth.filter((s: any) => s.status && s.status !== 'HEALTHY').length,
-        avgPipelineLatencyMs: 0
-      }
+        totalEventsPerSec: Math.round((lastMinute / 60) * 1000) / 1000,
+        totalGbPerDay: Math.round((ingestionCounters.bytes / uptimeSec) * 86400 / 1e9 * 10000) / 10000,
+        activeConnectors: sources.filter(s2 => s2.status === 'HEALTHY').length,
+        failingConnectors: sources.filter(s2 => s2.status !== 'HEALTHY').length,
+        avgPipelineLatencyMs: 0,
+        suppressed: ingestionCounters.suppressed, filtered: ingestionCounters.filtered,
+      },
     });
   });
+  app.post('/api/data-health/retention/run', (req: any, res) => {
+    const pruned = pruneRetention();
+    audit(req, 'retention.run', JSON.stringify(pruned));
+    res.json({ success: true, retentionDays: systemConfig.logRetentionDays, ...pruned });
+  });
 
-  app.get('/api/data-lifecycle', (req, res) => res.json(dataLifecycles));
+  app.get('/api/data-lifecycle', (req: any, res) => {
+    const events = scoped(req, hscEvents);
+    const sizeGb = Buffer.byteLength(JSON.stringify(events)) / 1e9;
+    const retention = Number(systemConfig.logRetentionDays) || 90;
+    const tiers = [
+      { tier: 'HOT', storageMedium: 'database (indexed state)', retentionDays: Math.min(30, retention),
+        currentSizeGb: Math.round(sizeGb * 10000) / 10000, searchLatency: 'in-memory', costMonthly: 'self-hosted' },
+      { tier: 'WARM', storageMedium: 'database', retentionDays: retention,
+        currentSizeGb: 0, searchLatency: 'database', costMonthly: 'self-hosted' },
+      { tier: 'COLD', storageMedium: 'not configured', retentionDays: 0,
+        currentSizeGb: 0, searchLatency: 'n/a', costMonthly: 'n/a' },
+      { tier: 'ARCHIVE', storageMedium: 'not configured', retentionDays: 0,
+        currentSizeGb: 0, searchLatency: 'n/a', costMonthly: 'n/a' },
+    ];
+    dataLifecycles.length = 0; dataLifecycles.push(...tiers as any[]);
+    res.json(tiers);
+  });
 
   app.post('/api/schema/parse-log', async (req, res) => {
     const { rawLog } = req.body;
@@ -2089,6 +2881,76 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getAiClient,
   });
 
+  // --- Multi-instance management ---
+  app.get('/api/instances', (req: any, res) => {
+    const visible = req.auth?.role === 'admin' ? instances
+      : instances.filter(i => (req.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']).includes(i.id));
+    res.json(visible.map(i => ({ ...i,
+      agents: agents.filter(a => recordInstance(a) === i.id).length,
+      alerts: securityAlerts.filter(a => recordInstance(a) === i.id).length,
+      events: hscEvents.filter(e => recordInstance(e) === i.id).length,
+    })));
+  });
+  app.post('/api/instances', (req: any, res) => {
+    const name = String(req.body?.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'Instance name is required.' });
+    const id = String(req.body?.id || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))
+      || `instance-${crypto.randomUUID().slice(0, 8)}`;
+    if (instances.some(i => i.id === id)) return res.status(409).json({ error: 'An instance with that id already exists.' });
+    const instance = { id, name, description: req.body?.description || '',
+      status: 'Active', createdAt: new Date().toISOString(), createdBy: req.auth?.email || '' };
+    instances.push(instance);
+    audit(req, 'instance.create', id);
+    res.status(201).json(instance);
+  });
+  app.put('/api/instances/:id', (req: any, res) => {
+    const idx = instances.findIndex(i => i.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Instance not found' });
+    instances[idx] = { ...instances[idx], ...req.body, id: instances[idx].id };
+    res.json(instances[idx]);
+  });
+  app.delete('/api/instances/:id', (req: any, res) => {
+    if (req.params.id === 'default') return res.status(400).json({ error: 'The default instance cannot be deleted.' });
+    const inUse = agents.some(a => recordInstance(a) === req.params.id) ||
+      securityAlerts.some(a => recordInstance(a) === req.params.id);
+    if (inUse && req.body?.force !== true)
+      return res.status(409).json({ error: 'Instance still has agents/alerts; pass { "force": true } to delete it anyway.' });
+    instances = instances.filter(i => i.id !== req.params.id);
+    audit(req, 'instance.delete', req.params.id);
+    res.json({ success: true });
+  });
+
+  // --- Notifications with per-user read state ---
+  app.get('/api/notifications', (req: any, res) => {
+    const read = new Set(notificationReads.filter(r => r.userId === req.auth?.uid).map(r => r.alertId));
+    const threshold = Math.max(12, Number(systemConfig.alertThresholdLevel) || 12);
+    const list = scoped(req, securityAlerts).filter(a => Number(a.level) >= 12 || Number(a.level) >= threshold)
+      .map(a => ({ ...a, read: read.has(a.id) }));
+    res.json({ notifications: list, unread: list.filter(a => !a.read).length });
+  });
+  app.post('/api/notifications/read', (req: any, res) => {
+    const ids: string[] = Array.isArray(req.body?.ids) ? req.body.ids : [req.body?.id].filter(Boolean);
+    for (const id of ids) if (!notificationReads.some(r => r.userId === req.auth?.uid && r.alertId === id))
+      notificationReads.push({ id: `${req.auth?.uid}:${id}`, userId: req.auth?.uid, alertId: id, readAt: new Date().toISOString() });
+    res.json({ success: true, marked: ids.length });
+  });
+  app.post('/api/notifications/read-all', (req: any, res) => {
+    let marked = 0;
+    for (const a of scoped(req, securityAlerts)) {
+      if (!notificationReads.some(r => r.userId === req.auth?.uid && r.alertId === a.id)) {
+        notificationReads.push({ id: `${req.auth?.uid}:${a.id}`, userId: req.auth?.uid, alertId: a.id, readAt: new Date().toISOString() });
+        marked += 1;
+      }
+    }
+    res.json({ success: true, marked });
+  });
+
+  // --- Operator audit log (admin-only via RBAC) ---
+  app.get('/api/audit-log', (req: any, res) => {
+    const limit = Math.min(1000, Number(req.query.limit) || 200);
+    res.json(auditLog.slice(0, limit));
+  });
+
   // Unknown API routes get a JSON 404, not the SPA shell.
   app.use('/api', apiNotFound);
 
@@ -2116,6 +2978,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
+  startSiemBackgroundJobs();
   installGracefulShutdown(server);
 }
 

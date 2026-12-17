@@ -12,6 +12,8 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   const headers = new Headers(init.headers);
   const token = getAuthToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
+  const instanceId = localStorage.getItem('eoh-instance-id');
+  if (instanceId) headers.set('x-instance-id', instanceId);
   return fetch(input, { ...init, headers });
 }
 
@@ -50,6 +52,24 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(alertData)
     }));
+  },
+
+  async acknowledgeSecurityEvent(id: string, body: any = {}) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/security-events/${id}/acknowledge`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    }));
+  },
+
+  async getNotifications() {
+    return handleResponse<any>(await authFetch(`${API_BASE}/notifications`));
+  },
+
+  async markNotificationsRead() {
+    return handleResponse<any>(await authFetch(`${API_BASE}/notifications/read-all`, { method: 'POST' }));
+  },
+
+  async getInstances() {
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/instances`));
   },
 
   async deleteSecurityEvent(id: string) {
