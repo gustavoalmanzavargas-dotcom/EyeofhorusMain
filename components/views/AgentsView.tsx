@@ -4,7 +4,7 @@ import { PageHeader, Modal } from '../UI';
 import { Table } from '../Table';
 import { getAgentStatusColor } from '../../constants';
 import { Agent } from '../../types';
-import { api } from '../../services/api';
+import { api, authFetch } from '../../services/api';
 
 interface AgentsViewProps {
   data: Agent[];
@@ -53,9 +53,9 @@ const AgentCreationModal: React.FC<{
         const key = createdAgent.key || 'eoh_reg_live';
 
         if (os.toLowerCase().includes('windows')) {
-            return `Invoke-WebRequest -Uri "${origin}/api/agent-installer.ps1" -OutFile "eoh-agent.ps1"; .\\eoh-agent.ps1 -Server "${origin}" -RegistrationKey "${key}"`;
+            return `Invoke-WebRequest -Uri "${origin}/api/agent-installer.ps1" -Headers @{"x-agent-key"="${key}"} -OutFile "eoh-agent.ps1"; .\\eoh-agent.ps1 -Server "${origin}" -RegistrationKey "${key}"`;
         }
-        return `curl -sSL ${origin}/api/agent-installer.sh | sudo EOH_KEY="${key}" EOH_SERVER="${origin}" bash`;
+        return `curl -sSL -H "x-agent-key: ${key}" ${origin}/api/agent-installer.sh | sudo EOH_KEY="${key}" EOH_SERVER="${origin}" bash`;
     };
 
     const copyCommand = () => {
@@ -64,17 +64,29 @@ const AgentCreationModal: React.FC<{
         setTimeout(() => setCopied(false), 2000);
     };
 
-    const downloadScript = () => {
+    const downloadScript = async () => {
         const isWin = os.toLowerCase().includes('windows');
         const url = isWin ? '/api/agent-installer.ps1' : '/api/agent-installer.sh';
         const filename = isWin ? 'eoh-agent-installer.ps1' : 'eoh-agent-installer.sh';
-        
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
+        // Installer routes require auth (x-agent-key or operator ID token);
+        // a plain <a href> download sends neither and gets a 401.
+        try {
+            const res = await authFetch(url, {
+                headers: createdAgent?.key ? { 'x-agent-key': createdAgent.key } : {},
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const blob = await res.blob();
+            const objectUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = objectUrl;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(objectUrl);
+        } catch (error) {
+            console.error('Failed to download agent installer:', error);
+        }
     };
 
     return (
