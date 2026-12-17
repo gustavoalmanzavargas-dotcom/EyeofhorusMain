@@ -255,67 +255,6 @@ function loadPersistedAgents() {
     console.warn('Error reading persisted agents file:', e);
   }
 
-  // If empty on first boot, initialize baseline monitored hosts
-  if (agents.length === 0) {
-    agents = [
-      {
-        id: '001',
-        name: 'ubuntu-web-prod',
-        ip: '192.168.1.100',
-        os: 'Ubuntu 22.04 LTS (Linux 5.15)',
-        version: '4.4.1',
-        status: 'Active',
-        dateAdded: '2026-08-01',
-        key: generateSecret('eoh_reg_'),
-        lastSeen: new Date().toISOString()
-      },
-      {
-        id: '002',
-        name: 'win-dc-primary',
-        ip: '192.168.1.10',
-        os: 'Windows Server 2022 Datacenter',
-        version: '4.4.1',
-        status: 'Active',
-        dateAdded: '2026-08-02',
-        key: generateSecret('eoh_reg_'),
-        lastSeen: new Date().toISOString()
-      },
-      {
-        id: '003',
-        name: 'macos-exec-sec',
-        ip: '192.168.1.145',
-        os: 'macOS Sonoma 14.4 (Darwin 23.4)',
-        version: '4.4.1',
-        status: 'Active',
-        dateAdded: '2026-08-05',
-        key: generateSecret('eoh_reg_'),
-        lastSeen: new Date().toISOString()
-      }
-    ];
-
-    // Seed default inventories
-    for (const a of agents) {
-      inventories[a.id] = {
-        hardware: [
-          { type: 'CPU', name: 'Virtual Processor @ 2.80GHz', cores: 4, threads: 8, total: '2.8GHz', used: '18%' },
-          { type: 'RAM', name: 'System Memory', cores: '-', threads: '-', total: '16GB', used: '4.8GB' },
-          { type: 'Disk', name: '/dev/sda1', cores: '-', threads: '-', total: '250GB', used: '45GB' }
-        ],
-        network: [
-          { interface: 'eth0', type: 'ethernet', address: a.ip, mac: '02:42:ac:11:00:02', gateway: '192.168.1.1' }
-        ],
-        packages: [
-          { name: 'eyeofhorus-agent', version: '4.4.1', vendor: 'EyeOfHorus' },
-          { name: 'openssh-server', version: '1:8.9p1-3ubuntu0.1', vendor: 'Canonical' }
-        ],
-        processes: [
-          { pid: '1', name: 'systemd', state: 'sleeping', user: 'root', priority: '20' },
-          { pid: '204', name: 'eoh-agentd', state: 'running', user: 'root', priority: '15' }
-        ]
-      };
-    }
-    savePersistedAgents();
-  }
 }
 
 function savePersistedAgents() {

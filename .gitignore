@@ -15,6 +15,9 @@ node_modules
 !.env.example
 dist
 dist-ssr
+
+# Runtime persistence (agents/inventories written by server.ts)
+data/
 *.local
 
 # Editor directories and files
