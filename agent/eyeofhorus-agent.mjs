@@ -984,6 +984,226 @@ function spawnUninstallHelper(cfg) {
 }
 
 // ---------------------------------------------------------------------------
+// Ransomware canaries, snapshots/rollback, patching (approved additions)
+// ---------------------------------------------------------------------------
+const RANSOM_EXT = /\.(locked|encrypted|crypt|enc|ryk|lockbit|conti|ryuk|blackcat|alphv|hive|pay|ransom)$/i;
+function canaryState(cfg) { return readJson(stateFile(cfg, 'canaries.json'), null); }
+function defaultCanaryDirs() {
+  const home = os.homedir();
+  return [path.join(home, 'Documents'), path.join(home, 'Desktop'), home]
+    .filter((d, i, a) => a.indexOf(d) === i && fs.existsSync(d));
+}
+function sha256File(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+async function canaryDeploy(cfg, params = {}) {
+  const dirs = (Array.isArray(params.dirs) && params.dirs.length ? params.dirs : defaultCanaryDirs())
+    .map(String).slice(0, 20);
+  if (!dirs.length) throw new Error('no canary directories exist on this host; pass dirs[] explicitly');
+  const files = [];
+  const errors = [];
+  for (const dir of dirs) {
+    try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { errors.push(`${dir}: ${e.message}`); continue; }
+    for (const name of ['.eyeofhorus-canary-accounts.docx', '.eyeofhorus-canary-payroll.xlsx']) {
+      const file = path.join(dir, name);
+      const content = `Eyeofhorus ransomware canary. Do not modify or delete.\n` +
+        `Planted ${new Date().toISOString()} on ${os.hostname()}\n${crypto.randomBytes(512).toString('hex')}\n`;
+      try {
+        fs.writeFileSync(file, content, { mode: 0o600 });
+        files.push({ path: file, sha256: sha256File(file) });
+      } catch (e) { errors.push(`${file}: ${e.message}`); }
+    }
+  }
+  if (!files.length) throw new Error(`could not plant any canary file: ${errors.join('; ')}`);
+  const state = {
+    files, dirs, autoIsolate: params.autoIsolate !== false,
+    armedAt: new Date().toISOString(), triggeredAt: null, lastMassEventAt: null,
+  };
+  writeJson(stateFile(cfg, 'canaries.json'), state);
+  return { files, dirs, errors, autoIsolate: state.autoIsolate };
+}
+function fileEntropy(file) {
+  try {
+    const buf = fs.readFileSync(file).subarray(0, 65536);
+    if (!buf.length) return 0;
+    const counts = new Array(256).fill(0);
+    for (const b of buf) counts[b]++;
+    let h = 0;
+    for (const c of counts) if (c) { const p = c / buf.length; h -= p * Math.log2(p); }
+    return h;
+  } catch { return 0; }
+}
+async function reportCanaryEvent(cfg, kind, detail, files, stats) {
+  const state = canaryState(cfg);
+  try {
+    await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/canary-event`, {
+      kind, detail, files, stats, at: new Date().toISOString(),
+      autoIsolate: state?.autoIsolate !== false,
+    });
+    log(`canary event reported: ${kind}`);
+  } catch (e) { log(`canary event report failed: ${e.message}`); }
+}
+async function canaryCheck(cfg, report = true) {
+  const state = canaryState(cfg);
+  if (!state) return { armed: false, intact: null, triggered: [], note: 'no canaries deployed on this host' };
+  const triggered = [];
+  for (const f of state.files) {
+    try {
+      if (!fs.existsSync(f.path)) triggered.push({ path: f.path, reason: 'missing/deleted' });
+      else if (sha256File(f.path) !== f.sha256) triggered.push({ path: f.path, reason: 'modified (possible encryption)' });
+    } catch (e) { triggered.push({ path: f.path, reason: `unreadable: ${e.message}` }); }
+  }
+  let recent = 0, suspicious = 0;
+  const suspiciousFiles = [];
+  const since = Date.now() - 60000;
+  for (const dir of state.dirs) {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }).slice(0, 2000); } catch { continue; }
+    for (const e of entries) {
+      if (!e.isFile()) continue;
+      const full = path.join(dir, e.name);
+      try {
+        const st = fs.statSync(full);
+        if (st.mtimeMs < since) continue;
+        recent++;
+        if (RANSOM_EXT.test(e.name) || (st.size > 1024 && fileEntropy(full) > 7.5)) {
+          suspicious++; if (suspiciousFiles.length < 20) suspiciousFiles.push(full);
+        }
+      } catch { /* vanished mid-scan */ }
+    }
+  }
+  const massEncryption = suspicious >= 20;
+  if (report && triggered.length && !state.triggeredAt) {
+    state.triggeredAt = new Date().toISOString();
+    writeJson(stateFile(cfg, 'canaries.json'), state);
+    await reportCanaryEvent(cfg, 'canary-modified',
+      `${triggered.length} canary file(s) ${triggered.map((t) => `${t.path} (${t.reason})`).join('; ')}`,
+      triggered.map((t) => t.path), { recentModified: recent, suspicious });
+  }
+  if (report && massEncryption &&
+      (!state.lastMassEventAt || Date.now() - Date.parse(state.lastMassEventAt) > 600000)) {
+    const fresh = canaryState(cfg) || state;
+    fresh.lastMassEventAt = new Date().toISOString();
+    writeJson(stateFile(cfg, 'canaries.json'), fresh);
+    await reportCanaryEvent(cfg, 'mass-encryption-suspected',
+      `${suspicious} high-entropy/ransomware-extension files modified in the last 60s in watched dirs`,
+      suspiciousFiles, { recentModified: recent, suspicious });
+  }
+  return {
+    armed: true, intact: triggered.length === 0, triggered,
+    checkedAt: new Date().toISOString(), recentModified: recent, suspicious, massEncryption,
+  };
+}
+function snapshotRoot(cfg) { return path.join(cfg.stateDir, 'snapshots'); }
+async function snapshotCreate(cfg, params = {}) {
+  const paths = (Array.isArray(params.paths) ? params.paths : []).map(String).slice(0, 50);
+  if (!paths.length) throw new Error('paths[] is required');
+  const snapshotId = `snap-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const root = path.join(snapshotRoot(cfg), snapshotId);
+  fs.mkdirSync(root, { recursive: true });
+  const manifest = [];
+  const errors = [];
+  let bytes = 0;
+  const copyOne = (src, rel) => {
+    if (manifest.length >= 5000) { errors.push('file cap 5000 reached'); return; }
+    const dest = path.join(root, 'files', rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+    const st = fs.statSync(src);
+    bytes += st.size;
+    manifest.push({ source: src, stored: rel, sha256: sha256File(dest), size: st.size });
+  };
+  const walk = (src, rel) => {
+    const st = fs.statSync(src);
+    if (st.isFile()) return copyOne(src, rel);
+    if (st.isDirectory()) {
+      for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+        if (e.isSymbolicLink()) continue;
+        walk(path.join(src, e.name), path.join(rel, e.name));
+      }
+    }
+  };
+  paths.forEach((p, i) => {
+    try { walk(p, path.join(`root${i}`, path.basename(p))); }
+    catch (e) { errors.push(`${p}: ${e.message}`); }
+  });
+  if (!manifest.length) throw new Error(`snapshot captured nothing: ${errors.join('; ')}`);
+  writeJson(path.join(root, 'manifest.json'),
+    { snapshotId, createdAt: new Date().toISOString(), paths, files: manifest });
+  return { snapshotId, files: manifest.length, bytes, errors };
+}
+async function rollbackRestore(cfg, params = {}) {
+  const snapshotId = String(params.snapshotId || '');
+  if (!/^snap-[A-Za-z0-9-]+$/.test(snapshotId)) throw new Error('valid snapshotId is required');
+  const root = path.join(snapshotRoot(cfg), snapshotId);
+  const manifest = readJson(path.join(root, 'manifest.json'), null);
+  if (!manifest) throw new Error(`snapshot ${snapshotId} not found on this host`);
+  let restored = 0, quarantined = 0;
+  const errors = [];
+  for (const entry of manifest.files) {
+    const stored = path.join(root, 'files', entry.stored);
+    try {
+      if (params.quarantineCurrent !== false && fs.existsSync(entry.source) &&
+          sha256File(entry.source) !== entry.sha256) {
+        const q = path.join(root, 'quarantine-current', entry.stored);
+        fs.mkdirSync(path.dirname(q), { recursive: true });
+        fs.renameSync(entry.source, q);
+        quarantined++;
+      }
+      fs.mkdirSync(path.dirname(entry.source), { recursive: true });
+      fs.copyFileSync(stored, entry.source);
+      if (sha256File(entry.source) !== entry.sha256) throw new Error('hash mismatch after restore');
+      restored++;
+    } catch (e) { errors.push(`${entry.source}: ${e.message}`); }
+  }
+  const state = canaryState(cfg);
+  if (state) { state.triggeredAt = null; writeJson(stateFile(cfg, 'canaries.json'), state); }
+  return { snapshotId, restored, quarantined, errors };
+}
+async function packageVersion(name) {
+  const pkgs = await collectPackages(5000);
+  return pkgs.find((p) => p.name.toLowerCase() === name.toLowerCase())?.version || '';
+}
+async function patchPackage(params = {}) {
+  const pkg = String(params.package || '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9+._:-]*$/.test(pkg)) throw new Error(`invalid package name: ${pkg}`);
+  const beforeVersion = await packageVersion(pkg);
+  let via = '', r = null;
+  const env = { ...process.env, DEBIAN_FRONTEND: 'noninteractive' };
+  const runEnv = (cmd, args) => new Promise((resolve) => {
+    execFile(cmd, args, { timeout: 600000, maxBuffer: 16 * 1024 * 1024, env, windowsHide: true },
+      (err, stdout, stderr) => resolve({
+        code: err && typeof err.code === 'number' ? err.code : err ? 1 : 0,
+        stdout: String(stdout || ''), stderr: String(stderr || ''),
+      }));
+  });
+  if (process.platform === 'linux' && which('apt-get')) {
+    via = 'apt-get';
+    await runEnv('apt-get', ['update', '-qq']);
+    r = await runEnv('apt-get', ['install', '-y', '--only-upgrade', pkg]);
+  } else if (process.platform === 'linux' && which('dnf')) {
+    via = 'dnf'; r = await runEnv('dnf', ['upgrade', '-y', pkg]);
+  } else if (process.platform === 'linux' && which('yum')) {
+    via = 'yum'; r = await runEnv('yum', ['update', '-y', pkg]);
+  } else if (process.platform === 'linux' && which('apk')) {
+    via = 'apk'; r = await runEnv('apk', ['upgrade', pkg]);
+  } else if (IS_MAC && which('brew')) {
+    via = 'brew'; r = await runEnv('brew', ['upgrade', pkg]);
+  } else if (IS_WIN && which('winget')) {
+    via = 'winget';
+    r = await runEnv('winget', ['upgrade', '--id', pkg, '--silent',
+      '--accept-package-agreements', '--accept-source-agreements']);
+  } else {
+    throw new Error('no supported package manager found on this host (apt-get/dnf/yum/apk/brew/winget)');
+  }
+  const afterVersion = await packageVersion(pkg);
+  const output = `${r.stdout}\n${r.stderr}`.trim().slice(-2000);
+  if (r.code !== 0)
+    throw new Error(`${via} patch of ${pkg} failed (exit ${r.code}): ${output.slice(-500)}`);
+  return { package: pkg, via, beforeVersion, afterVersion, exitCode: r.code, output };
+}
+
+// ---------------------------------------------------------------------------
 // Command channel
 // ---------------------------------------------------------------------------
 async function executeCommand(cfg, cmd) {
@@ -1017,6 +1237,11 @@ async function executeCommand(cfg, cmd) {
       return { collectedAt: inventory.collectedAt, packages: inventory.packages.length, processes: inventory.processes.length };
     }
     case 'update_signatures': return updateSignatures(cfg);
+    case 'canary_deploy': return canaryDeploy(cfg, p);
+    case 'canary_check': return canaryCheck(cfg, true);
+    case 'snapshot_create': return snapshotCreate(cfg, p);
+    case 'rollback_restore': return rollbackRestore(cfg, p);
+    case 'patch_package': return patchPackage(p);
     case 'uninstall': {
       // Console-initiated only: this command can only arrive over the
       // authenticated command channel. Ack first, then remove ourselves.
@@ -1135,7 +1360,7 @@ async function runDaemon(cfg) {
     .then((inventory) => api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/inventory`, { inventory }))
     .catch((e) => log(`inventory ship failed: ${e.message}`));
 
-  let lastHeartbeat = Date.now(), lastInventory = Date.now();
+  let lastHeartbeat = Date.now(), lastInventory = Date.now(), lastCanaryCheck = 0;
   let lastSigUpdate = Date.now(), lastScan = Date.now();
   const scanState = readJson(stateFile(cfg, 'last-scan.json'), null);
   if (scanState?.finishedAt) lastScan = Date.parse(scanState.finishedAt) || lastScan;
@@ -1151,6 +1376,10 @@ async function runDaemon(cfg) {
       }
     }
     const now = Date.now();
+    if (now - lastCanaryCheck >= 10000) {
+      lastCanaryCheck = now;
+      canaryCheck(cfg, true).catch((e) => log(`canary check failed: ${e.message}`));
+    }
     if (now - lastHeartbeat >= cfg.heartbeatSec * 1000) {
       lastHeartbeat = now;
       await heartbeat(cfg).catch((e) => log(`heartbeat failed: ${e.message}`));

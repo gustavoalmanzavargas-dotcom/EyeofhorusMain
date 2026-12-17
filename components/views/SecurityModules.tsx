@@ -175,16 +175,30 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
 };
 
 export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: () => void; focusId?: string }> = ({ data, onRefresh, focusId }) => {
-    // Marking patched only updates this record. No agent command
-    // channel exists to patch the endpoint, and the UI must say so.
+    // Real patching: dispatch patch_package to the affected agent via the
+    // command channel; the server marks Patched only after the agent
+    // verifies the post-patch package version. No record-only patching.
+    const [patchMsg, setPatchMsg] = useState('');
     const handlePatch = async (vuln: Vulnerability) => {
-        await api.updateVulnerability(vuln.id, { status: 'Patched' });
+        setPatchMsg(`Patching ${vuln.package} via agent…`);
+        try {
+            const { authFetch } = await import('../../services/api');
+            const res = await authFetch(`/api/additions/vuln/${vuln.id}/patch`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ waitSec: 120 }),
+            });
+            const data = await res.json().catch(() => ({}));
+            setPatchMsg(res.ok
+                ? `${vuln.package}: ${data.vulnerability?.status || data.message || 'patch dispatched'}`
+                : `Patch failed: ${data.error || res.status}`);
+        } catch (e: any) { setPatchMsg(`Patch failed: ${e.message}`); }
         if (onRefresh) onRefresh();
     };
 
     return (
         <div className="p-8 space-y-6">
             <PageHeader title="Vulnerability Management & CVEs" />
+            {patchMsg && <div className="text-sm text-slate-600 dark:text-gray-300">{patchMsg}</div>}
             <Table<Vulnerability> 
                 headers={['CVE ID', 'Severity', 'Package', 'Affected Agents', 'Status', 'Remediation']} 
                 data={data} 
@@ -207,10 +221,10 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                             {item.status !== 'Patched' && item.status !== 'Fixed' ? (
                                 <button
                                     onClick={() => handlePatch(item)}
-                                    title="Marks this record patched only — no endpoint patching runs"
+                                    title="Patch this package on the affected endpoint via the agent (verified after)"
                                     className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-3 py-1.5 rounded-xl shadow-xs transition-colors"
                                 >
-                                    Mark Patched (record only)
+                                    Patch via Agent
                                 </button>
                             ) : (
                                 <span className="text-xs text-slate-400 dark:text-gray-500 italic">Resolved</span>

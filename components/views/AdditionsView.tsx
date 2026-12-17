@@ -1,0 +1,293 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { PageHeader, Card } from '../UI';
+import { authFetch } from '../../services/api';
+
+// Approved additions console: ransomware canary/rollback, identity
+// monitoring, vuln+patch, dark-web monitoring, phishing/training,
+// shadow-IT discovery, monthly client report, insurance readiness.
+// Existing PageHeader/Card styling; all data is live from the server APIs,
+// including honest not-configured / NOT ASSESSED states.
+
+async function call(path: string, init: RequestInit = {}): Promise<any> {
+  const res = await authFetch(path, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init.headers || {}) },
+  });
+  const text = await res.text();
+  let data: any = null;
+  try { data = JSON.parse(text); } catch { data = text; }
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  return data;
+}
+const inputCls = 'w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-sm';
+const btnCls = 'px-3 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-500 disabled:opacity-50';
+const ghostCls = 'px-3 py-2 rounded-xl border border-slate-200 dark:border-gray-700 text-sm font-semibold';
+const TABS = [
+  ['canary', 'Ransomware Canary'], ['identity', 'Identity'], ['vuln', 'Vuln & Patch'],
+  ['darkweb', 'Dark Web'], ['phishing', 'Phishing & Training'], ['shadow', 'Shadow IT'],
+  ['report', 'Monthly Report'], ['insurance', 'Insurance Readiness'],
+] as const;
+
+export const AdditionsView: React.FC = () => {
+  const [tab, setTab] = useState<string>('canary');
+  const [data, setData] = useState<any>({});
+  const [agents, setAgents] = useState<any[]>([]);
+  const [agentId, setAgentId] = useState('');
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const [form, setForm] = useState<Record<string, string>>({});
+  const set = (k: string) => (e: any) => setForm({ ...form, [k]: e.target.value });
+
+  const refresh = useCallback(async () => {
+    try {
+      const [canaries, events, snapshots, identity, vuln, darkweb, phishing, shadow, reports, insurance, agentList] =
+        await Promise.all([
+          call('/api/additions/canaries'), call('/api/additions/canary-events'),
+          call('/api/additions/snapshots'), call('/api/additions/identity/status'),
+          call('/api/additions/vuln/status'), call('/api/additions/darkweb/status'),
+          call('/api/additions/phishing/status'), call('/api/additions/shadow/status'),
+          call('/api/additions/reports'), call('/api/additions/insurance'),
+          call('/api/agents').catch(() => []),
+        ]);
+      setData({ canaries, events, snapshots, identity, vuln, darkweb, phishing, shadow, reports, insurance });
+      const list = Array.isArray(agentList) ? agentList : agentList.agents || [];
+      setAgents(list);
+      if (!agentId && list.length) setAgentId(list[0].id);
+    } catch (e: any) { setError(e.message); }
+  }, [agentId]);
+  useEffect(() => { refresh(); }, [refresh]);
+
+  const act = async (label: string, fn: () => Promise<any>) => {
+    setError(''); setMessage('');
+    try {
+      const r = await fn();
+      setMessage(`${label}: ${r?.message || r?.status || 'done'}`);
+      await refresh();
+      return r;
+    } catch (e: any) { setError(`${label}: ${e.message}`); }
+  };
+  const post = (path: string, body: any) => call(path, { method: 'POST', body: JSON.stringify(body) });
+  const agentPicker = (
+    <select className={inputCls} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+      <option value="">Select agent…</option>
+      {agents.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.status})</option>)}
+    </select>
+  );
+  const rows = (items: any[], render: (x: any) => string, empty: string) => (
+    items?.length
+      ? <ul className="text-sm space-y-1">{items.map((x, i) => <li key={x.id || i}>{render(x)}</li>)}</ul>
+      : <p className="text-sm text-slate-500">{empty}</p>
+  );
+
+  return (
+    <div className="p-8 space-y-6">
+      <PageHeader title="Advanced Protection Additions" />
+      <div className="flex flex-wrap gap-2">
+        {TABS.map(([id, label]) => (
+          <button key={id} onClick={() => setTab(id)}
+            className={tab === id ? btnCls : ghostCls}>{label}</button>
+        ))}
+      </div>
+      {message && <div className="text-sm text-emerald-700 dark:text-emerald-300">{message}</div>}
+      {error && <div className="text-sm text-red-600 dark:text-red-400">{error}</div>}
+
+      {tab === 'canary' && (
+        <Card><h3 className="font-bold mb-3">Ransomware canaries & rollback</h3>
+          <div className="space-y-3">
+            {agentPicker}
+            <input className={inputCls} placeholder="Canary dirs (comma-separated, blank = agent defaults)" onChange={set('dirs')} />
+            <div className="flex gap-2">
+              <button className={btnCls} onClick={() => act('Deploy canaries', () =>
+                post('/api/additions/canaries/deploy', { agentId, dirs: (form.dirs || '').split(',').map((s) => s.trim()).filter(Boolean), autoIsolate: true }))}>
+                Deploy canaries (auto-isolate on)</button>
+              <button className={ghostCls} onClick={() => act('Snapshot', () =>
+                post('/api/additions/snapshots', { agentId, paths: (form.dirs || '').split(',').map((s) => s.trim()).filter(Boolean) }))}>
+                Snapshot those paths</button>
+            </div>
+            <h4 className="font-bold text-sm">Armed sets</h4>
+            {rows(data.canaries, (c) => `${c.agentName}: ${c.status}, ${c.files?.length || 0} file(s), auto-isolate ${c.autoIsolate ? 'on' : 'off'}`, 'No canaries deployed yet.')}
+            <h4 className="font-bold text-sm">Trigger events</h4>
+            {rows(data.events, (e) => `${e.receivedAt} ${e.agentName}: ${e.kind} — ${e.detail}`, 'No canary events.')}
+            <h4 className="font-bold text-sm">Snapshots</h4>
+            {(data.snapshots || []).map((s: any) => (
+              <div key={s.id} className="flex items-center gap-3 text-sm">
+                <span>{s.agentName} {s.id} — {s.files} file(s), {s.createdAt}</span>
+                <button className={ghostCls} onClick={() => act('Rollback', () =>
+                  post(`/api/additions/snapshots/${s.id}/rollback`, {}))}>Rollback</button>
+              </div>
+            ))}
+            {!(data.snapshots || []).length && <p className="text-sm text-slate-500">No snapshots yet. Rollback restores only snapshotted paths.</p>}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'identity' && (
+        <Card><h3 className="font-bold mb-3">Identity monitoring (AD / Microsoft 365)</h3>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-500">{data.identity?.limits}</p>
+            {rows(data.identity?.connectors, (c) => `${c.name} (${c.type}/${c.mode}): ${c.status}, ${c.eventsReceived} event(s)`, 'No connectors. Create one to get a webhook URL + secret.')}
+            <div className="flex gap-2">
+              <select className={inputCls} onChange={set('idType')} defaultValue="m365">
+                <option value="m365">Microsoft 365</option><option value="ad">Active Directory</option><option value="generic">Generic</option>
+              </select>
+              <button className={btnCls} onClick={() => act('Create connector', async () => {
+                const r = await post('/api/additions/identity/connectors', { type: form.idType || 'm365', mode: 'webhook' });
+                setMessage(`Webhook: ${r.webhookUrl} secret (shown once): ${r.webhookSecret}`);
+                return r;
+              })}>Create webhook connector</button>
+            </div>
+            <h4 className="font-bold text-sm">Recent identity events</h4>
+            {rows(data.identity?.events, (e) => `${e.at} ${e.user} ${e.type} ${e.success ? 'ok' : 'FAILED'} ${e.country || e.ip || ''} ${(e.detections || []).join(', ')}`, 'No identity events received yet.')}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'vuln' && (
+        <Card><h3 className="font-bold mb-3">Vulnerability scanning & patching (OSV + agent)</h3>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-500">{data.vuln?.limits}</p>
+            {agentPicker}
+            <div className="flex gap-2">
+              <button className={btnCls} onClick={() => act('OSV scan', () =>
+                post('/api/additions/vuln/scan', { agentId, refreshInventory: true, waitSec: 120 }))}>
+                Scan packages vs OSV</button>
+            </div>
+            <h4 className="font-bold text-sm">Scans</h4>
+            {rows(data.vuln?.scans, (s) => `${s.startedAt} ${s.agentName} ${s.ecosystem}: ${s.status}, ${s.matches ?? 0} match(es)${s.error ? ` — ${s.error}` : ''}`, 'No scans yet.')}
+            <h4 className="font-bold text-sm">Patch jobs</h4>
+            {rows(data.vuln?.patchJobs, (j) => `${j.createdAt} ${j.package} on ${j.agentName} (${j.cve}): ${j.status}`, 'No patch jobs yet. Patch from Vulnerability Management.')}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'darkweb' && (
+        <Card><h3 className="font-bold mb-3">Dark-web credential monitoring</h3>
+          <div className="space-y-3">
+            <p className="text-sm">{data.darkweb?.configured
+              ? `Configured (key ${data.darkweb.apiKeyMasked}, ${data.darkweb.baseUrl})`
+              : 'Not configured — set a Have I Been Pwned API key. Nothing is checked until then.'}</p>
+            <p className="text-sm text-slate-500">{data.darkweb?.limits}</p>
+            <input className={inputCls} placeholder="HIBP API key (admin)" type="password" onChange={set('hibpKey')} />
+            <button className={btnCls} onClick={() => act('Save key', () =>
+              call('/api/additions/darkweb/config', { method: 'PUT', body: JSON.stringify({ apiKey: form.hibpKey || '' }) }))}>
+              Save API key</button>
+            <input className={inputCls} placeholder="Domain to monitor (e.g. client.com)" onChange={set('dwDomain')} />
+            <div className="flex gap-2">
+              <button className={ghostCls} onClick={() => act('Add domain', () =>
+                post('/api/additions/darkweb/domains', { domain: form.dwDomain }))}>Add domain</button>
+              <button className={btnCls} onClick={() => act('Check domain', () =>
+                post('/api/additions/darkweb/check', { domain: form.dwDomain }))}>Check now</button>
+            </div>
+            {rows(data.darkweb?.domains, (d) => `${d.domain}: last ${d.lastCheckedAt || 'never'} ${d.lastResult || ''}`, 'No monitored domains.')}
+            {rows(data.darkweb?.checks, (c) => `${c.at} ${c.target}: ${c.status}${c.breaches?.length ? ` (${c.breaches.length} breach(es))` : ''}${c.error ? ` — ${c.error}` : ''}`, 'No checks run.')}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'phishing' && (
+        <Card><h3 className="font-bold mb-3">Phishing simulation & training</h3>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-500">{data.phishing?.limits} SMTP: {data.phishing?.smtpConfigured ? 'configured' : 'NOT configured'}.</p>
+            <input className={inputCls} placeholder="Template name" onChange={set('tplName')} />
+            <input className={inputCls} placeholder="Subject" onChange={set('tplSubject')} />
+            <textarea className={inputCls} placeholder="Body — use {{name}} and {{link}}" onChange={set('tplBody')} />
+            <button className={btnCls} onClick={() => act('Create template', () =>
+              post('/api/additions/phishing/templates', { name: form.tplName, subject: form.tplSubject, body: form.tplBody }))}>
+              Create template</button>
+            <input className={inputCls} placeholder="Campaign targets (comma-separated emails)" onChange={set('targets')} />
+            {(data.phishing?.templates || []).map((t: any) => (
+              <div key={t.id} className="flex items-center gap-3 text-sm">
+                <span>{t.name} — {t.subject}</span>
+                <button className={ghostCls} onClick={() => act('Create+launch campaign', async () => {
+                  const c = await post('/api/additions/phishing/campaigns', {
+                    templateId: t.id,
+                    targets: (form.targets || '').split(',').map((s) => s.trim()).filter(Boolean),
+                  });
+                  return post(`/api/additions/phishing/campaigns/${c.id}/launch`, {});
+                })}>Launch to targets</button>
+              </div>
+            ))}
+            <h4 className="font-bold text-sm">Campaigns</h4>
+            {rows(data.phishing?.campaigns, (c) =>
+              `${c.name}: ${c.status} — sent ${c.stats.sent}/${c.stats.targets}, clicked ${c.stats.clicked} (${c.stats.clickRate ?? '—'}%), reported ${c.stats.reported}`,
+              'No campaigns yet.')}
+            <h4 className="font-bold text-sm">Training</h4>
+            {rows(data.phishing?.training, (m) => m.title, 'No training modules. Create via API or ask your admin.')}
+            {rows(data.phishing?.completions, (c) => `${c.email} completed ${c.moduleTitle} ${c.completedAt}`, 'No completions recorded.')}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'shadow' && (
+        <Card><h3 className="font-bold mb-3">Shadow-IT / asset discovery</h3>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-500">{data.shadow?.limits}</p>
+            <input className={inputCls} placeholder="Targets (IPs / CIDR /24+, comma-separated) — authorized networks only" onChange={set('scanTargets')} />
+            <button className={btnCls} onClick={() => act('Shadow scan', () =>
+              post('/api/additions/shadow/scan', {
+                authorized: true,
+                targets: (form.scanTargets || '').split(',').map((s) => s.trim()).filter(Boolean),
+              }))}>Run authorized scan</button>
+            {rows(data.shadow?.assets, (a) => `${a.ip} ports ${a.openPorts?.join(',')} — ${a.managed ? `managed (${a.agentName})` : 'UNMANAGED'}`, 'No assets discovered yet.')}
+            <textarea className={inputCls} placeholder="Paste DNS/proxy log lines for SaaS discovery" onChange={set('saasLogs')} />
+            <button className={ghostCls} onClick={() => act('SaaS discovery', () =>
+              post('/api/additions/shadow/saas-logs', { text: form.saasLogs || '' }))}>Analyze logs</button>
+            {rows(data.shadow?.saas, (s) => `${s.service} (${s.domain}) x${s.count} — ${s.sanctioned ? 'sanctioned' : 'unsanctioned'}`, 'No SaaS discovered yet.')}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'report' && (
+        <Card><h3 className="font-bold mb-3">Monthly client value report</h3>
+          <div className="space-y-3">
+            <input className={inputCls} placeholder="Client name" onChange={set('client')} />
+            <input className={inputCls} placeholder="Email report to (optional, needs SMTP)" onChange={set('reportEmail')} />
+            <div className="flex gap-2">
+              <button className={btnCls} onClick={() => act('Generate report', () =>
+                post('/api/additions/reports/generate', { client: form.client, emailTo: form.reportEmail }))}>
+                Generate now</button>
+              <button className={ghostCls} onClick={() => act('Schedule monthly', () =>
+                post('/api/additions/reports/schedules', { client: form.client, emailTo: form.reportEmail, dayOfMonth: 1 }))}>
+                Schedule monthly (1st)</button>
+            </div>
+            {rows(data.reports?.schedules, (s) => `${s.client || s.instanceId}: day ${s.dayOfMonth}, ${s.enabled ? 'enabled' : 'disabled'}, last ${s.lastRunMonth || 'never'}`, 'No schedules.')}
+            {(data.reports?.generated || []).map((r: any) => (
+              <div key={r.id} className="text-sm">
+                {r.generatedAt} {r.client}: {r.detections?.total} alert(s), {r.endpoints?.total} endpoint(s),{' '}
+                <a className="text-indigo-600 underline" href={`/api/additions/reports/${r.id}.html`} target="_blank" rel="noreferrer">HTML (PDF-ready)</a>{' '}
+                <a className="text-indigo-600 underline" href={`/api/additions/reports/${r.id}.md`} target="_blank" rel="noreferrer">Markdown</a>
+              </div>
+            ))}
+            {!(data.reports?.generated || []).length && <p className="text-sm text-slate-500">No reports generated yet.</p>}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'insurance' && (
+        <Card><h3 className="font-bold mb-3">Cyber-insurance readiness</h3>
+          <div className="space-y-3">
+            <p className="text-sm">
+              {data.insurance?.score === null || data.insurance?.score === undefined
+                ? 'Score: not assessed yet (no evidence/attestations).'
+                : `Score: ${data.insurance.score}/100 over ${data.insurance.assessedItems}/${data.insurance.totalItems} assessed items.`}
+            </p>
+            <p className="text-sm text-slate-500">{data.insurance?.note}</p>
+            {(data.insurance?.items || []).map((i: any) => (
+              <div key={i.id} className="text-sm border-b border-slate-100 dark:border-gray-800 pb-2">
+                <strong>{i.label}</strong> — {i.status} ({i.points}/{i.weight})<br />
+                <span className="text-slate-500">{i.insurer}. {i.evidence}</span>
+                <div className="flex gap-2 mt-1">
+                  <button className={ghostCls} onClick={() => act('Attest met', () =>
+                    call('/api/additions/insurance/answers', { method: 'PUT', body: JSON.stringify({ answers: { [i.id]: { met: true } } }) }))}>Attest met</button>
+                  <button className={ghostCls} onClick={() => act('Attest not met', () =>
+                    call('/api/additions/insurance/answers', { method: 'PUT', body: JSON.stringify({ answers: { [i.id]: { met: false } } }) }))}>Attest not met</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+};
+export default AdditionsView;

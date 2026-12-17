@@ -1,0 +1,122 @@
+// Shared plumbing for the approved-additions workstream (ransomware
+// canary/rollback, identity monitoring, vuln+patch, dark-web monitoring,
+// phishing simulation/training, shadow-IT discovery, monthly client
+// report, cyber-insurance readiness). State persists as one app_state KV
+// value through the existing DB layer (see suitesStore.KvStore), so no
+// server.ts snapshot changes are needed.
+import crypto from 'crypto';
+import { KvStore, uid, nowIso, cleanStr, cleanStrArray } from './suitesStore';
+import type { AgentChannelContext } from './agentChannel';
+
+export { uid, nowIso, cleanStr, cleanStrArray };
+
+export interface AdditionsContext extends AgentChannelContext {
+  getVulns: () => any[];
+  getConfig: () => { systemConfig: any; integrationsConfig: any };
+  audit: (req: any, action: string, detail: string) => void;
+}
+
+export interface AdditionsState {
+  canaries: any[];        // deployed canary sets per agent
+  canaryEvents: any[];    // trigger / mass-encryption events
+  snapshots: any[];       // agent-side protected-copy snapshots (metadata)
+  identity: {
+    connectors: any[];    // AD / M365 / generic webhook+syslog connectors
+    events: any[];        // normalized identity events (capped)
+    users: Record<string, any>; // last-seen state per user for detections
+  };
+  vulnScans: any[];
+  patchJobs: any[];
+  darkweb: {
+    config: { apiKey: string; baseUrl: string; userAgent: string };
+    domains: any[];
+    checks: any[];
+  };
+  phishing: {
+    templates: any[];
+    campaigns: any[];
+    training: any[];
+    completions: any[];
+  };
+  shadow: { scans: any[]; assets: any[]; saas: any[] };
+  reports: { schedules: any[]; generated: any[] };
+  insurance: { answers: Record<string, any>; assessments: any[] };
+}
+
+export const store = new KvStore<AdditionsState>('additions_v1', () => ({
+  canaries: [], canaryEvents: [], snapshots: [],
+  identity: { connectors: [], events: [], users: {} },
+  vulnScans: [], patchJobs: [],
+  darkweb: { config: { apiKey: '', baseUrl: 'https://haveibeenpwned.com/api/v3', userAgent: 'Eyeofhorus' }, domains: [], checks: [] },
+  phishing: { templates: [], campaigns: [], training: [], completions: [] },
+  shadow: { scans: [], assets: [], saas: [] },
+  reports: { schedules: [], generated: [] },
+  insurance: { answers: {}, assessments: [] },
+}));
+
+let ctxRef: AdditionsContext | null = null;
+export function setAdditionsContext(ctx: AdditionsContext) { ctxRef = ctx; }
+export function getCtx(): AdditionsContext {
+  if (!ctxRef) throw new Error('additions context not initialized');
+  return ctxRef;
+}
+
+export function pushAlert(alert: any) {
+  const ctx = getCtx();
+  ctx.getAlerts().unshift({
+    id: `al-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    time: new Date().toTimeString().split(' ')[0],
+    timestamp: nowIso().replace('T', ' ').substring(0, 19),
+    technique: '', tactic: '', level: 3, ruleId: '', rule: '',
+    ...alert,
+    agent: alert.agentName || alert.agent || '',
+    Mitre: alert.technique || alert.Mitre || '',
+  });
+}
+export function pushCase(title: string, description: string, agent: any, severity = 'High') {
+  getCtx().getCases().unshift({
+    id: `case-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    title, description, severity, status: 'Open',
+    agentId: agent?.id || '', agentName: agent?.name || '',
+    instanceId: agent?.instanceId || 'default',
+    createdAt: nowIso(), source: 'eyeofhorus-additions',
+  });
+}
+
+export function esc(s: any): string {
+  return String(s ?? '').replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
+}
+export function haversineKm(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
+  const R = 6371, dLat = (b.lat - a.lat) * Math.PI / 180, dLon = (b.lon - a.lon) * Math.PI / 180;
+  const h = Math.sin(dLat / 2) ** 2 +
+    Math.cos(a.lat * Math.PI / 180) * Math.cos(b.lat * Math.PI / 180) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+export function sha256Hex(v: string): string {
+  return crypto.createHash('sha256').update(v).digest('hex');
+}
+export function timingSafeEqualStr(a: unknown, b: unknown): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  return crypto.timingSafeEqual(Buffer.from(sha256Hex(a)), Buffer.from(sha256Hex(b)));
+}
+/** Dotted-version compare for package/CVE fixed-version checks. Returns -1/0/1, or null if unparseable. */
+export function compareVersions(a: string, b: string): number | null {
+  const norm = (v: string) => String(v || '').replace(/^[0-9]+:/, '').split(/[-+~]/)[0]
+    .split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  const pa = norm(a), pb = norm(b);
+  if (!pa.length || pa.some(isNaN) || pb.some(isNaN)) return null;
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+export const isAdmin = (req: any) => req.auth?.role === 'admin';
+export function requireOperator(req: any, res: any): boolean {
+  if (req.auth?.agent && !req.auth?.uid) {
+    res.status(403).json({ error: 'Operator session required for this action' });
+    return false;
+  }
+  return true;
+}
