@@ -6,14 +6,12 @@ client-finish pass. Status means:
 - **WORKING** — real end to end today.
 - **PARTIAL** — real records/UI, but the underlying engine or
   enforcement is incomplete; the console says so where it matters.
-- **IN PROGRESS** — being built in the current build-out (agent
-  daemon/command channel, AV scanner, endpoint response).
+- **IN PROGRESS** — being built in the current build-out.
   Not usable yet; actions return an honest not-implemented result.
 - **PLANNED** — not started.
 
-Nothing below claims production readiness for the SOC+XDR+SIEM+
-advanced-protection product definition until the IN PROGRESS rows
-land and are verified.
+Rows are labeled WORKING only where verified end to end (Linux);
+Windows/macOS rows stay PARTIAL until tested on real machines.
 
 | Module | Capability | Status |
 |---|---|---|
@@ -31,9 +29,9 @@ land and are verified.
 | HORUS ORACLE | Gemini assistant when `GEMINI_API_KEY` is set; honest not-configured reply otherwise | **PARTIAL** |
 | HORUS EXPOSURE | Vulnerability records; "Mark Patched" updates the record only (no endpoint patching) | **PARTIAL** |
 | HORUS ASSETS | Agent inventory records (reported at enroll + manual records) | **PARTIAL** |
-| Agents | Pre-register + one-command enroll (hostname/OS/IP reported once); heartbeat endpoint exists | Enroll **PARTIAL**; persistent daemon, heartbeat/offline, command channel, tamper lock, per-OS desktop agents **IN PROGRESS** |
-| AV scanner | ClamAV/freshclam signatures, YARA/hash IOCs, on-demand/scheduled scans, quarantine, EICAR proof | **IN PROGRESS** (no scanner yet; scan returns not-implemented; signature freshness UI shows not-configured) |
-| XDR response | Block IP adds to server blacklist (record only); isolate/kill/quarantine/DNS-flush | Block-IP record **PARTIAL**; endpoint actions **IN PROGRESS** |
+| Agents | Pre-register + one-command deploy (download or script, instance/license-bound); persistent daemon, heartbeat/offline tracking, inventory/telemetry, command channel, tamper-locked uninstall (console-only / unlock token) | **WORKING** on Linux (live-tested); Windows agent installer built/inspected, needs real-Windows test; macOS pkg needs a Mac + notarization; agent requires Node >= 18 on endpoint |
+| AV scanner | ClamAV/freshclam signatures, YARA/hash IOCs, on-demand/scheduled scans, quarantine vault, EICAR proof, signature freshness in console | **WORKING** where ClamAV/YARA are installed on the endpoint (honest not-configured otherwise); abuse.ch hash-IOC feed needs an Auth-Key for full coverage |
+| XDR response | Block IP (server blacklist record); isolate/release, kill process, quarantine, DNS-flush via agent command channel; auto-isolate policy | **WORKING** via Linux agent (isolate needs a firewall-permitted host to prove end to end); Windows/macOS pending real-machine tests |
 | Footholds & canaries | Lists returned by server; quarantine action | **IN PROGRESS** |
 | Web & DNS shield | DNS log list; domain block; local hash lookup (unknown ≠ clean) | **PARTIAL** / block **IN PROGRESS** |
 | SCA CIS | Policy/check lists; Wazuh XML rules export (authenticated) | Export **WORKING**; scanning **IN PROGRESS** |
@@ -43,5 +41,5 @@ land and are verified.
 | Identity & access | Real login accounts (create/disable/delete removes login), role enforcement (viewer read-only, admin gates), API-key ingest scoping | **WORKING** |
 | Integrations | LDAPS/SAML/Jira/chat/syslog/cloud config storage; connection tests | Config **PARTIAL**; execution **IN PROGRESS** |
 | Multi-instance | Instance records + per-account instance access control | **PARTIAL** (full MSSP tenancy **PLANNED**) |
-| Suites / MDM / Archive / Backup / Pentest | Cyverax suites + licensing, MDM, email archiving, Tier-3 backup, penetration testing modules | **PARTIAL** (landed 2026-12-17; verify per module) |
+| Suites / MDM / Archive / Backup / Pentest | Cyverax suites + per-instance licensing/overage, MDM enrollment/policy/commands, email archiving (ingest/retention/search/legal hold), Tier-3 encrypted backup + restore test, external+internal penetration-testing module | **WORKING** server-side; native iOS/Android MDM needs Apple/Google programs; payment collection needs payment-provider keys |
 | HORUS AWARE | Security awareness training & phishing simulations | **PLANNED** |

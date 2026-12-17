@@ -14,12 +14,17 @@ The current builds are for authorized development and testing. Production, comme
 
 > **Honest status (2026-12-17):** Eyeofhorus is under active build-out
 > toward a SOC + XDR + SIEM + advanced-protection platform. The
-> console, auth, databases, installers, branding, cases, and record
-> management below work today; the endpoint agent daemon/command
-> channel, AV scanner with current signatures, SIEM
-> ingestion/correlation pipeline, alerting senders, and RBAC
-> enforcement are **in progress** and their actions return honest
-> not-implemented results until they land. See
+> console, auth, databases, installers, branding, cases, SIEM
+> ingestion/correlation, alerting senders, RBAC enforcement,
+> compliance automation, Cyverax suites/licensing, MDM, email
+> archiving, Tier 3 backup, penetration-testing module, and the
+> endpoint agent daemon/command channel with AV scanning and tamper
+> lock work today on Linux (live-tested). Windows/macOS agent and
+> installer builds are produced and inspected but still need test
+> runs on real Windows/macOS machines, and installers/agents are
+> unsigned until signing/notarization certificates are in place.
+> Anything not yet real returns an honest not-implemented /
+> not-configured result. See
 > [`docs/FEATURE_MATRIX.md`](docs/FEATURE_MATRIX.md) for the
 > per-feature truth table — nothing there is labeled production
 > unless it is verified working.
@@ -27,10 +32,10 @@ The current builds are for authorized development and testing. Production, comme
 - **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (MySQL/SQLite live-tested, SQL Server compile-verified), one-click Linux/Windows installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES core navigation.
 - **Threat-feed map & dashboard**: Dashboard counts from stored alerts; global map of abuse.ch Feodo/URLhaus + SANS DShield IOCs (observed indicators only — no perimeter enforcement is claimed).
 - **SIEM + SOC**: REST/syslog ingestion with normalization, CDB lists, suppression/exception enforcement, rule engine and scheduled detection evaluation, correlation, alert acknowledge/notes, cases, and webhook/email/Slack/Teams/PagerDuty/Jira alerting when configured.
-- **Horus Search (HQL)**: Query parser and Discover explorer over the HSC dataset, with saved queries; dataset population from ingestion is in progress.
-- **Agent enrollment**: Pre-register an agent and enroll a host with one command (hostname/OS/IP reported); the persistent per-OS agent daemon, heartbeat/offline tracking, command channel, and tamper-locked uninstall are in progress.
+- **Horus Search (HQL)**: Query parser and Discover explorer over the HSC dataset populated by ingestion, with saved queries.
+- **Endpoint agent**: Pre-register and deploy with one command from the console (direct download or install script, bound to the instance/license); the persistent agent daemon heartbeats with offline tracking, ships inventory/telemetry, executes console commands (scan, quarantine, isolate, kill process, live query, uninstall), scans with ClamAV/freshclam signatures + YARA/hash IOCs, and is tamper-locked — local uninstall is refused, uninstall happens from the web console (or a console-issued unlock token). Linux agent packages (tarball + .deb) are live-tested; the Windows agent installer is built/inspected and needs a real-Windows test; macOS packaging requires a Mac to build/test. The agent currently requires Node.js >= 18 on the endpoint (the deploy flow checks and explains).
 - **AI assistant (optional)**: Gemini-backed Oracle and log parser when `GEMINI_API_KEY` is set on the server; honest not-configured replies otherwise.
-- **Branding**: Server-persisted organization name, login subtitle, custom logo, and accent applied to the login screen and sidebar. Multi-instance access control exists; full MSSP tenancy is planned.
+- **Branding**: Server-persisted organization name, login subtitle, custom logo, and accent applied to the login screen and sidebar. Multi-instance access control with per-instance scoping exists; master-licensing hierarchy across instances is planned.
 
 ---
 
@@ -45,10 +50,10 @@ The current builds are for authorized development and testing. Production, comme
 
 ## 📦 Getting Started
 
-### One-click installers (v0.1.0)
+### One-click installers (v0.2.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.1.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.1.0).
+[v0.2.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.2.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -58,7 +63,7 @@ and opens the web UI at <http://localhost:3000> (app port **3000**).
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.1.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.2.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt, create the first
 admin account when asked, and finish the wizard; program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -70,11 +75,11 @@ folder) and choose whether to keep or remove the data in
 `%ProgramData%\Eyeofhorus`.
 
 **Linux** (x86_64, glibc) — download
-`eyeofhorus-0.1.0-linux-x64.tar.gz`, extract it, and run the installer:
+`eyeofhorus-0.2.0-linux-x64.tar.gz`, extract it, and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.1.0-linux-x64.tar.gz
-cd eyeofhorus-0.1.0-linux-x64
+tar -xzf eyeofhorus-0.2.0-linux-x64.tar.gz
+cd eyeofhorus-0.2.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -98,6 +103,12 @@ installer upgrades in place and keeps existing data and secrets. See
 > Windows installer has been built and its contents inspected, but
 > still needs a test run on a real Windows machine — please report any
 > issues you hit.
+
+Agent packages (`eyeofhorus-agent-0.2.0-linux.tar.gz`,
+`eyeofhorus-agent_0.2.0_all.deb`, `eyeofhorus-agent-0.2.0-windows-setup.exe`)
+are attached to the same release; normally you deploy agents from the
+console's Deploy Agent flow, which binds each agent to its instance and
+license. See [`docs/AGENT.md`](docs/AGENT.md).
 
 Prefer to run it yourself? Docker Compose, your own database, and
 bare-metal options follow below.
