@@ -1,0 +1,68 @@
+# Development / testing databases for Eyeofhorus.
+#
+# PostgreSQL (primary, recommended):
+#   docker compose up -d postgres
+#   DATABASE_URL=postgres://eyeofhorus:eyeofhorus@localhost:5432/eyeofhorus npm run dev
+#
+# Microsoft SQL Server (profile):
+#   docker compose --profile mssql up -d mssql
+#   DATABASE_URL=sqlserver://sa:Eyeofhorus_Dev1@localhost:1433/eyeofhorus DB_TRUST_SERVER_CERTIFICATE=true npm run dev
+#   (create the eyeofhorus database first, e.g. via sqlcmd: CREATE DATABASE eyeofhorus;)
+#
+# MySQL (profile):
+#   docker compose --profile mysql up -d mysql
+#   DATABASE_URL=mysql://eyeofhorus:eyeofhorus@localhost:3306/eyeofhorus npm run dev
+#
+# These credentials are for local development only -- never use them in
+# production. With no DATABASE_URL set, the app uses a local SQLite file.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: eyeofhorus
+      POSTGRES_USER: eyeofhorus
+      POSTGRES_PASSWORD: eyeofhorus
+    ports:
+      - "5432:5432"
+    volumes:
+      - eyeofhorus-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eyeofhorus -d eyeofhorus"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    profiles: ["mssql"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "Eyeofhorus_Dev1"
+    ports:
+      - "1433:1433"
+    volumes:
+      - eyeofhorus-mssql:/var/opt/mssql
+
+  mysql:
+    image: mysql:8
+    profiles: ["mysql"]
+    environment:
+      MYSQL_DATABASE: eyeofhorus
+      MYSQL_USER: eyeofhorus
+      MYSQL_PASSWORD: eyeofhorus
+      MYSQL_ROOT_PASSWORD: eyeofhorus-root
+    ports:
+      - "3306:3306"
+    volumes:
+      - eyeofhorus-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  eyeofhorus-postgres:
+  eyeofhorus-mssql:
+  eyeofhorus-mysql:
