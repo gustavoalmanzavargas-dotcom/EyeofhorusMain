@@ -430,3 +430,75 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
     res.json({ success: true, deleted: record.fileName });
   }));
 }
+
+// --- LightNas Tier 3 preset + connection test (Cyverax Nova integrations) ---
+// LightNas exposes an S3-compatible endpoint; applying the preset points the
+// existing Tier 3 backup S3 target at it (path-style endpoint/bucket/key,
+// SigV4). Credentials stay env-only (BACKUP_S3_ACCESS_KEY/SECRET_KEY).
+
+export async function applyBackupS3Preset(preset: {
+  endpoint: string; bucket: string; region?: string; prefix?: string;
+}): Promise<{ config: BackupConfig; credentialsConfigured: boolean }> {
+  const config = await store.mutate((s) => {
+    s.config.s3 = {
+      enabled: true,
+      endpoint: preset.endpoint.replace(/\/+$/, ''),
+      bucket: preset.bucket,
+      region: preset.region || 'us-east-1',
+      prefix: preset.prefix || 'eyeofhorus/',
+    };
+    return s.config;
+  });
+  return { config, credentialsConfigured: !!s3Credentials() };
+}
+
+export async function testBackupS3Connection(): Promise<{
+  ok: boolean; status: string; detail: string; httpStatus?: number;
+}> {
+  const state = await store.load();
+  const cfg = state.config.s3;
+  if (!cfg.enabled || !cfg.endpoint || !cfg.bucket) {
+    return {
+      ok: false, status: 'not_configured',
+      detail: 'No S3 backup target is configured. Apply the LightNas preset ' +
+        '(POST /api/integrations/lightnas/backup-preset) or set the backup S3 config first.',
+    };
+  }
+  if (!s3Credentials()) {
+    return {
+      ok: false, status: 'not_configured',
+      detail: 'BACKUP_S3_ACCESS_KEY / BACKUP_S3_SECRET_KEY are not set in the ' +
+        'server environment; no request was sent.',
+    };
+  }
+  const probeKey = `${cfg.prefix}.eyeofhorus-connection-test-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    const put = await s3Request(cfg, 'PUT', probeKey,
+      Buffer.from('eyeofhorus lightnas connection test\n', 'utf8'));
+    if (put.status === 401 || put.status === 403) {
+      return {
+        ok: false, status: 'auth_failed', httpStatus: put.status,
+        detail: `S3 endpoint rejected the configured credentials (HTTP ${put.status}).`,
+      };
+    }
+    if (put.status < 200 || put.status >= 300) {
+      return {
+        ok: false, status: 'http_error', httpStatus: put.status,
+        detail: `S3 probe upload failed with HTTP ${put.status}: ` +
+          put.body.toString('utf8').slice(0, 300),
+      };
+    }
+    const del = await s3Request(cfg, 'DELETE', probeKey).catch(() => null);
+    return {
+      ok: true, status: 'healthy', httpStatus: put.status,
+      detail: `Probe object written to ${cfg.endpoint}/${cfg.bucket}/${probeKey} ` +
+        `(HTTP ${put.status}) and ${del && del.status < 300 ? 'deleted' : 'delete not confirmed'}. ` +
+        'Tier 3 backups can use this target.',
+    };
+  } catch (e: any) {
+    return {
+      ok: false, status: 'unreachable',
+      detail: `S3 endpoint unreachable: ${e?.cause?.code || e?.message || 'network error'}.`,
+    };
+  }
+}

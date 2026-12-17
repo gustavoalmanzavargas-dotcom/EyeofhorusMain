@@ -1,0 +1,1039 @@
+import type { Express, Request, Response } from 'express';
+import {
+  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
+  timingSafeEqualStr, uid,
+} from './suitesStore';
+import { applyBackupS3Preset, testBackupS3Connection } from './backup';
+
+// ---------------------------------------------------------------------------
+// Cyverax Nova integrations (Workstream C): connection-ready surfaces for
+// the other Cyverax Solutions products Eyeofhorus (Horus) works with:
+//
+//   - Horus Support  — customer support tickets created inside Horus,
+//                      synced to Horus Support over its API, status synced
+//                      back (polling + signed webhook receiver), with a
+//                      persistent queue + retry/backoff when unreachable.
+//   - Nexus RMM      — generic REST connector (devices / monitoring /
+//                      actions sync + health). The exact Nexus RMM API is
+//                      not confirmed yet; paths/auth are configurable and
+//                      docs/INTEGRATIONS.md lists the spec Gustavo must
+//                      provide to finalize it.
+//   - LightNas       — Tier 3 backup target preset (S3-compatible endpoint
+//                      applied to the existing backup module) + connection
+//                      test, and a hypervisor/NAS inventory hook.
+//   - NovaCloud      — deployment surface (instance list / provisioning API
+//                      client + health) and the Horus-on-NovaCloud deploy
+//                      manifest (deploy/novacloud/, OVH bare-metal runbook).
+//
+// Honest-status rules (no fake data): a connector with no URL/key reports
+// "not_configured" and names what is missing; an unreachable or
+// auth-rejecting upstream is reported as such, never as success; tickets
+// created while Horus Support is unreachable stay visibly queued.
+// Secrets (API keys, webhook secret, S3 credentials) come from the
+// environment only and are never stored in the database or returned.
+// Non-secret config (URLs, paths, auth style) is admin-configurable via
+// PUT /api/integrations/cyverax-nova/config and persisted in app_state.
+// No UI/design changes: this is a backend/API module (minimal hooks).
+// ---------------------------------------------------------------------------
+
+export const CYVERAX_NOVA_BRANDING = {
+  company: 'Cyverax Solutions',
+  stack: 'Cyverax Nova',
+  product: 'Eyeofhorus',
+  note: 'Eyeofhorus is the SOC/XDR/SIEM backbone of the Cyverax Nova stack ' +
+    '(Horus Support, Nexus RMM, LightNas, NovaCloud) by Cyverax Solutions.',
+};
+
+export interface IntegrationsContext {
+  getAgents: () => any[];
+  getCases: () => any[];
+  getAlerts: () => any[];
+  getInstances: () => any[];
+}
+
+type ConnectorKey = 'horusSupport' | 'nexusRmm' | 'lightnas' | 'novacloud';
+
+interface ConnectorConfig {
+  enabled: boolean;
+  baseUrl: string;
+  healthPath: string;
+  authHeader: 'bearer' | 'x-api-key';
+  timeoutMs: number;
+  paths: Record<string, string>;
+}
+
+interface TicketComment { id: string; at: string; author: string; body: string; source: string }
+interface SupportTicket {
+  id: string;
+  instanceId: string; // the client/tenant this ticket belongs to
+  subject: string;
+  description: string;
+  category: string;
+  priority: 'low' | 'normal' | 'high' | 'urgent';
+  status: string;
+  deviceId: string | null;
+  deviceName: string | null;
+  incidentId: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  assignee: string | null;
+  remoteId: string | null;
+  syncStatus: 'queued' | 'synced' | 'not_configured' | 'failed';
+  syncAttempts: number;
+  lastSyncAttemptAt: string | null;
+  lastSyncedAt: string | null;
+  lastSyncError: string;
+  nextRetryAt: string | null;
+  pendingEvents: Array<Record<string, any>>;
+  comments: TicketComment[];
+  history: Array<{ at: string; actor: string; action: string; detail: string }>;
+}
+
+interface IntegrationsState {
+  config: Record<ConnectorKey, ConnectorConfig>;
+  tickets: SupportTicket[];
+  webhookEventIds: string[];
+  actionLog: Array<Record<string, any>>;
+  deploymentLog: Array<Record<string, any>>;
+  lastHealth: Partial<Record<ConnectorKey, Record<string, any>>>;
+  lastSync: Partial<Record<ConnectorKey, Record<string, any>>>;
+  lightnasBackupPreset: Record<string, any> | null;
+}
+
+const CONNECTOR_META: Record<ConnectorKey, {
+  label: string; envUrl: string; envKey: string; defaultPaths: Record<string, string>;
+  needsFromGustavo: string[];
+}> = {
+  horusSupport: {
+    label: 'Horus Support',
+    envUrl: 'HORUS_SUPPORT_URL', envKey: 'HORUS_SUPPORT_API_KEY',
+    defaultPaths: { tickets: '/api/tickets', health: '/api/health' },
+    needsFromGustavo: [
+      'Horus Support base URL (HORUS_SUPPORT_URL) once Ceyeberkepp/HorusSupport is deployed',
+      'Horus Support API key (HORUS_SUPPORT_API_KEY) and confirmation it accepts the ticket contract in docs/INTEGRATIONS.md',
+      'Webhook secret (HORUS_SUPPORT_WEBHOOK_SECRET) shared with Horus Support for status callbacks',
+    ],
+  },
+  nexusRmm: {
+    label: 'Nexus RMM',
+    envUrl: 'NEXUS_RMM_URL', envKey: 'NEXUS_RMM_API_KEY',
+    defaultPaths: {
+      devices: '/api/devices', monitoring: '/api/monitoring',
+      actions: '/api/actions', health: '/api/health',
+    },
+    needsFromGustavo: [
+      'Nexus RMM base URL (NEXUS_RMM_URL) and API key (NEXUS_RMM_API_KEY)',
+      'The exact Nexus RMM API spec: device/monitoring/action endpoint paths, auth scheme, device ID/hostname fields, and the action vocabulary (see docs/INTEGRATIONS.md)',
+    ],
+  },
+  lightnas: {
+    label: 'LightNas',
+    envUrl: 'LIGHTNAS_URL', envKey: 'LIGHTNAS_API_KEY',
+    defaultPaths: { inventory: '/api/inventory', health: '/api/health' },
+    needsFromGustavo: [
+      'LightNas S3-compatible endpoint URL + bucket, and S3 access/secret keys (BACKUP_S3_ACCESS_KEY / BACKUP_S3_SECRET_KEY)',
+      'LightNas API base URL (LIGHTNAS_URL) + key (LIGHTNAS_API_KEY) and its inventory endpoint shape, for the hypervisor/NAS inventory hook',
+    ],
+  },
+  novacloud: {
+    label: 'NovaCloud',
+    envUrl: 'NOVACLOUD_URL', envKey: 'NOVACLOUD_API_KEY',
+    defaultPaths: { instances: '/api/instances', health: '/api/health' },
+    needsFromGustavo: [
+      'NovaCloud API base URL (NOVACLOUD_URL) and API key (NOVACLOUD_API_KEY)',
+      'NovaCloud provisioning API spec (instance create/list payloads, plans/regions/images) and the OVH bare-metal hosts NovaCloud will run on',
+    ],
+  },
+};
+
+function defaultConfig(key: ConnectorKey): ConnectorConfig {
+  const meta = CONNECTOR_META[key];
+  return {
+    enabled: true,
+    baseUrl: process.env[meta.envUrl] || '',
+    healthPath: meta.defaultPaths.health || '/api/health',
+    authHeader: 'bearer',
+    timeoutMs: 5000,
+    paths: { ...meta.defaultPaths },
+  };
+}
+
+const store = new KvStore<IntegrationsState>('cyveraxNova.integrations.v1', () => ({
+  config: {
+    horusSupport: defaultConfig('horusSupport'),
+    nexusRmm: defaultConfig('nexusRmm'),
+    lightnas: defaultConfig('lightnas'),
+    novacloud: defaultConfig('novacloud'),
+  },
+  tickets: [], webhookEventIds: [], actionLog: [], deploymentLog: [],
+  lastHealth: {}, lastSync: {}, lightnasBackupPreset: null,
+}));
+
+/** Fill in any fields a stored state from an older shape might lack. */
+async function loadState(): Promise<IntegrationsState> {
+  const state = await store.load();
+  for (const key of Object.keys(CONNECTOR_META) as ConnectorKey[]) {
+    const base = defaultConfig(key);
+    const cfg = (state.config[key] ||= base);
+    cfg.enabled = cfg.enabled !== false;
+    if (!cfg.baseUrl) cfg.baseUrl = base.baseUrl;
+    cfg.healthPath = cfg.healthPath || base.healthPath;
+    cfg.authHeader = cfg.authHeader === 'x-api-key' ? 'x-api-key' : 'bearer';
+    cfg.timeoutMs = Math.min(Math.max(Number(cfg.timeoutMs) || 5000, 500), 60000);
+    cfg.paths = { ...base.paths, ...(cfg.paths || {}) };
+  }
+  state.tickets ||= []; state.webhookEventIds ||= [];
+  state.actionLog ||= []; state.deploymentLog ||= [];
+  state.lastHealth ||= {}; state.lastSync ||= {};
+  return state;
+}
+
+interface ResolvedConnector {
+  key: ConnectorKey; label: string; enabled: boolean;
+  baseUrl: string; apiKey: string; configured: boolean; missing: string[];
+  config: ConnectorConfig;
+}
+
+function resolve(state: IntegrationsState, key: ConnectorKey): ResolvedConnector {
+  const meta = CONNECTOR_META[key];
+  const config = state.config[key];
+  const baseUrl = (config.baseUrl || process.env[meta.envUrl] || '').replace(/\/+$/, '');
+  const apiKey = process.env[meta.envKey] || '';
+  const missing: string[] = [];
+  if (!config.enabled) missing.push('connector disabled by admin');
+  if (!baseUrl) missing.push(`${meta.envUrl} (base URL)`);
+  if (!apiKey) missing.push(`${meta.envKey} (API key, environment only)`);
+  return {
+    key, label: meta.label, enabled: config.enabled, baseUrl, apiKey,
+    configured: missing.length === 0, missing, config,
+  };
+}
+
+function connectorStatus(state: IntegrationsState, key: ConnectorKey) {
+  const r = resolve(state, key);
+  const meta = CONNECTOR_META[key];
+  return {
+    connector: key, label: r.label, ...CYVERAX_NOVA_BRANDING,
+    status: r.configured ? 'configured' : 'not_configured',
+    enabled: r.enabled,
+    baseUrl: r.baseUrl || null,
+    apiKeyConfigured: !!r.apiKey,
+    missing: r.missing,
+    healthPath: r.config.healthPath,
+    paths: r.config.paths,
+    authHeader: r.config.authHeader,
+    lastHealth: state.lastHealth[key] || null,
+    lastSync: state.lastSync[key] || null,
+    needsFromGustavo: r.configured ? [] : meta.needsFromGustavo,
+  };
+}
+
+// --- Generic REST client -----------------------------------------------------
+
+interface ConnectorResult {
+  ok: boolean; status: number | null; data: any; latencyMs: number;
+  errorKind: 'not_configured' | 'unreachable' | 'auth_failed' | 'http_error' |
+    'invalid_response' | null;
+  error: string;
+}
+
+async function connectorRequest(
+  r: ResolvedConnector, method: string, pathSuffix: string, body?: any,
+): Promise<ConnectorResult> {
+  const started = Date.now();
+  const done = (partial: Partial<ConnectorResult>): ConnectorResult => ({
+    ok: false, status: null, data: null, errorKind: null, error: '',
+    ...partial, latencyMs: Date.now() - started,
+  });
+  if (!r.baseUrl) {
+    return done({ errorKind: 'not_configured', error: `${r.label} base URL is not configured.` });
+  }
+  let url: URL;
+  try {
+    url = new URL(`${r.baseUrl}${pathSuffix.startsWith('/') ? pathSuffix : `/${pathSuffix}`}`);
+    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('protocol');
+  } catch {
+    return done({ errorKind: 'not_configured', error: `${r.label} base URL is not a valid http(s) URL.` });
+  }
+  const headers: Record<string, string> = { accept: 'application/json' };
+  if (r.apiKey) {
+    if (r.config.authHeader === 'x-api-key') headers['x-api-key'] = r.apiKey;
+    else headers.authorization = `Bearer ${r.apiKey}`;
+  }
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), r.config.timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method, headers, signal: controller.signal,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let data: any = null;
+    if (text) { try { data = JSON.parse(text); } catch { data = text.slice(0, 2000); } }
+    if (res.status === 401 || res.status === 403) {
+      return done({
+        status: res.status, data, errorKind: 'auth_failed',
+        error: `${r.label} rejected the configured API key (HTTP ${res.status}).`,
+      });
+    }
+    if (!res.ok) {
+      return done({
+        status: res.status, data, errorKind: 'http_error',
+        error: `${r.label} returned HTTP ${res.status}.`,
+      });
+    }
+    return done({ ok: true, status: res.status, data });
+  } catch (e: any) {
+    const timedOut = e?.name === 'AbortError';
+    return done({
+      errorKind: 'unreachable',
+      error: timedOut
+        ? `${r.label} did not answer within ${r.config.timeoutMs}ms.`
+        : `${r.label} unreachable: ${e?.cause?.code || e?.message || 'network error'}.`,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function healthCheck(state: IntegrationsState, key: ConnectorKey) {
+  const r = resolve(state, key);
+  let result: Record<string, any>;
+  if (!r.baseUrl || !r.enabled) {
+    result = {
+      connector: key, ok: false, status: 'not_configured', missing: r.missing,
+      checkedAt: nowIso(), detail: `${r.label} is not configured; no request was sent.`,
+    };
+  } else {
+    const res = await connectorRequest(r, 'GET', r.config.healthPath);
+    result = {
+      connector: key, ok: res.ok, checkedAt: nowIso(), httpStatus: res.status,
+      latencyMs: res.latencyMs,
+      status: res.ok ? 'healthy' : res.errorKind || 'unreachable',
+      detail: res.ok
+        ? `${r.label} answered its health endpoint (HTTP ${res.status}).`
+        : res.error,
+      upstream: res.ok ? res.data : undefined,
+    };
+  }
+  await store.mutate((s) => { s.lastHealth[key] = result; });
+  return result;
+}
+
+/** Send a proxy result honestly: 501 not-configured, 502 upstream failure. */
+function sendProxy(res: Response, r: ResolvedConnector, result: ConnectorResult) {
+  if (result.ok) { res.json(result.data ?? { ok: true }); return; }
+  const code = result.errorKind === 'not_configured' ? 501 : 502;
+  res.status(code).json({
+    error: result.error, connector: r.key, status: result.errorKind,
+    httpStatus: result.status, missing: r.missing,
+    needsFromGustavo: CONNECTOR_META[r.key].needsFromGustavo,
+  });
+}
+
+/** Data/action routes refuse (501) until URL + key are both configured. */
+function requireConfigured(res: Response, r: ResolvedConnector): boolean {
+  if (r.configured) return true;
+  res.status(501).json({
+    error: `${r.label} is not configured (missing: ${r.missing.join(', ')}). ` +
+      'No request was sent.',
+    connector: r.key, status: 'not_configured', missing: r.missing,
+    needsFromGustavo: CONNECTOR_META[r.key].needsFromGustavo,
+  });
+  return false;
+}
+
+function extractList(data: any, keys: string[]): any[] {
+  if (Array.isArray(data)) return data;
+  for (const k of keys) if (Array.isArray(data?.[k])) return data[k];
+  return [];
+}
+
+// --- Horus Support tickets ---------------------------------------------------
+
+const TICKET_STATUSES = ['open', 'in_progress', 'pending_customer', 'resolved', 'closed'];
+function normalizeTicketStatus(raw: unknown): string | null {
+  const s = cleanStr(raw, 50).toLowerCase().replace(/[\s-]+/g, '_');
+  const map: Record<string, string> = {
+    new: 'open', open: 'open', in_progress: 'in_progress', working: 'in_progress',
+    pending: 'pending_customer', pending_customer: 'pending_customer',
+    waiting_customer: 'pending_customer', resolved: 'resolved',
+    closed: 'closed', done: 'closed',
+  };
+  return map[s] || null;
+}
+
+function ticketInScope(req: Request, t: SupportTicket): boolean {
+  const instanceId = (req as any).instanceId || 'default';
+  if (instanceId === 'all') {
+    const allowed = (req as any).allowedInstances;
+    return !allowed || allowed.includes(t.instanceId);
+  }
+  return t.instanceId === instanceId;
+}
+
+function backoffMs(attempts: number): number {
+  return Math.min(30_000 * 2 ** Math.min(attempts, 6), 30 * 60_000);
+}
+
+/**
+ * Push one ticket to Horus Support (create if no remoteId, else pending
+ * status/comment events), then pull its current remote status back.
+ * Mutates the ticket; caller persists. Never throws.
+ */
+async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Promise<void> {
+  const r = resolve(state, 'horusSupport');
+  ticket.lastSyncAttemptAt = nowIso();
+  if (!r.configured) {
+    ticket.syncStatus = 'not_configured';
+    ticket.lastSyncError = `Horus Support not configured (missing: ${r.missing.join(', ')}). ` +
+      'Ticket is stored in Horus and will sync once configured.';
+    ticket.nextRetryAt = null;
+    return;
+  }
+  ticket.syncAttempts += 1;
+  const ticketsPath = r.config.paths.tickets || '/api/tickets';
+  let result: ConnectorResult;
+  if (!ticket.remoteId) {
+    result = await connectorRequest(r, 'POST', ticketsPath, {
+      externalId: ticket.id, source: 'eyeofhorus', company: CYVERAX_NOVA_BRANDING.company,
+      stack: CYVERAX_NOVA_BRANDING.stack,
+      clientId: ticket.instanceId, instanceId: ticket.instanceId,
+      subject: ticket.subject, description: ticket.description,
+      category: ticket.category, priority: ticket.priority, status: ticket.status,
+      deviceId: ticket.deviceId, deviceName: ticket.deviceName,
+      incidentId: ticket.incidentId, requester: ticket.createdBy,
+      createdAt: ticket.createdAt,
+      comments: ticket.comments,
+    });
+    if (result.ok) {
+      const remoteId = result.data?.id || result.data?.ticket?.id || result.data?.remoteId;
+      if (!remoteId) {
+        result = {
+          ...result, ok: false, errorKind: 'invalid_response',
+          error: 'Horus Support accepted the ticket but returned no ticket id; ' +
+            'the contract in docs/INTEGRATIONS.md requires { id } in the response.',
+        };
+      } else {
+        ticket.remoteId = String(remoteId);
+        ticket.pendingEvents = [];
+        const remoteStatus = normalizeTicketStatus(result.data?.status || result.data?.ticket?.status);
+        if (remoteStatus) ticket.status = remoteStatus;
+      }
+    }
+  } else if (ticket.pendingEvents.length) {
+    result = await connectorRequest(r, 'PATCH', `${ticketsPath}/${encodeURIComponent(ticket.remoteId)}`, {
+      externalId: ticket.id, status: ticket.status, events: ticket.pendingEvents,
+      comments: ticket.pendingEvents.filter((e) => e.type === 'comment'),
+    });
+    if (result.ok) ticket.pendingEvents = [];
+  } else {
+    result = { ok: true, status: 200, data: null, latencyMs: 0, errorKind: null, error: '' };
+  }
+
+  if (!result.ok) {
+    ticket.syncStatus = 'queued';
+    ticket.lastSyncError = result.error;
+    ticket.nextRetryAt = new Date(Date.now() + backoffMs(ticket.syncAttempts)).toISOString();
+    ticket.updatedAt = nowIso();
+    return;
+  }
+
+  // Pull current status back (both-ways sync; webhook is the fast path,
+  // this poll is the fallback so status still flows without a webhook).
+  if (ticket.remoteId) {
+    const pull = await connectorRequest(
+      r, 'GET', `${ticketsPath}/${encodeURIComponent(ticket.remoteId)}`);
+    if (pull.ok) {
+      const remote = pull.data?.ticket || pull.data || {};
+      const remoteStatus = normalizeTicketStatus(remote.status);
+      if (remoteStatus && remoteStatus !== ticket.status) {
+        ticket.history.push({
+          at: nowIso(), actor: 'horus-support', action: 'status',
+          detail: `${ticket.status} -> ${remoteStatus} (polled from Horus Support)`,
+        });
+        ticket.status = remoteStatus;
+      }
+      if (remote.assignee !== undefined) ticket.assignee = remote.assignee || null;
+      for (const c of extractList(remote, ['comments'])) {
+        const cid = String(c?.id || '');
+        if (cid && !ticket.comments.some((x) => x.id === cid)) {
+          ticket.comments.push({
+            id: cid, at: c.at || c.createdAt || nowIso(),
+            author: cleanStr(c.author, 200) || 'horus-support',
+            body: cleanStr(c.body, 5000), source: 'horus-support',
+          });
+        }
+      }
+    } else if (pull.errorKind !== 'http_error' || pull.status !== 404) {
+      // Push succeeded; a failed pull is recorded but does not re-queue.
+      ticket.lastSyncError = `Pushed to Horus Support; status pull failed: ${pull.error}`;
+    }
+  }
+  ticket.syncStatus = 'synced';
+  if (!ticket.lastSyncError.startsWith('Pushed')) ticket.lastSyncError = '';
+  ticket.lastSyncedAt = nowIso();
+  ticket.nextRetryAt = null;
+  ticket.updatedAt = nowIso();
+}
+
+/** Process the ticket outbox: due queued tickets + status pull for open ones. */
+async function processTicketQueue(force: boolean) {
+  const state = await loadState();
+  const r = resolve(state, 'horusSupport');
+  const summary = { configured: r.configured, attempted: 0, synced: 0, queued: 0, skipped: 0 };
+  if (!r.configured) {
+    summary.queued = state.tickets.filter((t) => t.syncStatus !== 'synced').length;
+    return summary;
+  }
+  for (const ticket of state.tickets) {
+    const needsPush = !ticket.remoteId || ticket.pendingEvents.length > 0;
+    const due = force || !ticket.nextRetryAt || Date.parse(ticket.nextRetryAt) <= Date.now();
+    const openSynced = ticket.remoteId && !['resolved', 'closed'].includes(ticket.status);
+    if ((!needsPush && !openSynced) || (needsPush && !due && !force)) {
+      summary.skipped += 1; continue;
+    }
+    summary.attempted += 1;
+    await syncTicket(state, ticket);
+    if (ticket.syncStatus === 'synced') summary.synced += 1; else summary.queued += 1;
+  }
+  await store.mutate((s) => {
+    s.tickets = state.tickets;
+    s.lastSync.horusSupport = { at: nowIso(), ...summary };
+  });
+  return summary;
+}
+
+let queueTimerStarted = false;
+function startTicketQueueTimer(): void {
+  if (queueTimerStarted) return;
+  queueTimerStarted = true;
+  const intervalMs = Math.max(
+    5000, Number(process.env.INTEGRATIONS_SYNC_INTERVAL_MS) || 30_000);
+  const timer = setInterval(() => {
+    processTicketQueue(false).catch((e) =>
+      console.error('[Eyeofhorus] Horus Support ticket sync failed:', e));
+  }, intervalMs);
+  timer.unref?.();
+}
+
+// --- NovaCloud deploy manifest (mirrors deploy/novacloud/manifest.json) -----
+
+export const NOVACLOUD_DEPLOY_MANIFEST = {
+  name: 'eyeofhorus-on-novacloud',
+  company: CYVERAX_NOVA_BRANDING.company,
+  stack: CYVERAX_NOVA_BRANDING.stack,
+  description: 'Eyeofhorus (Horus) instance deployed through NovaCloud on ' +
+    'rented bare metal (OVHcloud first). NovaCloud provisions the instance; ' +
+    'the compose stack below is what runs inside it.',
+  target: { platform: 'novacloud', host: 'ovh-bare-metal', os: 'linux-x64' },
+  services: [
+    {
+      name: 'eyeofhorus', image: 'eyeofhorus:local', build: '.',
+      ports: ['3000:3000'], restart: 'unless-stopped',
+      dependsOn: ['postgres'], healthcheck: 'GET /api/ready',
+      volumes: ['eyeofhorus-data:/app/data'],
+    },
+    {
+      name: 'postgres', image: 'postgres:16-alpine',
+      ports: ['127.0.0.1:5432:5432'], restart: 'unless-stopped',
+      volumes: ['eyeofhorus-postgres:/var/lib/postgresql/data'],
+      healthcheck: 'pg_isready -U eyeofhorus -d eyeofhorus',
+    },
+  ],
+  requiredEnv: [
+    'JWT_SECRET', 'ADMIN_EMAIL', 'ADMIN_PASSWORD', 'POSTGRES_PASSWORD',
+    'DATABASE_URL',
+  ],
+  optionalEnv: [
+    'GEMINI_API_KEY', 'AGENT_ENROLLMENT_KEY', 'CORS_ORIGINS', 'TRUST_PROXY',
+    'HORUS_SUPPORT_URL', 'HORUS_SUPPORT_API_KEY', 'HORUS_SUPPORT_WEBHOOK_SECRET',
+    'NEXUS_RMM_URL', 'NEXUS_RMM_API_KEY', 'LIGHTNAS_URL', 'LIGHTNAS_API_KEY',
+    'BACKUP_S3_ACCESS_KEY', 'BACKUP_S3_SECRET_KEY', 'EYEOFHORUS_BACKUP_KEY',
+    'NOVACLOUD_URL', 'NOVACLOUD_API_KEY',
+  ],
+  networking: {
+    publicPorts: [443],
+    notes: 'Terminate TLS at a reverse proxy in front of port 3000; ' +
+      'PostgreSQL stays on localhost/compose network only; set ' +
+      'TRUST_PROXY=1 only behind that proxy.',
+  },
+  backup: {
+    tier: 3, target: 'lightnas-s3',
+    notes: 'Apply the LightNas S3 preset (POST ' +
+      '/api/integrations/lightnas/backup-preset) and escrow ' +
+      'EYEOFHORUS_BACKUP_KEY outside the host.',
+  },
+  files: [
+    'deploy/novacloud/docker-compose.yml',
+    'deploy/novacloud/manifest.json',
+    'deploy/novacloud/README.md',
+  ],
+};
+
+// --- Routes ------------------------------------------------------------------
+
+export function registerCyveraxNovaIntegrations(
+  app: Express, ctx: IntegrationsContext,
+): void {
+  startTicketQueueTimer();
+
+  // Aggregate + per-connector status (configured / not_configured, honest).
+  app.get('/api/integrations/cyverax-nova/status', asyncRoute(async (req, res) => {
+    const state = await loadState();
+    const tickets = state.tickets.filter((t) => ticketInScope(req, t));
+    res.json({
+      ...CYVERAX_NOVA_BRANDING,
+      connectors: (Object.keys(CONNECTOR_META) as ConnectorKey[])
+        .map((k) => connectorStatus(state, k)),
+      supportTickets: {
+        total: tickets.length,
+        queued: tickets.filter((t) => t.syncStatus === 'queued').length,
+        notConfigured: tickets.filter((t) => t.syncStatus === 'not_configured').length,
+        synced: tickets.filter((t) => t.syncStatus === 'synced').length,
+      },
+      lightnasBackupPreset: state.lightnasBackupPreset,
+      generatedAt: nowIso(),
+    });
+  }));
+
+  // Admin config for non-secret fields. API keys are env-only by design.
+  app.put('/api/integrations/cyverax-nova/config', requireAdmin, asyncRoute(async (req, res) => {
+    const body = req.body || {};
+    for (const key of Object.keys(CONNECTOR_META) as ConnectorKey[]) {
+      const incoming = body[key];
+      if (!incoming || typeof incoming !== 'object') continue;
+      if (incoming.apiKey !== undefined || incoming.api_key !== undefined) {
+        res.status(400).json({
+          error: `API keys are environment-only and are never stored. Set ` +
+            `${CONNECTOR_META[key].envKey} in the server environment instead.`,
+        });
+        return;
+      }
+      if (incoming.baseUrl) {
+        try {
+          const u = new URL(cleanStr(incoming.baseUrl, 500));
+          if (!['http:', 'https:'].includes(u.protocol)) throw new Error('protocol');
+        } catch {
+          res.status(400).json({ error: `${key}.baseUrl must be a valid http(s) URL.` });
+          return;
+        }
+      }
+    }
+    const state = await loadState();
+    await store.mutate((s) => {
+      for (const key of Object.keys(CONNECTOR_META) as ConnectorKey[]) {
+        const incoming = body[key];
+        if (!incoming || typeof incoming !== 'object') continue;
+        const cfg = s.config[key];
+        if (incoming.enabled !== undefined) cfg.enabled = incoming.enabled === true;
+        if (incoming.baseUrl !== undefined) cfg.baseUrl = cleanStr(incoming.baseUrl, 500);
+        if (incoming.healthPath !== undefined && cleanStr(incoming.healthPath, 200).startsWith('/')) {
+          cfg.healthPath = cleanStr(incoming.healthPath, 200);
+        }
+        if (incoming.authHeader === 'bearer' || incoming.authHeader === 'x-api-key') {
+          cfg.authHeader = incoming.authHeader;
+        }
+        if (incoming.timeoutMs !== undefined) {
+          cfg.timeoutMs = Math.min(Math.max(Number(incoming.timeoutMs) || 5000, 500), 60000);
+        }
+        if (incoming.paths && typeof incoming.paths === 'object') {
+          for (const [name, value] of Object.entries(incoming.paths)) {
+            const p = cleanStr(value, 200);
+            if (p.startsWith('/')) cfg.paths[name] = p;
+          }
+        }
+      }
+    });
+    const fresh = await loadState();
+    void state;
+    res.json({
+      connectors: (Object.keys(CONNECTOR_META) as ConnectorKey[])
+        .map((k) => connectorStatus(fresh, k)),
+    });
+  }));
+
+  for (const key of Object.keys(CONNECTOR_META) as ConnectorKey[]) {
+    const slug = { horusSupport: 'horus-support', nexusRmm: 'nexus-rmm',
+      lightnas: 'lightnas', novacloud: 'novacloud' }[key];
+    app.get(`/api/integrations/${slug}/status`, asyncRoute(async (_req, res) => {
+      res.json(connectorStatus(await loadState(), key));
+    }));
+    app.post(`/api/integrations/${slug}/health-check`, requireAdmin,
+      asyncRoute(async (_req, res) => {
+        res.json(await healthCheck(await loadState(), key));
+      }));
+  }
+
+  // --- Horus Support tickets (customers only: instance-scoped) ---
+  app.post('/api/support/tickets', asyncRoute(async (req, res) => {
+    const subject = cleanStr(req.body?.subject, 300);
+    const description = cleanStr(req.body?.description, 10000);
+    if (!subject || !description) {
+      res.status(400).json({ error: 'subject and description are required.' });
+      return;
+    }
+    const reqInstance = (req as any).instanceId || 'default';
+    const instanceId = reqInstance !== 'all'
+      ? reqInstance : cleanStr(req.body?.instanceId, 100) || 'default';
+    if ((req as any).auth?.role !== 'admin' && req.body?.instanceId &&
+        req.body.instanceId !== instanceId) {
+      res.status(403).json({ error: 'Forbidden: tickets belong to your own client instance.' });
+      return;
+    }
+    if (!ctx.getInstances().some((i) => i.id === instanceId)) {
+      res.status(400).json({ error: `Unknown client instance: ${instanceId}` });
+      return;
+    }
+    const deviceId = cleanStr(req.body?.deviceId || req.body?.agentId, 200) || null;
+    let deviceName: string | null = null;
+    if (deviceId) {
+      const agent = ctx.getAgents().find((a) =>
+        (a.id === deviceId || a.name === deviceId) &&
+        (a.instanceId || 'default') === instanceId);
+      if (!agent) {
+        res.status(400).json({ error: 'deviceId does not match a device in your client instance.' });
+        return;
+      }
+      deviceName = agent.name || agent.hostname || null;
+    }
+    const incidentId = cleanStr(req.body?.incidentId || req.body?.caseId, 200) || null;
+    if (incidentId) {
+      const known = [...ctx.getCases(), ...ctx.getAlerts()].some((c) =>
+        c.id === incidentId && (c.instanceId || 'default') === instanceId);
+      if (!known) {
+        res.status(400).json({ error: 'incidentId does not match a case/alert in your client instance.' });
+        return;
+      }
+    }
+    const priorityRaw = cleanStr(req.body?.priority, 20).toLowerCase();
+    const ticket: SupportTicket = {
+      id: uid('tkt'), instanceId, subject, description,
+      category: cleanStr(req.body?.category, 100) || 'general',
+      priority: (['low', 'normal', 'high', 'urgent'].includes(priorityRaw)
+        ? priorityRaw : 'normal') as SupportTicket['priority'],
+      status: 'open', deviceId, deviceName, incidentId,
+      createdBy: actorOf(req), createdAt: nowIso(), updatedAt: nowIso(),
+      assignee: null, remoteId: null, syncStatus: 'queued', syncAttempts: 0,
+      lastSyncAttemptAt: null, lastSyncedAt: null, lastSyncError: '',
+      nextRetryAt: null, pendingEvents: [], comments: [],
+      history: [{ at: nowIso(), actor: actorOf(req), action: 'created',
+        detail: `client=${instanceId}${deviceId ? ` device=${deviceId}` : ''}` +
+          `${incidentId ? ` incident=${incidentId}` : ''}` }],
+    };
+    const state = await loadState();
+    state.tickets.unshift(ticket);
+    await syncTicket(state, ticket); // immediate attempt; queues on failure
+    await store.mutate((s) => { s.tickets = state.tickets; });
+    res.status(201).json(ticket);
+  }));
+
+  app.get('/api/support/tickets', asyncRoute(async (req, res) => {
+    const state = await loadState();
+    const statusFilter = cleanStr(req.query.status, 50);
+    res.json(state.tickets.filter((t) => ticketInScope(req, t))
+      .filter((t) => !statusFilter || t.status === statusFilter));
+  }));
+
+  app.get('/api/support/tickets/:id', asyncRoute(async (req, res) => {
+    const state = await loadState();
+    const ticket = state.tickets.find((t) => t.id === req.params.id && ticketInScope(req, t));
+    if (!ticket) { res.status(404).json({ error: 'Ticket not found.' }); return; }
+    res.json(ticket);
+  }));
+
+  // Customer-side status change / comment; synced to Horus Support.
+  const updateTicket = asyncRoute(async (req, res) => {
+    const state = await loadState();
+    const ticket = state.tickets.find((t) => t.id === req.params.id && ticketInScope(req, t));
+    if (!ticket) { res.status(404).json({ error: 'Ticket not found.' }); return; }
+    let changed = false;
+    if (req.body?.status !== undefined) {
+      const next = normalizeTicketStatus(req.body.status);
+      if (!next || !TICKET_STATUSES.includes(next)) {
+        res.status(400).json({ error: `status must be one of: ${TICKET_STATUSES.join(', ')}` });
+        return;
+      }
+      if (next !== ticket.status) {
+        ticket.history.push({ at: nowIso(), actor: actorOf(req), action: 'status',
+          detail: `${ticket.status} -> ${next}` });
+        ticket.status = next;
+        ticket.pendingEvents.push({ type: 'status', status: next, at: nowIso(), by: actorOf(req) });
+        changed = true;
+      }
+    }
+    const commentBody = cleanStr(req.body?.comment || req.body?.body, 5000);
+    if (commentBody) {
+      const comment: TicketComment = {
+        id: uid('cmt'), at: nowIso(), author: actorOf(req),
+        body: commentBody, source: 'eyeofhorus',
+      };
+      ticket.comments.push(comment);
+      ticket.pendingEvents.push({ type: 'comment', ...comment });
+      ticket.history.push({ at: nowIso(), actor: actorOf(req), action: 'comment', detail: '' });
+      changed = true;
+    }
+    if (!changed) {
+      res.status(400).json({ error: 'Provide status and/or comment to update the ticket.' });
+      return;
+    }
+    ticket.updatedAt = nowIso();
+    if (ticket.syncStatus === 'synced') ticket.syncStatus = 'queued';
+    await syncTicket(state, ticket);
+    await store.mutate((s) => { s.tickets = state.tickets; });
+    res.json(ticket);
+  });
+  app.patch('/api/support/tickets/:id', updateTicket);
+  app.put('/api/support/tickets/:id', updateTicket);
+  app.post('/api/support/tickets/:id/comments', updateTicket);
+
+  app.post('/api/support/tickets/:id/sync', asyncRoute(async (req, res) => {
+    const state = await loadState();
+    const ticket = state.tickets.find((t) => t.id === req.params.id && ticketInScope(req, t));
+    if (!ticket) { res.status(404).json({ error: 'Ticket not found.' }); return; }
+    ticket.nextRetryAt = null;
+    await syncTicket(state, ticket);
+    await store.mutate((s) => { s.tickets = state.tickets; });
+    res.json(ticket);
+  }));
+
+  app.post('/api/support/sync', requireAdmin, asyncRoute(async (_req, res) => {
+    res.json(await processTicketQueue(true));
+  }));
+
+  // Webhook receiver: Horus Support pushes status/comment updates back.
+  // Own secret auth (auth middleware exempts this path); fails closed when
+  // HORUS_SUPPORT_WEBHOOK_SECRET is unset. Idempotent on eventId.
+  app.post('/api/support/webhook', asyncRoute(async (req, res) => {
+    const secret = process.env.HORUS_SUPPORT_WEBHOOK_SECRET || '';
+    if (!secret) {
+      res.status(501).json({
+        error: 'Horus Support webhook is not configured: set ' +
+          'HORUS_SUPPORT_WEBHOOK_SECRET in the server environment.',
+        status: 'not_configured',
+      });
+      return;
+    }
+    const presented = String(req.get('x-horus-support-secret') ||
+      req.get('x-webhook-secret') || '');
+    if (!timingSafeEqualStr(presented, secret)) {
+      res.status(401).json({ error: 'Unauthorized: invalid webhook secret.' });
+      return;
+    }
+    const state = await loadState();
+    const eventId = cleanStr(req.body?.eventId || req.body?.id, 200);
+    if (eventId && state.webhookEventIds.includes(eventId)) {
+      res.json({ ok: true, duplicate: true });
+      return;
+    }
+    const externalId = cleanStr(req.body?.externalId, 200);
+    const remoteId = cleanStr(req.body?.remoteId || req.body?.ticketId, 200);
+    const ticket = state.tickets.find((t) =>
+      (externalId && t.id === externalId) || (remoteId && t.remoteId === remoteId));
+    if (!ticket) {
+      res.status(404).json({ error: 'No Horus ticket matches externalId/remoteId.' });
+      return;
+    }
+    const nextStatus = req.body?.status !== undefined
+      ? normalizeTicketStatus(req.body.status) : null;
+    if (req.body?.status !== undefined && !nextStatus) {
+      res.status(400).json({ error: `Unknown ticket status: ${cleanStr(req.body.status, 50)}` });
+      return;
+    }
+    if (nextStatus && nextStatus !== ticket.status) {
+      ticket.history.push({ at: nowIso(), actor: 'horus-support', action: 'status',
+        detail: `${ticket.status} -> ${nextStatus} (webhook)` });
+      ticket.status = nextStatus;
+    }
+    if (req.body?.assignee !== undefined) ticket.assignee = req.body.assignee || null;
+    const commentBody = cleanStr(req.body?.comment?.body || req.body?.comment, 5000);
+    if (commentBody) {
+      ticket.comments.push({
+        id: cleanStr(req.body?.comment?.id, 200) || uid('cmt'), at: nowIso(),
+        author: cleanStr(req.body?.comment?.author, 200) || 'horus-support',
+        body: commentBody, source: 'horus-support',
+      });
+    }
+    ticket.syncStatus = 'synced';
+    ticket.lastSyncedAt = nowIso();
+    ticket.updatedAt = nowIso();
+    if (eventId) state.webhookEventIds = [...state.webhookEventIds.slice(-999), eventId];
+    await store.mutate((s) => {
+      s.tickets = state.tickets; s.webhookEventIds = state.webhookEventIds;
+    });
+    res.json({ ok: true, ticketId: ticket.id, status: ticket.status });
+  }));
+
+  // --- Nexus RMM connector surface ---
+  app.get('/api/integrations/nexus-rmm/devices', asyncRoute(async (_req, res) => {
+    const state = await loadState();
+    const r = resolve(state, 'nexusRmm');
+    if (!requireConfigured(res, r)) return;
+    sendProxy(res, r, await connectorRequest(r, 'GET', r.config.paths.devices));
+  }));
+  app.get('/api/integrations/nexus-rmm/monitoring', asyncRoute(async (_req, res) => {
+    const state = await loadState();
+    const r = resolve(state, 'nexusRmm');
+    if (!requireConfigured(res, r)) return;
+    sendProxy(res, r, await connectorRequest(r, 'GET', r.config.paths.monitoring));
+  }));
+  app.post('/api/integrations/nexus-rmm/sync', requireAdmin, asyncRoute(async (_req, res) => {
+    const state = await loadState();
+    const r = resolve(state, 'nexusRmm');
+    if (!requireConfigured(res, r)) return;
+    const result = await connectorRequest(r, 'GET', r.config.paths.devices);
+    if (!result.ok) { sendProxy(res, r, result); return; }
+    const devices = extractList(result.data, ['devices', 'items', 'results']);
+    const agents = ctx.getAgents();
+    const matches = devices.map((d: any) => {
+      const host = cleanStr(d?.hostname || d?.name, 300).toLowerCase();
+      const agent = agents.find((a) =>
+        (d?.id && (a.id === d.id || a.externalId === d.id)) ||
+        (host && [a.name, a.hostname].some((n) => cleanStr(n, 300).toLowerCase() === host)));
+      return {
+        rmmDeviceId: d?.id ?? null, hostname: d?.hostname || d?.name || null,
+        horusAgentId: agent?.id || null, matched: !!agent,
+      };
+    });
+    const summary = {
+      at: nowIso(), rmmDevices: devices.length,
+      matched: matches.filter((m) => m.matched).length,
+      unmatched: matches.filter((m) => !m.matched).length, matches,
+      note: 'Read-only sync: Nexus RMM devices are matched to Horus agents ' +
+        'by id/hostname; nothing in Horus is created or overwritten.',
+    };
+    await store.mutate((s) => { s.lastSync.nexusRmm = summary; });
+    res.json(summary);
+  }));
+  app.post('/api/integrations/nexus-rmm/actions', requireAdmin, asyncRoute(async (req, res) => {
+    const deviceId = cleanStr(req.body?.deviceId, 200);
+    const action = cleanStr(req.body?.action, 100);
+    if (!deviceId || !action) {
+      res.status(400).json({ error: 'deviceId and action are required.' });
+      return;
+    }
+    const state = await loadState();
+    const r = resolve(state, 'nexusRmm');
+    if (!requireConfigured(res, r)) return;
+    const result = await connectorRequest(r, 'POST', r.config.paths.actions, {
+      deviceId, action, params: req.body?.params || {},
+      requestedBy: actorOf(req), source: 'eyeofhorus',
+    });
+    const log = {
+      id: uid('rmm'), at: nowIso(), deviceId, action, by: actorOf(req),
+      ok: result.ok, httpStatus: result.status,
+      error: result.ok ? '' : result.error, upstream: result.data,
+    };
+    await store.mutate((s) => { s.actionLog = [...s.actionLog.slice(-499), log]; });
+    if (!result.ok) { sendProxy(res, r, result); return; }
+    res.status(202).json(log);
+  }));
+
+  // --- LightNas: Tier 3 backup preset + inventory hook ---
+  app.post('/api/integrations/lightnas/backup-preset', requireAdmin,
+    asyncRoute(async (req, res) => {
+      const endpoint = cleanStr(req.body?.endpoint, 500);
+      const bucket = cleanStr(req.body?.bucket, 200);
+      if (!endpoint || !bucket) {
+        res.status(400).json({ error: 'endpoint (LightNas S3 URL) and bucket are required.' });
+        return;
+      }
+      try {
+        const u = new URL(endpoint);
+        if (!['http:', 'https:'].includes(u.protocol)) throw new Error('protocol');
+      } catch {
+        res.status(400).json({ error: 'endpoint must be a valid http(s) S3-compatible URL.' });
+        return;
+      }
+      const preset = {
+        endpoint, bucket,
+        region: cleanStr(req.body?.region, 100) || 'us-east-1',
+        prefix: cleanStr(req.body?.prefix, 200) || 'eyeofhorus/',
+      };
+      const applied = await applyBackupS3Preset(preset);
+      const record = { ...preset, appliedAt: nowIso(), appliedBy: actorOf(req),
+        target: 'lightnas-s3', credentialsConfigured: applied.credentialsConfigured };
+      await store.mutate((s) => { s.lightnasBackupPreset = record; });
+      res.json({
+        ok: true, preset: record, backupConfig: applied.config,
+        credentialsConfigured: applied.credentialsConfigured,
+        note: applied.credentialsConfigured
+          ? 'Tier 3 backup now targets this LightNas S3 endpoint. Run ' +
+            'POST /api/integrations/lightnas/backup-test, then POST /api/backup/run.'
+          : 'Preset applied, but BACKUP_S3_ACCESS_KEY / BACKUP_S3_SECRET_KEY ' +
+            'are not set in the environment, so uploads will fail until they are.',
+      });
+    }));
+  app.post('/api/integrations/lightnas/backup-test', requireAdmin,
+    asyncRoute(async (_req, res) => {
+      const result = await testBackupS3Connection();
+      res.status(result.ok ? 200 : result.status === 'not_configured' ? 501 : 502)
+        .json({ connector: 'lightnas', ...result });
+    }));
+  app.get('/api/integrations/lightnas/inventory', asyncRoute(async (_req, res) => {
+    const state = await loadState();
+    const r = resolve(state, 'lightnas');
+    if (!requireConfigured(res, r)) return;
+    const result = await connectorRequest(r, 'GET', r.config.paths.inventory);
+    if (!result.ok) { sendProxy(res, r, result); return; }
+    const data = result.data || {};
+    const summary = {
+      at: nowIso(),
+      vms: extractList(data, ['vms', 'virtualMachines']).length,
+      containers: extractList(data, ['containers']).length,
+      shares: extractList(data, ['shares', 'datasets', 'pools']).length,
+      hosts: extractList(data, ['hosts', 'nodes']).length,
+      inventory: data,
+      note: 'Live inventory as reported by LightNas; Horus stores only this ' +
+        'last-sync summary, it does not invent hypervisor/NAS records.',
+    };
+    await store.mutate((s) => { s.lastSync.lightnas = { ...summary, inventory: undefined }; });
+    res.json(summary);
+  }));
+
+  // --- NovaCloud deployment surface ---
+  app.get('/api/integrations/novacloud/deploy-manifest', (_req, res) => {
+    res.json(NOVACLOUD_DEPLOY_MANIFEST);
+  });
+  app.get('/api/integrations/novacloud/instances', asyncRoute(async (_req, res) => {
+    const state = await loadState();
+    const r = resolve(state, 'novacloud');
+    if (!requireConfigured(res, r)) return;
+    sendProxy(res, r, await connectorRequest(r, 'GET', r.config.paths.instances));
+  }));
+  app.post('/api/integrations/novacloud/provision', requireAdmin,
+    asyncRoute(async (req, res) => {
+      const name = cleanStr(req.body?.name, 200);
+      if (!name) {
+        res.status(400).json({ error: 'name is required for the NovaCloud instance.' });
+        return;
+      }
+      const state = await loadState();
+      const r = resolve(state, 'novacloud');
+      if (!requireConfigured(res, r)) return;
+      const payload = {
+        name,
+        plan: cleanStr(req.body?.plan, 100) || undefined,
+        region: cleanStr(req.body?.region, 100) || undefined,
+        image: cleanStr(req.body?.image, 200) || 'eyeofhorus',
+        manifest: NOVACLOUD_DEPLOY_MANIFEST.name,
+        company: CYVERAX_NOVA_BRANDING.company, stack: CYVERAX_NOVA_BRANDING.stack,
+        requestedBy: actorOf(req),
+      };
+      const result = await connectorRequest(r, 'POST', r.config.paths.instances, payload);
+      const log = {
+        id: uid('deploy'), at: nowIso(), name, by: actorOf(req),
+        ok: result.ok, httpStatus: result.status,
+        error: result.ok ? '' : result.error, upstream: result.data,
+        manifest: NOVACLOUD_DEPLOY_MANIFEST.name,
+      };
+      await store.mutate((s) => {
+        s.deploymentLog = [...s.deploymentLog.slice(-499), log];
+        s.lastSync.novacloud = { at: nowIso(), lastProvision: log };
+      });
+      if (!result.ok) { sendProxy(res, r, result); return; }
+      res.status(202).json(log);
+    }));
+}

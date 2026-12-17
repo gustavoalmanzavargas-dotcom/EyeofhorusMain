@@ -25,7 +25,10 @@ The current builds are for authorized development and testing. Production, comme
 > unsigned until signing/notarization certificates are in place.
 > Anything not yet real returns an honest not-implemented /
 > not-configured result. See
-> [`docs/FEATURE_MATRIX.md`](docs/FEATURE_MATRIX.md) for the
+> [`docs/FEATURE_MATRIX.md`](docs/FEATURE_MATRIX.md) and
+> [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) (Cyverax Nova integrations:
+> Horus Support tickets, Nexus RMM, LightNas backup, NovaCloud deployment)
+> for the
 > per-feature truth table — nothing there is labeled production
 > unless it is verified working.
 
