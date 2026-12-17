@@ -1,0 +1,75 @@
+# Eyeofhorus on NovaCloud (Cyverax Solutions / Cyverax Nova stack).
+# NovaCloud provisions the instance on rented bare metal (OVHcloud first);
+# this compose stack is what runs inside that instance.
+# Run from the repository root so the app build context resolves:
+#   JWT_SECRET=... ADMIN_EMAIL=... ADMIN_PASSWORD=... POSTGRES_PASSWORD=... \
+#     docker compose -f deploy/novacloud/docker-compose.yml up -d --build
+# All secrets come from the environment / NovaCloud secret store; nothing
+# secret is committed here. See deploy/novacloud/README.md (runbook).
+services:
+  eyeofhorus:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: eyeofhorus:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATABASE_URL: postgres://eyeofhorus:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/eyeofhorus
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL is required}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
+      ADMIN_NAME: ${ADMIN_NAME:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      AGENT_ENROLLMENT_KEY: ${AGENT_ENROLLMENT_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      HORUS_SUPPORT_URL: ${HORUS_SUPPORT_URL:-}
+      HORUS_SUPPORT_API_KEY: ${HORUS_SUPPORT_API_KEY:-}
+      HORUS_SUPPORT_WEBHOOK_SECRET: ${HORUS_SUPPORT_WEBHOOK_SECRET:-}
+      NEXUS_RMM_URL: ${NEXUS_RMM_URL:-}
+      NEXUS_RMM_API_KEY: ${NEXUS_RMM_API_KEY:-}
+      LIGHTNAS_URL: ${LIGHTNAS_URL:-}
+      LIGHTNAS_API_KEY: ${LIGHTNAS_API_KEY:-}
+      BACKUP_S3_ACCESS_KEY: ${BACKUP_S3_ACCESS_KEY:-}
+      BACKUP_S3_SECRET_KEY: ${BACKUP_S3_SECRET_KEY:-}
+      EYEOFHORUS_BACKUP_KEY: ${EYEOFHORUS_BACKUP_KEY:-}
+      NOVACLOUD_URL: ${NOVACLOUD_URL:-}
+      NOVACLOUD_API_KEY: ${NOVACLOUD_API_KEY:-}
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    volumes:
+      - eyeofhorus-data:/app/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: eyeofhorus
+      POSTGRES_USER: eyeofhorus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - eyeofhorus-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eyeofhorus -d eyeofhorus"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  eyeofhorus-data:
+  eyeofhorus-postgres:

@@ -40,6 +40,7 @@ Windows/macOS rows stay PARTIAL until tested on real machines.
 | Alerting | Webhook/email/Slack/Teams/PagerDuty/Jira senders wired into the pipeline (secrets masked) | **WORKING** when configured |
 | Identity & access | Real login accounts (create/disable/delete removes login), role enforcement (viewer read-only, admin gates), API-key ingest scoping | **WORKING** |
 | Integrations | LDAPS/SAML/Jira/chat/syslog/cloud config storage; connection tests | Config **PARTIAL**; execution **IN PROGRESS** |
+| Cyverax Nova integrations | Horus Support tickets (queue/retry/webhook), Nexus RMM REST connector, LightNas Tier-3 S3 preset + inventory hook, NovaCloud provisioning surface + deploy manifest (`docs/INTEGRATIONS.md`) | **PARTIAL** — connection-ready, mock-verified; live when Gustavo provides URLs/keys/API specs |
 | Multi-instance | Instance records + per-account instance access control | **PARTIAL** (full MSSP tenancy **PLANNED**) |
 | Suites / MDM / Archive / Backup / Pentest | Cyverax suites + per-instance licensing/overage, MDM enrollment/policy/commands, email archiving (ingest/retention/search/legal hold), Tier-3 encrypted backup + restore test, external+internal penetration-testing module | **WORKING** server-side; native iOS/Android MDM needs Apple/Google programs; payment collection needs payment-provider keys |
 | HORUS AWARE | Security awareness training & phishing simulations | **PLANNED** |

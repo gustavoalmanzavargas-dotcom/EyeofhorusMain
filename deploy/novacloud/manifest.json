@@ -1,0 +1,52 @@
+{
+  "name": "eyeofhorus-on-novacloud",
+  "company": "Cyverax Solutions",
+  "stack": "Cyverax Nova",
+  "description": "Eyeofhorus (Horus) instance deployed through NovaCloud on rented bare metal (OVHcloud first). NovaCloud provisions the instance; the compose stack in this directory is what runs inside it.",
+  "target": { "platform": "novacloud", "host": "ovh-bare-metal", "os": "linux-x64" },
+  "services": [
+    {
+      "name": "eyeofhorus",
+      "image": "eyeofhorus:local",
+      "build": ".",
+      "ports": ["3000:3000"],
+      "restart": "unless-stopped",
+      "dependsOn": ["postgres"],
+      "healthcheck": "GET /api/ready",
+      "volumes": ["eyeofhorus-data:/app/data"]
+    },
+    {
+      "name": "postgres",
+      "image": "postgres:16-alpine",
+      "ports": ["127.0.0.1:5432:5432"],
+      "restart": "unless-stopped",
+      "volumes": ["eyeofhorus-postgres:/var/lib/postgresql/data"],
+      "healthcheck": "pg_isready -U eyeofhorus -d eyeofhorus"
+    }
+  ],
+  "requiredEnv": [
+    "JWT_SECRET", "ADMIN_EMAIL", "ADMIN_PASSWORD", "POSTGRES_PASSWORD",
+    "DATABASE_URL"
+  ],
+  "optionalEnv": [
+    "GEMINI_API_KEY", "AGENT_ENROLLMENT_KEY", "CORS_ORIGINS", "TRUST_PROXY",
+    "HORUS_SUPPORT_URL", "HORUS_SUPPORT_API_KEY", "HORUS_SUPPORT_WEBHOOK_SECRET",
+    "NEXUS_RMM_URL", "NEXUS_RMM_API_KEY", "LIGHTNAS_URL", "LIGHTNAS_API_KEY",
+    "BACKUP_S3_ACCESS_KEY", "BACKUP_S3_SECRET_KEY", "EYEOFHORUS_BACKUP_KEY",
+    "NOVACLOUD_URL", "NOVACLOUD_API_KEY"
+  ],
+  "networking": {
+    "publicPorts": [443],
+    "notes": "Terminate TLS at a reverse proxy in front of port 3000; PostgreSQL stays on localhost/compose network only; set TRUST_PROXY=1 only behind that proxy."
+  },
+  "backup": {
+    "tier": 3,
+    "target": "lightnas-s3",
+    "notes": "Apply the LightNas S3 preset (POST /api/integrations/lightnas/backup-preset) and escrow EYEOFHORUS_BACKUP_KEY outside the host."
+  },
+  "files": [
+    "deploy/novacloud/docker-compose.yml",
+    "deploy/novacloud/manifest.json",
+    "deploy/novacloud/README.md"
+  ]
+}

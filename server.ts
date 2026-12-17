@@ -61,6 +61,7 @@ import {
   clearComplianceState, getPasswordMinLength,
 } from './server/compliance';
 import { registerSuitesModules } from './server/suitesRegister';
+import { registerCyveraxNovaIntegrations } from './server/integrations';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
   resetAgentChannel, enrichAgent,
@@ -901,6 +902,8 @@ async function startServer() {
     // MDM device endpoints and the email-archive journaling webhook carry
     // their own token/secret authentication inside their modules.
     if (req.path.startsWith('/mdm/device/') || req.path === '/archive/ingest/webhook') return next();
+    // Horus Support status webhook carries its own shared-secret auth.
+    if (req.method === 'POST' && req.path === '/support/webhook') return next();
 
     const agentKey = req.get('x-agent-key') || '';
     const isAgentRoute =
@@ -2604,6 +2607,16 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   // penetration testing (server/suites*.ts, mdm.ts, archive.ts, backup.ts,
   // pentest.ts). Operator-authenticated by the middleware above.
   registerSuitesModules(app, () => agents);
+
+  // Cyverax Nova integrations: Horus Support tickets, Nexus RMM, LightNas,
+  // NovaCloud (server/integrations.ts). Operator-authenticated by the
+  // middleware above except the Horus Support webhook (own secret).
+  registerCyveraxNovaIntegrations(app, {
+    getAgents: () => agents,
+    getCases: () => cases,
+    getAlerts: () => securityAlerts,
+    getInstances: () => instances,
+  });
 
   // Unknown API routes get a JSON 404, not the SPA shell.
   app.use('/api', apiNotFound);
