@@ -1,0 +1,194 @@
+import crypto from 'crypto';
+import argon2 from 'argon2';
+import { getDb } from './db/index';
+import { getStateValue, setStateValue } from './db/stateStore';
+
+// ---------------------------------------------------------------------------
+// Local operator authentication (replaces Firebase Auth).
+//
+// Accounts live in the `auth_users` table in whichever database is
+// configured (PostgreSQL primary; SQL Server / MySQL / SQLite supported).
+// Passwords are hashed with argon2id. Sessions are server-issued HS256
+// JWTs verified by the /api middleware in server.ts; the signing secret
+// comes from JWT_SECRET (or AUTH_SECRET) and, if unset, is generated once
+// and stored in the database so sessions survive restarts. Set JWT_SECRET
+// explicitly in production.
+//
+// First admin: set ADMIN_EMAIL + ADMIN_PASSWORD (seeded on boot if the
+// account does not exist yet) or run `npm run create-admin`.
+// Public sign-up is OFF by default: registration is allowed only when
+// ALLOW_PUBLIC_SIGNUP=true or the email is on ALLOWED_USER_EMAILS.
+// ---------------------------------------------------------------------------
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  disabled: boolean;
+  createdAt: string;
+}
+
+function toAuthUser(row: any): AuthUser {
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name || '',
+    role: row.role || 'operator',
+    disabled: !!row.disabled,
+    createdAt: row.created_at,
+  };
+}
+
+export async function findAuthUserByEmail(email: string): Promise<any | null> {
+  const row = await getDb()('auth_users')
+    .where({ email: email.trim().toLowerCase() })
+    .first();
+  return row || null;
+}
+
+export async function findAuthUserById(id: string): Promise<AuthUser | null> {
+  const row = await getDb()('auth_users').where({ id }).first();
+  return row ? toAuthUser(row) : null;
+}
+
+export async function countAuthUsers(): Promise<number> {
+  const rows = await getDb()('auth_users').count({ n: '*' });
+  return Number((rows[0] as any)?.n || 0);
+}
+
+export async function createAuthUser(input: {
+  email: string;
+  password: string;
+  name?: string;
+  role?: string;
+}): Promise<AuthUser> {
+  const email = input.email.trim().toLowerCase();
+  const now = new Date().toISOString();
+  const row = {
+    id: crypto.randomUUID(),
+    email,
+    name: (input.name || email.split('@')[0]).trim(),
+    password_hash: await argon2.hash(input.password),
+    role: input.role || 'operator',
+    disabled: 0,
+    created_at: now,
+    updated_at: now,
+  };
+  await getDb()('auth_users').insert(row);
+  return toAuthUser(row);
+}
+
+export async function setAuthUserPassword(email: string, password: string): Promise<boolean> {
+  const updated = await getDb()('auth_users')
+    .where({ email: email.trim().toLowerCase() })
+    .update({
+      password_hash: await argon2.hash(password),
+      updated_at: new Date().toISOString(),
+    });
+  return updated > 0;
+}
+
+/** Verify email+password. Returns the user, or null (never reveals which part failed). */
+export async function verifyCredentials(email: string, password: string): Promise<AuthUser | null> {
+  const row = await findAuthUserByEmail(email);
+  if (!row || row.disabled) {
+    // Spend comparable time hashing so response timing does not reveal
+    // whether the account exists.
+    await argon2.hash(password).catch(() => undefined);
+    return null;
+  }
+  const ok = await argon2.verify(row.password_hash, password).catch(() => false);
+  return ok ? toAuthUser(row) : null;
+}
+
+// --- Session tokens (HS256 JWT, issued and verified by this server) ---
+
+let cachedSecret: string | null = null;
+
+async function authSecret(): Promise<string> {
+  if (cachedSecret) return cachedSecret;
+  const fromEnv = process.env.JWT_SECRET || process.env.AUTH_SECRET;
+  if (fromEnv) {
+    cachedSecret = fromEnv;
+    return cachedSecret;
+  }
+  const stored = await getStateValue<string>('authSecret');
+  if (stored) {
+    cachedSecret = stored;
+    return cachedSecret;
+  }
+  cachedSecret = crypto.randomBytes(48).toString('base64url');
+  await setStateValue('authSecret', cachedSecret);
+  console.warn(
+    '[Eyeofhorus] JWT_SECRET is not set; generated a signing secret and stored it in the database. ' +
+      'Set JWT_SECRET explicitly in production.'
+  );
+  return cachedSecret;
+}
+
+function base64UrlJson(segment: string): any {
+  return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
+}
+
+export async function issueToken(user: AuthUser): Promise<string> {
+  const ttlHours = Number(process.env.AUTH_TOKEN_TTL_HOURS || 12);
+  const now = Math.floor(Date.now() / 1000);
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      iat: now,
+      exp: now + Math.max(1, ttlHours) * 3600,
+    })
+  ).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', await authSecret())
+    .update(`${header}.${payload}`)
+    .digest('base64url');
+  return `${header}.${payload}.${signature}`;
+}
+
+export async function verifyToken(token: string): Promise<any> {
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('Malformed token');
+  const header = base64UrlJson(parts[0]);
+  if (header.alg !== 'HS256') throw new Error('Unexpected token header');
+  const expected = crypto
+    .createHmac('sha256', await authSecret())
+    .update(`${parts[0]}.${parts[1]}`)
+    .digest();
+  const presented = Buffer.from(parts[2], 'base64url');
+  if (presented.length !== expected.length || !crypto.timingSafeEqual(presented, expected)) {
+    throw new Error('Bad signature');
+  }
+  const payload = base64UrlJson(parts[1]);
+  const now = Math.floor(Date.now() / 1000);
+  if (!payload.sub || typeof payload.sub !== 'string') throw new Error('Missing subject');
+  if (typeof payload.exp !== 'number' || payload.exp < now - 30) throw new Error('Token expired');
+  if (typeof payload.iat !== 'number' || payload.iat > now + 30) throw new Error('Token issued in the future');
+  return payload;
+}
+
+/**
+ * Seed the first admin from ADMIN_EMAIL / ADMIN_PASSWORD if configured and
+ * the account does not exist yet. Never overwrites an existing password.
+ */
+export async function seedAdminFromEnv(): Promise<AuthUser | null> {
+  const email = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD || '';
+  if (!email || !password) return null;
+  const existing = await findAuthUserByEmail(email);
+  if (existing) return toAuthUser(existing);
+  const admin = await createAuthUser({
+    email,
+    password,
+    name: process.env.ADMIN_NAME || email.split('@')[0],
+    role: 'admin',
+  });
+  console.log(`[Eyeofhorus] Seeded admin account ${email} from ADMIN_EMAIL/ADMIN_PASSWORD.`);
+  return admin;
+}

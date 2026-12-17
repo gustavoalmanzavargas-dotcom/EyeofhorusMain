@@ -1,0 +1,80 @@
+// Local operator authentication client (replaces Firebase Auth).
+// The server issues a JWT from POST /api/auth/login; it is stored locally
+// and attached to API calls by authFetch in services/api.ts. A stored
+// token alone never grants access -- App.tsx validates it against
+// GET /api/auth/me on load, and the server verifies it on every request.
+
+export interface OperatorUser {
+  email: string;
+  name: string;
+  uid?: string;
+  role?: string;
+}
+
+const TOKEN_KEY = 'eoh_auth_token';
+const USER_KEY = 'eoh_operator_user';
+
+export function getAuthToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function clearSession() {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+
+function storeSession(token: string, user: OperatorUser) {
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+
+async function authRequest(path: string, body?: Record<string, any>): Promise<any> {
+  const token = getAuthToken();
+  const res = await fetch(path, {
+    method: body ? 'POST' : 'GET',
+    headers: {
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || 'Authentication failed. Please check your credentials and try again.');
+  }
+  return data;
+}
+
+export async function login(email: string, password: string): Promise<OperatorUser> {
+  const data = await authRequest('/api/auth/login', { email, password });
+  storeSession(data.token, data.user);
+  return data.user;
+}
+
+export async function register(email: string, password: string, name?: string): Promise<OperatorUser> {
+  const data = await authRequest('/api/auth/register', { email, password, name });
+  storeSession(data.token, data.user);
+  return data.user;
+}
+
+/** Validate the stored session against the server; null when signed out. */
+export async function fetchCurrentUser(): Promise<OperatorUser | null> {
+  if (!getAuthToken()) return null;
+  try {
+    const data = await authRequest('/api/auth/me');
+    localStorage.setItem(USER_KEY, JSON.stringify(data.user));
+    return data.user;
+  } catch {
+    clearSession();
+    return null;
+  }
+}
+
+export async function logout(): Promise<void> {
+  try {
+    await authRequest('/api/auth/logout', {});
+  } catch {
+    // Stateless token: local cleanup below is what signs the operator out.
+  }
+  clearSession();
+}

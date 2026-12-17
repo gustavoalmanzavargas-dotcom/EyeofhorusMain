@@ -2,25 +2,16 @@ import {
   DashboardData, Alert, Vulnerability, FimEvent, MitreItem, Agent, User, Role, Policy, InventoryData, IpLists,
   ScaPolicy, PersistentFoothold, RansomwareCanary, DnsQueryLog, ThreatIntelHash
 } from '../types';
-import { 
-  auth,
-  getAgentsFromFirestore, 
-  saveAgentToFirestore, 
-  deleteAgentFromFirestore 
-} from './firebase';
+import { getAuthToken } from './auth';
 
 const API_BASE = '/api';
 
-// Attach the signed-in user's Firebase ID token to every API call; the
+// Attach the signed-in operator's session token to every API call; the
 // server requires it on all /api/* routes except GET /api/health.
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
-  try {
-    const token = await auth.currentUser?.getIdToken();
-    if (token) headers.set('Authorization', `Bearer ${token}`);
-  } catch (e) {
-    console.warn('Could not get Firebase ID token for API call:', e);
-  }
+  const token = getAuthToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
   return fetch(input, { ...init, headers });
 }
 
@@ -108,52 +99,7 @@ export const api = {
 
   // Agents
   async getAgents(): Promise<Agent[]> {
-    let serverAgents: Agent[] = [];
-    try {
-      serverAgents = await handleResponse<Agent[]>(await authFetch(`${API_BASE}/agents`));
-    } catch (e) {
-      console.warn('Backend /api/agents unreachable, fallback:', e);
-    }
-
-    let firestoreAgents: any[] = [];
-    try {
-      firestoreAgents = await getAgentsFromFirestore();
-    } catch (e) {
-      console.warn('Firestore agents load notice:', e);
-    }
-
-    // Merge agents from server and Firestore by ID
-    const agentMap = new Map<string, Agent>();
-
-    for (const a of serverAgents) {
-      if (a && a.id) {
-        agentMap.set(String(a.id), a);
-      }
-    }
-
-    for (const f of firestoreAgents) {
-      if (f && f.id) {
-        const idStr = String(f.id);
-        const existing = agentMap.get(idStr);
-        if (!existing) {
-          const formatted: Agent = {
-            id: idStr,
-            name: f.name || `agent-${idStr}`,
-            ip: f.ip || '127.0.0.1',
-            os: f.os || 'Linux',
-            version: f.version || '4.4.1',
-            status: f.status || 'Active',
-            dateAdded: f.dateAdded || new Date().toISOString().split('T')[0],
-            key: f.key || 'eoh_reg_persisted'
-          };
-          agentMap.set(idStr, formatted);
-        } else {
-          agentMap.set(idStr, { ...existing, ...f });
-        }
-      }
-    }
-
-    return Array.from(agentMap.values());
+    return handleResponse<Agent[]>(await authFetch(`${API_BASE}/agents`));
   },
 
   async createAgent(agent: Partial<Agent>): Promise<Agent> {
@@ -162,7 +108,6 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(agent)
     }));
-    await saveAgentToFirestore(created);
     return created;
   },
 
@@ -172,7 +117,6 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates)
     }));
-    await saveAgentToFirestore(updated);
     return updated;
   },
 
@@ -180,7 +124,6 @@ export const api = {
     const res = await handleResponse<{ success: boolean }>(await authFetch(`${API_BASE}/agents/${id}`, {
       method: 'DELETE'
     }));
-    await deleteAgentFromFirestore(id);
     return res;
   },
 
