@@ -36,7 +36,7 @@ export const migrations: Migration[] = [
           t.string('id', 64).primary();
           t.string('email', 320).notNullable().unique();
           t.string('name', 255).notNullable().defaultTo('');
-          t.text('password_hash').notNullable();
+          t.text('password_hash', 'longtext').notNullable();
           t.string('role', 64).notNullable().defaultTo('operator');
           t.integer('disabled').notNullable().defaultTo(0);
           t.string('created_at', 64).notNullable();
@@ -47,7 +47,7 @@ export const migrations: Migration[] = [
         await knex.schema.createTable('documents', (t) => {
           t.string('collection', 128).notNullable();
           t.string('id', 255).notNullable();
-          t.text('data').notNullable();
+          t.text('data', 'longtext').notNullable();
           t.integer('sort_order').notNullable().defaultTo(0);
           t.string('updated_at', 64).notNullable();
           t.primary(['collection', 'id']);
@@ -57,7 +57,7 @@ export const migrations: Migration[] = [
       if (!(await knex.schema.hasTable('app_state'))) {
         await knex.schema.createTable('app_state', (t) => {
           t.string('key', 191).primary();
-          t.text('value').notNullable();
+          t.text('value', 'longtext').notNullable();
           t.string('updated_at', 64).notNullable();
         });
       }

@@ -5,7 +5,7 @@
 
 ## 🚀 PHASE 1 — FOUNDATION & CORE ARCHITECTURE (COMPLETED)
 * ✅ Multi-Tenant Database Architecture & Session Security
-* ✅ Firebase Auth & RBAC Permissions System
+* ✅ Local Auth (argon2 + JWT) & RBAC Permissions System — PostgreSQL/SQL Server/MySQL/SQLite via Knex
 * ✅ Audit Logging & API Gateway Framework
 
 ## 📡 PHASE 2 — TELEMETRY & INGESTION (COMPLETED)
