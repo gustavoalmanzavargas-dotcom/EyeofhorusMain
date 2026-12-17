@@ -1,0 +1,264 @@
+// Neural engine HTTP API. Uniform triage surface usable by Eyeofhorus
+// itself, Horus Support ticketing and every other Cyverax Nova app:
+// POST /api/neural/triage with any alert/ticket/event-shaped record
+// returns severity 1-10; 1-6 is auto-handled by the AI, 7+ escalates to
+// Gustavo with full context. Operator JWT or an ingestion API key
+// (scope 'ingest'/'neural') may call the scoring/triage endpoints.
+import {
+  initNeural, neuralStatus, trainAll, trainAnomaly, scoreEvent, scoreFile,
+  escalate, addFeedback, feedbackForAlert, anomalyScan, complianceSuggestion,
+  getNeuralState, logAction, type NeuralContext,
+} from './engine';
+import { extractFileFeatures, extractEventFeatures } from './features';
+import { CHECK_BY_ID } from '../complianceCatalog';
+
+const MAX_FILE_BYTES = 16 * 1024 * 1024;
+
+function decodeFile(body: any): Buffer | null {
+  if (typeof body?.contentBase64 === 'string') {
+    const buf = Buffer.from(body.contentBase64, 'base64');
+    return buf.length <= MAX_FILE_BYTES ? buf : null;
+  }
+  if (typeof body?.content === 'string') return Buffer.from(body.content, 'utf8');
+  return null;
+}
+
+export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
+  initNeural(ctx);
+  const state = () => getNeuralState();
+  const inScope = (req: any, r: any) =>
+    req.instanceId === 'all'
+      ? (!req.allowedInstances || req.allowedInstances.includes(r.instanceId || 'default'))
+      : (r.instanceId || 'default') === (req.instanceId || 'default');
+  const requireAdmin = (req: any, res: any) => {
+    if (req.auth?.role !== 'admin') {
+      res.status(403).json({ error: 'Forbidden: administrator role required' });
+      return false;
+    }
+    return true;
+  };
+
+  app.get('/api/neural/status', (_req: any, res: any) => res.json(neuralStatus()));
+
+  app.get('/api/neural/models', (_req: any, res: any) => {
+    const s = neuralStatus();
+    res.json({ current: s.models, history: state().history });
+  });
+
+  // Training pipeline: bootstrap seed + analyst feedback + imported labeled
+  // datasets (+ real telemetry for the anomaly baseline). Admin only.
+  app.post('/api/neural/train', (req: any, res: any) => {
+    if (!requireAdmin(req, res)) return;
+    const cards = trainAll();
+    logAction('model.train.requested', { by: req.auth?.email || '' });
+    res.json({ trained: cards, status: neuralStatus() });
+  });
+
+  // Import a labeled dataset (e.g. a public corpus converted to feature
+  // vectors, or labeled files/events). Samples: {kind, label, features[] |
+  // contentBase64+filename | event}. Provenance is recorded per sample.
+  app.post('/api/neural/datasets/import', (req: any, res: any) => {
+    if (!requireAdmin(req, res)) return;
+    const samples = Array.isArray(req.body?.samples) ? req.body.samples : null;
+    if (!samples) return res.status(400).json({ error: 'samples[] is required' });
+    const source = `imported-dataset:${String(req.body?.dataset || 'unnamed').slice(0, 80)}`;
+    let imported = 0; const errors: string[] = [];
+    for (const [i, s] of samples.entries()) {
+      try {
+        const kind = s.kind === 'malware' ? 'malware' : 'triage';
+        const y = (s.label === 1 || /malicious|true|escalat|positive/i.test(String(s.label))) ? 1 : 0;
+        let x: number[] | null = null;
+        if (Array.isArray(s.features)) x = s.features.map(Number);
+        else if (kind === 'malware') {
+          const buf = decodeFile(s);
+          if (buf) x = extractFileFeatures(buf, s.filename || '').vector;
+        } else if (s.event || s.record) x = extractEventFeatures(s.event || s.record).vector;
+        if (!x || x.some((v: number) => !Number.isFinite(v))) { errors.push(`sample ${i}: no usable features`); continue; }
+        addFeedback(kind, x, y as 0 | 1, source, s.ref || '', s.note || '', { deferRetrain: true });
+        imported++;
+      } catch (e: any) { errors.push(`sample ${i}: ${e?.message || e}`); }
+    }
+    res.status(201).json({ imported, errors, source,
+      note: 'Imported samples join the next training run (auto-retrain threshold applies). POST /api/neural/train to retrain now.' });
+  });
+
+  // --- Inference -----------------------------------------------------------
+  app.post('/api/neural/score/event', (req: any, res: any) => {
+    const decision = scoreEvent(req.body?.event || req.body || {});
+    logAction('score.event', { severity: decision.severity, action: decision.action, by: req.auth?.email || req.auth?.apiKeyName || '' });
+    res.json(decision);
+  });
+
+  app.post('/api/neural/score/file', (req: any, res: any) => {
+    const buf = decodeFile(req.body || {});
+    if (!buf) return res.status(400).json({ error: `contentBase64 (max ${MAX_FILE_BYTES} bytes) or content is required` });
+    const verdict = scoreFile(buf, String(req.body?.filename || ''));
+    logAction('score.file', { sha256: verdict.sha256, verdict: verdict.verdict, severity: verdict.severity });
+    res.json(verdict);
+  });
+
+  app.post('/api/neural/score/batch', (req: any, res: any) => {
+    const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : null;
+    if (!items) return res.status(400).json({ error: 'items[] is required (max 500)' });
+    res.json({ results: items.map((item: any) => scoreEvent(item)) });
+  });
+
+  // --- Uniform white-noise triage (alerts, tickets, any Nova app) ----------
+  const triageOne = async (req: any, record: any) => {
+    const decision = scoreEvent(record);
+    const audit = logAction(`triage.${decision.action}`, {
+      source: record.source || 'api', title: record.title || record.rule || record.subject || '',
+      severity: decision.severity, reasons: decision.reasons,
+      instanceId: req.instanceId || record.instanceId || 'default',
+    });
+    let escalation: any = null;
+    if (decision.action === 'escalate') {
+      escalation = await escalate(
+        { ...record, id: record.id || audit.id, rule: record.rule || record.title || record.subject || 'Escalated item',
+          instanceId: req.instanceId || record.instanceId || 'default' },
+        decision, { sourceRecord: record });
+    }
+    return {
+      ...decision, auditId: audit.id,
+      disposition: decision.action === 'escalate'
+        ? 'Escalated to Gustavo with full context (severity 7+ policy).'
+        : decision.action === 'suppress'
+          ? 'Suppressed as white noise by the AI; retained and searchable in the AI action log (never silently dropped).'
+          : 'Auto-handled by the AI (severity 1-6 policy); logged for audit.',
+      suggestedResolution: decision.action === 'escalate' ? null : [
+        'AI reviewed the record and scored it below the escalation threshold.',
+        'No human action required unless the pattern repeats or severity rises.',
+        'Disagree? Submit analyst feedback (POST /api/neural/feedback) and the model retrains on it.',
+      ],
+      escalation,
+    };
+  };
+
+  app.post('/api/neural/triage', async (req: any, res: any) => {
+    const record = req.body?.record || req.body?.ticket || req.body?.event || req.body || {};
+    res.json(await triageOne(req, record));
+  });
+
+  app.post('/api/neural/triage/batch', async (req: any, res: any) => {
+    const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : null;
+    if (!items) return res.status(400).json({ error: 'items[] is required (max 500)' });
+    const results = [];
+    for (const item of items) results.push(await triageOne(req, item));
+    const summary = {
+      total: results.length,
+      suppressed: results.filter((r) => r.action === 'suppress').length,
+      autoHandled: results.filter((r) => r.action === 'auto-handle').length,
+      escalated: results.filter((r) => r.action === 'escalate').length,
+    };
+    res.json({ summary, results });
+  });
+
+  // --- Analyst feedback loop -------------------------------------------------
+  app.post('/api/neural/feedback', (req: any, res: any) => {
+    const { alertId, disposition, note, kind, label, filename } = req.body || {};
+    if (!disposition && label === undefined)
+      return res.status(400).json({ error: 'disposition (true_positive|false_positive) or label is required' });
+    if (alertId) {
+      const alert = ctx.getAlerts().find((a) => a.id === alertId && inScope(req, a));
+      if (!alert) return res.status(404).json({ error: 'Alert not found' });
+      const { sample, retrained } = feedbackForAlert(alert, String(disposition || label), note || '');
+      alert.neuralFeedback = { disposition: disposition || label, by: req.auth?.email || '', at: new Date().toISOString() };
+      return res.status(201).json({ recorded: sample.id, kind: 'triage', retrained: retrained?.map((c) => c.version) || null });
+    }
+    if (kind === 'malware') {
+      const buf = decodeFile(req.body || {});
+      if (!buf) return res.status(400).json({ error: 'contentBase64 or content is required for file feedback' });
+      const y = (label === 1 || /malicious|true/i.test(String(disposition || label))) ? 1 : 0;
+      const { sample, retrained } = addFeedback('malware',
+        extractFileFeatures(buf, filename || '').vector, y as 0 | 1,
+        'analyst-feedback', '', note || String(disposition || ''));
+      return res.status(201).json({ recorded: sample.id, kind: 'malware', retrained: retrained?.map((c) => c.version) || null });
+    }
+    const record = req.body?.record || req.body?.event;
+    if (!record) return res.status(400).json({ error: 'alertId, or kind=malware with file content, or record/event is required' });
+    const y = (label === 1 || /true|escalat|malicious/i.test(String(disposition || label))) ? 1 : 0;
+    const { sample, retrained } = addFeedback('triage',
+      extractEventFeatures(record).vector, y as 0 | 1, 'analyst-feedback', '', note || String(disposition || ''));
+    return res.status(201).json({ recorded: sample.id, kind: 'triage', retrained: retrained?.map((c) => c.version) || null });
+  });
+
+  // --- Auditability: every AI action, suppressed items searchable -----------
+  app.get('/api/neural/actions', (req: any, res: any) => {
+    const q = String(req.query.q || '').toLowerCase();
+    const action = String(req.query.action || '');
+    let list = state().actions.filter((a) => inScope(req, a) || !a.instanceId);
+    if (action) list = list.filter((a) => a.action === action || a.action.startsWith(action));
+    if (q) list = list.filter((a) => JSON.stringify(a).toLowerCase().includes(q));
+    res.json({ total: list.length, actions: list.slice(0, Math.min(1000, Number(req.query.limit) || 200)) });
+  });
+
+  app.get('/api/neural/suppressed', (req: any, res: any) => {
+    const q = String(req.query.q || '').toLowerCase();
+    let list = ctx.getAlerts().filter((a) => a.status === 'AI-Suppressed' && inScope(req, a));
+    if (q) list = list.filter((a) => JSON.stringify(a).toLowerCase().includes(q));
+    res.json({ total: list.length, suppressed: list,
+      note: 'Suppressed alerts are retained in full and searchable; nothing is silently dropped.' });
+  });
+
+  app.get('/api/neural/escalations', (req: any, res: any) => {
+    res.json(state().escalations.filter((e) => inScope(req, e)));
+  });
+
+  // --- Behavioral anomaly detection ------------------------------------------
+  app.post('/api/neural/anomaly/scan', (req: any, res: any) => {
+    res.json(anomalyScan(Number(req.body?.threshold) || 0.65));
+  });
+  app.get('/api/neural/anomalies', (_req: any, res: any) => res.json(anomalyScan()));
+
+  // --- Compliance remediation suggestions --------------------------------------
+  app.post('/api/neural/compliance/suggest', async (req: any, res: any) => {
+    const checkDef = req.body?.checkId ? CHECK_BY_ID.get(req.body.checkId) : undefined;
+    if (req.body?.checkId && !checkDef)
+      return res.status(404).json({ error: `Unknown compliance check "${req.body.checkId}"` });
+    const suggestion: any = complianceSuggestion(req.body || {}, checkDef);
+    if (req.body?.enrich === true) suggestion.gemini = await geminiEnrich(ctx,
+      `Compliance gap: ${suggestion.title} (status ${suggestion.status}). ` +
+      `Local suggestion steps: ${suggestion.steps.map((s: any) => s.step).join(' ')} ` +
+      'Add concise, concrete remediation detail. Do not claim any action was taken.');
+    res.json(suggestion);
+  });
+
+  // --- Optional Gemini enrichment (labelled; engine works without it) --------
+  app.post('/api/neural/enrich', async (req: any, res: any) => {
+    let record = req.body?.record || req.body?.event || null;
+    if (req.body?.alertId) {
+      record = ctx.getAlerts().find((a) => a.id === req.body.alertId && inScope(req, a));
+      if (!record) return res.status(404).json({ error: 'Alert not found' });
+    }
+    if (!record && !req.body?.text)
+      return res.status(400).json({ error: 'alertId, record/event, or text is required' });
+    const local = record ? scoreEvent(record) : null;
+    const gemini = await geminiEnrich(ctx,
+      `Security record: ${JSON.stringify(record || req.body.text).slice(0, 4000)}\n` +
+      (local ? `Local neural engine severity ${local.severity}/10, action ${local.action}, reasons: ${local.reasons.join('; ')}.\n` : '') +
+      'Summarize what this is, likely impact, and next steps. Do not invent facts not in the record.');
+    res.json({
+      source: 'neural-engine (local model)',
+      local, gemini,
+      note: gemini.configured
+        ? 'Gemini text is optional enrichment, labelled as such; the severity/action decision is the local model\'s.'
+        : 'Gemini is not configured (no GEMINI_API_KEY); local model result only. The engine works fully without it.',
+    });
+  });
+}
+
+async function geminiEnrich(ctx: NeuralContext, prompt: string) {
+  const ai = ctx.getAiClient();
+  if (!ai) return { configured: false, source: 'none', text: null,
+    error: 'GEMINI_API_KEY is not set; no Gemini enrichment was generated.' };
+  try {
+    const response = await ai.models.generateContent({ model: 'gemini-2.5-flash', contents: prompt });
+    if (!response.text) return { configured: true, source: 'gemini (optional enrichment)', text: null, error: 'Gemini returned an empty response.' };
+    return { configured: true, source: 'gemini (optional enrichment)', text: response.text };
+  } catch (e: any) {
+    return { configured: true, source: 'gemini (optional enrichment)', text: null,
+      error: `Gemini call failed (${e?.message || e}); local model result stands.` };
+  }
+}
+
+export { trainAnomaly };
