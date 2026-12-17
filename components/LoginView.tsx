@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
 import { login, register } from '../services/auth';
+import { useBranding, BRANDING_ACCENTS } from '../services/branding';
+import { t, useLanguage, setLanguage, Language } from '../services/i18n';
 
 interface LoginViewProps {
   onLoginSuccess: (user: { email: string; name: string; uid?: string }) => void;
@@ -10,6 +12,10 @@ interface LoginViewProps {
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode = 'dark', onThemeChange }) => {
+  const branding = useBranding();
+  const language = useLanguage();
+  const accent = BRANDING_ACCENTS[branding.primaryColor] || BRANDING_ACCENTS.indigo;
+  const orgName = branding.orgName.trim();
   const [isSignUp, setIsSignUp] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -35,11 +41,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
 
     const operatorEmail = email.trim();
     if (!operatorEmail) {
-      setError('Please enter your email address.');
+      setError(t('Please enter your email address.'));
       return;
     }
     if (!password) {
-      setError('Please enter your password.');
+      setError(t('Please enter your password.'));
       return;
     }
     const operatorName = displayName.trim() || operatorEmail.split('@')[0];
@@ -71,7 +77,24 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       <div className="absolute -bottom-40 -right-40 w-96 h-96 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
 
       {/* Top Right Theme Selector */}
-      <div className="absolute top-6 right-6 z-20 flex items-center bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-2xl p-1 shadow-lg backdrop-blur-md">
+      <div className="absolute top-6 right-6 z-20 flex items-center gap-2">
+        <div className="flex items-center bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-2xl p-1 shadow-lg backdrop-blur-md" title={t('Language / Idioma')}>
+          {(['en', 'es'] as Language[]).map((lang) => (
+            <button
+              key={lang}
+              type="button"
+              onClick={() => setLanguage(lang)}
+              className={`px-2.5 py-1.5 rounded-xl text-xs font-black uppercase transition-all ${
+                language === lang
+                  ? 'bg-indigo-600 text-white shadow-md'
+                  : 'text-slate-600 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              {lang}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-2xl p-1 shadow-lg backdrop-blur-md">
         {[
           { id: 'dark', label: 'Dark', icon: <Moon size={14} /> },
           { id: 'light', label: 'Light', icon: <Sun size={14} /> },
@@ -88,9 +111,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             }`}
           >
             {m.icon}
-            <span className="hidden sm:inline">{m.label}</span>
+            <span className="hidden sm:inline">{t(m.label)}</span>
           </button>
         ))}
+        </div>
       </div>
 
       {/* Main Container */}
@@ -101,7 +125,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           <HorusLogo size={76} />
           <div className="space-y-1">
             <h1 className="text-xl font-bold tracking-[0.14em] text-slate-900 dark:text-white uppercase font-sans">
-              EYE OF HORUS
+              {orgName || 'EYE OF HORUS'}
             </h1>
             <div className="flex items-center justify-center gap-2">
               <span className="text-[10px] font-mono font-bold text-slate-500 dark:text-slate-400 tracking-[0.16em] uppercase">
@@ -109,11 +133,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               </span>
               <span className="text-[10px] text-amber-500 font-bold">•</span>
               <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold uppercase">
-                SECURITY CONSOLE
+                {t('SECURITY CONSOLE')}
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 pt-0.5 max-w-xs mx-auto">
-              Security operations console
+              {branding.loginSubtitle.trim() || t('Security operations console')}
             </p>
           </div>
         </div>
@@ -125,14 +149,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             onClick={() => { setIsSignUp(false); setError(null); }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${!isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
-            Operator Sign In
+            {t('Operator Sign In')}
           </button>
           <button
             type="button"
             onClick={() => { setIsSignUp(true); setError(null); }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
-            Register Account
+            {t('Register Account')}
           </button>
         </div>
 
@@ -148,7 +172,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         <form onSubmit={handleSubmit} className="space-y-4">
           {isSignUp && (
             <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">Full Name / Operator ID</label>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Full Name / Operator ID')}</label>
               <div className="relative">
                 <User size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
                 <input
@@ -164,7 +188,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           )}
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">Email Address</label>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Email Address')}</label>
             <div className="relative">
               <Mail size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
               <input
@@ -179,7 +203,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">Password</label>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Password')}</label>
             <div className="relative">
               <Lock size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
               <input
@@ -197,12 +221,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             type="submit"
             disabled={loading}
             className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-3 px-4 rounded-xl shadow-lg shadow-indigo-600/30 flex items-center justify-center transition-all hover:scale-[1.01] active:scale-[0.99] disabled:opacity-50 text-sm"
+            style={branding.primaryColor !== 'indigo' ? { backgroundColor: accent } : undefined}
           >
             {loading ? (
               <Loader2 size={18} className="animate-spin" />
             ) : (
               <>
-                <span>{isSignUp ? 'Create Operator Account' : 'Authenticate & Access Horus Console'}</span>
+                <span>{isSignUp ? t('Create Operator Account') : t('Authenticate & Access Horus Console')}</span>
                 <ArrowRight size={16} className="ml-2" />
               </>
             )}
@@ -210,10 +235,12 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         </form>
 
         {/* Footer info */}
-        <div className="pt-2 text-center text-[11px] text-slate-500 flex items-center justify-center space-x-1">
-          <Shield size={12} className="text-amber-500 dark:text-amber-400" />
-          <span>Cyverax Eye of Horus</span>
-        </div>
+        {!branding.hidePoweredBy && (
+          <div className="pt-2 text-center text-[11px] text-slate-500 flex items-center justify-center space-x-1">
+            <Shield size={12} className="text-amber-500 dark:text-amber-400" />
+            <span>Cyverax Eye of Horus</span>
+          </div>
+        )}
       </div>
     </div>
   );

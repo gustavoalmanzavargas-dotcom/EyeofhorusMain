@@ -25,8 +25,8 @@ export interface AttackItem {
   targetCountry: string;
   targetCountryCode: string;
   targetCity: string;
-  targetLat: number;
-  targetLng: number;
+  targetLat: number | null;
+  targetLng: number | null;
   threatType: 'Botnet C2' | 'Ransomware' | 'Trojan' | 'DDoS' | 'Exploit' | 'Brute Force' | 'Phishing' | 'InfoStealer';
   malwareFamily: string;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
@@ -34,8 +34,8 @@ export interface AttackItem {
   port: number;
   mitreTactic: string;
   mitreTechnique: string;
-  confidence: number;
-  status: 'BLOCKED' | 'MITIGATED' | 'INTERCEPTED' | 'ISOLATED';
+  confidence: number | null;
+  status: 'OBSERVED' | 'BLOCKED' | 'MITIGATED' | 'INTERCEPTED' | 'ISOLATED';
   payloadUrl?: string;
   reporter?: string;
   referenceUrl?: string;
@@ -171,7 +171,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
     try {
       setBlockStatus('Blocking...');
       await api.addBlacklistIp(ip);
-      setBlockStatus(`IP ${ip} added to the blacklist.`);
+      setBlockStatus(`IP ${ip} added to the server blacklist. No firewall push happens until enforcement is connected.`);
       setTimeout(() => {
         setBlockStatus(null);
         setSelectedAttack(null);
@@ -539,11 +539,11 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 GLOBAL THREAT INTERCEPT MAP (MINIMIZED)
               </span>
               <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">
-                8 SENSORS ONLINE
+                {attacks.length} FEED IOCS
               </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-              Live threat telemetry active in background • abuse.ch & SANS feeds synced
+              Threat-feed IOCs from abuse.ch & SANS (observed indicators, not attacks on your network)
             </p>
           </div>
         </div>
@@ -845,8 +845,8 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
 
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
                 <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Target Node</span>
-                <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400 text-sm">{selectedAttack.targetNode}</p>
-                <p className="text-slate-600 dark:text-slate-400">{selectedAttack.targetCity}, {selectedAttack.targetCountry}</p>
+                <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400 text-sm">{selectedAttack.targetNode || 'Not provided by feed'}</p>
+                <p className="text-slate-600 dark:text-slate-400">{selectedAttack.targetCity ? `${selectedAttack.targetCity}, ${selectedAttack.targetCountry}` : 'No target is known for feed IOCs'}</p>
                 <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono font-bold">As reported by the threat feed</p>
               </div>
 
@@ -882,14 +882,14 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
 
             <div className="p-3.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl flex items-center justify-between text-xs">
               <div>
-                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono uppercase font-bold block">Automated Mitigation Status</span>
-                <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
-                  <CheckCircle size={14} className="text-emerald-600 dark:text-emerald-400" />
-                  {selectedAttack.status} — Perimeter Boundary Rule Applied
+                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono uppercase font-bold block">Mitigation Status</span>
+                <span className="font-mono font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
+                  <CheckCircle size={14} className="text-amber-600 dark:text-amber-400" />
+                  {selectedAttack.status} in feed — no perimeter rule applied by this console
                 </span>
               </div>
               <span className="text-[11px] font-mono px-2.5 py-1 rounded-xl bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold">
-                Confidence: {selectedAttack.confidence}%
+                {selectedAttack.confidence != null ? `Confidence: ${selectedAttack.confidence}%` : 'Confidence: not provided by feed'}
               </span>
             </div>
 
@@ -906,7 +906,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 disabled={Boolean(blockStatus)}
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all shadow-sm cursor-pointer"
               >
-                <Lock size={14} /> Add Permanent Firewall Drop
+                <Lock size={14} /> Add to IP Blacklist (record only)
               </button>
               <button
                 onClick={() => setSelectedAttack(null)}

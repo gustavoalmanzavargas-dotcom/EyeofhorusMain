@@ -60,8 +60,8 @@ export const HorusIncidentGraphView: React.FC = () => {
       await api.executeXdrAction(selectedAlert.agentId, 'quarantine_file', 'Malicious payload');
       setActionSuccess(`Active Response request submitted for host ${selectedAlert.agentName || selectedAlert.agent || selectedAlert.agentId}.`);
       await fetchAlerts();
-    } catch (e) {
-      setActionSuccess('Active Response failed. Please try again.');
+    } catch (e: any) {
+      setActionSuccess(e?.message || 'Active Response failed.');
     } finally {
       setIsExecutingAction(false);
     }
@@ -102,7 +102,7 @@ export const HorusIncidentGraphView: React.FC = () => {
           </div>
           <h3 className="text-xl font-bold text-slate-900 dark:text-white">No Active Attack Killchains</h3>
           <p className="text-sm text-slate-500 dark:text-gray-400 max-w-md mx-auto leading-relaxed">
-            No alerts have been returned by the server yet. Connect an agent; when alerts are ingested, correlated attack graphs will reconstruct here.
+            No alerts have been returned by the server yet. Connect an agent; when alerts are ingested they will list here. Correlation is not implemented yet, so alerts are shown in arrival order, not as a reconstructed killchain.
           </p>
         </Card>
       ) : (
@@ -111,9 +111,9 @@ export const HorusIncidentGraphView: React.FC = () => {
           <div className="lg:col-span-2 bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 p-6 shadow-xl space-y-6">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-800 pb-4">
               <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
-                <Network size={18} className="mr-2 text-indigo-500" /> Multi-Vector Killchain Reconstruction
+                <Network size={18} className="mr-2 text-indigo-500" /> Recent Alerts (correlation not implemented yet)
               </h3>
-              <span className="text-[11px] font-mono text-slate-500 dark:text-gray-400">{nodes.length} Correlated Nodes</span>
+              <span className="text-[11px] font-mono text-slate-500 dark:text-gray-400">{nodes.length} Recent Alerts</span>
             </div>
 
             <div className="relative p-6 bg-slate-50 dark:bg-gray-950 rounded-2xl border border-slate-200 dark:border-gray-800/80 space-y-4">
@@ -180,7 +180,7 @@ export const HorusIncidentGraphView: React.FC = () => {
                   </div>
                 </div>
               ) : (
-                <p className="text-xs text-slate-400 italic">Click a node on the killchain graph to inspect evidence.</p>
+                <p className="text-xs text-slate-400 italic">Click an alert to inspect it.</p>
               )}
             </div>
 
@@ -195,7 +195,7 @@ export const HorusIncidentGraphView: React.FC = () => {
                 ) : (
                   <ShieldAlert size={16} className="mr-2" />
                 )}
-                <span>Execute Host Isolation & Threat Neutralization</span>
+                <span>Request Host Quarantine Action</span>
               </button>
             </div>
           </div>
@@ -425,8 +425,9 @@ export const HorusAutomateView: React.FC = () => {
       const res = await api.executePlaybook(id);
       setLastExecutedMessage(`SOAR Playbook '${res.playbook.name}' successfully executed! Action: ${res.playbook.action}`);
       loadPlaybooks();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setLastExecutedMessage(e?.message || 'Playbook execution failed.');
     } finally {
       setExecutingId(null);
     }

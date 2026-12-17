@@ -31,6 +31,10 @@ export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () =
                 </button>
             </PageHeader>
 
+            <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200">
+                Directory records only: adding a user here does not create a login account or password, and deleting one does not disable an existing login. Operator accounts are created by the admin seed / create-admin CLI (or gated registration).
+            </div>
+
             <Table<User> 
                 headers={['Full Name', 'Email Address', 'Assigned Role', 'Actions']} 
                 data={data} 
@@ -62,7 +66,7 @@ export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () =
                     </select>
                 </div>
                 <div className="mt-6 flex justify-end">
-                    <button onClick={handleAddUser} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full text-sm">Create Account</button>
+                    <button onClick={handleAddUser} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full text-sm">Add Directory Record</button>
                 </div>
             </Modal>
         </div>

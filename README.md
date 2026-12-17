@@ -12,12 +12,25 @@ The current builds are for authorized development and testing. Production, comme
 
 ## 🛡️ Core Capabilities
 
-- **Unified Threat Telemetry & SIEM**: Real-time log ingestion, normalized event streams, and behavioral anomaly detection.
-- **MITRE ATT&CK® Matrix Mapping**: Live tactical correlation and technique mapping across active security alerts.
-- **AI-Powered Incident Triaging**: Autonomous incident summarization, severity scoring, and containment playbooks powered by Gemini.
-- **Agent Mesh & Endpoint Monitoring**: Dynamic fleet telemetry with health status, OS tracking, and agent volume distribution.
-- **Dark/Light Mode Theme Architecture**: Theme-adaptive vector iconography and high-contrast accessibility across all security dashboards.
-- **Whitelabel & Multi-Tenant Branding**: Customizable organization seals, MSSP tenant profiles, and custom CSS color schemes.
+> **Honest status (2026-12-17):** Eyeofhorus is under active build-out
+> toward a SOC + XDR + SIEM + advanced-protection platform. The
+> console, auth, databases, installers, branding, cases, and record
+> management below work today; the endpoint agent daemon/command
+> channel, AV scanner with current signatures, SIEM
+> ingestion/correlation pipeline, alerting senders, and RBAC
+> enforcement are **in progress** and their actions return honest
+> not-implemented results until they land. See
+> [`docs/FEATURE_MATRIX.md`](docs/FEATURE_MATRIX.md) for the
+> per-feature truth table — nothing there is labeled production
+> unless it is verified working.
+
+- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (MySQL/SQLite live-tested, SQL Server compile-verified), one-click Linux/Windows installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES core navigation.
+- **Threat-feed map & dashboard**: Dashboard counts from stored alerts; global map of abuse.ch Feodo/URLhaus + SANS DShield IOCs (observed indicators only — no perimeter enforcement is claimed).
+- **SIEM + SOC**: REST/syslog ingestion with normalization, CDB lists, suppression/exception enforcement, rule engine and scheduled detection evaluation, correlation, alert acknowledge/notes, cases, and webhook/email/Slack/Teams/PagerDuty/Jira alerting when configured.
+- **Horus Search (HQL)**: Query parser and Discover explorer over the HSC dataset, with saved queries; dataset population from ingestion is in progress.
+- **Agent enrollment**: Pre-register an agent and enroll a host with one command (hostname/OS/IP reported); the persistent per-OS agent daemon, heartbeat/offline tracking, command channel, and tamper-locked uninstall are in progress.
+- **AI assistant (optional)**: Gemini-backed Oracle and log parser when `GEMINI_API_KEY` is set on the server; honest not-configured replies otherwise.
+- **Branding**: Server-persisted organization name, login subtitle, custom logo, and accent applied to the login screen and sidebar. Multi-instance access control exists; full MSSP tenancy is planned.
 
 ---
 

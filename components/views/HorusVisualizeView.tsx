@@ -11,10 +11,76 @@ export const HorusVisualizeView: React.FC = () => {
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [mitre, setMitre] = useState<MitreItem[]>([]);
 
+  // Each tab reads its own real APIs; nothing is shared filler.
+  const [agents, setAgents] = useState<any[]>([]);
+  const [users, setUsers] = useState<any[]>([]);
+  const [vulns, setVulns] = useState<any[]>([]);
+  const [cases, setCases] = useState<any[]>([]);
+  const [ipLists, setIpLists] = useState<{ blacklist: string[]; whitelist: string[] }>({ blacklist: [], whitelist: [] });
+  const [dnsLogs, setDnsLogs] = useState<any[]>([]);
+  const [threatStats, setThreatStats] = useState<any>(null);
+  const [compliance, setCompliance] = useState<any | null>(null);
+  const [complianceChecked, setComplianceChecked] = useState(false);
+
   useEffect(() => {
     api.getDashboard().then(setDashboard).catch(() => setDashboard(null));
     api.getMitre().then((data) => setMitre(Array.isArray(data) ? data : [])).catch(() => setMitre([]));
+    api.getAgents().then((d) => setAgents(Array.isArray(d) ? d : [])).catch(() => setAgents([]));
+    api.getUsers().then((d) => setUsers(Array.isArray(d) ? d : [])).catch(() => setUsers([]));
+    api.getVulnerabilities().then((d) => setVulns(Array.isArray(d) ? d : [])).catch(() => setVulns([]));
+    api.getCases().then((d) => setCases(Array.isArray(d) ? d : [])).catch(() => setCases([]));
+    api.getIpLists().then((d) => setIpLists(d || { blacklist: [], whitelist: [] })).catch(() => undefined);
+    api.getDnsLogs().then((d) => setDnsLogs(Array.isArray(d) ? d : [])).catch(() => setDnsLogs([]));
+    api.getThreatStats().then(setThreatStats).catch(() => setThreatStats(null));
+    api.probeOptional('/api/compliance/status').then((d) => {
+      setCompliance(d);
+      setComplianceChecked(true);
+    });
   }, []);
+
+  const countBy = (items: any[], key: (item: any) => string) =>
+    Object.entries(items.reduce<Record<string, number>>((acc, item) => {
+      const k = key(item) || 'Unknown';
+      acc[k] = (acc[k] || 0) + 1;
+      return acc;
+    }, {})).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
+
+  const Kpi = ({ label, value, note, tone = 'text-slate-900 dark:text-white' }: any) => (
+    <Card className="p-4 space-y-1">
+      <div className="text-[10px] uppercase font-bold text-slate-400">{label}</div>
+      <div className={`text-2xl font-black font-mono ${tone}`}>{value}</div>
+      <div className="text-[11px] text-slate-400 font-bold">{note}</div>
+    </Card>
+  );
+
+  const Breakdown = ({ title, rows, empty }: { title: string; rows: { name: string; count: number }[]; empty: string }) => {
+    const total = rows.reduce((sum, r) => sum + r.count, 0);
+    return (
+      <Card className="p-6 space-y-4">
+        <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white">{title}</h3>
+        {rows.length === 0 ? (
+          <div className="h-40 flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic text-center">{empty}</div>
+        ) : (
+          <div className="space-y-3 pt-1">
+            {rows.map((row, idx) => {
+              const pct = total > 0 ? Math.round((row.count / total) * 100) : 0;
+              return (
+                <div key={row.name} className="space-y-1">
+                  <div className="flex items-center justify-between text-xs font-mono">
+                    <span className="text-slate-700 dark:text-gray-300 font-bold">{row.name}</span>
+                    <span className="text-slate-500">{row.count} ({pct}%)</span>
+                  </div>
+                  <div className="w-full bg-slate-100 dark:bg-gray-800 h-2 rounded-full overflow-hidden">
+                    <div className={`${barColors[idx % barColors.length]} h-full rounded-full`} style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+    );
+  };
 
   const evolution = dashboard?.alertsEvolution || [];
   const maxEvolution = Math.max(...evolution.map((e) => e.count), 0);
@@ -69,6 +135,7 @@ export const HorusVisualizeView: React.FC = () => {
         </div>
       </PageHeader>
 
+      {activeDashboard === 'soc' && (<>
       {/* KPI Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <Card className="p-4 space-y-1">
@@ -167,6 +234,59 @@ export const HorusVisualizeView: React.FC = () => {
           )}
         </Card>
       </div>
+      </>)}
+
+      {activeDashboard === 'identity' && (<>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <Kpi label="Directory Users" value={users.length} note="Operator directory records" />
+          <Kpi label="Auth Failures" value={dashboard ? dashboard.stats.authFailure.toLocaleString() : 'No data yet'} note="From stored alerts" tone="text-amber-600 dark:text-orange-300" />
+          <Kpi label="Enrolled Agents" value={agents.length} note="Endpoints known to the server" />
+          <Kpi label="Agents Never Connected" value={agents.filter((a) => a.status === 'Never connected').length} note="Pre-registered, not yet enrolled" />
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <Breakdown title="Agents by Status" rows={countBy(agents, (a) => a.status)} empty="No agents yet — deploy an agent to populate identity posture." />
+          <Breakdown title="Agents by Operating System" rows={countBy(agents, (a) => a.os)} empty="No agents yet — deploy an agent to populate identity posture." />
+        </div>
+        <Card className="p-4 text-xs text-slate-500 dark:text-gray-400">
+          Zero-trust policy enforcement is not configured yet; this tab reports directory and agent identity data only.
+        </Card>
+      </>)}
+
+      {activeDashboard === 'network' && (<>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <Kpi label="Blacklisted IPs" value={ipLists.blacklist.length} note="Server record; no firewall push yet" tone="text-red-500" />
+          <Kpi label="Whitelisted IPs" value={ipLists.whitelist.length} note="Server record; no exemption enforced yet" tone="text-emerald-600 dark:text-emerald-400" />
+          <Kpi label="DNS Log Records" value={dnsLogs.length} note="Returned by the server" />
+          <Kpi label="Threat-Feed IOCs" value={threatStats?.totalRealThreatsIndexed ?? 'No data yet'} note="abuse.ch / SANS feed indicators" />
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <Breakdown title="DNS Queries by Category" rows={countBy(dnsLogs, (d) => d.category)} empty="No DNS records yet — connect an agent or DNS source." />
+          <Breakdown title="DNS Queries by Action" rows={countBy(dnsLogs, (d) => d.action)} empty="No DNS records yet — connect an agent or DNS source." />
+        </div>
+        <Card className="p-4 text-xs text-slate-500 dark:text-gray-400">
+          C2 traffic inspection is not configured yet; feed IOCs are observed indicators, not traffic from your network.
+        </Card>
+      </>)}
+
+      {activeDashboard === 'executive' && (<>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <Kpi label="Total Alerts" value={dashboard ? dashboard.stats.totalAlerts.toLocaleString() : 'No data yet'} note="As returned by the server" />
+          <Kpi label="Critical Alerts (Lvl 12+)" value={dashboard ? dashboard.stats.level12Alerts.toLocaleString() : 'No data yet'} note="As returned by the server" tone="text-red-500" />
+          <Kpi label="Open Vulnerabilities" value={vulns.filter((v) => v.status !== 'Patched' && v.status !== 'Fixed').length} note="Records not marked patched" tone="text-amber-600 dark:text-orange-300" />
+          <Kpi label="SOC Cases" value={cases.length} note="Manually tracked cases" />
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <Breakdown title="Vulnerabilities by Severity" rows={countBy(vulns, (v) => v.severity)} empty="No vulnerability records yet." />
+          <Breakdown title="Cases by Status" rows={countBy(cases, (c) => c.status)} empty="No SOC cases yet." />
+        </div>
+        <Card className="p-4 text-xs text-slate-500 dark:text-gray-400">
+          {compliance?.assessed
+            ? `Compliance: last host scan ${compliance.latestScan?.finishedAt ? new Date(compliance.latestScan.finishedAt).toLocaleString() : ''} — see the Compliance view for framework detail.`
+            : complianceChecked
+              ? 'Compliance: no host scan has run yet, so frameworks are NOT ASSESSED and no score is shown. Run a scan in the Compliance view.'
+              : 'Compliance status: checking…'}
+        </Card>
+      </>)}
     </div>
   );
 };

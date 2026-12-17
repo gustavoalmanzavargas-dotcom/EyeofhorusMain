@@ -3,24 +3,82 @@ import {
   ScaPolicy, PersistentFoothold, RansomwareCanary, DnsQueryLog, ThreatIntelHash
 } from '../types';
 import { getAuthToken } from './auth';
+import { notify } from './toast';
+import { t } from './i18n';
 
 const API_BASE = '/api';
 
+// POST endpoints that are queries, not actions: their result renders
+// inline in the view, so a success toast would be noise. Failures
+// still toast (a silent 501 is how dead buttons hid before).
+const QUERY_POST_PATHS = [
+  '/api/oracle/chat',
+  '/api/horus-search/hql',
+  '/api/devtools/test-log',
+  '/api/webroot/threat-intel/lookup',
+  '/api/schema/parse-log',
+];
+const QUERY_POST_RE = /\/api\/horus-detections\/[^/]+\/test$/;
+
+function serverMessage(bodyText: string): string | null {
+  try {
+    const data = JSON.parse(bodyText);
+    if (typeof data?.error === 'string' && data.error) return data.error;
+    if (typeof data?.message === 'string' && data.message) return data.message;
+  } catch {
+    // Plain-text body: use it when it is short enough to be a message.
+    if (bodyText && bodyText.length <= 300 && !bodyText.trimStart().startsWith('<')) return bodyText;
+  }
+  return null;
+}
+
 // Attach the signed-in operator's session token to every API call; the
 // server requires it on all /api/* routes except GET /api/health.
+//
+// Every mutating action (non-GET) surfaces its honest result as a
+// toast: the server's own message verbatim (including 501
+// not-implemented explanations), or a plain completed/saved/deleted
+// note. Pass header 'x-eoh-silent: 1' only when the caller reports
+// the outcome itself (e.g. branding, notification-clear fallback).
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
+  const silent = headers.get('x-eoh-silent') === '1';
+  headers.delete('x-eoh-silent');
   const token = getAuthToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
   const instanceId = localStorage.getItem('eoh-instance-id');
   if (instanceId) headers.set('x-instance-id', instanceId);
-  return fetch(input, { ...init, headers });
+  const method = (init.method || 'GET').toUpperCase();
+  let res: Response;
+  try {
+    res = await fetch(input, { ...init, headers });
+  } catch (err) {
+    if (!silent && method !== 'GET') {
+      notify('error', 'Request failed: could not reach the Eye of Horus server.');
+    }
+    throw err;
+  }
+  if (!silent && method !== 'GET') {
+    const path = input.split('?')[0];
+    const isQueryPost = QUERY_POST_PATHS.includes(path) || QUERY_POST_RE.test(path);
+    // Clone so the caller's body stays readable.
+    res.clone().text().then((bodyText) => {
+      const message = serverMessage(bodyText);
+      if (!res.ok) {
+        notify('error', message || `Request failed (HTTP ${res.status}).`);
+      } else if (!isQueryPost) {
+        notify('success', message || t(method === 'DELETE' ? 'Deleted.' : method === 'PUT' || method === 'PATCH' ? 'Saved.' : 'Action completed.'));
+      }
+    }).catch(() => undefined);
+  }
+  return res;
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const errText = await res.text().catch(() => 'Network request failed');
-    throw new Error(errText || `HTTP Error ${res.status}`);
+    // Surface the server's human message, not raw JSON.
+    throw new Error(serverMessage(errText) || `HTTP Error ${res.status}`);
   }
   return res.json();
 }
@@ -726,6 +784,58 @@ export const api = {
     const a = document.createElement('a');
     a.href = objectUrl; a.download = filename; a.click();
     URL.revokeObjectURL(objectUrl);
+  },
+
+  // Wazuh XML rules export: authenticated download (a plain
+  // window.open sends no session token and gets a 401).
+  async exportWazuhRulesXml(): Promise<void> {
+    const res = await authFetch(`${API_BASE}/wazuh/rules/export`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(serverMessage(errText) || `Export failed (HTTP ${res.status}).`);
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = 'wazuh-rules.xml';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(objectUrl);
+    notify('success', 'Wazuh XML rules exported.');
+  },
+
+  // Notifications clear: persists server-side when the endpoint
+  // exists; resolves false when it does not, so the caller can fall
+  // back to an honestly-labeled device-local clear.
+  async clearNotifications(ids: string[]): Promise<boolean> {
+    try {
+      const res = await authFetch(`${API_BASE}/notifications/clear`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+        body: JSON.stringify({ ids }),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  },
+
+  // Defensive probes for surfaces whose APIs land with other
+  // workstreams (signature freshness, compliance evidence). Resolve
+  // null when the endpoint is absent/not configured -- the UI then
+  // shows an honest not-configured state instead of inventing data.
+  async probeOptional(path: string): Promise<any | null> {
+    try {
+      const res = await authFetch(path, { headers: { 'x-eoh-silent': '1' } });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (!data || data.configured === false) return null;
+      return data;
+    } catch {
+      return null;
+    }
   },
 
   // Reset all runtime logs and telemetry state

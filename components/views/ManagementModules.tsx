@@ -5,7 +5,7 @@ import { Table } from '../Table';
 import { api } from '../../services/api';
 import { Rule, Decoder, CdbList, IpLists } from '../../types';
 
-export const RulesView: React.FC<{ data: Rule[]; onRefresh: () => void }> = ({ data, onRefresh }) => {
+export const RulesView: React.FC<{ data: Rule[]; onRefresh: () => void; focusId?: string }> = ({ data, onRefresh, focusId }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newRule, setNewRule] = useState({ id: '', level: '8', description: '', group: 'syslog,custom', category: 'General Security' });
@@ -53,7 +53,7 @@ export const RulesView: React.FC<{ data: Rule[]; onRefresh: () => void }> = ({ d
         headers={['Rule ID', 'Level', 'Description', 'Group / Tags', 'Category', 'Status', 'Actions']}
         data={filteredRules}
         renderRow={(rule: Rule) => (
-          <tr key={rule.id} className="border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors">
+          <tr key={rule.id} className={`border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors ${focusId === rule.id ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
             <td className="p-3 font-mono font-bold text-indigo-600 dark:text-indigo-400">{rule.id}</td>
             <td className="p-3">
               <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${rule.level >= 12 ? 'bg-red-500/20 text-red-600 dark:text-red-400 border border-red-500/30' : rule.level >= 8 ? 'bg-orange-500/20 text-amber-700 dark:text-orange-400 border border-orange-500/30' : 'bg-green-500/20 text-emerald-700 dark:text-green-400'}`}>
@@ -252,14 +252,14 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-700 pb-3">
             <div className="flex items-center space-x-2 text-red-600 dark:text-red-400 font-black text-lg">
               <Ban size={22} />
-              <span>Active Response IP Blacklist</span>
+              <span>IP Blacklist (server record)</span>
             </div>
             <span className="px-3 py-1 bg-red-500/20 text-red-600 dark:text-red-400 text-xs font-black rounded-full border border-red-500/30">
               {ipLists.blacklist.length} Blacklisted IPs
             </span>
           </div>
           <p className="text-xs text-slate-600 dark:text-gray-300 font-medium">
-            IP addresses listed here are stored on the server blacklist.
+            IP addresses listed here are stored on the server blacklist. No firewall or agent push enforces them yet.
           </p>
 
           <form onSubmit={handleAddBlacklist} className="flex gap-2">
@@ -303,7 +303,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
             </span>
           </div>
           <p className="text-xs text-slate-600 dark:text-gray-300 font-medium">
-            Whitelisted IPs are exempted from automated active response drops and noise alerts (internal subnets, admin jump boxes).
+            Whitelisted IPs are stored on the server for reference (internal subnets, admin jump boxes). Nothing exempts them from drops or alerts until enforcement is connected.
           </p>
 
           <form onSubmit={handleAddWhitelist} className="flex gap-2">

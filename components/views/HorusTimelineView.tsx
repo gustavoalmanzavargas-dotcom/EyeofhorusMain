@@ -196,7 +196,7 @@ export const HorusTimelineView: React.FC = () => {
 
       {/* Add Timeline Item Modal */}
       {isAddModalOpen && (
-        <Modal title="Record Forensic Observation to Timeline" onClose={() => setIsAddModalOpen(false)}>
+        <Modal isOpen={isAddModalOpen} title="Record Forensic Observation to Timeline" onClose={() => setIsAddModalOpen(false)}>
           <div className="space-y-4 text-xs">
             <div>
               <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Observation Summary *</label>

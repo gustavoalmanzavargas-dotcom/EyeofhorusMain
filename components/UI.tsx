@@ -1,5 +1,7 @@
-import React from 'react';
-import { Loader2, XCircle, ArrowLeft } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Loader2, XCircle, ArrowLeft, CheckCircle, Info, X } from 'lucide-react';
+import { TOAST_EVENT, ToastEvent } from '../services/toast';
+import { t, useLanguage } from '../services/i18n';
 
 export const LoadingSpinner: React.FC = () => (
   <div className="flex items-center justify-center h-full w-full">
@@ -7,20 +9,26 @@ export const LoadingSpinner: React.FC = () => (
   </div>
 );
 
-export const ErrorDisplay: React.FC<{ message: string }> = ({ message }) => (
-  <div className="flex flex-col items-center justify-center h-full w-full bg-red-500/10 dark:bg-red-900/20 text-red-700 dark:text-red-300 p-8 rounded-2xl border border-red-200 dark:border-red-900/30">
-    <XCircle size={48} className="mb-4 text-red-600 dark:text-red-400" />
-    <h3 className="text-xl font-bold">An Error Occurred</h3>
-    <p className="text-sm mt-1">{message}</p>
-  </div>
-);
+export const ErrorDisplay: React.FC<{ message: string }> = ({ message }) => {
+  useLanguage();
+  return (
+    <div className="flex flex-col items-center justify-center h-full w-full bg-red-500/10 dark:bg-red-900/20 text-red-700 dark:text-red-300 p-8 rounded-2xl border border-red-200 dark:border-red-900/30">
+      <XCircle size={48} className="mb-4 text-red-600 dark:text-red-400" />
+      <h3 className="text-xl font-bold">{t('An Error Occurred')}</h3>
+      <p className="text-sm mt-1">{message}</p>
+    </div>
+  );
+};
 
-export const PageHeader: React.FC<{ title: string; children?: React.ReactNode }> = ({ title, children }) => (
-  <div className="flex items-center justify-between mb-6">
-    <h1 className="text-2xl md:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">{title}</h1>
-    <div>{children}</div>
-  </div>
-);
+export const PageHeader: React.FC<{ title: string; children?: React.ReactNode }> = ({ title, children }) => {
+  useLanguage();
+  return (
+    <div className="flex items-center justify-between mb-6">
+      <h1 className="text-2xl md:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">{t(title)}</h1>
+      <div>{children}</div>
+    </div>
+  );
+};
 
 export const Card: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className = '' }) => (
   <div className={`bg-white dark:bg-gray-800/90 text-slate-900 dark:text-gray-100 rounded-2xl shadow-sm border border-slate-200/80 dark:border-gray-800 p-6 ${className}`}>
@@ -55,3 +63,58 @@ export const BackButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
         <ArrowLeft size={18} className="text-slate-700 dark:text-gray-200" />
     </button>
 );
+
+// Honest-result toasts (see services/toast.ts). Fixed overlay; does not
+// alter the console layout/design.
+interface ToastItem extends ToastEvent {
+  id: number;
+}
+
+export const ToastViewport: React.FC = () => {
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  useEffect(() => {
+    let nextId = 1;
+    const onToast = (e: Event) => {
+      const detail = (e as CustomEvent<ToastEvent>).detail;
+      if (!detail?.message) return;
+      const id = nextId++;
+      setToasts((prev) => [...prev.slice(-4), { ...detail, id }]);
+      setTimeout(() => setToasts((prev) => prev.filter((toast) => toast.id !== id)), 7000);
+    };
+    window.addEventListener(TOAST_EVENT, onToast);
+    return () => window.removeEventListener(TOAST_EVENT, onToast);
+  }, []);
+
+  if (toasts.length === 0) return null;
+  return (
+    <div className="fixed bottom-4 right-4 z-[100] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)]" role="status" aria-live="polite">
+      {toasts.map((toast) => (
+        <div
+          key={toast.id}
+          className={`flex items-start gap-2.5 p-3.5 rounded-2xl border shadow-2xl text-xs font-semibold ${
+            toast.kind === 'error'
+              ? 'bg-red-50 dark:bg-red-950/90 border-red-300 dark:border-red-500/40 text-red-800 dark:text-red-200'
+              : toast.kind === 'success'
+                ? 'bg-emerald-50 dark:bg-emerald-950/90 border-emerald-300 dark:border-emerald-500/40 text-emerald-800 dark:text-emerald-200'
+                : 'bg-white dark:bg-gray-900 border-slate-300 dark:border-gray-700 text-slate-800 dark:text-gray-200'
+          }`}
+        >
+          {toast.kind === 'error'
+            ? <XCircle size={16} className="shrink-0 mt-0.5" />
+            : toast.kind === 'success'
+              ? <CheckCircle size={16} className="shrink-0 mt-0.5" />
+              : <Info size={16} className="shrink-0 mt-0.5" />}
+          <span className="flex-1">{toast.message}</span>
+          <button
+            onClick={() => setToasts((prev) => prev.filter((item) => item.id !== toast.id))}
+            className="shrink-0 opacity-60 hover:opacity-100"
+            aria-label="Dismiss"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+};

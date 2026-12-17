@@ -1,11 +1,11 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Shield, Save, Sparkles, CheckCircle, Palette, Image as ImageIcon, Globe } from 'lucide-react';
 import { PageHeader, Card } from '../UI';
+import { getBranding, saveBranding, loadBranding, isBrandingServerBacked } from '../../services/branding';
+import { notify } from '../../services/toast';
 
 export const BrandingView: React.FC = () => {
-  const saved = (() => {
-    try { return JSON.parse(localStorage.getItem('eoh_branding_draft') || '{}'); } catch { return {}; }
-  })();
+  const saved = getBranding();
   const [orgName, setOrgName] = useState(saved.orgName || '');
   const [logoPreset, setLogoPreset] = useState(saved.logoPreset || 'horus-corporate');
   const [customLogoUrl, setCustomLogoUrl] = useState(saved.customLogoUrl || '');
@@ -13,19 +13,41 @@ export const BrandingView: React.FC = () => {
   const [loginSubtitle, setLoginSubtitle] = useState(saved.loginSubtitle || '');
   const [hidePoweredBy, setHidePoweredBy] = useState(saved.hidePoweredBy || false);
   const [saving, setSaving] = useState(false);
-  const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveResult, setSaveResult] = useState<'server' | 'local' | null>(null);
+  const [serverBacked, setServerBacked] = useState(isBrandingServerBacked());
 
-  const handleSaveBranding = (e: React.FormEvent) => {
+  // Pick up server branding (authoritative) when it loads.
+  useEffect(() => {
+    loadBranding();
+    const timer = setTimeout(() => {
+      const b = getBranding();
+      setOrgName(b.orgName);
+      setLogoPreset(b.logoPreset);
+      setCustomLogoUrl(b.customLogoUrl);
+      setPrimaryColor(b.primaryColor);
+      setLoginSubtitle(b.loginSubtitle);
+      setHidePoweredBy(b.hidePoweredBy);
+      setServerBacked(isBrandingServerBacked());
+    }, 600);
+    return () => clearTimeout(timer);
+  }, []);
+
+  const handleSaveBranding = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    // No server-side branding endpoint exists yet; persist the draft in
-    // this browser only and say so, rather than claiming it was applied.
-    localStorage.setItem('eoh_branding_draft', JSON.stringify({
+    const result = await saveBranding({
       orgName, logoPreset, customLogoUrl, primaryColor, loginSubtitle, hidePoweredBy
-    }));
+    });
     setSaving(false);
-    setSaveSuccess(true);
-    setTimeout(() => setSaveSuccess(false), 5000);
+    setSaveResult(result);
+    setServerBacked(result === 'server');
+    notify(
+      result === 'server' ? 'success' : 'info',
+      result === 'server'
+        ? 'Branding saved on the server and applied to the login screen and sidebar.'
+        : 'Branding saved in this browser only — the server branding endpoint was unavailable.'
+    );
+    setTimeout(() => setSaveResult(null), 5000);
   };
 
   return (
@@ -38,18 +60,22 @@ export const BrandingView: React.FC = () => {
             <Sparkles size={24} />
           </div>
           <div>
-            <h3 className="font-extrabold text-base text-slate-900 dark:text-white">Branding Draft</h3>
+            <h3 className="font-extrabold text-base text-slate-900 dark:text-white">{serverBacked ? 'Server Branding' : 'Branding'}</h3>
             <p className="text-xs text-slate-500 dark:text-slate-300 mt-1">
-              Server-side branding is not configured yet. Saving stores this draft in your browser only; it is not applied across the console.
+              {serverBacked
+                ? 'Branding is stored on the server and applied to the login screen and sidebar for every operator.'
+                : 'Saving stores branding on the server (applied to login and sidebar) when the endpoint is available; otherwise it falls back to this browser only and says so.'}
             </p>
           </div>
         </div>
       </div>
 
-      {saveSuccess && (
+      {saveResult && (
         <div className="p-4 bg-emerald-950/60 border border-emerald-500/30 text-emerald-300 rounded-2xl text-xs font-bold flex items-center gap-2">
           <CheckCircle size={16} className="text-emerald-400" />
-          <span>Branding draft saved in this browser. It is not applied server-side yet.</span>
+          <span>{saveResult === 'server'
+            ? 'Branding saved on the server and applied to the login screen and sidebar.'
+            : 'Branding saved in this browser only — the server branding endpoint was unavailable.'}</span>
         </div>
       )}
 
@@ -190,7 +216,7 @@ export const BrandingView: React.FC = () => {
                   <span>Whitelabel Mode (Hide Default Platform Branding)</span>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-gray-400 mt-0.5">
-                  Draft preference only — not applied until server-side branding is configured.
+                  Hides the Cyverax footer on the login screen and sidebar when branding is applied.
                 </p>
               </div>
 
@@ -215,7 +241,7 @@ export const BrandingView: React.FC = () => {
             className="bg-gradient-to-r from-amber-500 to-indigo-600 hover:from-amber-400 hover:to-indigo-500 text-slate-950 font-black py-3 px-8 rounded-full flex items-center shadow-lg transition-all hover:scale-105 disabled:opacity-50 text-sm"
           >
             <Save size={18} className="mr-2" />
-            {saving ? 'Saving...' : 'Save Branding Draft'}
+            {saving ? 'Saving...' : 'Save Branding'}
           </button>
         </div>
       </form>
