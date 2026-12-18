@@ -42,6 +42,9 @@ export interface AttackItem {
   referenceUrl?: string;
   attackReportsCount?: number;
   feedSource: string;
+  hits?: number;
+  observedInTelemetry?: boolean;
+  sources?: string[];
 }
 
 interface ActiveArc {
@@ -167,6 +170,10 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [selectedAttack, setSelectedAttack] = useState<AttackItem | null>(null);
   const [blockStatus, setBlockStatus] = useState<string | null>(null);
+  const [mapQuery, setMapQuery] = useState('');
+  const [mapSource, setMapSource] = useState('');
+  const [mapMinConfidence, setMapMinConfidence] = useState('0');
+  const [mapObservedOnly, setMapObservedOnly] = useState(false);
 
   const handleBlockIp = async (ip: string) => {
     try {
@@ -223,11 +230,11 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
     }
   }, [audioEnabled]);
 
-  const loadRealAttackData = async () => {
+  const loadRealAttackData = async (filters: Record<string, string> = {}) => {
     try {
       setLoading(true);
       const [attackList, threatStats] = await Promise.all([
-        api.getRealtimeAttacks(40),
+        api.getRealtimeAttacks(100, filters),
         api.getThreatStats()
       ]);
       setAttacks(attackList || []);
@@ -264,8 +271,14 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
     const projection = geoEquirectangular()
       .fitExtent([[15, 15], [width - 15, height - 15]], { type: 'Sphere' } as any);
 
-    const start = projection([attack.sourceLng, attack.sourceLat]) || [width / 2, height / 2];
-    const end = projection([attack.targetLng, attack.targetLat]) || [width / 2, height / 2];
+    // Feed IOCs have no known target: pulse at the source instead of
+    // drawing an arc to an invented destination. No geo, no marker.
+    if (attack.sourceLat == null || attack.sourceLng == null) return;
+    const start = projection([attack.sourceLng, attack.sourceLat]);
+    if (!start) return;
+    const end = (attack.targetLat != null && attack.targetLng != null)
+      ? (projection([attack.targetLng, attack.targetLat]) || start)
+      : start;
 
     const midX = (start[0] + end[0]) / 2;
     const midY = (start[1] + end[1]) / 2;
@@ -665,6 +678,41 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             <X size={16} />
           </button>
         </div>
+      </div>
+
+      {/* Server-side IOC filters */}
+      <div className="flex flex-wrap items-center gap-2 p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl text-xs">
+        <input className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 min-w-[180px]"
+          placeholder={t('Search IP, malware, country, org…')} value={mapQuery}
+          onChange={(e) => setMapQuery(e.target.value)} />
+        <input className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 min-w-[140px]"
+          placeholder={t('Feed source contains…')} value={mapSource}
+          onChange={(e) => setMapSource(e.target.value)} />
+        <label className="flex items-center gap-1 font-mono">
+          {t('Min confidence')}
+          <select className="px-2 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            value={mapMinConfidence} onChange={(e) => setMapMinConfidence(e.target.value)}>
+            {['0', '50', '70', '85'].map((v) => <option key={v} value={v}>{v}%</option>)}
+          </select>
+        </label>
+        <label className="flex items-center gap-1 font-mono">
+          <input type="checkbox" checked={mapObservedOnly}
+            onChange={(e) => setMapObservedOnly(e.target.checked)} />
+          {t('Observed in our telemetry only')}
+        </label>
+        <button className="px-3 py-2 rounded-xl bg-indigo-600 text-white font-bold"
+          onClick={() => loadRealAttackData({
+            ...(mapQuery.trim() ? { q: mapQuery.trim() } : {}),
+            ...(mapSource.trim() ? { source: mapSource.trim() } : {}),
+            ...(mapMinConfidence !== '0' ? { minConfidence: mapMinConfidence } : {}),
+            ...(mapObservedOnly ? { observedOnly: 'true' } : {}),
+          })}>{t('Apply filters')}</button>
+        <span className="text-slate-500 font-mono">
+          {attacks.length} {t('IOCs shown')}
+          {stats?.geoCoverage != null ? ` · ${t('geo coverage')} ${stats.geoCoverage}%` : ''}
+          {stats?.observedIocs != null ? ` · ${stats.observedIocs} ${t('observed in telemetry')}` : ''}
+          {stats?.iocMatches24h != null ? ` · ${stats.iocMatches24h} ${t('IOC matches (24h)')}` : ''}
+        </span>
       </div>
 
       {/* Main Interactive Map Stage (Collapsible) */}

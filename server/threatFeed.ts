@@ -626,13 +626,35 @@ export async function threatFeedStatus() {
   };
 }
 
-/** Map-shaped view of persisted IP IOCs (existing console contract). */
-export async function persistedAttacks(limit = 40) {
+export interface AttackFilters {
+  severity?: string; source?: string; country?: string; q?: string;
+  minConfidence?: number; observedOnly?: boolean; geoOnly?: boolean;
+}
+
+/** Map-shaped view of persisted IP IOCs (existing console contract),
+ *  with server-side filters and the real decayed confidence score. */
+export async function persistedAttacks(limit = 40, filters: AttackFilters = {}) {
   const s = await loadIndex();
+  const q = (filters.q || '').toLowerCase();
   return s.iocs.filter((i) => i.type === 'ip')
-    .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
+    .filter((i) => !filters.severity || i.severity === filters.severity)
+    .filter((i) => !filters.source ||
+      (i.sources || [i.source]).some((x) => x.toLowerCase().includes(filters.source!.toLowerCase())))
+    .filter((i) => !filters.country ||
+      (i.geo?.countryCode || '').toUpperCase() === filters.country!.toUpperCase() ||
+      (i.geo?.country || '').toLowerCase() === filters.country!.toLowerCase())
+    .filter((i) => !q || i.value.includes(q) ||
+      (i.malwareFamily || '').toLowerCase().includes(q) ||
+      (i.threatType || '').toLowerCase().includes(q) ||
+      (i.geo?.country || '').toLowerCase().includes(q) ||
+      (i.geo?.org || '').toLowerCase().includes(q))
+    .filter((i) => !filters.observedOnly || (i.hits || 0) > 0)
+    .filter((i) => !filters.geoOnly || (i.geo?.lat != null && i.geo?.lng != null))
+    .map((i) => ({ ioc: i, confidence: iocConfidence(i).confidence }))
+    .filter((x) => !filters.minConfidence || x.confidence >= filters.minConfidence)
+    .sort((a, b) => Date.parse(b.ioc.lastSeenAt) - Date.parse(a.ioc.lastSeenAt))
     .slice(0, limit)
-    .map((i) => ({
+    .map(({ ioc: i, confidence }) => ({
       id: `IOC-${i.value.replace(/\./g, '-')}`, timestamp: i.lastSeenAt,
       sourceIp: i.value, sourceCountry: i.geo?.country || '', sourceCountryCode: i.geo?.countryCode || '',
       sourceCity: i.geo?.city || '', sourceLat: i.geo?.lat ?? null, sourceLng: i.geo?.lng ?? null,
@@ -643,7 +665,8 @@ export async function persistedAttacks(limit = 40) {
       severity: i.severity, protocol: i.port === 443 ? 'HTTPS' : i.port === 80 ? 'HTTP' : i.port === 22 ? 'SSH' : i.port ? 'TCP' : '',
       port: i.port ?? null,
       mitreTactic: 'Command and Control', mitreTechnique: 'T1071.001',
-      confidence: null, status: 'OBSERVED', reporter: i.reporter,
+      confidence, status: 'OBSERVED', reporter: i.reporter,
+      observedInTelemetry: (i.hits || 0) > 0, sources: i.sources || [i.source],
       referenceUrl: i.referenceUrl, attackReportsCount: i.attackReportsCount,
       feedSource: i.source, hits: i.hits, firstSeenAt: i.firstSeenAt, expiresAt: i.expiresAt,
     }));
@@ -664,9 +687,24 @@ export async function persistedStats() {
   const lastOk = Object.values(s.feeds).map((f) => f.lastOkAt).filter(Boolean).sort().pop() || null;
   const errors = Object.entries(s.feeds).filter(([, f]) => f.lastError)
     .map(([n, f]) => `${n}: ${f.lastError}`);
+  const dayAgo = Date.now() - 864e5;
+  const matches24h = s.matches.filter((m: any) =>
+    Date.parse(m.at || m.timestamp || '') >= dayAgo).length;
+  const ipIocs = s.iocs.filter((i) => i.type === 'ip');
+  const bySeverity: Record<string, number> = {};
+  for (const i of s.iocs) bySeverity[i.severity] = (bySeverity[i.severity] || 0) + 1;
   return {
     totalRealThreatsIndexed: s.iocs.length,
-    currentThreatVelocityEps: '0.0', attacksBlocked24h: 0, activeSensorsOnline: 0,
+    // Counted from the match log / IOC store; "blocked" and "sensors"
+    // stay 0 because feed IOCs are observed, not perimeter-enforced.
+    currentThreatVelocityEps: (matches24h / 86400).toFixed(4),
+    iocMatches24h: matches24h,
+    observedIocs: s.iocs.filter((i) => (i.hits || 0) > 0).length,
+    geoCoverage: ipIocs.length
+      ? Math.round(1000 * ipIocs.filter((i) => i.geo?.lat != null).length / ipIocs.length) / 10
+      : 0,
+    bySeverity,
+    attacksBlocked24h: 0, activeSensorsOnline: 0,
     topOriginCountries: Object.values(countryCounts).sort((a, b) => b.count - a.count).slice(0, 5),
     topTargetNodes: [] as any[], threatBreakdown: threatCounts,
     source: s.iocs.length ? 'persisted IOC store (abuse.ch/SANS ISC/manual)' : 'none',
