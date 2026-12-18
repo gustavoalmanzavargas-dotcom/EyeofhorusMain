@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { Shield, Save, Sparkles, CheckCircle, Palette, Image as ImageIcon, Globe } from 'lucide-react';
 import { PageHeader, Card } from '../UI';
 import { getBranding, saveBranding, loadBranding, isBrandingServerBacked } from '../../services/branding';
@@ -85,7 +86,7 @@ export const BrandingView: React.FC = () => {
         <Card className="space-y-6 border border-slate-200 dark:border-gray-800 relative">
           <div className="flex items-center space-x-2 border-b border-slate-100 dark:border-gray-800 pb-3">
             <Shield className="text-amber-500" size={20} />
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">Organization Identity</h3>
+            <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t('Organization Identity')}</h3>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -97,7 +98,7 @@ export const BrandingView: React.FC = () => {
                 type="text"
                 value={orgName}
                 onChange={(e) => setOrgName(e.target.value)}
-                placeholder="Your organization"
+                placeholder={t('Your organization')}
                 className="w-full bg-slate-50 dark:bg-gray-800 border border-slate-200 dark:border-gray-700 rounded-xl p-2.5 text-sm font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-amber-500"
               />
             </div>
@@ -110,7 +111,7 @@ export const BrandingView: React.FC = () => {
                 type="text"
                 value={loginSubtitle}
                 onChange={(e) => setLoginSubtitle(e.target.value)}
-                placeholder="Login screen subtitle"
+                placeholder={t('Login screen subtitle')}
                 className="w-full bg-slate-50 dark:bg-gray-800 border border-slate-200 dark:border-gray-700 rounded-xl p-2.5 text-sm font-medium text-slate-900 dark:text-white focus:ring-2 focus:ring-amber-500"
               />
             </div>
@@ -121,7 +122,7 @@ export const BrandingView: React.FC = () => {
         <Card className="space-y-6 border border-slate-200 dark:border-gray-800 relative">
           <div className="flex items-center space-x-2 border-b border-slate-100 dark:border-gray-800 pb-3">
             <ImageIcon className="text-indigo-500" size={20} />
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">Brand Logo & Symbols</h3>
+            <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t('Brand Logo & Symbols')}</h3>
           </div>
 
           <div className="space-y-4">
@@ -176,7 +177,7 @@ export const BrandingView: React.FC = () => {
         <Card className="space-y-6 border border-slate-200 dark:border-gray-800 relative">
           <div className="flex items-center space-x-2 border-b border-slate-100 dark:border-gray-800 pb-3">
             <Palette className="text-cyan-500" size={20} />
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">Primary Theme Accent & Whitelabel Mode</h3>
+            <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t('Primary Theme Accent & Whitelabel Mode')}</h3>
           </div>
 
           <div className="space-y-6">
@@ -213,7 +214,7 @@ export const BrandingView: React.FC = () => {
               <div>
                 <div className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
                   <Globe size={16} className="text-indigo-500" />
-                  <span>Whitelabel Mode (Hide Default Platform Branding)</span>
+                  <span>{t('Whitelabel Mode (Hide Default Platform Branding)')}</span>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-gray-400 mt-0.5">
                   Hides the Cyverax footer on the login screen and sidebar when branding is applied.

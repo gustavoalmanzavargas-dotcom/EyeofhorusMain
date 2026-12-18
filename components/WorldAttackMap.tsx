@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { t } from '../services/i18n';
 import { 
   Globe, Shield, ShieldAlert, AlertTriangle, Play, Pause, RefreshCw, 
   Volume2, VolumeX, Maximize2, Minimize2, Eye, EyeOff, Filter, Zap, Activity,
@@ -553,7 +554,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-mono text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs cursor-pointer"
         >
           <Eye size={13} />
-          <span>Show Threat Map</span>
+          <span>{t('Show Threat Map')}</span>
         </button>
       </div>
     );
@@ -681,26 +682,26 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           <div className="absolute bottom-3 left-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 p-2.5 rounded-2xl shadow-md text-xs font-mono flex flex-wrap items-center gap-3">
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">Critical C2 / Ransom</span>
+              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Critical C2 / Ransom')}</span>
             </div>
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-amber-500 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">Mass Scanner</span>
+              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Mass Scanner')}</span>
             </div>
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-sky-500 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">DDoS / Exploit</span>
+              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('DDoS / Exploit')}</span>
             </div>
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">Feed Target</span>
+              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Feed Target')}</span>
             </div>
           </div>
 
           {/* Real-Time Attack Velocity Counter Badge */}
           <div className="absolute top-3 right-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 px-3 py-1.5 rounded-2xl shadow-md flex items-center space-x-2 font-mono text-xs">
             <Crosshair size={14} className="text-rose-500 animate-spin" />
-            <span className="text-slate-500 dark:text-slate-400">Indexed Threat IOCs:</span>
+            <span className="text-slate-500 dark:text-slate-400">{t('Indexed Threat IOCs:')}</span>
             <span className="font-bold text-slate-900 dark:text-white">
               {stats?.totalRealThreatsIndexed ?? attacks.length}
             </span>
@@ -786,7 +787,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
 
           <div className="space-y-2">
             {(stats?.topOriginCountries || []).length === 0 ? (
-              <p className="text-xs text-slate-400 dark:text-slate-500 italic py-4 text-center">No data yet</p>
+              <p className="text-xs text-slate-400 dark:text-slate-500 italic py-4 text-center">{t('No data yet')}</p>
             ) : (stats.topOriginCountries).map((country: any) => {
               const max = Math.max(...stats.topOriginCountries.map((c: any) => c.count), 1);
               const pct = Math.min(100, Math.round((country.count / max) * 100));
@@ -837,21 +838,21 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
 
             <div className="grid grid-cols-2 gap-4 text-xs">
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
-                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Source Adversary IP</span>
+                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">{t('Source Adversary IP')}</span>
                 <p className="font-mono font-bold text-cyan-600 dark:text-cyan-400 text-sm">{selectedAttack.sourceIp}</p>
                 <p className="text-slate-600 dark:text-slate-400">{selectedAttack.sourceCity}, {selectedAttack.sourceCountry} ({selectedAttack.sourceCountryCode})</p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-500 font-mono truncate">{selectedAttack.sourceAsn || 'No data yet'}</p>
               </div>
 
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
-                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Target Node</span>
+                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">{t('Target Node')}</span>
                 <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400 text-sm">{selectedAttack.targetNode || 'Not provided by feed'}</p>
                 <p className="text-slate-600 dark:text-slate-400">{selectedAttack.targetCity ? `${selectedAttack.targetCity}, ${selectedAttack.targetCountry}` : 'No target is known for feed IOCs'}</p>
-                <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono font-bold">As reported by the threat feed</p>
+                <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono font-bold">{t('As reported by the threat feed')}</p>
               </div>
 
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
-                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Malware Signature / Vector</span>
+                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">{t('Malware Signature / Vector')}</span>
                 <p className="font-mono font-bold text-rose-600 dark:text-rose-400 truncate">{selectedAttack.malwareFamily}</p>
                 <p className="text-slate-600 dark:text-slate-400">{selectedAttack.threatType} ({selectedAttack.protocol} Port {selectedAttack.port})</p>
                 {selectedAttack.payloadUrl && (
@@ -862,7 +863,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
               </div>
 
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
-                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">Intelligence Feed</span>
+                <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">{t('Intelligence Feed')}</span>
                 <p className="font-mono font-bold text-indigo-600 dark:text-indigo-400 truncate">{selectedAttack.feedSource}</p>
                 <p className="text-slate-600 dark:text-slate-400 font-mono text-[11px]">
                   Observed: {selectedAttack.timestamp}
@@ -882,7 +883,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
 
             <div className="p-3.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl flex items-center justify-between text-xs">
               <div>
-                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono uppercase font-bold block">Mitigation Status</span>
+                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono uppercase font-bold block">{t('Mitigation Status')}</span>
                 <span className="font-mono font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
                   <CheckCircle size={14} className="text-amber-600 dark:text-amber-400" />
                   {selectedAttack.status} in feed — no perimeter rule applied by this console

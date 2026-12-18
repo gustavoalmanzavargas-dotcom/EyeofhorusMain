@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Shield, Code, Play, Plus, CheckCircle, AlertTriangle, 
   RefreshCw, Filter, FileText, ArrowRight, Eye, Edit, Layers, Sliders
@@ -99,7 +100,7 @@ export const HorusDetectionsView: React.FC = () => {
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-indigo-600/30 transition-all"
           >
             <Plus size={14} />
-            <span>Create Detection Rule</span>
+            <span>{t('Create Detection Rule')}</span>
           </button>
         </div>
       </PageHeader>
@@ -110,7 +111,7 @@ export const HorusDetectionsView: React.FC = () => {
             <CheckCircle size={16} className="text-emerald-500 shrink-0" />
             <span>{notification}</span>
           </div>
-          <button onClick={() => setNotification(null)} className="text-emerald-500">Dismiss</button>
+          <button onClick={() => setNotification(null)} className="text-emerald-500">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -185,14 +186,14 @@ export const HorusDetectionsView: React.FC = () => {
                     className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-emerald-600/30 disabled:opacity-50 transition-all"
                   >
                     {isTestRunning ? <RefreshCw className="animate-spin" size={13} /> : <Play size={13} />}
-                    <span>Test Against Telemetry</span>
+                    <span>{t('Test Against Telemetry')}</span>
                   </button>
                 </div>
               </div>
 
               {/* Lifecycle Stage Switcher */}
               <div className="flex items-center justify-between p-3 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 text-xs font-mono">
-                <span className="font-bold text-slate-500">Lifecycle Stage:</span>
+                <span className="font-bold text-slate-500">{t('Lifecycle Stage:')}</span>
                 <div className="flex items-center gap-1.5">
                   {(['Development', 'Testing', 'Staging', 'Production'] as const).map(st => (
                     <button
@@ -217,7 +218,7 @@ export const HorusDetectionsView: React.FC = () => {
                     <span className="flex items-center gap-1.5">
                       <CheckCircle size={14} /> Rule Test Finished: {testResult.matchedEvents} Historical Events Matched
                     </span>
-                    <button onClick={() => setTestResult(null)} className="text-emerald-500 hover:text-white">Dismiss</button>
+                    <button onClick={() => setTestResult(null)} className="text-emerald-500 hover:text-white">{t('Dismiss')}</button>
                   </div>
                   <div className="text-[11px] text-gray-400">
                     Test result returned by the server.
@@ -282,28 +283,28 @@ export const HorusDetectionsView: React.FC = () => {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Severity</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Severity')}</label>
                 <select
                   value={newRule.severity}
                   onChange={(e) => setNewRule({ ...newRule, severity: e.target.value as any })}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-bold"
                 >
-                  <option value="CRITICAL">CRITICAL</option>
-                  <option value="HIGH">HIGH</option>
-                  <option value="MEDIUM">MEDIUM</option>
-                  <option value="LOW">LOW</option>
+                  <option value="CRITICAL">{t('CRITICAL')}</option>
+                  <option value="HIGH">{t('HIGH')}</option>
+                  <option value="MEDIUM">{t('MEDIUM')}</option>
+                  <option value="LOW">{t('LOW')}</option>
                 </select>
               </div>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Initial Stage</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Initial Stage')}</label>
                 <select
                   value={newRule.status}
                   onChange={(e) => setNewRule({ ...newRule, status: e.target.value as any })}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-semibold"
                 >
-                  <option value="Development">Development</option>
-                  <option value="Testing">Testing</option>
-                  <option value="Staging">Staging</option>
+                  <option value="Development">{t('Development')}</option>
+                  <option value="Testing">{t('Testing')}</option>
+                  <option value="Staging">{t('Staging')}</option>
                 </select>
               </div>
             </div>

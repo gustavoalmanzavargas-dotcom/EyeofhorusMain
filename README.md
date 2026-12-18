@@ -35,7 +35,7 @@ The current builds are for authorized development and testing. Production, comme
 > per-feature truth table — nothing there is labeled production
 > unless it is verified working.
 
-- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (PostgreSQL/MySQL/SQLite/SQL Server live-tested), one-click Linux/Windows/macOS installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES console (core navigation plus dashboard, agents, account, suites, compliance, and advanced-protection views; remaining deep copy falls back to English). Operations runbooks: [`docs/runbooks/`](docs/runbooks/README.md) (OVH/NovaCloud deployment, client onboarding, suite delivery, severity escalation).
+- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (PostgreSQL/MySQL/SQLite/SQL Server live-tested), one-click Linux/Windows/macOS installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES console (navigation, titles, table headers, and static body copy of every view; `npm run i18n-check` guards coverage), keyboard/screen-reader accessibility basics (skip link, labelled controls, dialog semantics, focus-visible, reduced motion). Operations runbooks: [`docs/runbooks/`](docs/runbooks/README.md) (OVH/NovaCloud deployment, client onboarding, suite delivery, severity escalation).
 - **Threat-feed map & dashboard**: Dashboard counts from stored alerts; global map of abuse.ch Feodo/URLhaus + SANS DShield IOCs (observed indicators only — no perimeter enforcement is claimed).
 - **SIEM + SOC**: REST/syslog ingestion with normalization, CDB lists, suppression/exception enforcement, rule engine and scheduled detection evaluation, correlation, alert acknowledge/notes, cases, and webhook/email/Slack/Teams/PagerDuty/Jira alerting when configured.
 - **Horus Search (HQL)**: Query parser and Discover explorer over the HSC dataset populated by ingestion, with saved queries.
@@ -354,7 +354,12 @@ Other databases: SQL Server -- `BACKUP DATABASE eyeofhorus TO DISK = '...'`
 
 Backups contain operator password hashes and API-key hashes: encrypt
 them and control access like the database itself, keep copies off-host,
-and test a restore before you need one.
+and test a restore before you need one. The built-in Tier 3 backup
+(scheduled, AES-256-GCM, local/S3 targets) has a drill that proves the
+round-trip: `npm run backup-drill` against a throwaway instance. After a
+Tier 3 restore, restart the server — mutations are refused with
+`503 restartRequired` until in-memory state reloads from the restored
+database.
 
 #### Upgrades and migration safety
 
@@ -368,6 +373,12 @@ and test a restore before you need one.
    is not.
 4. Keep `JWT_SECRET` unchanged across upgrades unless you intend to sign
    everyone out.
+5. `scripts/upgrade-test.sh <old-build> <new-build>` rehearses the
+   in-place upgrade on a throwaway database (verified v0.3.0 → current).
+
+Scale/load numbers, the load harness, scheduled reporting
+(daily/weekly/monthly, HTML/MD/JSON/CSV), and honest limits:
+[`docs/SCALE_AND_OPERATIONS.md`](docs/SCALE_AND_OPERATIONS.md).
 
 #### Health, logging, limits
 

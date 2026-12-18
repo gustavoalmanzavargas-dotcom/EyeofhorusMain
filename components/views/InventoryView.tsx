@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { Cpu, Network, Package, Users, PlusCircle, ShieldAlert, ShieldCheck, Activity, FileCheck, Bug, Loader2, Key, Lock, ShieldOff, Zap, Ban } from 'lucide-react';
 import { LoadingSpinner, ErrorDisplay, BackButton, Modal } from '../UI';
 import { Table } from '../Table';
@@ -132,7 +133,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                         <div className="p-5 bg-slate-50 dark:bg-gray-900/60 rounded-2xl border border-slate-200 dark:border-gray-700/60 shadow-xs">
                             <div className="flex items-center space-x-3 mb-2 text-indigo-600 dark:text-indigo-400">
                                 <ShieldCheck size={22} />
-                                <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">CIS Benchmark Score</span>
+                                <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">{t('CIS Benchmark Score')}</span>
                             </div>
                             <div className="text-2xl font-black text-slate-900 dark:text-white">{posture?.cisScore || 'No data yet'}</div>
                             <div className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold mt-1">{posture?.cisScore ? 'From latest scan' : 'Connect an agent and run a scan'}</div>
@@ -141,7 +142,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                         <div className="p-5 bg-slate-50 dark:bg-gray-900/60 rounded-2xl border border-slate-200 dark:border-gray-700/60 shadow-xs">
                             <div className="flex items-center space-x-3 mb-2 text-amber-600 dark:text-amber-400">
                                 <Activity size={22} />
-                                <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">Last System Scan</span>
+                                <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">{t('Last System Scan')}</span>
                             </div>
                             <div className="text-sm font-mono font-bold text-slate-900 dark:text-white">{posture?.lastScanTime || 'No data yet'}</div>
                             <div className="text-xs text-indigo-600 dark:text-indigo-300 font-semibold mt-1">Status: {posture?.status || 'No data yet'}</div>
@@ -150,7 +151,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                         <div className="p-5 bg-slate-50 dark:bg-gray-900/60 rounded-2xl border border-slate-200 dark:border-gray-700/60 shadow-xs">
                             <div className="flex items-center space-x-3 mb-2 text-purple-600 dark:text-purple-400">
                                 <Bug size={22} />
-                                <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">Detected Findings</span>
+                                <span className="font-bold text-xs uppercase tracking-wider text-slate-500 dark:text-gray-400">{t('Detected Findings')}</span>
                             </div>
                             <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center space-x-3">
                                 <span className="text-amber-600 dark:text-amber-400">{posture?.eventsCount ?? 0} Events</span>
@@ -201,7 +202,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
             );
         }
 
-        if (!inventoryData || Object.keys(inventoryData).length === 0) return <div className="text-center p-12 text-slate-500 dark:text-gray-400 italic bg-slate-50 dark:bg-gray-800 rounded-xl border border-slate-200 dark:border-gray-700 m-4">No inventory data available for this agent yet.</div>;
+        if (!inventoryData || Object.keys(inventoryData).length === 0) return <div className="text-center p-12 text-slate-500 dark:text-gray-400 italic bg-slate-50 dark:bg-gray-800 rounded-xl border border-slate-200 dark:border-gray-700 m-4">{t('No inventory data available for this agent yet.')}</div>;
 
         switch(activeTab) {
             case 'hardware': 
@@ -248,9 +249,9 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                 <div className="flex items-center space-x-3">
                     <BackButton onClick={onBack} />
                     <div>
-                        <h1 className="text-2xl font-black text-slate-900 dark:text-white">System Security Inventory</h1>
+                        <h1 className="text-2xl font-black text-slate-900 dark:text-white">{t('System Security Inventory')}</h1>
                         <div className="text-slate-500 dark:text-gray-400 text-xs mt-1 flex items-center space-x-2">
-                            <span>Agent: <span className="text-indigo-600 dark:text-indigo-300 font-bold">{agent.name}</span></span>
+                            <span>{t('Agent:')}<span className="text-indigo-600 dark:text-indigo-300 font-bold">{agent.name}</span></span>
                             <span>•</span>
                             <span className="font-mono">{agent.id}</span>
                             <span>•</span>
@@ -304,7 +305,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                 <div className="p-4 bg-red-500/10 dark:bg-red-950/80 border-2 border-red-500 rounded-2xl flex items-center space-x-3 text-red-900 dark:text-red-200 text-xs font-black shadow-lg animate-pulse">
                     <Lock size={24} className="shrink-0 text-red-600 dark:text-red-400" />
                     <div className="flex-1">
-                        <div className="text-sm font-black uppercase tracking-wider text-red-600 dark:text-red-400">Endpoint Network Isolation Active (Lockdown)</div>
+                        <div className="text-sm font-black uppercase tracking-wider text-red-600 dark:text-red-400">{t('Endpoint Network Isolation Active (Lockdown)')}</div>
                         <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-0.5">The server reports this host as isolated. Enforcement depends on the connected agent; verify on the host before relying on it.</div>
                     </div>
                 </div>
@@ -334,7 +335,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
             <Modal isOpen={isXdrModalOpen} onClose={() => setIsXdrModalOpen(false)} title="XDR Active Threat Response & Remediation">
                 <form onSubmit={handleRunXdrAction} className="space-y-4">
                     <div>
-                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Select XDR Response Action</label>
+                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Select XDR Response Action')}</label>
                         <select 
                             value={xdrAction} 
                             onChange={(e: any) => setXdrAction(e.target.value)} 
@@ -368,7 +369,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                     </div>
 
                     <div className="flex justify-end space-x-3 pt-3">
-                        <button type="button" onClick={() => setIsXdrModalOpen(false)} className="px-4 py-2 text-slate-500 text-sm font-semibold">Cancel</button>
+                        <button type="button" onClick={() => setIsXdrModalOpen(false)} className="px-4 py-2 text-slate-500 text-sm font-semibold">{t('Cancel')}</button>
                         <button type="submit" className="bg-red-600 hover:bg-red-700 text-white font-bold py-2.5 px-6 rounded-xl text-sm shadow-md flex items-center">
                             <Zap size={16} className="mr-1.5" /> Send Action Request
                         </button>
@@ -379,7 +380,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
             <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title={`Add ${activeTab.slice(0, -1)} Record`}>
                 <form onSubmit={handleAddItem} className="space-y-4">
                     <div>
-                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Item Name</label>
+                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Item Name')}</label>
                         <input type="text" placeholder={activeTab === 'packages' ? 'e.g. nginx' : activeTab === 'processes' ? 'e.g. sshd' : 'Item Name'} value={newItem.name} onChange={e => setNewItem({...newItem, name: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium" required />
                     </div>
                     <div>
@@ -389,11 +390,11 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
                     {activeTab !== 'packages' && (
                         <div>
                             <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{activeTab === 'network' ? 'MAC Address' : activeTab === 'hardware' ? 'Total Capacity' : 'User'}</label>
-                            <input type="text" placeholder="Value" value={newItem.detail2} onChange={e => setNewItem({...newItem, detail2: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium" />
+                            <input type="text" placeholder={t('Value')} value={newItem.detail2} onChange={e => setNewItem({...newItem, detail2: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium" />
                         </div>
                     )}
                     <div className="flex justify-end pt-4">
-                        <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl text-sm shadow-md">Save to Agent</button>
+                        <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl text-sm shadow-md">{t('Save to Agent')}</button>
                     </div>
                 </form>
             </Modal>

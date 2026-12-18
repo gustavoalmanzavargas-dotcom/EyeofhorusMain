@@ -68,6 +68,21 @@ export const AdditionsView: React.FC = () => {
     } catch (e: any) { setError(`${t(label)}: ${e.message}`); }
   };
   const post = (path: string, body: any) => call(path, { method: 'POST', body: JSON.stringify(body) });
+  // Authenticated report download: a plain <a href> sends no session
+  // token and the API answers 401.
+  const downloadReport = async (id: string, ext: string) => {
+    try {
+      const res = await authFetch(`/api/additions/reports/${id}.${ext}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `eyeofhorus-report-${id}.${ext}`;
+      if (ext === 'html') { a.target = '_blank'; a.removeAttribute('download'); }
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e: any) { setError(`${t('Download report')}: ${e.message}`); }
+  };
   const agentPicker = (
     <select className={inputCls} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
       <option value="">{t('Select agent…')}</option>
@@ -129,7 +144,7 @@ export const AdditionsView: React.FC = () => {
             {rows(data.identity?.connectors, (c) => `${c.name} (${c.type}/${c.mode}): ${c.status}, ${c.eventsReceived} event(s)`, 'No connectors. Create one to get a webhook URL + secret.')}
             <div className="flex gap-2">
               <select className={inputCls} onChange={set('idType')} defaultValue="m365">
-                <option value="m365">Microsoft 365</option><option value="ad">Active Directory</option><option value="generic">Generic</option>
+                <option value="m365">{t('Microsoft 365')}</option><option value="ad">{t('Active Directory')}</option><option value="generic">{t('Generic')}</option>
               </select>
               <button className={btnCls} onClick={() => act('Create connector', async () => {
                 const r = await post('/api/additions/identity/connectors', { type: form.idType || 'm365', mode: 'webhook' });
@@ -241,22 +256,67 @@ export const AdditionsView: React.FC = () => {
       {tab === 'report' && (
         <Card><h3 className="font-bold mb-3">{t('Monthly client value report')}</h3>
           <div className="space-y-3">
-            <input className={inputCls} placeholder={t('Client name')} onChange={set('client')} />
-            <input className={inputCls} placeholder={t('Email report to (optional, needs SMTP)')} onChange={set('reportEmail')} />
+            <input className={inputCls} placeholder={t('Client name')} onChange={set('client')} aria-label={t('Client name')} />
+            <input className={inputCls} placeholder={t('Email report to (optional, needs SMTP)')} onChange={set('reportEmail')} aria-label={t('Email report to (optional, needs SMTP)')} />
+            <div className="flex flex-wrap gap-2 items-center">
+              <label className="text-sm font-semibold" htmlFor="report-cadence">{t('Cadence')}</label>
+              <select id="report-cadence" className={inputCls + ' w-auto'} value={form.cadence || 'monthly'}
+                onChange={set('cadence')}>
+                <option value="daily">{t('Daily')}</option>
+                <option value="weekly">{t('Weekly')}</option>
+                <option value="monthly">{t('Monthly')}</option>
+              </select>
+              {(form.cadence || 'monthly') === 'weekly' && (
+                <select className={inputCls + ' w-auto'} value={form.dayOfWeek || '1'}
+                  onChange={set('dayOfWeek')} aria-label={t('Day of week')}>
+                  {['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+                    .map((d, i) => <option key={d} value={i}>{t(d)}</option>)}
+                </select>
+              )}
+              {(form.cadence || 'monthly') === 'monthly' && (
+                <input className={inputCls + ' w-24'} type="number" min={1} max={28}
+                  value={form.dayOfMonth || '1'} onChange={set('dayOfMonth')}
+                  aria-label={t('Day of month')} />
+              )}
+            </div>
             <div className="flex gap-2">
               <button className={btnCls} onClick={() => act('Generate report', () =>
                 post('/api/additions/reports/generate', { client: form.client, emailTo: form.reportEmail }))}>
                 {t('Generate now')}</button>
-              <button className={ghostCls} onClick={() => act('Schedule monthly', () =>
-                post('/api/additions/reports/schedules', { client: form.client, emailTo: form.reportEmail, dayOfMonth: 1 }))}>
-                {t('Schedule monthly (1st)')}</button>
+              <button className={ghostCls} onClick={() => act('Schedule report', () =>
+                post('/api/additions/reports/schedules', {
+                  client: form.client, emailTo: form.reportEmail,
+                  cadence: form.cadence || 'monthly',
+                  dayOfMonth: Number(form.dayOfMonth || 1),
+                  dayOfWeek: Number(form.dayOfWeek || 1),
+                }))}>
+                {t('Schedule report')}</button>
             </div>
-            {rows(data.reports?.schedules, (s) => `${s.client || s.instanceId}: day ${s.dayOfMonth}, ${s.enabled ? 'enabled' : 'disabled'}, last ${s.lastRunMonth || 'never'}`, 'No schedules.')}
+            {(data.reports?.schedules || []).map((s: any) => (
+              <div key={s.id} className="text-sm flex flex-wrap items-center gap-2">
+                <span>{s.client || s.instanceId}: {t(s.cadence || 'monthly')}, {s.enabled ? t('enabled') : t('disabled')},
+                  {' '}{t('last run')} {s.lastRunAt || s.lastRunMonth || t('never')},
+                  {' '}{t('next')} {s.nextRunAt || '—'}</span>
+                <button className={ghostCls} onClick={() => act('Run schedule now', () =>
+                  post(`/api/additions/reports/schedules/${s.id}/run`, {}))}>{t('Run now')}</button>
+                <button className={ghostCls} onClick={() => act(s.enabled ? 'Disable schedule' : 'Enable schedule', () =>
+                  call(`/api/additions/reports/schedules/${s.id}`, {
+                    method: 'PATCH', body: JSON.stringify({ enabled: !s.enabled }),
+                  }))}>{s.enabled ? t('Disable') : t('Enable')}</button>
+                <button className={ghostCls} onClick={() => act('Delete schedule', () =>
+                  call(`/api/additions/reports/schedules/${s.id}`, { method: 'DELETE' }))}>{t('Delete')}</button>
+              </div>
+            ))}
+            {!(data.reports?.schedules || []).length && <p className="text-sm text-slate-500">{t('No schedules.')}</p>}
             {(data.reports?.generated || []).map((r: any) => (
               <div key={r.id} className="text-sm">
                 {r.generatedAt} {r.client}: {r.detections?.total} alert(s), {r.endpoints?.total} endpoint(s),{' '}
-                <a className="text-indigo-600 underline" href={`/api/additions/reports/${r.id}.html`} target="_blank" rel="noreferrer">HTML (PDF-ready)</a>{' '}
-                <a className="text-indigo-600 underline" href={`/api/additions/reports/${r.id}.md`} target="_blank" rel="noreferrer">Markdown</a>
+                {['html', 'md', 'json', 'csv'].map((ext) => (
+                  <button key={ext} className="text-indigo-600 underline mr-2"
+                    onClick={() => downloadReport(r.id, ext)}>
+                    {ext === 'html' ? 'HTML (PDF-ready)' : ext === 'md' ? 'Markdown' : ext.toUpperCase()}
+                  </button>
+                ))}
               </div>
             ))}
             {!(data.reports?.generated || []).length && <p className="text-sm text-slate-500">{t('No reports generated yet.')}</p>}

@@ -10,7 +10,10 @@
     "lint": "tsc --noEmit",
     "create-admin": "tsx scripts/create-admin.ts",
     "train:neural": "tsx scripts/train-neural.ts",
-    "test:security": "node scripts/security-regression.mjs"
+    "test:security": "node scripts/security-regression.mjs",
+    "load-test": "node scripts/load-harness.mjs",
+    "backup-drill": "node scripts/backup-drill.mjs",
+    "i18n-check": "node scripts/i18n-check.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

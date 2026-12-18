@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Clock, Pin, Tag, MessageSquare, Shield, AlertTriangle, 
   Filter, Plus, Download, CheckCircle, Search, Trash2, ArrowRight, UserCheck, Lock
@@ -107,7 +108,7 @@ export const HorusTimelineView: React.FC = () => {
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-indigo-600/30 transition-all"
           >
             <Plus size={14} />
-            <span>Add Event / Note</span>
+            <span>{t('Add Event / Note')}</span>
           </button>
         </div>
       </PageHeader>
@@ -118,7 +119,7 @@ export const HorusTimelineView: React.FC = () => {
             <CheckCircle size={16} className="text-emerald-500 shrink-0" />
             <span>{notification}</span>
           </div>
-          <button onClick={() => setNotification(null)} className="text-emerald-500">Dismiss</button>
+          <button onClick={() => setNotification(null)} className="text-emerald-500">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -130,7 +131,7 @@ export const HorusTimelineView: React.FC = () => {
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Search timeline items, evidence notes, entities..."
+            placeholder={t('Search timeline items, evidence notes, entities...')}
             className="w-full pl-9 pr-4 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs focus:outline-none focus:border-indigo-500"
           />
         </div>
@@ -140,12 +141,12 @@ export const HorusTimelineView: React.FC = () => {
             onChange={(e) => setFilterSource(e.target.value)}
             className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs font-semibold focus:outline-none"
           >
-            <option value="all">All Telemetry Sources</option>
-            <option value="endpoint">Endpoint & FIM</option>
-            <option value="auth">Authentication & Identity</option>
-            <option value="process">Process Execution</option>
-            <option value="network">Network Traffic</option>
-            <option value="dns">DNS Resolution</option>
+            <option value="all">{t('All Telemetry Sources')}</option>
+            <option value="endpoint">{t('Endpoint & FIM')}</option>
+            <option value="auth">{t('Authentication & Identity')}</option>
+            <option value="process">{t('Process Execution')}</option>
+            <option value="network">{t('Network Traffic')}</option>
+            <option value="dns">{t('DNS Resolution')}</option>
           </select>
         </div>
         <div>
@@ -154,11 +155,11 @@ export const HorusTimelineView: React.FC = () => {
             onChange={(e) => setFilterSeverity(e.target.value)}
             className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs font-semibold focus:outline-none"
           >
-            <option value="all">All Severity Levels</option>
-            <option value="CRITICAL">Critical Severity</option>
-            <option value="HIGH">High Severity</option>
-            <option value="MEDIUM">Medium Severity</option>
-            <option value="LOW">Low Severity</option>
+            <option value="all">{t('All Severity Levels')}</option>
+            <option value="CRITICAL">{t('Critical Severity')}</option>
+            <option value="HIGH">{t('High Severity')}</option>
+            <option value="MEDIUM">{t('Medium Severity')}</option>
+            <option value="LOW">{t('Low Severity')}</option>
           </select>
         </div>
       </div>
@@ -211,7 +212,7 @@ export const HorusTimelineView: React.FC = () => {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Target Entity / Host</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Target Entity / Host')}</label>
                 <input
                   type="text"
                   value={newItem.entity}
@@ -220,24 +221,24 @@ export const HorusTimelineView: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Telemetry Source</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Telemetry Source')}</label>
                 <select
                   value={newItem.source}
                   onChange={(e) => setNewItem({ ...newItem, source: e.target.value as any })}
                   className="w-full px-3.5 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-semibold"
                 >
-                  <option value="endpoint">Endpoint & FIM</option>
-                  <option value="auth">Authentication</option>
-                  <option value="process">Process Lineage</option>
-                  <option value="network">Network Traffic</option>
-                  <option value="dns">DNS Resolution</option>
+                  <option value="endpoint">{t('Endpoint & FIM')}</option>
+                  <option value="auth">{t('Authentication')}</option>
+                  <option value="process">{t('Process Lineage')}</option>
+                  <option value="network">{t('Network Traffic')}</option>
+                  <option value="dns">{t('DNS Resolution')}</option>
                 </select>
               </div>
             </div>
 
             <div className="grid grid-cols-3 gap-3">
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">MITRE Tactic</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('MITRE Tactic')}</label>
                 <input
                   type="text"
                   value={newItem.mitreTactic}
@@ -246,7 +247,7 @@ export const HorusTimelineView: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">MITRE Technique</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('MITRE Technique')}</label>
                 <input
                   type="text"
                   value={newItem.mitreTechnique}
@@ -256,27 +257,27 @@ export const HorusTimelineView: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Severity</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Severity')}</label>
                 <select
                   value={newItem.severity}
                   onChange={(e) => setNewItem({ ...newItem, severity: e.target.value as any })}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-bold"
                 >
-                  <option value="CRITICAL">CRITICAL</option>
-                  <option value="HIGH">HIGH</option>
-                  <option value="MEDIUM">MEDIUM</option>
-                  <option value="LOW">LOW</option>
+                  <option value="CRITICAL">{t('CRITICAL')}</option>
+                  <option value="HIGH">{t('HIGH')}</option>
+                  <option value="MEDIUM">{t('MEDIUM')}</option>
+                  <option value="LOW">{t('LOW')}</option>
                 </select>
               </div>
             </div>
 
             <div>
-              <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Analyst Notes & Findings</label>
+              <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Analyst Notes & Findings')}</label>
               <textarea
                 value={newItem.notes}
                 onChange={(e) => setNewItem({ ...newItem, notes: e.target.value })}
                 rows={3}
-                placeholder="Include contextual findings, correlation tags, or mitigation steps..."
+                placeholder={t('Include contextual findings, correlation tags, or mitigation steps...')}
                 className="w-full px-3.5 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none"
               />
             </div>
@@ -340,7 +341,7 @@ const TimelineCard: React.FC<{ item: TimelineItem; onTogglePin: (id: string, cur
             </div>
             {item.notes && (
               <div className="text-xs text-slate-600 dark:text-gray-300 bg-slate-50 dark:bg-gray-950/80 p-2.5 rounded-xl border border-slate-200 dark:border-gray-800/80 mt-2 font-mono text-[11px]">
-                <span className="font-bold text-indigo-500">Analyst Note:</span> {item.notes}
+                <span className="font-bold text-indigo-500">{t('Analyst Note:')}</span> {item.notes}
               </div>
             )}
           </div>

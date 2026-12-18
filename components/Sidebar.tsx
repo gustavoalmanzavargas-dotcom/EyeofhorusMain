@@ -38,10 +38,12 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
 
   const NavGroup = ({ title, icon, moduleKey, children }: { title: string, icon: React.ReactNode, moduleKey: string, children: React.ReactNode }) => (
     <div className="mb-2">
-      <div 
-        onClick={() => toggleModule(moduleKey)} 
+      <button type="button"
+        onClick={() => toggleModule(moduleKey)}
         title={!isOpen ? t(title) : undefined}
-        className={`flex items-center ${isOpen ? 'justify-between px-3' : 'justify-center px-0'} py-2 rounded-xl cursor-pointer text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800/80 hover:text-slate-900 dark:hover:text-white transition-colors group relative`}
+        aria-expanded={isOpen ? !!openModules[moduleKey] : undefined}
+        aria-label={t(title)}
+        className={`flex w-full text-left items-center ${isOpen ? 'justify-between px-3' : 'justify-center px-0'} py-2 rounded-xl cursor-pointer text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800/80 hover:text-slate-900 dark:hover:text-white transition-colors group relative`}
       >
         <div className={`flex items-center ${isOpen ? 'gap-2.5' : 'justify-center'}`}>
           <div className="shrink-0 flex items-center justify-center w-6 h-6">{icon}</div>
@@ -55,7 +57,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
             {t(title)}
           </div>
         )}
-      </div>
+      </button>
 
       {isOpen && openModules[moduleKey] && (
         <div className="mt-1 ml-3.5 pl-2.5 border-l border-slate-200 dark:border-gray-800 space-y-0.5">
@@ -66,10 +68,12 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
   );
 
   const NavItem = ({ icon, text, viewId }: { icon: React.ReactNode, text: string, viewId: string }) => (
-    <div 
-      onClick={() => setView(viewId)} 
+    <button type="button"
+      onClick={() => setView(viewId)}
       title={!isOpen ? t(text) : undefined}
-      className={`relative flex items-center ${isOpen ? 'py-1.5 px-3' : 'py-2 px-0 justify-center'} rounded-xl cursor-pointer transition-all duration-200 group ${currentView === viewId ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30 font-semibold' : 'text-slate-600 dark:text-gray-400 hover:bg-slate-100 dark:hover:bg-gray-800/60 hover:text-slate-900 dark:hover:text-white'}`}
+      aria-label={t(text)}
+      aria-current={currentView === viewId ? 'page' : undefined}
+      className={`relative flex w-full text-left items-center ${isOpen ? 'py-1.5 px-3' : 'py-2 px-0 justify-center'} rounded-xl cursor-pointer transition-all duration-200 group ${currentView === viewId ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30 font-semibold' : 'text-slate-600 dark:text-gray-400 hover:bg-slate-100 dark:hover:bg-gray-800/60 hover:text-slate-900 dark:hover:text-white'}`}
     >
       <span className={`shrink-0 flex items-center justify-center w-5 h-5 ${currentView === viewId ? 'text-white' : 'text-slate-400 dark:text-gray-400 group-hover:text-slate-900 dark:group-hover:text-white'}`}>
         {icon}
@@ -82,20 +86,23 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
           {t(text)}
         </div>
       )}
-    </div>
+    </button>
   );
 
   return (
     <div className={`bg-white dark:bg-gray-950 text-slate-900 dark:text-white border-r border-slate-200 dark:border-gray-800/80 transition-all duration-300 ease-in-out ${isOpen ? 'w-64' : 'w-20'} h-screen flex flex-col fixed top-0 left-0 z-40 shadow-xl dark:shadow-2xl select-none`}>
       {/* Brand Header & Main Collapse Button */}
       <div className={`flex items-center ${isOpen ? 'justify-between px-3.5' : 'justify-center px-2'} h-16 border-b border-slate-200 dark:border-gray-800/80 shrink-0`}>
-        <div className="flex items-center overflow-hidden cursor-pointer" onClick={() => setView('dashboard')}>
+        <button type="button" className="flex items-center overflow-hidden cursor-pointer"
+          onClick={() => setView('dashboard')} aria-label={t('HORUS COMMAND')}>
           <HorusLogo size={36} showText={isOpen} />
-        </div>
+        </button>
 
         <button 
           onClick={() => setIsOpen(!isOpen)} 
           title={isOpen ? t('Collapse Sidebar') : t('Expand Sidebar')}
+          aria-label={isOpen ? t('Collapse Sidebar') : t('Expand Sidebar')}
+          aria-expanded={isOpen}
           className={`p-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-gray-800 text-slate-500 dark:text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-all ${!isOpen ? 'hidden' : 'flex items-center'}`}
         >
           <PanelLeftClose size={16} />
@@ -103,7 +110,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
       </div>
       
       {/* Navigation Links */}
-      <nav className={`flex-1 ${isOpen ? 'px-3' : 'px-2'} py-3 space-y-1 overflow-y-auto custom-scrollbar`}>
+      <nav aria-label={t('Primary')} className={`flex-1 ${isOpen ? 'px-3' : 'px-2'} py-3 space-y-1 overflow-y-auto custom-scrollbar`}>
         <NavItem icon={<Home size={16} />} text="HORUS COMMAND" viewId="dashboard" />
         
         {/* HORUS XDR SUITE GROUP */}
@@ -178,6 +185,8 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
         <button
           onClick={() => setIsOpen(!isOpen)}
           title={isOpen ? t('Collapse Sidebar') : t('Expand Sidebar')}
+          aria-label={isOpen ? t('Collapse Sidebar') : t('Expand Sidebar')}
+          aria-expanded={isOpen}
           className={`w-full flex items-center ${isOpen ? 'justify-between px-3' : 'justify-center px-0'} py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-300 dark:hover:border-indigo-700 transition-all text-xs font-semibold shadow-2xs group`}
         >
           {isOpen ? (

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Network, Server, Shield, Key, CheckCircle2, XCircle, Loader2, RefreshCw, 
   ExternalLink, Sliders, Database, AlertCircle, AlertTriangle, FileCode, Cpu, Radio, Zap, Mail, MessageSquare, Check, Sparkles, Lock
@@ -153,7 +154,7 @@ export const IntegrationsView: React.FC = () => {
             <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
               Enterprise Suite
             </span>
-            <span className="text-xs font-mono text-gray-400">Identity & Connectors</span>
+            <span className="text-xs font-mono text-gray-400">{t('Identity & Connectors')}</span>
           </div>
           <h1 className="text-2xl font-black text-white dark:text-white tracking-tight flex items-center gap-2">
             Enterprise Integrations
@@ -166,7 +167,7 @@ export const IntegrationsView: React.FC = () => {
         <div className="flex items-center gap-3 shrink-0">
           <div className="px-3 py-2 bg-emerald-950/60 border border-emerald-500/40 rounded-xl text-emerald-400 text-xs font-bold flex items-center gap-2">
             <CheckCircle2 size={16} />
-            <span>Configure integration</span>
+            <span>{t('Configure integration')}</span>
           </div>
         </div>
       </div>
@@ -177,7 +178,7 @@ export const IntegrationsView: React.FC = () => {
             <CheckCircle2 size={18} className="text-emerald-400" />
             <span>{savedSuccess}</span>
           </div>
-          <button onClick={() => setSavedSuccess(null)} className="text-emerald-400 hover:text-white text-xs font-bold">Dismiss</button>
+          <button onClick={() => setSavedSuccess(null)} className="text-emerald-400 hover:text-white text-xs font-bold">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -231,7 +232,7 @@ export const IntegrationsView: React.FC = () => {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div>
-              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">Domain Controller Host (LDAPS URI)</label>
+              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">{t('Domain Controller Host (LDAPS URI)')}</label>
               <input
                 type="text"
                 value={ldapsConfig.serverUrl}
@@ -239,11 +240,11 @@ export const IntegrationsView: React.FC = () => {
                 placeholder="ldaps://dc01.domain.com"
                 className="w-full bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 font-mono"
               />
-              <p className="text-[11px] text-slate-500 dark:text-gray-500 mt-1">Must use secure <code className="text-indigo-600 dark:text-indigo-400">ldaps://</code> protocol for encrypted TLS transport.</p>
+              <p className="text-[11px] text-slate-500 dark:text-gray-500 mt-1">{t('Must use secure')}<code className="text-indigo-600 dark:text-indigo-400">ldaps://</code> protocol for encrypted TLS transport.</p>
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">LDAPS Port</label>
+              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">{t('LDAPS Port')}</label>
               <input
                 type="text"
                 value={ldapsConfig.port}
@@ -251,11 +252,11 @@ export const IntegrationsView: React.FC = () => {
                 placeholder="636"
                 className="w-full bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 font-mono"
               />
-              <p className="text-[11px] text-slate-500 dark:text-gray-500 mt-1">Standard LDAPS port is 636 (or 3269 for Global Catalog SSL).</p>
+              <p className="text-[11px] text-slate-500 dark:text-gray-500 mt-1">{t('Standard LDAPS port is 636 (or 3269 for Global Catalog SSL).')}</p>
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">Bind User DN</label>
+              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">{t('Bind User DN')}</label>
               <input
                 type="text"
                 value={ldapsConfig.bindDn}
@@ -266,7 +267,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">Bind Password</label>
+              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">{t('Bind Password')}</label>
               <input
                 type="password"
                 value={ldapsConfig.bindPassword}
@@ -277,7 +278,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">Base Search DN</label>
+              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">{t('Base Search DN')}</label>
               <input
                 type="text"
                 value={ldapsConfig.baseDn}
@@ -288,40 +289,40 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">User Search Filter</label>
+              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">{t('User Search Filter')}</label>
               <input
                 type="text"
                 value={ldapsConfig.userSearchFilter}
                 onChange={(e) => setLdapsConfig({ ...ldapsConfig, userSearchFilter: e.target.value })}
-                placeholder="(&(objectClass=user)(sAMAccountName={0}))"
+                placeholder={t('(&(objectClass=user)(sAMAccountName={0}))')}
                 className="w-full bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 font-mono"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">SSL/TLS Security Mode</label>
+              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">{t('SSL/TLS Security Mode')}</label>
               <select
                 value={ldapsConfig.sslMode}
                 onChange={(e) => setLdapsConfig({ ...ldapsConfig, sslMode: e.target.value })}
                 className="w-full bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 font-semibold"
               >
-                <option value="require_tls">Require TLS 1.3/1.2 (Strict CA Verification)</option>
-                <option value="start_tls">STARTTLS on Port 389</option>
-                <option value="allow_self_signed">Allow Custom Internal Root CA</option>
+                <option value="require_tls">{t('Require TLS 1.3/1.2 (Strict CA Verification)')}</option>
+                <option value="start_tls">{t('STARTTLS on Port 389')}</option>
+                <option value="allow_self_signed">{t('Allow Custom Internal Root CA')}</option>
               </select>
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">Directory Sync Schedule</label>
+              <label className="block text-xs font-bold uppercase text-slate-500 dark:text-gray-400 mb-2">{t('Directory Sync Schedule')}</label>
               <select
                 value={ldapsConfig.syncSchedule}
                 onChange={(e) => setLdapsConfig({ ...ldapsConfig, syncSchedule: e.target.value })}
                 className="w-full bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 font-semibold"
               >
-                <option value="every_15m">Every 15 minutes</option>
-                <option value="every_30m">Every 30 minutes</option>
-                <option value="every_1h">Hourly</option>
-                <option value="daily">Daily Midnight Full Sync</option>
+                <option value="every_15m">{t('Every 15 minutes')}</option>
+                <option value="every_30m">{t('Every 30 minutes')}</option>
+                <option value="every_1h">{t('Hourly')}</option>
+                <option value="daily">{t('Daily Midnight Full Sync')}</option>
               </select>
             </div>
           </div>
@@ -335,10 +336,10 @@ export const IntegrationsView: React.FC = () => {
               </div>
               {ldapsTestResult.details && (
                 <div className="mt-2 grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px] font-mono bg-gray-950/60 p-2.5 rounded-lg border border-gray-800 text-gray-300">
-                  <div>Latency: <span className="text-emerald-400 font-bold">{ldapsTestResult.details.latency}</span></div>
-                  <div>Protocol: <span className="text-indigo-300">{ldapsTestResult.details.tlsVersion}</span></div>
-                  <div>Users Matched: <span className="text-white font-bold">{ldapsTestResult.details.usersFound}</span></div>
-                  <div>Groups Matched: <span className="text-white font-bold">{ldapsTestResult.details.groupsFound}</span></div>
+                  <div>{t('Latency:')}<span className="text-emerald-400 font-bold">{ldapsTestResult.details.latency}</span></div>
+                  <div>{t('Protocol:')}<span className="text-indigo-300">{ldapsTestResult.details.tlsVersion}</span></div>
+                  <div>{t('Users Matched:')}<span className="text-white font-bold">{ldapsTestResult.details.usersFound}</span></div>
+                  <div>{t('Groups Matched:')}<span className="text-white font-bold">{ldapsTestResult.details.groupsFound}</span></div>
                 </div>
               )}
             </div>
@@ -352,7 +353,7 @@ export const IntegrationsView: React.FC = () => {
               className="px-5 py-2.5 bg-gray-800 hover:bg-gray-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 transition-colors border border-gray-700"
             >
               {testingLdaps ? <Loader2 size={16} className="animate-spin text-indigo-400" /> : <Zap size={16} className="text-indigo-400" />}
-              <span>Test LDAPS Connection</span>
+              <span>{t('Test LDAPS Connection')}</span>
             </button>
 
             <button
@@ -360,7 +361,7 @@ export const IntegrationsView: React.FC = () => {
               className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs shadow-lg shadow-indigo-600/30 flex items-center gap-2 transition-all"
             >
               <Check size={16} />
-              <span>Save LDAPS Configuration</span>
+              <span>{t('Save LDAPS Configuration')}</span>
             </button>
           </div>
         </div>
@@ -391,7 +392,7 @@ export const IntegrationsView: React.FC = () => {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Identity Provider Entity ID</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Identity Provider Entity ID')}</label>
               <input
                 type="text"
                 value={samlConfig.idpEntityId}
@@ -401,7 +402,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Single Sign-On Service URL (ACS)</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Single Sign-On Service URL (ACS)')}</label>
               <input
                 type="text"
                 value={samlConfig.ssoUrl}
@@ -411,7 +412,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div className="md:col-span-2">
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">X.509 Identity Provider Public Certificate</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('X.509 Identity Provider Public Certificate')}</label>
               <textarea
                 rows={4}
                 value={samlConfig.certificate}
@@ -435,7 +436,7 @@ export const IntegrationsView: React.FC = () => {
               className="px-5 py-2.5 bg-gray-800 hover:bg-gray-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 border border-gray-700"
             >
               {testingSaml ? <Loader2 size={16} className="animate-spin text-indigo-400" /> : <Zap size={16} className="text-indigo-400" />}
-              <span>Verify SAML Metadata</span>
+              <span>{t('Verify SAML Metadata')}</span>
             </button>
 
             <button
@@ -443,7 +444,7 @@ export const IntegrationsView: React.FC = () => {
               className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs shadow-lg shadow-indigo-600/30 flex items-center gap-2"
             >
               <Check size={16} />
-              <span>Save SAML Configuration</span>
+              <span>{t('Save SAML Configuration')}</span>
             </button>
           </div>
         </div>
@@ -462,7 +463,7 @@ export const IntegrationsView: React.FC = () => {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Jira Cloud Site URL</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Jira Cloud Site URL')}</label>
               <input
                 type="text"
                 value={jiraConfig.siteUrl}
@@ -472,7 +473,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Jira User Email</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Jira User Email')}</label>
               <input
                 type="email"
                 value={jiraConfig.userEmail}
@@ -482,7 +483,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Jira API Token</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Jira API Token')}</label>
               <input
                 type="password"
                 value={jiraConfig.apiToken}
@@ -492,7 +493,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Project Key & Issue Type</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Project Key & Issue Type')}</label>
               <div className="grid grid-cols-2 gap-2">
                 <input
                   type="text"
@@ -505,7 +506,7 @@ export const IntegrationsView: React.FC = () => {
                   type="text"
                   value={jiraConfig.issueType}
                   onChange={(e) => setJiraConfig({ ...jiraConfig, issueType: e.target.value })}
-                  placeholder="Incident"
+                  placeholder={t('Incident')}
                   className="bg-gray-950 border border-gray-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-500 font-mono"
                 />
               </div>
@@ -526,7 +527,7 @@ export const IntegrationsView: React.FC = () => {
               className="px-5 py-2.5 bg-gray-800 hover:bg-gray-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 border border-gray-700"
             >
               {testingJira ? <Loader2 size={16} className="animate-spin text-indigo-400" /> : <Zap size={16} className="text-indigo-400" />}
-              <span>Test Jira REST API</span>
+              <span>{t('Test Jira REST API')}</span>
             </button>
 
             <button
@@ -534,7 +535,7 @@ export const IntegrationsView: React.FC = () => {
               className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs shadow-lg shadow-indigo-600/30 flex items-center gap-2"
             >
               <Check size={16} />
-              <span>Save Jira Integration</span>
+              <span>{t('Save Jira Integration')}</span>
             </button>
           </div>
         </div>
@@ -548,12 +549,12 @@ export const IntegrationsView: React.FC = () => {
               <MessageSquare className="text-indigo-400" size={20} />
               Alert Webhooks (Slack, MS Teams, PagerDuty)
             </h2>
-            <p className="text-xs text-gray-400">Configure webhook destinations for security event notifications.</p>
+            <p className="text-xs text-gray-400">{t('Configure webhook destinations for security event notifications.')}</p>
           </div>
 
           <div className="space-y-4">
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Slack Incoming Webhook URL</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Slack Incoming Webhook URL')}</label>
               <input
                 type="text"
                 value={chatConfig.slackWebhook}
@@ -563,7 +564,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Microsoft Teams Connector Webhook</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Microsoft Teams Connector Webhook')}</label>
               <input
                 type="text"
                 value={chatConfig.teamsWebhook}
@@ -573,7 +574,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">PagerDuty Integration Key</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('PagerDuty Integration Key')}</label>
               <input
                 type="password"
                 value={chatConfig.pagerdutyKey}
@@ -589,7 +590,7 @@ export const IntegrationsView: React.FC = () => {
               className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs shadow-lg shadow-indigo-600/30 flex items-center gap-2"
             >
               <Check size={16} />
-              <span>Save Webhook Settings</span>
+              <span>{t('Save Webhook Settings')}</span>
             </button>
           </div>
         </div>
@@ -608,7 +609,7 @@ export const IntegrationsView: React.FC = () => {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Remote Syslog Collector Host</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Remote Syslog Collector Host')}</label>
               <input
                 type="text"
                 value={syslogConfig.forwardHost}
@@ -618,7 +619,7 @@ export const IntegrationsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">Syslog Port & Transport</label>
+              <label className="block text-xs font-bold uppercase text-gray-400 mb-2">{t('Syslog Port & Transport')}</label>
               <div className="grid grid-cols-2 gap-2">
                 <input
                   type="text"
@@ -631,9 +632,9 @@ export const IntegrationsView: React.FC = () => {
                   onChange={(e) => setSyslogConfig({ ...syslogConfig, protocol: e.target.value })}
                   className="bg-gray-950 border border-gray-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-500"
                 >
-                  <option value="TLS">TLS Encrypted</option>
-                  <option value="TCP">TCP</option>
-                  <option value="UDP">UDP</option>
+                  <option value="TLS">{t('TLS Encrypted')}</option>
+                  <option value="TCP">{t('TCP')}</option>
+                  <option value="UDP">{t('UDP')}</option>
                 </select>
               </div>
             </div>
@@ -645,7 +646,7 @@ export const IntegrationsView: React.FC = () => {
               className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs shadow-lg shadow-indigo-600/30 flex items-center gap-2"
             >
               <Check size={16} />
-              <span>Save Syslog Forwarder</span>
+              <span>{t('Save Syslog Forwarder')}</span>
             </button>
           </div>
         </div>
@@ -666,9 +667,9 @@ export const IntegrationsView: React.FC = () => {
             <div className="p-5 bg-gray-950 border border-gray-800 rounded-2xl space-y-3">
               <div className="flex items-center gap-2 font-bold text-white text-sm">
                 <span className="w-3 h-3 rounded-full bg-amber-500"></span>
-                <span>AWS CloudTrail / GuardDuty Ingestion</span>
+                <span>{t('AWS CloudTrail / GuardDuty Ingestion')}</span>
               </div>
-              <p className="text-xs text-gray-400">Ingest SQS / S3 CloudTrail log streams using cross-account IAM role assume.</p>
+              <p className="text-xs text-gray-400">{t('Ingest SQS / S3 CloudTrail log streams using cross-account IAM role assume.')}</p>
               <input
                 type="text"
                 value={cloudConfig.awsRoleArn}
@@ -684,7 +685,7 @@ export const IntegrationsView: React.FC = () => {
             <div className="p-5 bg-gray-950 border border-gray-800 rounded-2xl space-y-3">
               <div className="flex items-center gap-2 font-bold text-white text-sm">
                 <span className="w-3 h-3 rounded-full bg-blue-500"></span>
-                <span>Google Cloud Platform Audit Log Sink</span>
+                <span>{t('Google Cloud Platform Audit Log Sink')}</span>
               </div>
               <p className="text-xs text-gray-400">Connect GCP Pub/Sub subscription to stream Stackdriver / Security Command Center logs.</p>
               <input

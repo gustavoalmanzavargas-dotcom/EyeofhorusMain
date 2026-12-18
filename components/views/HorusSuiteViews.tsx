@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Network, Cpu, Shield, AlertTriangle, Play, CheckCircle, Search, Sparkles, 
   Clock, ArrowRight, UserCheck, Lock, ShieldAlert, Bot, Terminal, Send, Eye, FileText, CheckSquare, Layers,
@@ -88,7 +89,7 @@ export const HorusIncidentGraphView: React.FC = () => {
             <CheckCircle size={16} className="text-emerald-500 shrink-0" />
             <span>{actionSuccess}</span>
           </div>
-          <button onClick={() => setActionSuccess(null)} className="text-emerald-500 hover:text-emerald-800 dark:hover:text-white">Dismiss</button>
+          <button onClick={() => setActionSuccess(null)} className="text-emerald-500 hover:text-emerald-800 dark:hover:text-white">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -101,7 +102,7 @@ export const HorusIncidentGraphView: React.FC = () => {
           <div className="w-16 h-16 bg-emerald-100 dark:bg-emerald-950/60 rounded-2xl mx-auto flex items-center justify-center text-emerald-600 dark:text-emerald-400 shadow-inner">
             <ShieldCheck size={36} />
           </div>
-          <h3 className="text-xl font-bold text-slate-900 dark:text-white">No Active Attack Killchains</h3>
+          <h3 className="text-xl font-bold text-slate-900 dark:text-white">{t('No Active Attack Killchains')}</h3>
           <p className="text-sm text-slate-500 dark:text-gray-400 max-w-md mx-auto leading-relaxed">
             No alerts have been returned by the server yet. Connect an agent; when alerts are ingested they will list here. Correlation is not implemented yet, so alerts are shown in arrival order, not as a reconstructed killchain.
           </p>
@@ -164,7 +165,7 @@ export const HorusIncidentGraphView: React.FC = () => {
               {selectedAlert ? (
                 <div className="space-y-4 text-xs">
                   <div className="p-4 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 space-y-2">
-                    <span className="font-mono text-indigo-600 dark:text-indigo-400 font-bold uppercase text-[10px]">Selected Stage</span>
+                    <span className="font-mono text-indigo-600 dark:text-indigo-400 font-bold uppercase text-[10px]">{t('Selected Stage')}</span>
                     <h4 className="font-black text-base text-slate-900 dark:text-white">{selectedAlert.rule || selectedAlert.description}</h4>
                     <p className="text-slate-600 dark:text-gray-300 leading-relaxed font-mono pt-1">
                       {selectedAlert.description}
@@ -181,7 +182,7 @@ export const HorusIncidentGraphView: React.FC = () => {
                   </div>
                 </div>
               ) : (
-                <p className="text-xs text-slate-400 italic">Click an alert to inspect it.</p>
+                <p className="text-xs text-slate-400 italic">{t('Click an alert to inspect it.')}</p>
               )}
             </div>
 
@@ -196,7 +197,7 @@ export const HorusIncidentGraphView: React.FC = () => {
                 ) : (
                   <ShieldAlert size={16} className="mr-2" />
                 )}
-                <span>Request Host Quarantine Action</span>
+                <span>{t('Request Host Quarantine Action')}</span>
               </button>
             </div>
           </div>
@@ -304,10 +305,10 @@ export const HorusSocQueueView: React.FC = () => {
                 onChange={(e) => handleStatusChange(c.id, e.target.value)}
                 className="bg-slate-100 dark:bg-gray-800 border border-slate-300 dark:border-gray-700 rounded-lg text-xs font-bold text-slate-800 dark:text-gray-200 px-2 py-1 focus:outline-none"
               >
-                <option value="OPEN">OPEN</option>
+                <option value="OPEN">{t('OPEN')}</option>
                 <option value="IN_PROGRESS">IN_PROGRESS</option>
-                <option value="RESOLVED">RESOLVED</option>
-                <option value="CLOSED">CLOSED</option>
+                <option value="RESOLVED">{t('RESOLVED')}</option>
+                <option value="CLOSED">{t('CLOSED')}</option>
               </select>
             </td>
             <td className="p-3 text-xs font-bold text-slate-700 dark:text-gray-200">{c.owner}</td>
@@ -327,7 +328,7 @@ export const HorusSocQueueView: React.FC = () => {
       <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Create New SOC Security Incident Case">
         <form onSubmit={handleCreateCase} className="space-y-4">
           <div>
-            <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">Incident Title</label>
+            <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Incident Title')}</label>
             <input
               type="text"
               required
@@ -340,21 +341,21 @@ export const HorusSocQueueView: React.FC = () => {
 
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">Priority Severity</label>
+              <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Priority Severity')}</label>
               <select
                 value={priority}
                 onChange={(e) => setPriority(e.target.value)}
                 className="w-full bg-slate-50 dark:bg-gray-800 border border-slate-300 dark:border-gray-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 font-bold"
               >
-                <option value="CRITICAL">CRITICAL</option>
-                <option value="HIGH">HIGH</option>
-                <option value="MEDIUM">MEDIUM</option>
-                <option value="LOW">LOW</option>
+                <option value="CRITICAL">{t('CRITICAL')}</option>
+                <option value="HIGH">{t('HIGH')}</option>
+                <option value="MEDIUM">{t('MEDIUM')}</option>
+                <option value="LOW">{t('LOW')}</option>
               </select>
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">Assigned Lead Analyst</label>
+              <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Assigned Lead Analyst')}</label>
               <input
                 type="text"
                 required
@@ -367,7 +368,7 @@ export const HorusSocQueueView: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">Incident Description & Evidence</label>
+            <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Incident Description & Evidence')}</label>
             <textarea
               rows={3}
               value={description}
@@ -444,7 +445,7 @@ export const HorusAutomateView: React.FC = () => {
             <CheckCircle size={16} className="text-emerald-500 shrink-0" />
             <span>{lastExecutedMessage}</span>
           </div>
-          <button onClick={() => setLastExecutedMessage(null)} className="text-emerald-500 hover:text-emerald-800 dark:hover:text-white">Dismiss</button>
+          <button onClick={() => setLastExecutedMessage(null)} className="text-emerald-500 hover:text-emerald-800 dark:hover:text-white">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -453,7 +454,7 @@ export const HorusAutomateView: React.FC = () => {
           <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
             <Play size={18} className="mr-2 text-indigo-500" /> Active SOAR Orchestration Playbooks
           </h3>
-          <span className="text-xs font-mono text-slate-500 dark:text-gray-400">Playbooks returned by the server</span>
+          <span className="text-xs font-mono text-slate-500 dark:text-gray-400">{t('Playbooks returned by the server')}</span>
         </div>
 
         {playbooks.length === 0 && (
@@ -467,7 +468,7 @@ export const HorusAutomateView: React.FC = () => {
                   <h4 className="font-bold text-sm text-slate-900 dark:text-white">{p.name}</h4>
                   <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 font-bold text-[10px]">{p.status || 'No data yet'}</span>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-gray-400">Trigger: <strong className="text-indigo-600 dark:text-indigo-400">{p.trigger}</strong></p>
+                <p className="text-xs text-slate-600 dark:text-gray-400">{t('Trigger:')}<strong className="text-indigo-600 dark:text-indigo-400">{p.trigger}</strong></p>
                 <div className="text-xs text-slate-700 dark:text-gray-300 font-mono bg-white dark:bg-gray-900 p-3 rounded-xl border border-slate-200 dark:border-gray-800 leading-relaxed">
                   {p.action}
                 </div>
@@ -487,7 +488,7 @@ export const HorusAutomateView: React.FC = () => {
                   ) : (
                     <Play size={14} className="mr-1.5" />
                   )}
-                  <span>Run Playbook</span>
+                  <span>{t('Run Playbook')}</span>
                 </button>
               </div>
             </div>
@@ -542,7 +543,7 @@ export const HorusOracleView: React.FC = () => {
         
         {/* Quick Suggestion Chips */}
         <div className="flex items-center gap-2 pb-4 overflow-x-auto border-b border-slate-100 dark:border-gray-800 shrink-0 custom-scrollbar">
-          <span className="text-[10px] font-mono font-bold uppercase text-slate-400 shrink-0">Quick Queries:</span>
+          <span className="text-[10px] font-mono font-bold uppercase text-slate-400 shrink-0">{t('Quick Queries:')}</span>
           {[
             'Summarize the latest critical alerts',
             'Which agents need attention?',
@@ -583,7 +584,7 @@ export const HorusOracleView: React.FC = () => {
             <div className="flex justify-start">
               <div className="bg-slate-100 dark:bg-gray-800 p-4 rounded-2xl rounded-bl-none border border-slate-200 dark:border-gray-700 text-xs flex items-center space-x-2 text-indigo-500">
                 <Loader2 size={16} className="animate-spin" />
-                <span>Horus Oracle is working...</span>
+                <span>{t('Horus Oracle is working...')}</span>
               </div>
             </div>
           )}
@@ -593,7 +594,7 @@ export const HorusOracleView: React.FC = () => {
         <form onSubmit={handleSend} className="pt-3 border-t border-slate-100 dark:border-gray-800 flex gap-2 shrink-0">
           <input 
             type="text" 
-            placeholder="Ask Horus Oracle..." 
+            placeholder={t('Ask Horus Oracle...')} 
             value={query} 
             onChange={e => setQuery(e.target.value)} 
             className="flex-1 bg-slate-50 dark:bg-gray-800 border border-slate-200 dark:border-gray-700 rounded-xl px-4 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 font-medium" 

@@ -1,4 +1,5 @@
 import React from 'react';
+import { t } from '../../services/i18n';
 import { PageHeader } from '../UI';
 
 interface PlaceholderViewProps {
@@ -13,7 +14,7 @@ const PlaceholderView: React.FC<PlaceholderViewProps> = ({ title, icon }) => (
             <div className="p-6 bg-gray-700/50 rounded-full mb-6">
                 {icon}
             </div>
-            <h2 className="text-2xl font-bold text-white mb-2">Coming Soon</h2>
+            <h2 className="text-2xl font-bold text-white mb-2">{t('Coming Soon')}</h2>
             <p className="text-gray-400 max-w-md text-center">This feature is currently under development. Check back later for updates to the {title} module.</p>
         </div>
     </div>

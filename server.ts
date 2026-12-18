@@ -23,7 +23,7 @@ import {
 } from './services/elasticSecurityService';
 import { realThreatFeedService } from './services/realThreatFeedService';
 import { initDb } from './server/db/index';
-import { loadState, persistState, type StateSnapshot } from './server/db/stateStore';
+import { isRestorePendingRestart, loadState, persistState, type StateSnapshot } from './server/db/stateStore';
 import {
   verifyCredentials,
   createAuthUser,
@@ -611,6 +611,13 @@ function saveState(): Promise<void> {
   return persistState(snapshotState());
 }
 
+let saveTimer: any = null;
+function scheduleSaveState(): void {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => { saveTimer = null; saveState().catch(() => {}); }, 1000);
+  saveTimer.unref?.();
+}
+
 async function initStateFromDb() {
   await initDb();
   const stored = await loadState();
@@ -952,8 +959,25 @@ async function startServer() {
   // Write-through persistence: after any successful mutating /api request,
   // store the full state snapshot in the database before the response is
   // flushed, so a restart never loses acknowledged changes.
+  // POSTs that only read/compute (queries, lookups, chat) must not wait
+  // for write-through persistence before responding -- at 5,000 stored
+  // events that made a 4 ms HQL query take ~600 ms. Their audit-log entry
+  // is still persisted asynchronously on response finish (see RBAC
+  // middleware below), so nothing acknowledged is lost.
+  const READ_ONLY_POSTS = new Set([
+    '/horus-search/hql', '/devtools/test-log', '/webroot/threat-intel/lookup',
+    '/schema/parse-log', '/oracle/chat', '/auth/login',
+  ]);
   app.use('/api', (req: any, res: any, next: any) => {
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+    if (isRestorePendingRestart()) {
+      return res.status(503).json({
+        error: 'Backup restore complete. Restart the server so in-memory state reloads from the restored database; mutations are refused until then.',
+        restartRequired: true,
+      });
+    }
+    if (req.method === 'POST' && (READ_ONLY_POSTS.has(req.path) ||
+        /^\/horus-detections\/[^/]+\/test$/.test(req.path))) return next();
     const originalEnd = res.end.bind(res);
     let persisted = false;
     res.end = (...args: any[]) => {
@@ -1113,7 +1137,7 @@ async function startServer() {
         return res.status(403).json({ error: 'Forbidden: viewer role is read-only' });
       if (role === 'viewer' && (
         path.startsWith('/archive/messages') || path === '/compliance/export.csv' ||
-        path.startsWith('/compliance/docs/') || /^\/additions\/reports\/[^/]+\.(html|md)$/.test(path) ||
+        path.startsWith('/compliance/docs/') || /^\/additions\/reports\/[^/]+\.(html|md|json|csv)$/.test(path) ||
         path === '/suites/billing-export' || path.startsWith('/master/licenses')))
         return res.status(403).json({ error: 'Forbidden: viewer role cannot export sensitive records' });
       if (role !== 'admin') {
@@ -1171,7 +1195,11 @@ async function startServer() {
         if (adminOnly) return res.status(403).json({ error: 'Forbidden: administrator role required' });
       }
       if (method !== 'GET') {
-        res.on('finish', () => { audit(req, `${method} ${path}`, `status ${res.statusCode}`); saveState(); });
+        // Audit entries persist asynchronously and coalesced: a burst of
+        // requests (ingest, queries) must not queue a state write each.
+        // Mutating requests already persisted their own changes before
+        // responding; this only carries the audit trail (<=1s behind).
+        res.on('finish', () => { audit(req, `${method} ${path}`, `status ${res.statusCode}`); scheduleSaveState(); });
       }
       return next();
     } catch {
@@ -1452,7 +1480,11 @@ async function startServer() {
       topAgents: Array.from(byAgent, ([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value),
       topAgentsEvolution: [...evolution.values()].sort((a, b) => a.name.localeCompare(b.name))
         .map(row => { const out: any = { name: row.name }; for (const n of topAgentNames) out[n] = row[n] || 0; return out; }),
-      securityAlerts: alerts,
+      // Latest 100 only: embedding every alert made this payload grow
+      // without bound (213 KB at just 50 alerts). Full list stays on
+      // GET /api/security-events (limit/offset supported).
+      securityAlerts: alerts.slice(0, 100),
+      securityAlertsTotal: alerts.length,
       instanceId: req.instanceId,
     });
   });
@@ -1473,7 +1505,13 @@ async function startServer() {
         String(a.technique || '').toLowerCase().includes(q) ||
         String(a.tactic || '').toLowerCase().includes(q));
     }
-    res.json(filtered);
+    // Bounded by default so a large alert store cannot produce an
+    // unbounded response; callers page with ?limit=&offset= (max 5000).
+    const total = filtered.length;
+    const limit = Math.min(5000, Math.max(1, Number(req.query.limit) || 1000));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    res.setHeader('X-Total-Count', String(total));
+    res.json(filtered.slice(offset, offset + limit));
   });
 
   const ingestHandler = (source: string) => (req: any, res: any) => {

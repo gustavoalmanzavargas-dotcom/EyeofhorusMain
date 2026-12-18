@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Users, Monitor, Shield, AlertTriangle, ChevronRight, Activity, 
   TrendingUp, CheckCircle, Search, Filter, Lock, ArrowRight, UserCheck
@@ -65,7 +66,7 @@ export const HorusEntityAnalyticsView: React.FC = () => {
           type="text"
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
-          placeholder="Filter entities by username, domain, hostname, IP address..."
+          placeholder={t('Filter entities by username, domain, hostname, IP address...')}
           className="w-full pl-9 pr-4 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs focus:outline-none focus:border-indigo-500"
         />
       </div>
@@ -150,7 +151,7 @@ export const HorusEntityAnalyticsView: React.FC = () => {
                 <div className="flex items-center gap-3">
                   <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800/80 rounded-xl text-center">
                     <div className="text-2xl font-black font-mono text-red-600 dark:text-red-400">{selectedEntity.riskScore}</div>
-                    <div className="text-[10px] font-bold text-red-500 uppercase tracking-wider">Calculated Risk Score</div>
+                    <div className="text-[10px] font-bold text-red-500 uppercase tracking-wider">{t('Calculated Risk Score')}</div>
                   </div>
                 </div>
               </div>
@@ -185,7 +186,7 @@ export const HorusEntityAnalyticsView: React.FC = () => {
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div className="p-4 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 space-y-2 text-xs">
-                      <div className="text-[10px] uppercase font-bold text-slate-400">Department / Role Average</div>
+                      <div className="text-[10px] uppercase font-bold text-slate-400">{t('Department / Role Average')}</div>
                       <div className="text-xl font-bold font-mono text-slate-700 dark:text-gray-300">
                         {selectedEntity.peerComparison.peerAverage} pts (Entity is in {selectedEntity.peerComparison.percentile}th percentile)
                       </div>
@@ -198,7 +199,7 @@ export const HorusEntityAnalyticsView: React.FC = () => {
                     </div>
 
                     <div className="p-4 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 space-y-2 text-xs">
-                      <div className="text-[10px] uppercase font-bold text-slate-400">Anomalous Deviations vs Peers</div>
+                      <div className="text-[10px] uppercase font-bold text-slate-400">{t('Anomalous Deviations vs Peers')}</div>
                       <ul className="space-y-1 text-slate-700 dark:text-gray-300 list-disc pl-4 text-[11px]">
                         {selectedEntity.peerComparison.anomalousActivities.map((act, i) => (
                           <li key={i}>{act}</li>

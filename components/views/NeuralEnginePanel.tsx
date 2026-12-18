@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Card } from '../UI';
 import { authFetch } from '../../services/api';
+import { t } from '../../services/i18n';
 
 // Neural engine model cards: honest metrics exactly as the server reports
 // them (test-split accuracy/precision/recall/FPR, real-data-only metrics
@@ -21,7 +22,7 @@ const btnCls = 'px-3 py-1.5 rounded-xl border border-slate-200 dark:border-gray-
 
 function MetricsRow({ label, m }: { label: string; m: any }) {
   if (!m) return (
-    <div className="text-xs text-slate-500">{label}: not available yet (see model notes).</div>
+    <div className="text-xs text-slate-500">{label}: {t('not available yet (see model notes).')}</div>
   );
   return (
     <div className="text-xs text-slate-600 dark:text-slate-300">
@@ -49,38 +50,38 @@ export const NeuralEnginePanel: React.FC = () => {
     catch (e: any) { setError(e.message); }
     finally { setBusy(false); }
   };
-  if (error && !status) return <Card><div className="text-xs text-red-500">Neural engine status unavailable: {error}</div></Card>;
-  if (!status) return <Card><div className="text-xs text-slate-500">Loading neural engine model cards…</div></Card>;
+  if (error && !status) return <Card><div className="text-xs text-red-500">{t('Neural engine status unavailable')}: {error}</div></Card>;
+  if (!status) return <Card><div className="text-xs text-slate-500">{t('Loading neural engine model cards…')}</div></Card>;
   const models = status.models || {};
   return (
     <Card>
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="text-sm font-bold text-slate-900 dark:text-white">
-            Neural Engine — model cards (honest metrics)
+            {t('Neural Engine — model cards (honest metrics)')}
           </div>
           <div className="flex gap-2">
             <button className={btnCls} disabled={busy}
               onClick={() => act(() => call('/api/neural/datasets/harvest', { method: 'POST', body: '{}' }))}>
-              Harvest real labels
+              {t('Harvest real labels')}
             </button>
             <button className={btnCls} disabled={busy}
               onClick={() => act(() => call('/api/neural/train', { method: 'POST', body: '{}' }))}>
-              Retrain
+              {t('Retrain')}
             </button>
             <button className={btnCls} disabled={busy}
               onClick={() => act(() => call('/api/neural/train', {
                 method: 'POST', body: JSON.stringify({ bootstrap: 'off' }) }))}>
-              Retrain without synthetic bootstrap
+              {t('Retrain without synthetic bootstrap')}
             </button>
           </div>
         </div>
         {error && <div className="text-xs text-red-500">{error}</div>}
         <div className="text-xs text-slate-500">
-          Real labeled samples: {status.labeledSamples?.total ?? 0}
+          {t('Real labeled samples')}: {status.labeledSamples?.total ?? 0}
           {' '}(malware {status.labeledSamples?.malware ?? 0}, triage {status.labeledSamples?.triage ?? 0}).
-          Synthetic bootstrap is separated by source and phases out automatically;
-          metrics below are test-split numbers the model never trained on.
+          {t('Synthetic bootstrap is separated by source and phases out automatically;')}
+          {t('metrics below are test-split numbers the model never trained on.')}
         </div>
         {(['malware', 'triage', 'anomaly'] as const).map((kind) => {
           const card = models[kind];
@@ -109,8 +110,8 @@ export const NeuralEnginePanel: React.FC = () => {
                         `(now ${Math.min(card.bootstrap.realPerClass.negative, card.bootstrap.realPerClass.positive)})`}
                   </div>
                 )}
-                <MetricsRow label="Test split" m={card.holdoutMetrics} />
-                <MetricsRow label="Real-data-only test" m={card.realHoldoutMetrics} />
+                <MetricsRow label={t('Test split')} m={card.holdoutMetrics} />
+                <MetricsRow label={t('Real-data-only test')} m={card.realHoldoutMetrics} />
                 <div className="text-xs text-slate-500">{card.notes}</div>
                 {targets.length > 0 && (
                   <div className="flex gap-2 flex-wrap">

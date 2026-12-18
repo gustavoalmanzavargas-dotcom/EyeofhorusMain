@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { Save, Key, Plus, Trash2, Copy, Check, FileText, Download, Server, Bell, Shield, Terminal } from 'lucide-react';
 import { PageHeader, Card, Modal } from '../UI';
 import { Table } from '../Table';
@@ -56,12 +57,12 @@ export const ConfigurationView: React.FC = () => {
         <Card className="space-y-6 border border-slate-200 dark:border-gray-700">
           <div className="flex items-center space-x-2 border-b border-slate-100 dark:border-gray-700 pb-3">
             <Server className="text-indigo-600 dark:text-indigo-400" size={20} />
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">General Server Settings</h3>
+            <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t('General Server Settings')}</h3>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div>
-              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Server Identifier Name</label>
+              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Server Identifier Name')}</label>
               <input 
                 type="text" 
                 value={config.serverName || ''} 
@@ -70,7 +71,7 @@ export const ConfigurationView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Syslog UDP Ingestion Port</label>
+              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Syslog UDP Ingestion Port')}</label>
               <input 
                 type="number" 
                 value={config.syslogPort || 514} 
@@ -79,7 +80,7 @@ export const ConfigurationView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Alert Display Threshold Level (1-15)</label>
+              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Alert Display Threshold Level (1-15)')}</label>
               <input 
                 type="number" 
                 min="1" max="15"
@@ -89,7 +90,7 @@ export const ConfigurationView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Log Data Retention (Days)</label>
+              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Log Data Retention (Days)')}</label>
               <input 
                 type="number" 
                 value={config.logRetentionDays || 90} 
@@ -104,12 +105,12 @@ export const ConfigurationView: React.FC = () => {
         <Card className="space-y-6 border border-slate-200 dark:border-gray-700">
           <div className="flex items-center space-x-2 border-b border-slate-100 dark:border-gray-700 pb-3">
             <Bell className="text-indigo-600 dark:text-indigo-400" size={20} />
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">Alert Notifications & Webhooks</h3>
+            <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t('Alert Notifications & Webhooks')}</h3>
           </div>
 
           <div className="space-y-4">
             <div>
-              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Alert Incident Webhook URL (Slack/Teams/Discord)</label>
+              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Alert Incident Webhook URL (Slack/Teams/Discord)')}</label>
               <input 
                 type="url" 
                 value={config.webhookUrl || ''} 
@@ -118,7 +119,7 @@ export const ConfigurationView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Security Incident Admin Email</label>
+              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Security Incident Admin Email')}</label>
               <input 
                 type="email" 
                 value={config.adminEmail || ''} 
@@ -188,7 +189,7 @@ export const ApiView: React.FC = () => {
 
       {/* Active Keys List */}
       <Card className="space-y-4 border border-slate-200 dark:border-gray-700">
-        <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-2">Active Ingestion API Tokens</h3>
+        <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-2">{t('Active Ingestion API Tokens')}</h3>
         <Table 
           headers={['Key Name', 'Token Prefix', 'Created Date', 'Last Active', 'Status', 'Actions']}
           data={keys}
@@ -213,7 +214,7 @@ export const ApiView: React.FC = () => {
       <Card className="space-y-4 border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-950/60">
         <div className="flex items-center space-x-2 border-b border-slate-100 dark:border-gray-800 pb-3">
           <Terminal size={18} className="text-indigo-600 dark:text-indigo-400" />
-          <h3 className="text-base font-bold text-slate-900 dark:text-white">Transmitting Log Events via REST API</h3>
+          <h3 className="text-base font-bold text-slate-900 dark:text-white">{t('Transmitting Log Events via REST API')}</h3>
         </div>
 
         <p className="text-xs text-slate-500 dark:text-gray-400">Send custom security events directly into the Eye of Horus pipeline using standard cURL requests. Authentication is required — use an operator session token (or an ingestion API key where the server accepts one):</p>
@@ -246,17 +247,17 @@ export const ApiView: React.FC = () => {
               </button>
             </div>
             <div className="flex justify-end pt-2">
-              <button onClick={() => setIsModalOpen(false)} className="bg-slate-200 dark:bg-gray-700 text-slate-800 dark:text-white px-5 py-2 rounded-xl font-bold text-sm">Done</button>
+              <button onClick={() => setIsModalOpen(false)} className="bg-slate-200 dark:bg-gray-700 text-slate-800 dark:text-white px-5 py-2 rounded-xl font-bold text-sm">{t('Done')}</button>
             </div>
           </div>
         ) : (
           <form onSubmit={handleCreateKey} className="space-y-4">
             <div>
-              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Key Description Name</label>
+              <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Key Description Name')}</label>
               <input type="text" placeholder="e.g. Docker Agent Ingestion" value={keyName} onChange={e => setKeyName(e.target.value)} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" required />
             </div>
             <div className="flex justify-end pt-4">
-              <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">Generate</button>
+              <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">{t('Generate')}</button>
             </div>
           </form>
         )}
