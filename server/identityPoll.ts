@@ -27,6 +27,7 @@ import crypto from 'crypto';
 import tls from 'tls';
 import net from 'net';
 import { safeFetch, readBodyCapped } from './security';
+import { decodeGraphDirectoryAudit, decodeGoogleActivity } from './identityItdr';
 
 export interface PollResult {
   configured: boolean; missing?: string[]; events: any[];
@@ -85,7 +86,29 @@ export async function pollM365(config: any, sinceIso?: string): Promise<PollResu
     at: s.createdDateTime || new Date().toISOString(),
     externalId: s.id || '',
   })).filter((e: any) => e.user);
-  return { configured: true, events, summary: { signIns: events.length } };
+  // Phase 6B: directory audit log too (consent grants, role/group
+  // membership, service-principal credentials). Needs AuditLog.Read.All;
+  // a permission failure is reported in the summary, never hidden, and
+  // sign-in ingestion still stands on its own.
+  let directoryAuditEvents = 0;
+  let directoryAuditError: string | undefined;
+  try {
+    const auditFilter = sinceIso
+      ? `&$filter=${encodeURIComponent(`activityDateTime gt ${sinceIso}`)}` : '';
+    const audit = await fetchJson(
+      `${graphBase}/auditLogs/directoryAudits?$top=100&$orderby=${encodeURIComponent('activityDateTime desc')}${auditFilter}`,
+      { headers: { Authorization: `Bearer ${token.access_token}` } });
+    for (const rec of audit.value || []) {
+      const decoded = decodeGraphDirectoryAudit(rec) || [];
+      for (const e of decoded) if (e.user) { events.push(e); directoryAuditEvents++; }
+    }
+  } catch (e: any) {
+    directoryAuditError = `directoryAudits not ingested: ${e.message} ` +
+      '(grant Microsoft Graph AuditLog.Read.All, admin-consented)';
+  }
+  return { configured: true, events,
+    summary: { signIns: events.length - directoryAuditEvents,
+      directoryAuditEvents, ...(directoryAuditError ? { directoryAuditError } : {}) } };
 }
 
 // --- Google Workspace ---------------------------------------------------------
@@ -143,7 +166,25 @@ export async function pollGoogle(config: any, sinceIso?: string): Promise<PollRe
       });
     }
   }
-  return { configured: true, events: events.filter((e) => e.user), summary: { loginEvents: events.length } };
+  // Phase 6B: token (OAuth grants) + admin applications too, decoded by
+  // the shared Google audit decoder. Per-application failures are
+  // reported in the summary; login ingestion still stands.
+  const appErrors: string[] = [];
+  let auditEvents = 0;
+  for (const app of ['token', 'admin']) {
+    try {
+      const data2 = await fetchJson(
+        `${apiBase}/activity/users/all/applications/${app}?maxResults=100${start}`,
+        { headers: { Authorization: `Bearer ${token.access_token}` } });
+      for (const e of decodeGoogleActivity(data2) || [])
+        if (e.user) { events.push(e); auditEvents++; }
+    } catch (e: any) {
+      appErrors.push(`${app} application not ingested: ${e.message}`);
+    }
+  }
+  return { configured: true, events: events.filter((e) => e.user),
+    summary: { loginEvents: events.length - auditEvents, auditEvents,
+      ...(appErrors.length ? { auditErrors: appErrors } : {}) } };
 }
 
 // --- Active Directory over LDAPS (minimal BER LDAP client) -------------------
@@ -286,11 +327,19 @@ export async function pollAd(config: any, sinceIso?: string): Promise<PollResult
     return n > 0 ? Math.floor(n / 10000) - 11644473600000 : 0;
   };
   const events: any[] = [];
+  // Phase 6B: group memberships feed the identity attack-path graph.
+  // memberOf DNs are reduced to their CN; nested-group edges need group
+  // objects in the search base and arrive via membership import/webhook.
+  const memberships: any[] = [];
   let privileged = 0, passwordNeverExpires = 0, disabled = 0, locked = 0;
   let privilegedPasswordNeverExpires = 0, privilegedDormant = 0, stalePasswords = 0;
   for (const e of entries) {
     const user = e.sAMAccountName?.[0] || e.userPrincipalName?.[0] || '';
     if (!user) continue;
+    const groups = (e.memberOf || [])
+      .map((dn) => /^CN=([^,]+)/i.exec(dn)?.[1] || dn).filter(Boolean);
+    if (groups.length)
+      memberships.push({ principal: user, principalType: 'user', groups });
     const uac = Number(e.userAccountControl?.[0] || 0);
     const isPriv = e.adminCount?.[0] === '1'
       || (e.memberOf || []).some((g) => /domain admins|enterprise admins|schema admins|administrators/i.test(g));
@@ -327,6 +376,7 @@ export async function pollAd(config: any, sinceIso?: string): Promise<PollResult
       passwordNeverExpires, disabledAccounts: disabled, lockedAccounts: locked,
       privilegedPasswordNeverExpires, privilegedDormant90d: privilegedDormant,
       stalePasswords365d: stalePasswords,
+      memberships: memberships.slice(0, 1000),
       truncated: entries.length >= 1000,
       note: sinceIso ? 'Events are accounts created / lockouts since last poll.'
         : 'First poll establishes the baseline (no historical events emitted); summary counts are current directory facts.',
@@ -348,4 +398,90 @@ export function pollMissingFields(connector: any): string[] {
   if (connector.type === 'google') return ['serviceAccountEmail', 'privateKey', 'adminEmail'].filter((k) => !cfg[k]);
   if (connector.type === 'ad') return ['url', 'bindDn', 'bindPassword', 'baseDn'].filter((k) => !cfg[k]);
   return [];
+}
+
+// --- Session revocation (phase 6B) --------------------------------------------
+// Real provider calls, credential-gated exactly like polling: without the
+// connector credentials nothing is called and the caller records
+// not_performed. M365: Graph POST /users/{id}/revokeSignInSessions (app
+// needs User.RevokeSessions.All or User.ReadWrite.All, admin-consented).
+// Google: Admin SDK Directory users.signOut (service account with
+// domain-wide delegation for admin.directory.user.security scope).
+// AD has no session-revocation API: reported honestly, never faked --
+// the operator must disable the account / reset the password / purge
+// Kerberos tickets on endpoints.
+export interface RevokeResult {
+  configured: boolean; missing?: string[]; performed: boolean;
+  provider: string; detail: string;
+}
+export async function revokeIdentitySessions(connector: any, user: string): Promise<RevokeResult> {
+  const config = connector.config || {};
+  if (connector.type === 'm365') {
+    const missing = ['tenantId', 'clientId', 'clientSecret'].filter((k) => !config[k]);
+    if (missing.length) return { configured: false, missing, performed: false,
+      provider: 'm365', detail: `needs-credentials (missing ${missing.join(', ')}); no network call made` };
+    const loginBase = String(config.loginBaseUrl || 'https://login.microsoftonline.com').replace(/\/$/, '');
+    const graphBase = String(config.graphBaseUrl || 'https://graph.microsoft.com/v1.0').replace(/\/$/, '');
+    const token = await fetchJson(`${loginBase}/${encodeURIComponent(config.tenantId)}/oauth2/v2.0/token`, {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: config.clientId, client_secret: config.clientSecret,
+        scope: 'https://graph.microsoft.com/.default', grant_type: 'client_credentials',
+      }).toString(),
+    });
+    if (!token.access_token) throw new Error('Microsoft token endpoint returned no access_token');
+    const res = await safeFetch(
+      `${graphBase}/users/${encodeURIComponent(user)}/revokeSignInSessions`,
+      { method: 'POST', headers: { Authorization: `Bearer ${token.access_token}`,
+          'Content-Type': 'application/json' }, body: '{}',
+        signal: AbortSignal.timeout(30000) });
+    const text = await readBodyCapped(res, 100_000).catch(() => '');
+    if (!res.ok) throw new Error(`Graph revokeSignInSessions HTTP ${res.status}: ${text.slice(0, 300)}`);
+    return { configured: true, performed: true, provider: 'm365',
+      detail: `Graph revokeSignInSessions accepted for ${user} (HTTP ${res.status}); refresh tokens invalidated, existing access tokens expire on their own schedule` };
+  }
+  if (connector.type === 'google') {
+    const missing = ['serviceAccountEmail', 'privateKey', 'adminEmail'].filter((k) => !config[k]);
+    if (missing.length) return { configured: false, missing, performed: false,
+      provider: 'google', detail: `needs-credentials (missing ${missing.join(', ')}); no network call made` };
+    const now = Math.floor(Date.now() / 1000);
+    const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claims = b64url(JSON.stringify({
+      iss: config.serviceAccountEmail, sub: config.adminEmail,
+      scope: 'https://www.googleapis.com/auth/admin.directory.user.security',
+      aud: config.tokenUrl || 'https://oauth2.googleapis.com/token',
+      iat: now, exp: now + 3600,
+    }));
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(`${header}.${claims}`);
+    let signature: string;
+    try {
+      signature = signer.sign(String(config.privateKey).replace(/\\n/g, '\n')).toString('base64url');
+    } catch (e: any) {
+      throw new Error(`Google service-account privateKey could not sign (PEM expected): ${e.message}`);
+    }
+    const token = await fetchJson(config.tokenUrl || 'https://oauth2.googleapis.com/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: `${header}.${claims}.${signature}`,
+      }).toString(),
+    });
+    if (!token.access_token) throw new Error('Google token endpoint returned no access_token');
+    const directoryBase = String(config.directoryBaseUrl ||
+      'https://admin.googleapis.com/admin/directory/v1').replace(/\/$/, '');
+    const res = await safeFetch(
+      `${directoryBase}/users/${encodeURIComponent(user)}/signOut`,
+      { method: 'POST', headers: { Authorization: `Bearer ${token.access_token}` },
+        signal: AbortSignal.timeout(30000) });
+    const text = await readBodyCapped(res, 100_000).catch(() => '');
+    if (!res.ok) throw new Error(`Google Directory signOut HTTP ${res.status}: ${text.slice(0, 300)}`);
+    return { configured: true, performed: true, provider: 'google',
+      detail: `Google Directory signOut accepted for ${user} (HTTP ${res.status}); web sessions and app passwords revoked per Google semantics` };
+  }
+  return { configured: false, performed: false, provider: String(connector.type || 'generic'),
+    missing: ['a configured m365 or google connector'],
+    detail: connector.type === 'ad'
+      ? 'Active Directory has no session-revocation API; disable the account, reset the password, and purge Kerberos tickets on endpoints. Nothing was performed.'
+      : 'Session revocation needs a configured Microsoft 365 or Google Workspace connector with directory credentials. Nothing was performed.' };
 }

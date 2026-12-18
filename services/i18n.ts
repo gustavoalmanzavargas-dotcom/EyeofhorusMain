@@ -670,6 +670,13 @@ const ES: Record<string, string> = {
     'Sin conectores. Cree uno para obtener una URL de webhook y un secreto.',
   'Create webhook connector': 'Crear conector webhook',
   'Recent identity events': 'Eventos de identidad recientes',
+  'Privileged attack paths (group graph)': 'Rutas de ataque privilegiadas (grafo de grupos)',
+  'No privileged attack paths from ingested group memberships.':
+    'Sin rutas de ataque privilegiadas en las membresías de grupo recibidas.',
+  'Session revocations': 'Revocaciones de sesión',
+  'No session revocations yet.': 'Aún no hay revocaciones de sesión.',
+  'Audit-log decoders': 'Decodificadores de registros de auditoría',
+  'No decoders reported.': 'No se informaron decodificadores.',
   'Riskiest identities': 'Identidades de mayor riesgo',
   'Privileged-access requests (just-in-time)': 'Solicitudes de acceso privilegiado (justo a tiempo)',
   'No identity events received yet.': 'Aún no se han recibido eventos de identidad.',
