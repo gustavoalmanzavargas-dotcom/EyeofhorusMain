@@ -59,6 +59,7 @@ import {
 } from './server/siem/engine';
 import { dispatchAlert, testChannel, sendWebhook } from './server/siem/alerting';
 import { registerOidc } from './server/oidc';
+import { registerSaml } from './server/saml';
 import { startSyslog, syslogStatus } from './server/siem/syslog';
 import { generateTotpSecret, verifyTotp, otpauthUrl, totpCounter } from './server/siem/totp';
 import {
@@ -1250,6 +1251,9 @@ async function startServer() {
     // OIDC SSO: status/start/callback/exchange authenticate via the IdP
     // flow itself (state+nonce+PKCE, JWKS-verified ID token) in server/oidc.ts.
     if (req.path.startsWith('/auth/oidc/')) return next();
+    // SAML SP: status/start/metadata/ACS/exchange authenticate via the
+    // signed assertion itself (server/saml.ts).
+    if (req.path.startsWith('/auth/saml/')) return next();
     // Client invite accept: the hash-stored invite token is the credential.
     if (req.method === 'POST' && req.path === '/client/invites/accept') return next();
     // MDM device endpoints and the email-archive journaling webhook carry
@@ -1619,6 +1623,12 @@ async function startServer() {
   });
 
   registerOidc(app, {
+    allowedUserEmails: ALLOWED_USER_EMAILS,
+    normalizeRole,
+    ensureDirectoryUser,
+    audit,
+  });
+  registerSaml(app, {
     allowedUserEmails: ALLOWED_USER_EMAILS,
     normalizeRole,
     ensureDirectoryUser,

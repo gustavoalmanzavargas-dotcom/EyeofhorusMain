@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
-import { login, register, acceptInvite, fetchOidcStatus, exchangeOidcCode } from '../services/auth';
+import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, exchangeSsoCode } from '../services/auth';
 import { useBranding, BRANDING_ACCENTS } from '../services/branding';
 import { t, useLanguage, setLanguage, Language } from '../services/i18n';
 
@@ -26,16 +26,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [oidc, setOidc] = useState<{ configured: boolean; providerName: string | null }>({ configured: false, providerName: null });
+  const [saml, setSaml] = useState<{ configured: boolean; providerName: string | null }>({ configured: false, providerName: null });
 
   useEffect(() => {
     fetchOidcStatus().then(setOidc).catch(() => undefined);
+    fetchSamlStatus().then(setSaml).catch(() => undefined);
     const params = new URLSearchParams(window.location.search);
     const ssoError = params.get('sso_error');
     const ssoCode = params.get('sso_code');
     if (ssoError) setError(ssoError);
     if (ssoCode) {
       setLoading(true);
-      exchangeOidcCode(ssoCode)
+      exchangeSsoCode(ssoCode)
         .then((user) => onLoginSuccess({ email: user.email, name: user.name || user.email.split('@')[0], uid: user.uid }))
         .catch((err: any) => setError(err?.message || t('SSO sign-in failed. Please try again.')))
         .finally(() => setLoading(false));
@@ -292,6 +294,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             )}
           </button>
         </form>
+
+        {saml.configured && !isInvite && (
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => { window.location.href = '/api/auth/saml/start'; }}
+            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 hover:border-indigo-500 text-slate-900 dark:text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center transition-all disabled:opacity-50 text-sm"
+          >
+            <Shield size={16} className="mr-2 text-indigo-500" />
+            <span>{t('Sign in with')} {saml.providerName || 'SAML SSO'}</span>
+          </button>
+        )}
 
         {oidc.configured && !isInvite && (
           <button
