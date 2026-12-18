@@ -184,6 +184,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
   const [newList, setNewList] = useState({ name: '', description: '', entriesText: '' });
   const [ipLists, setIpLists] = useState<IpLists>({ blacklist: [], whitelist: [] });
   const [newBlacklistIp, setNewBlacklistIp] = useState('');
+  const [blocklistFormat, setBlocklistFormat] = useState('pfsense');
   const [newWhitelistIp, setNewWhitelistIp] = useState('');
 
   const fetchIpLists = async () => {
@@ -260,8 +261,23 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
             </span>
           </div>
           <p className="text-xs text-slate-600 dark:text-gray-300 font-medium">
-            IP addresses listed here are stored on the server blacklist. No firewall or agent push enforces them yet.
+            {t('IP addresses listed here are stored on the server blacklist. Export them with threat-intel IOCs as a pfSense/OPNsense alias, iptables/ipset script, or nftables set; the firewall applies the file — Eyeofhorus does not push rules to a perimeter device.')}
           </p>
+          <div className="flex gap-2">
+            <select value={blocklistFormat} onChange={(e) => setBlocklistFormat(e.target.value)}
+              className="flex-1 bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white text-xs">
+              <option value="pfsense">pfSense URL table</option>
+              <option value="opnsense">OPNsense URL table</option>
+              <option value="iptables">iptables + ipset</option>
+              <option value="nftables">nftables</option>
+              <option value="plain">{t('Plain IP/CIDR list')}</option>
+              <option value="json">JSON</option>
+            </select>
+            <button onClick={() => api.exportPerimeterBlocklist(blocklistFormat)}
+              className="bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center transition-transform hover:scale-105">
+              {t('Export blocklist')}
+            </button>
+          </div>
 
           <form onSubmit={handleAddBlacklist} className="flex gap-2">
             <input 

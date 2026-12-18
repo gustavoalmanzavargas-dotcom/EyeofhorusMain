@@ -6,10 +6,20 @@ they only act on real ingested telemetry.
 
 ## Decoder + MITRE rule packs (`server/siem/packs.ts`)
 
-- 15 decoders: sshd (failed/accepted/invalid), sudo, PAM, Windows Security,
-  Windows process creation, nginx/apache combined, CEF, firewall deny, DNS
-  query, AWS CloudTrail JSON, Entra/M365 sign-in JSON, GCP audit JSON, hash.
-- 46 detection rules, each with a real condition and MITRE tactic/technique;
+- 25 decoders (pack 1.1.0): sshd (failed/accepted/invalid), sudo, PAM,
+  Windows Security, Windows process creation, nginx/apache combined, CEF,
+  firewall deny, DNS query, AWS CloudTrail JSON, Entra/M365 sign-in JSON,
+  GCP audit JSON, hash, Suricata EVE JSON, Palo Alto PAN-OS, FortiGate,
+  Cisco ASA deny, Okta System Log JSON, Google Workspace audit JSON,
+  Kubernetes audit JSON, Zeek conn JSON, Sysmon network (Event 3), Postfix.
+- 76 detection rules (pack 1.1.0; phase-6 expansion adds MFA fatigue,
+  golden/silver ticket, AS-REP roasting, pass-the-hash, WinRM, SSH
+  tunneling, proxy/Tor, DNS C2, web shell, registry Run keys, WMI
+  subscriptions, BITS, DLL side-loading, masquerading, timestomping,
+  browser credential theft, keylogging, screen capture, cloud-storage
+  exfiltration, cryptomining, data destruction, service stop, container
+  escape, Kubernetes secrets, token theft, firewall-rule add, netsh
+  portproxy, trust-store cert add, RDP brute force, SMB admin shares), each with a real condition and MITRE tactic/technique;
   several use threshold correlation (e.g. SSH brute force = 5 failures/5m
   per source IP, password spray volume, firewall deny burst).
 - `GET /api/siem/library` — catalog + installed counts.
@@ -120,5 +130,64 @@ off-hours uses UTC.
   now read the persistent store instead of the old in-memory cache.
 
 Limits: matching is only as good as the feeds + telemetry fields present;
-GeoIP enrichment is best-effort (ip-api.com) for map display; no perimeter
-enforcement is claimed — blocking happens via SOAR `block_ip`/agent actions.
+GeoIP enrichment is best-effort (ip-api.com) for map display; no live
+perimeter enforcement is claimed — blocking happens via SOAR
+`block_ip`/agent actions and the export-only firewall blocklists below.
+
+## Perimeter blocklist export + GeoIP (phase 6, `server/siem/scaleDepth.ts`)
+
+- `GET /api/perimeter/blocklist` — summary (formats, IOC/blacklist/
+  whitelist counts, honest export-only note).
+- `GET /api/perimeter/blocklist/export?format=pfsense|opnsense|iptables|
+  nftables|plain|json&source=iocs|blacklist|both&minConfidence=&
+  includeNonPublic=` — downloadable blocklist rendered from real IOCs
+  (expired excluded) and/or the instance IP blacklist. pfSense/OPNsense
+  formats are URL-table alias files (one IP/CIDR per line); iptables is
+  an ipset restore script; nftables is an interval set + drop chains.
+  Whitelisted and (by default) private/reserved/documentation addresses
+  are excluded; non-IP indicators are counted in `X-Blocklist-Skipped`,
+  never silently dropped. Viewer role cannot export. **Export-only:**
+  Eyeofhorus has no live firewall control channel — the firewall's own
+  alias scheduler or the operator applies the file.
+- `GET|POST /api/geoip/lookup` — keyless ip-api.com lookup for public IPs
+  (only the queried IPs are sent); private/reserved/documentation ranges
+  are classified locally (exact RFC ranges) and never sent out. Every
+  result carries `source` + `accuracy` (`city` / coarse
+  `country-centroid` from the bundled centroid table when only a country
+  is known / `none` — no location is invented).
+- `POST /api/threat-feed/geo/enrich` — operator-triggered enrichment of
+  IP IOCs lacking coordinates; results persist on the IOC with
+  source/accuracy and surface on the threat map (`geoSource`,
+  `geoAccuracy`).
+
+## Log-source health, cold archival, saved-search sharing (phase 6)
+
+- Expected log sources: `GET|POST /api/data-health/sources`,
+  `PUT|DELETE /api/data-health/sources/:id`,
+  `POST /api/data-health/sources/check`. Register ingestion source keys
+  (e.g. `syslog-udp`, `rest`, `wazuh`) with an expected interval;
+  evaluation against real ingestion counters yields HEALTHY (≤1×
+  interval), DELAYED (≤3×), DEAD (>3× silent, or never seen past 3×),
+  NEVER_SEEN, DISABLED. DEAD raises a *Log Source Dead* alert (T1562)
+  at most once per `logSourceAlertCooldownHours` (default 6); the
+  background job checks on the detection interval. `GET /api/data-health`
+  carries `expectedSources` + `deadSources`.
+- Cold-storage archival: `GET /api/data-health/cold-archive`,
+  `POST /api/data-health/cold-archive/run` (admin;
+  `{olderThanDays, prune}`), config via `PUT /api/config`
+  `{coldArchive:{enabled,endpoint,bucket,region,prefix}}` (https, http
+  loopback only) with env-only credentials
+  (`COLD_ARCHIVE_S3_ACCESS_KEY/SECRET_KEY`, falling back to
+  `BACKUP_S3_*`). Uploads one gzip NDJSON object (SigV4, no SDK), then
+  reads it back and compares SHA-256; pruning happens only when
+  `prune:true` **and** verification passed. When cold archival is
+  enabled, the retention job uploads pruned events first and aborts the
+  prune on any failure. Unconfigured = honest 501, nothing uploaded.
+  Mock-S3-verified in `scripts/siem-scale-e2e.mjs`; a live bucket is an
+  operator configuration step.
+- Saved searches: `visibility` private (owner only) / shared (owner +
+  `sharedWith` emails) / instance (whole instance; legacy records keep
+  this). Owner is the authenticated account. `PUT|DELETE
+  /api/horus-search/saved-queries/:id` and `POST .../:id/share` are
+  owner-or-admin; `POST .../:id/run` executes for anyone with access
+  and counts runs.

@@ -333,6 +333,13 @@ export interface HqlSavedQuery {
   category: string;
   author: string;
   lastRun?: string;
+  ownerEmail?: string;
+  visibility?: 'private' | 'shared' | 'instance';
+  sharedWith?: string[];
+  mine?: boolean;
+  canEdit?: boolean;
+  runCount?: number;
+  lastRunBy?: string;
 }
 
 export interface HqlQueryResult {
