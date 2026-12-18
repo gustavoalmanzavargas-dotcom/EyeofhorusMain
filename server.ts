@@ -60,6 +60,10 @@ import {
 import { dispatchAlert, testChannel, sendWebhook } from './server/siem/alerting';
 import { registerOidc } from './server/oidc';
 import { registerSaml } from './server/saml';
+import {
+  ensureAccessPolicyCatalog, effectivePermissions, requiredPermission,
+  validatePolicyResource, ENFORCED_RESOURCES,
+} from './server/accessPolicies';
 import { startSyslog, syslogStatus } from './server/siem/syslog';
 import { generateTotpSecret, verifyTotp, otpauthUrl, totpCounter } from './server/siem/totp';
 import {
@@ -288,17 +292,20 @@ let soarPlaybooks: any[] = [];
 
 let users: any[] = [];
 
-let roles = [
-  { id: 'r1', name: 'Administrator', description: 'Full access to all modules and settings', policyIds: ['p1', 'p2', 'p3', 'p4'] },
-  { id: 'r2', name: 'Security Analyst', description: 'Access to security events and dashboards', policyIds: ['p1', 'p2'] },
-  { id: 'r3', name: 'Auditor', description: 'Read-only access to logs and reports', policyIds: ['p1'] },
+let roles: any[] = [
+  { id: 'r1', name: 'Administrator', description: 'Full access to all modules and settings', policyIds: ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'], builtin: true },
+  { id: 'r2', name: 'Security Analyst', description: 'Access to security events and dashboards', policyIds: ['p1', 'p2', 'p5', 'p6', 'p7'], builtin: true },
+  { id: 'r3', name: 'Auditor', description: 'Read-only access to logs and reports', policyIds: ['p1', 'p5', 'p7'], builtin: true },
 ];
 
-let policies = [
-  { id: 'p1', resource: 'read:events', description: 'Allows reading security events' },
-  { id: 'p2', resource: 'write:remediation', description: 'Allows executing remediation actions' },
-  { id: 'p3', resource: 'read:users', description: 'Allows viewing user lists' },
-  { id: 'p4', resource: 'admin:system', description: 'Full system administration' },
+let policies: any[] = [
+  { id: 'p1', resource: 'read:events', description: 'Allows reading security events', builtin: true },
+  { id: 'p2', resource: 'write:remediation', description: 'Allows executing remediation actions', builtin: true },
+  { id: 'p3', resource: 'read:users', description: 'Allows viewing user lists', builtin: true },
+  { id: 'p4', resource: 'admin:system', description: 'Full system administration', builtin: true },
+  { id: 'p5', resource: 'read:agents', description: 'Allows viewing agents and endpoint inventory', builtin: true },
+  { id: 'p6', resource: 'write:agents', description: 'Allows editing agent records', builtin: true },
+  { id: 'p7', resource: 'read:compliance', description: 'Allows viewing compliance status and reports', builtin: true },
 ];
 
 let rules: any[] = [];
@@ -641,6 +648,9 @@ async function initStateFromDb() {
   const stored = await loadState();
   if (stored) {
     applyState(stored);
+    // Access-policy catalog: seed p5-p7 into pre-existing databases and
+    // attach default grants to built-in roles (operator edits preserved).
+    if (ensureAccessPolicyCatalog(roles, policies)) await saveState();
     console.log('[Eyeofhorus] State loaded from database.');
   } else {
     importLegacyJsonState();
@@ -1374,6 +1384,14 @@ async function startServer() {
       }
       const role = normalizeRole(account.role);
       req.auth = { uid: account.id, email: account.email, role, instanceIds: account.instanceIds || [] };
+      // Access policies: directory role -> permission resources. Admins
+      // always pass (admin:system implied) so policy edits cannot lock
+      // out the last administrator; policies narrow operator/viewer.
+      const dirUser = users.find((u) => u.id === account.id ||
+        String(u.email || '').toLowerCase() === account.email.toLowerCase());
+      const eff = effectivePermissions(role, dirUser?.roleId, roles, policies);
+      req.auth.roleId = eff.roleId;
+      req.auth.permissions = eff.permissions;
       // Multi-instance scoping: admin may select any instance (or 'all');
       // other roles are confined to their assigned instances.
       const requested = req.get('x-instance-id') || req.query?.instanceId || '';
@@ -1409,7 +1427,8 @@ async function startServer() {
           'foothold_quarantine', 'fim_baseline'].includes(bodyType);
         const adminOnly =
           path === '/reset-data' || path === '/audit-log' ||
-          path.startsWith('/users') || path.startsWith('/roles') || path.startsWith('/policies') ||
+          ((path.startsWith('/users') || path.startsWith('/roles') || path.startsWith('/policies')) &&
+            !(method === 'GET' && req.auth.permissions?.includes('read:users'))) ||
           path.startsWith('/api-keys') ||
           (path.startsWith('/instances') && method !== 'GET') ||
           path === '/config' || path === '/integrations' ||
@@ -1461,6 +1480,17 @@ async function startServer() {
           // All deletes are admin-only (evidence/tenant records).
           method === 'DELETE';
         if (adminOnly) return res.status(403).json({ error: 'Forbidden: administrator role required' });
+      }
+      // Access-policy enforcement: route categories require a permission
+      // from the operator's directory role (see server/accessPolicies.ts).
+      if (role !== 'admin' && !selfService) {
+        const needed = requiredPermission(method, path);
+        if (needed && !req.auth.permissions?.includes(needed)) {
+          return res.status(403).json({
+            error: `Forbidden: access policy ${needed} required (role ${req.auth.roleId} does not grant it)`,
+            requiredPermission: needed,
+          });
+        }
       }
       if (method !== 'GET') {
         // Audit entries persist asynchronously and coalesced: a burst of
@@ -1662,7 +1692,13 @@ async function startServer() {
   app.get('/api/auth/me', async (req: any, res) => {
     const account = await findAuthUserById(req.auth?.uid || '');
     if (!account) return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
-    res.json({ user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: !!account.mfaEnabled } });
+    res.json({ user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), roleId: (req as any).auth?.roleId, permissions: (req as any).auth?.permissions || [], instanceIds: account.instanceIds || ['default'], mfaEnabled: !!account.mfaEnabled } });
+  });
+
+  app.get('/api/auth/permissions', (req: any, res) => {
+    res.json({ role: req.auth?.role, roleId: req.auth?.roleId,
+      permissions: req.auth?.permissions || [],
+      enforcedResources: [...ENFORCED_RESOURCES] });
   });
 
   app.post('/api/auth/change-password', async (req: any, res) => {
@@ -2177,7 +2213,9 @@ async function startServer() {
     const instanceIds = Array.isArray(req.body?.instanceIds) && req.body.instanceIds.length
       ? req.body.instanceIds.filter((id: string) => instances.some((i) => i.id === id)) : ['default'];
     const account = await createAuthUser({ email, password, name: req.body?.name || undefined, role, instanceIds });
-    const record = { id: account.id, name: account.name, email, roleId: roleToRoleId(role), role, instanceIds };
+    const assignedRoleId = roles.some((r) => r.id === req.body?.roleId)
+      ? req.body.roleId : roleToRoleId(role);
+    const record = { id: account.id, name: account.name, email, roleId: assignedRoleId, role, instanceIds };
     users.push(record);
     audit(req, 'user.create', `${email} (${role})`);
     res.status(201).json(record);
@@ -2207,7 +2245,10 @@ async function startServer() {
     if (req.body?.password) await setAuthUserPasswordById(target.id, String(req.body.password));
     const dir = users.find((u) => u.id === target.id);
     if (dir && updated) Object.assign(dir, { name: updated.name, role: updated.role,
-      roleId: roleToRoleId(normalizeRole(updated.role)), instanceIds: updated.instanceIds });
+      roleId: roles.some((r) => r.id === req.body?.roleId)
+        ? req.body.roleId
+        : (req.body?.role !== undefined ? roleToRoleId(normalizeRole(updated.role)) : dir.roleId),
+      instanceIds: updated.instanceIds });
     audit(req, 'user.update', target.email);
     res.json({ id: updated?.id, name: updated?.name, email: updated?.email, role: updated?.role,
       roleId: roleToRoleId(normalizeRole(updated?.role)), disabled: updated?.disabled,
@@ -2230,20 +2271,100 @@ async function startServer() {
     res.json({ success: true, loginRemoved: !!target });
   });
 
-  // Roles
-  app.get('/api/roles', (req, res) => res.json(roles));
-  app.post('/api/roles', (req, res) => {
-    const newRole = { id: `r-${crypto.randomUUID()}`, name: String(req.body.name||'').slice(0,100), description: String(req.body.description||'').slice(0,500), policyIds: Array.isArray(req.body.policyIds) ? req.body.policyIds.filter((id:string)=>policies.some(p=>p.id===id)) : [] };
+  // Roles + access policies (enforced in the auth middleware via
+  // server/accessPolicies.ts; writes are admin-only, reads need
+  // read:users or admin).
+  const roleView = (r: any) => ({ ...r, permissions: r.policyIds
+    .map((id: string) => policies.find((p) => p.id === id)?.resource).filter(Boolean) });
+  const policyView = (p: any) => ({ ...p,
+    enforced: ENFORCED_RESOURCES.has(p.resource),
+    attachedRoleIds: roles.filter((r) => r.policyIds.includes(p.id)).map((r) => r.id) });
+  app.get('/api/roles', (req, res) => res.json(roles.map(roleView)));
+  app.post('/api/roles', (req: any, res) => {
+    const name = String(req.body?.name || '').trim().slice(0, 100);
+    if (!name) return res.status(400).json({ error: 'Role name is required.' });
+    if (roles.some((r) => r.name.toLowerCase() === name.toLowerCase()))
+      return res.status(409).json({ error: 'A role with this name already exists.' });
+    const newRole = { id: `r-${crypto.randomUUID()}`, name,
+      description: String(req.body?.description || '').slice(0, 500),
+      policyIds: Array.isArray(req.body?.policyIds)
+        ? req.body.policyIds.filter((id: string) => policies.some((p) => p.id === id)) : [] };
     roles.push(newRole);
-    res.status(201).json(newRole);
+    audit(req, 'role.create', `${name} [${newRole.policyIds.join(',')}]`);
+    res.status(201).json(roleView(newRole));
+  });
+  app.put('/api/roles/:id', (req: any, res) => {
+    const role = roles.find((r) => r.id === req.params.id);
+    if (!role) return res.status(404).json({ error: 'Role not found' });
+    if (req.body?.name !== undefined) {
+      const name = String(req.body.name).trim().slice(0, 100);
+      if (!name) return res.status(400).json({ error: 'Role name is required.' });
+      if (roles.some((r) => r.id !== role.id && r.name.toLowerCase() === name.toLowerCase()))
+        return res.status(409).json({ error: 'A role with this name already exists.' });
+      role.name = name;
+    }
+    if (req.body?.description !== undefined)
+      role.description = String(req.body.description).slice(0, 500);
+    if (Array.isArray(req.body?.policyIds)) {
+      role.policyIds = req.body.policyIds.filter((id: string) =>
+        policies.some((p) => p.id === id));
+      if (role.id === 'r1' && !role.policyIds.includes('p4')) role.policyIds.push('p4');
+    }
+    audit(req, 'role.update', `${role.name} [${role.policyIds.join(',')}]`);
+    res.json(roleView(role));
+  });
+  app.delete('/api/roles/:id', (req: any, res) => {
+    const role = roles.find((r) => r.id === req.params.id);
+    if (!role) return res.status(404).json({ error: 'Role not found' });
+    if (role.builtin) return res.status(400).json({ error: 'Built-in roles cannot be deleted.' });
+    if (users.some((u) => u.roleId === role.id))
+      return res.status(409).json({ error: 'Role is assigned to one or more users; reassign them first.' });
+    roles = roles.filter((r) => r.id !== role.id);
+    audit(req, 'role.delete', role.name);
+    res.json({ success: true });
   });
 
-  // Policies
-  app.get('/api/policies', (req, res) => res.json(policies));
-  app.post('/api/policies', (req, res) => {
-    const newPolicy = { id: `p-${crypto.randomUUID()}`, resource: String(req.body.resource||'').slice(0,100), description: String(req.body.description||'').slice(0,500) };
+  app.get('/api/policies', (req, res) => res.json(policies.map(policyView)));
+  app.post('/api/policies', (req: any, res) => {
+    const resource = String(req.body?.resource || '').trim().toLowerCase();
+    const invalid = validatePolicyResource(resource);
+    if (invalid) return res.status(400).json({ error: invalid });
+    if (policies.some((p) => p.resource === resource))
+      return res.status(409).json({ error: 'A policy for this resource already exists.' });
+    const newPolicy = { id: `p-${crypto.randomUUID()}`, resource,
+      description: String(req.body?.description || '').slice(0, 500) };
     policies.push(newPolicy);
-    res.status(201).json(newPolicy);
+    audit(req, 'policy.create', resource);
+    res.status(201).json({ ...policyView(newPolicy),
+      note: ENFORCED_RESOURCES.has(resource)
+        ? 'This resource is enforced on matching route categories once attached to a role.'
+        : 'Stored label only: no route category requires this resource yet, so attaching it changes no access.' });
+  });
+  app.put('/api/policies/:id', (req: any, res) => {
+    const policy = policies.find((p) => p.id === req.params.id);
+    if (!policy) return res.status(404).json({ error: 'Policy not found' });
+    if (req.body?.description !== undefined)
+      policy.description = String(req.body.description).slice(0, 500);
+    if (req.body?.resource !== undefined && !policy.builtin) {
+      const resource = String(req.body.resource).trim().toLowerCase();
+      const invalid = validatePolicyResource(resource);
+      if (invalid) return res.status(400).json({ error: invalid });
+      if (policies.some((p) => p.id !== policy.id && p.resource === resource))
+        return res.status(409).json({ error: 'A policy for this resource already exists.' });
+      policy.resource = resource;
+    }
+    audit(req, 'policy.update', policy.resource);
+    res.json(policyView(policy));
+  });
+  app.delete('/api/policies/:id', (req: any, res) => {
+    const policy = policies.find((p) => p.id === req.params.id);
+    if (!policy) return res.status(404).json({ error: 'Policy not found' });
+    if (policy.builtin) return res.status(400).json({ error: 'Built-in policies cannot be deleted.' });
+    if (roles.some((r) => r.policyIds.includes(policy.id)))
+      return res.status(409).json({ error: 'Policy is attached to one or more roles; detach it first.' });
+    policies = policies.filter((p) => p.id !== policy.id);
+    audit(req, 'policy.delete', policy.resource);
+    res.json({ success: true });
   });
 
   // Rules (real match conditions evaluated by the ingestion engine)
