@@ -90,11 +90,14 @@ off-hours uses UTC.
 
 ## Persistent threat feed + IOC matching (`server/threatFeed.ts`)
 
-- IOCs persist in the DB (`threat_feed_v1`): ip/domain/url/sha256/md5,
+- IOCs persist in the DB (`threat_feed_v1`): ip/domain/url/sha256/md5/cidr/cve,
   first/last seen, expiry (default 30d TTL for feed IOCs; manual IOCs
   no-expiry unless `ttlDays` given), hit counts, match log. Survives restart.
-- Public feeds: abuse.ch Feodo Tracker, SANS ISC/DShield, Emerging Threats
-  compromised-ips, blocklist.de.
+- Public keyless feeds: abuse.ch Feodo Tracker, SANS ISC/DShield,
+  Emerging Threats compromised-ips, blocklist.de, OpenPhish (phishing
+  URLs), Spamhaus DROP (CIDR netblocks), ipsum level 3, Tor bulk exit
+  list (MEDIUM, anonymity context), CISA KEV (known-exploited CVEs).
+  All verified live 2026-12-18; see docs/SCALE_AND_OPERATIONS.md.
 - Credential-gated (abuse.ch Auth-Key via `ABUSE_CH_AUTH_KEY` env or
   `POST /api/threat-feed/config`, admin): URLhaus, ThreatFox,
   MalwareBazaar. Without a key they report `not-configured` and fetch
@@ -103,7 +106,11 @@ off-hours uses UTC.
 - `GET /api/threat-feed/status|iocs|matches`,
   `POST /api/threat-feed/refresh` (admin), `POST /api/threat-feed/iocs`
   (manual add / bulk JSON / CSV-text import), `DELETE /api/threat-feed/iocs/:id`
-  (admin), `POST /api/threat-feed/match-test` (dry run).
+  (admin), `POST /api/threat-feed/match-test` (dry run),
+  `POST /api/threat-feed/retro-hunt` (current IOCs vs historical events,
+  idempotent alerts), `GET /api/threat-feed/export/stix` (STIX 2.1
+  bundle from real IOCs). Confidence decays with IOC age
+  (`decayHalfLifeDays`, `minConfidence` in feed config).
 - Matching runs in the ingestion pipeline: source/destination IP, domain
   (incl. subdomains), URL, and file hash from structured fields and message
   text. A hit raises the event to level ≥12 (14 for CRITICAL IOCs), tags

@@ -107,6 +107,35 @@ export const migrations: Migration[] = [
       });
     },
   },
+  {
+    // Phase 4D index/query audit. Hot paths audited: state load
+    // (documents ordered by collection, sort_order -- covered by
+    // documents_collection_order_idx), diff deletes/upserts
+    // (collection + id IN (...) -- covered by the PK), app_state by key
+    // (PK), auth by email (unique) / id (PK). The one uncovered scan was
+    // auth_users ORDER BY created_at (operator list) and per-collection
+    // recency checks (documents collection + updated_at, used by
+    // retention/backup verification queries). No index on the JSON
+    // `data` payload: the read model is in-memory by design, and a
+    // payload index would only tax every write.
+    name: '004_scale_indexes',
+    async up(knex) {
+      await knex.schema.alterTable('documents', (t) => {
+        t.index(['collection', 'updated_at'], 'documents_collection_updated_idx');
+      }).catch(() => undefined); // already exists on re-run in some dialects
+      await knex.schema.alterTable('auth_users', (t) => {
+        t.index(['created_at'], 'auth_users_created_idx');
+      }).catch(() => undefined);
+    },
+    async down(knex) {
+      await knex.schema.alterTable('documents', (t) => {
+        t.dropIndex(['collection', 'updated_at'], 'documents_collection_updated_idx');
+      }).catch(() => undefined);
+      await knex.schema.alterTable('auth_users', (t) => {
+        t.dropIndex(['created_at'], 'auth_users_created_idx');
+      }).catch(() => undefined);
+    },
+  },
 ];
 
 /** Knex custom migration source backed by the in-code list above. */
