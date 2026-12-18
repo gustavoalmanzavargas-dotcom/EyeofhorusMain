@@ -149,6 +149,17 @@ perimeter enforcement is claimed — blocking happens via SOAR
   never silently dropped. Viewer role cannot export. **Export-only:**
   Eyeofhorus has no live firewall control channel — the firewall's own
   alias scheduler or the operator applies the file.
+- Signed auto-pollable feed (phase 7A, `server/blocklistFeed.ts`,
+  `docs/BLOCKLIST_FEED.md`): `GET /api/perimeter/blocklist/feed[/:format]`
+  with a per-instance admin-issued feed token (hash-stored, shown once,
+  fixed source/min-confidence scope; header or `?token=` auth for
+  URL-table pollers), strong ETag + `If-None-Match`/`If-Modified-Since`
+  304s, Ed25519 signature + content-SHA-256 headers (verify with
+  `scripts/verify-blocklist-feed.mjs` against the pinned public key from
+  `GET /api/perimeter/blocklist/signing-key`), per-token/IP/auth-failure
+  rate limits, and audit entries for token lifecycle and every fetch.
+  Whitelist/non-public exclusion is by range overlap and cannot be
+  disabled by the token holder.
 - `GET|POST /api/geoip/lookup` — keyless ip-api.com lookup for public IPs
   (only the queried IPs are sent); private/reserved/documentation ranges
   are classified locally (exact RFC ranges) and never sent out. Every

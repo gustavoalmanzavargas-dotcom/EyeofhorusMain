@@ -28,6 +28,7 @@
     "test:siem-scale": "node scripts/siem-scale-e2e.mjs",
     "test:agent-ngav": "node scripts/agent-ngav-e2e.mjs",
     "test:exposure": "node scripts/exposure-e2e.mjs",
+    "test:blocklist-feed": "node scripts/blocklist-feed-e2e.mjs",
     "test:ldap": "node scripts/ldap-e2e.mjs"
   },
   "dependencies": {

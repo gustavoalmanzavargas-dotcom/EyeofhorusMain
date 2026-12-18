@@ -185,6 +185,10 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
   const [ipLists, setIpLists] = useState<IpLists>({ blacklist: [], whitelist: [] });
   const [newBlacklistIp, setNewBlacklistIp] = useState('');
   const [blocklistFormat, setBlocklistFormat] = useState('pfsense');
+  const [feedTokens, setFeedTokens] = useState<any[]>([]);
+  const [feedSigningKeyId, setFeedSigningKeyId] = useState('');
+  const [newFeedName, setNewFeedName] = useState('');
+  const [issuedFeedUrl, setIssuedFeedUrl] = useState('');
   const [newWhitelistIp, setNewWhitelistIp] = useState('');
 
   const fetchIpLists = async () => {
@@ -196,9 +200,38 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
     }
   };
 
+  const fetchFeedTokens = async () => {
+    try {
+      const data = await api.getBlocklistFeeds();
+      setFeedTokens(Array.isArray(data?.feeds) ? data.feeds : []);
+      setFeedSigningKeyId(data?.signingKey?.keyId || '');
+    } catch { setFeedTokens([]); } // non-admins cannot manage feed tokens
+  };
+
   useEffect(() => {
     fetchIpLists();
+    fetchFeedTokens();
   }, []);
+
+  const handleCreateFeed = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const issued = await api.createBlocklistFeed(newFeedName.trim(), blocklistFormat);
+    setIssuedFeedUrl(`${window.location.origin}${issued.feedUrl}`);
+    setNewFeedName('');
+    fetchFeedTokens();
+  };
+
+  const handleRotateFeed = async (id: string) => {
+    const issued = await api.rotateBlocklistFeed(id);
+    setIssuedFeedUrl(`${window.location.origin}${issued.feedUrl}`);
+    fetchFeedTokens();
+  };
+
+  const handleRevokeFeed = async (id: string) => {
+    await api.revokeBlocklistFeed(id);
+    setIssuedFeedUrl('');
+    fetchFeedTokens();
+  };
 
   const handleAddBlacklist = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -277,6 +310,52 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
               className="bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center transition-transform hover:scale-105">
               {t('Export blocklist')}
             </button>
+          </div>
+
+          <div className="space-y-2 border-t border-slate-100 dark:border-gray-700 pt-3">
+            <p className="text-xs font-black text-slate-900 dark:text-white uppercase tracking-wider">{t('Signed firewall feed (auto-poll)')}</p>
+            <p className="text-xs text-slate-600 dark:text-gray-300 font-medium">
+              {t('Issue a per-instance token and point the pfSense/OPNsense URL-table alias or a cron job at the feed URL. Responses are Ed25519-signed with ETag support; whitelist and non-public ranges are always excluded. The token is shown once.')}
+            </p>
+            <form onSubmit={handleCreateFeed} className="flex gap-2">
+              <input type="text" placeholder={t('Feed name (e.g. edge firewall)')} value={newFeedName}
+                onChange={e => setNewFeedName(e.target.value)}
+                className="flex-1 bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-red-500" required />
+              <button type="submit" className="bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 text-white font-bold px-4 py-2 rounded-xl text-xs">
+                {t('Create feed token')}
+              </button>
+            </form>
+            {issuedFeedUrl && (
+              <div className="p-2.5 bg-amber-50 dark:bg-amber-900/30 rounded-xl border border-amber-300 dark:border-amber-700 text-xs space-y-1">
+                <p className="font-bold text-amber-800 dark:text-amber-200">{t('Copy this feed URL now — the token is shown only once:')}</p>
+                <p className="font-mono break-all text-amber-900 dark:text-amber-100">{issuedFeedUrl}</p>
+              </div>
+            )}
+            {feedSigningKeyId && (
+              <p className="text-[11px] text-slate-500 dark:text-gray-400 font-mono break-all">
+                {t('Signing key')} (Ed25519): {feedSigningKeyId}
+              </p>
+            )}
+            {feedTokens.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-gray-400">{t('No feed tokens for this instance yet.')}</p>
+            ) : (
+              <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
+                {feedTokens.map((f: any) => (
+                  <div key={f.id} className="flex items-center justify-between gap-2 p-2.5 bg-slate-50 dark:bg-gray-900/60 rounded-xl border border-slate-200 dark:border-gray-700 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-bold text-slate-900 dark:text-white truncate">{f.name} <span className="font-mono font-normal text-slate-500">{f.prefix}</span></p>
+                      <p className="text-slate-500 dark:text-gray-400">{f.format} · {f.status} · {t('Last used')}: {f.lastUsedAt ? new Date(f.lastUsedAt).toLocaleString() : t('Never')}</p>
+                    </div>
+                    {f.status === 'Active' && (
+                      <div className="flex gap-1 shrink-0">
+                        <button onClick={() => handleRotateFeed(f.id)} className="text-slate-500 hover:text-slate-900 dark:hover:text-white font-bold px-2 py-1">{t('Rotate')}</button>
+                        <button onClick={() => handleRevokeFeed(f.id)} className="text-slate-400 hover:text-red-600 font-bold px-2 py-1">{t('Revoke')}</button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleAddBlacklist} className="flex gap-2">

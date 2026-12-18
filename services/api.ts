@@ -295,6 +295,28 @@ export const api = {
     notify('success', 'Perimeter blocklist exported. Load it on the firewall to enforce it.');
   },
 
+  // Signed auto-pollable blocklist feed tokens (admin-only server-side;
+  // the plaintext token is returned exactly once at create/rotate).
+  async getBlocklistFeeds(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/perimeter/blocklist/feeds`));
+  },
+  async createBlocklistFeed(name: string, format: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/perimeter/blocklist/feeds`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, format, source: 'both' })
+    }));
+  },
+  async rotateBlocklistFeed(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/perimeter/blocklist/feeds/${encodeURIComponent(id)}/rotate`, {
+      method: 'POST'
+    }));
+  },
+  async revokeBlocklistFeed(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/perimeter/blocklist/feeds/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }));
+  },
+
   async removeWhitelistIp(ip: string): Promise<IpLists> {
     return handleResponse<IpLists>(await authFetch(`${API_BASE}/ip-lists/whitelist/${encodeURIComponent(ip)}`, {
       method: 'DELETE'
