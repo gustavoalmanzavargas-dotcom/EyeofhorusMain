@@ -15,6 +15,7 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
   const [policies, setPolicies] = useState<ScaPolicy[]>([]);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [selectedCheck, setSelectedCheck] = useState<any | null>(null);
 
   const fetchSca = async () => {
@@ -34,12 +35,16 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
 
   const handleRunScaScan = async () => {
     setScanning(true);
+    setScanMessage(null);
     try {
-      const res = await api.runScaScan();
-      setPolicies(res.scaPolicies);
+      const res: any = await api.runScaScan();
+      setPolicies(Array.isArray(res.scaPolicies) ? res.scaPolicies : []);
+      setScanMessage(res.message || 'SCA scan finished. Results below are agent-reported evidence; NOT ASSESSED means a check could not run on that host.');
       if (onRefresh) onRefresh();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setScanMessage(e?.message || 'SCA scan failed.');
+      fetchSca();
     } finally {
       setScanning(false);
     }
@@ -76,6 +81,13 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
         </div>
       </PageHeader>
 
+      {scanMessage && (
+        <div className="p-4 bg-emerald-50 dark:bg-emerald-950/80 border border-emerald-300 dark:border-emerald-800 rounded-2xl flex items-center space-x-3 text-emerald-900 dark:text-emerald-200 text-xs font-bold shadow-md animate-fade-in">
+          <Zap size={18} className="text-amber-400 shrink-0" />
+          <span>{scanMessage}</span>
+        </div>
+      )}
+
       {/* SCA Policy Overview Cards */}
       {policies.length === 0 && (
         <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent and run a scan.</Card>
@@ -103,7 +115,11 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
             <div className="flex justify-between text-xs font-bold pt-1 border-t border-slate-100 dark:border-gray-700/60">
               <span className="text-emerald-600 dark:text-emerald-400 flex items-center"><CheckCircle size={14} className="mr-1" /> {pol.passCount} Controls Passed</span>
               <span className="text-red-600 dark:text-red-400 flex items-center"><XCircle size={14} className="mr-1" /> {pol.failCount} Hardening Deficiencies</span>
+              <span className="text-amber-600 dark:text-amber-400 flex items-center"><AlertTriangle size={14} className="mr-1" /> {pol.notAssessedCount ?? 0} Not Assessed</span>
             </div>
+            {pol.scannedAt && (
+              <div className="text-[11px] text-slate-400 dark:text-gray-500 font-mono">Agent-reported scan {new Date(pol.scannedAt).toLocaleString()} · score excludes NOT ASSESSED checks</div>
+            )}
           </div>
         ))}
       </div>
@@ -122,9 +138,11 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
               <td className="p-3 text-xs font-mono font-bold text-indigo-500">{check.agentName}</td>
               <td className="p-3">
                 <span className={`px-2.5 py-1 rounded-full text-xs font-bold flex items-center w-max ${
-                  check.result === 'PASSED' ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300' : 'bg-red-100 dark:bg-red-950/60 text-red-800 dark:text-red-300'
+                  check.result === 'PASSED' ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
+                  : check.result === 'NOT_ASSESSED' ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                  : 'bg-red-100 dark:bg-red-950/60 text-red-800 dark:text-red-300'
                 }`}>
-                  {check.result === 'PASSED' ? <CheckCircle size={12} className="mr-1" /> : <XCircle size={12} className="mr-1" />}
+                  {check.result === 'PASSED' ? <CheckCircle size={12} className="mr-1" /> : check.result === 'NOT_ASSESSED' ? <AlertTriangle size={12} className="mr-1" /> : <XCircle size={12} className="mr-1" />}
                   {check.result}
                 </span>
               </td>
@@ -147,6 +165,9 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
               </div>
               <h4 className="font-bold text-sm text-slate-900 dark:text-white">{selectedCheck.title}</h4>
               <p className="text-slate-600 dark:text-gray-300 pt-1">{selectedCheck.rationale}</p>
+              {selectedCheck.evidence && (
+                <p className="text-slate-600 dark:text-gray-300 pt-1"><span className="font-bold">Evidence from agent:</span> <span className="font-mono">{selectedCheck.evidence}</span></p>
+              )}
             </div>
 
             <div>
@@ -317,16 +338,20 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
   const [dnsLogs, setDnsLogs] = useState<DnsQueryLog[]>([]);
   const [threatHashes, setThreatHashes] = useState<ThreatIntelHash[]>([]);
   const [newDomain, setNewDomain] = useState('');
+  const [blocklist, setBlocklist] = useState<any[]>([]);
+  const [dnsMessage, setDnsMessage] = useState<string | null>(null);
   const [queryHash, setQueryHash] = useState('');
   const [hashResult, setHashResult] = useState<any | null>(null);
 
   const fetchData = async () => {
     try {
-      const [dns, hashes] = await Promise.all([
+      const [dns, hashes, blocks] = await Promise.all([
         api.getDnsLogs(),
-        api.getThreatIntelHashes()
+        api.getThreatIntelHashes(),
+        api.getDnsBlocklist().catch(() => ({ blocklist: [] }))
       ]);
       setDnsLogs(Array.isArray(dns) ? dns : []);
+      setBlocklist(Array.isArray(blocks?.blocklist) ? blocks.blocklist : []);
       setThreatHashes(Array.isArray(hashes) ? hashes : []);
     } catch (e) {
       console.error(e);
@@ -341,12 +366,26 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
     e.preventDefault();
     if (!newDomain) return;
     try {
-      await api.blockDnsDomain(newDomain.trim(), 'Malicious C2 Domain');
+      const res: any = await api.blockDnsDomain(newDomain.trim(), 'Malicious C2 Domain');
+      setDnsMessage(res.message || `Block requested for ${newDomain.trim()}.`);
       setNewDomain('');
       fetchData();
       if (onRefresh) onRefresh();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setDnsMessage(e?.message || 'Domain block failed.');
+    }
+  };
+
+  const handleUnblockDomain = async (domain: string) => {
+    try {
+      const res: any = await api.unblockDnsDomain(domain);
+      setDnsMessage(res.message || `Unblocked ${domain}.`);
+      fetchData();
+      if (onRefresh) onRefresh();
+    } catch (e: any) {
+      console.error(e);
+      setDnsMessage(e?.message || 'Domain unblock failed.');
     }
   };
 
@@ -401,9 +440,30 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
                 required 
               />
               <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-2.5 rounded-xl text-xs flex items-center shadow-md">
-                <PlusCircle size={16} className="mr-1.5" /> Request Domain Block
+                <PlusCircle size={16} className="mr-1.5" /> Block Domain on Agents
               </button>
             </form>
+            <p className="text-[11px] text-slate-500 dark:text-gray-400">
+              Enforcement: agent-managed hosts-file sinkhole (0.0.0.0/::) for the exact domain + www via the system resolver.
+              DNS-over-HTTPS, direct-IP traffic and other subdomains bypass hosts-file blocking. Unblock rolls the hosts entries back.
+            </p>
+            {dnsMessage && (
+              <div className="p-3 bg-emerald-50 dark:bg-emerald-950/80 border border-emerald-300 dark:border-emerald-800 rounded-xl text-emerald-900 dark:text-emerald-200 text-xs font-bold">{dnsMessage}</div>
+            )}
+            {blocklist.length > 0 && (
+              <div className="space-y-2">
+                <h4 className="text-xs font-black text-slate-900 dark:text-white uppercase tracking-wider">Blocked Domains ({blocklist.length})</h4>
+                {blocklist.map((b: any) => (
+                  <div key={b.id} className="flex items-center justify-between gap-3 bg-slate-50 dark:bg-gray-900/80 border border-slate-200 dark:border-gray-700 rounded-xl px-3 py-2">
+                    <span className="font-mono text-xs font-bold text-slate-900 dark:text-white">{b.domain}</span>
+                    <span className="text-[11px] font-bold text-slate-500 dark:text-gray-400">{b.status} · {b.category}</span>
+                    <button onClick={() => handleUnblockDomain(b.domain)} className="bg-slate-100 dark:bg-gray-800 text-slate-700 dark:text-gray-300 hover:bg-red-50 hover:text-red-600 font-bold px-3 py-1.5 rounded-xl text-xs flex items-center">
+                      <Trash2 size={13} className="mr-1" /> Unblock
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <Table<DnsQueryLog>

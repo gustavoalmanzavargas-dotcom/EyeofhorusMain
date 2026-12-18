@@ -28,12 +28,28 @@ export const HorusContentPacksView: React.FC = () => {
   const handleToggleInstall = async (pack: SecurityContentPack) => {
     try {
       const newStatus = !pack.installed;
-      await api.toggleContentPack(pack.id, newStatus);
-      setPacks(prev => prev.map(p => p.id === pack.id ? { ...p, installed: newStatus } : p));
-      setNotification(`${pack.name} ${newStatus ? 'marked installed' : 'marked uninstalled'}.`);
-      setTimeout(() => setNotification(null), 3500);
-    } catch (e) {
+      const res: any = await api.toggleContentPack(pack.id, newStatus);
+      if (res?.pack) setPacks(prev => prev.map(p => p.id === pack.id ? { ...p, ...res.pack } : p));
+      else await loadPacks();
+      setNotification(res?.message || `${pack.name} ${newStatus ? 'installed' : 'uninstalled'}.`);
+      setTimeout(() => setNotification(null), 6000);
+    } catch (e: any) {
       console.error(e);
+      setNotification(e?.message || 'Content pack action failed.');
+      setTimeout(() => setNotification(null), 6000);
+    }
+  };
+
+  const handleUpdate = async (pack: SecurityContentPack) => {
+    try {
+      const res: any = await api.updateContentPack(pack.id);
+      if (res?.pack) setPacks(prev => prev.map(p => p.id === pack.id ? { ...p, ...res.pack } : p));
+      setNotification(res?.message || `${pack.name} updated.`);
+      setTimeout(() => setNotification(null), 6000);
+    } catch (e: any) {
+      console.error(e);
+      setNotification(e?.message || 'Content pack update failed.');
+      setTimeout(() => setNotification(null), 6000);
     }
   };
 
@@ -80,7 +96,7 @@ export const HorusContentPacksView: React.FC = () => {
                   {pack.category}
                 </span>
                 <span className="flex items-center gap-1 text-[11px] font-bold text-emerald-500">
-                  <ShieldCheck size={14} /> v{pack.version}
+                  <ShieldCheck size={14} /> v{pack.version}{pack.installed && pack.installedVersion && pack.installedVersion !== pack.version ? ` (installed v${pack.installedVersion})` : ''}
                 </span>
               </div>
 
@@ -93,7 +109,7 @@ export const HorusContentPacksView: React.FC = () => {
                 {pack.description}
               </p>
 
-              <div className="grid grid-cols-3 gap-2 bg-slate-50 dark:bg-gray-950 p-3 rounded-xl border border-slate-200 dark:border-gray-800 text-center font-mono text-xs">
+              <div className="grid grid-cols-4 gap-2 bg-slate-50 dark:bg-gray-950 p-3 rounded-xl border border-slate-200 dark:border-gray-800 text-center font-mono text-xs">
                 <div>
                   <div className="font-black text-slate-800 dark:text-white">{pack.rulesCount}</div>
                   <div className="text-[9px] text-slate-400 uppercase">Detections</div>
@@ -106,6 +122,13 @@ export const HorusContentPacksView: React.FC = () => {
                   <div className="font-black text-slate-800 dark:text-white">{pack.playbooksCount}</div>
                   <div className="text-[9px] text-slate-400 uppercase">SOAR Flows</div>
                 </div>
+                <div>
+                  <div className="font-black text-slate-800 dark:text-white">{pack.complianceCount ?? 0}</div>
+                  <div className="text-[9px] text-slate-400 uppercase">Compliance</div>
+                </div>
+              </div>
+              <div className="text-[10px] font-mono text-slate-400 dark:text-gray-500 break-all">
+                sha256 {pack.integrityHash ? `${pack.integrityHash.slice(0, 16)}…` : 'unavailable'} · integrity {pack.integrityOk ? 'verified against catalog index' : 'FAILED — install refused'}
               </div>
             </div>
 
@@ -114,6 +137,14 @@ export const HorusContentPacksView: React.FC = () => {
                 {pack.installed ? 'Installed' : 'Available in Catalog'}
               </span>
 
+              {pack.updateAvailable && (
+                <button
+                  onClick={() => handleUpdate(pack)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-600/30"
+                >
+                  Update to v{pack.version}
+                </button>
+              )}
               <button
                 onClick={() => handleToggleInstall(pack)}
                 className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs ${

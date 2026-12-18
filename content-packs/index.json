@@ -1,0 +1,42 @@
+{
+  "catalogVersion": "1.0.0",
+  "generatedFrom": "content-packs/*.json in this repository; sha256 is over the exact pack file bytes and is verified before install/update",
+  "packs": [
+    {
+      "id": "pack-aws-cloud",
+      "file": "aws-cloud.json",
+      "version": "1.0.0",
+      "sha256": "56ab0c325daed34d7f8331939d501d5b289ada618f31b06ed4cdfbf0b21be457"
+    },
+    {
+      "id": "pack-hipaa-pci-compliance",
+      "file": "hipaa-pci-compliance.json",
+      "version": "1.0.0",
+      "sha256": "700a9ae5e7fbc8af339f8e4a59d07f7e4f2a874f7968596c389a5246f61a4414"
+    },
+    {
+      "id": "pack-linux-hardening",
+      "file": "linux-hardening.json",
+      "version": "1.0.0",
+      "sha256": "e8d123b072d77e91721e6fcbeec900e9ce6729a7d9b747ac9c57c69f6a826633"
+    },
+    {
+      "id": "pack-m365-cloud",
+      "file": "m365-cloud.json",
+      "version": "1.0.0",
+      "sha256": "7a6a6b90491fdf1095d61d02697c17fe37fa0b1d029bd36534d42dd21baa753d"
+    },
+    {
+      "id": "pack-ransomware-defense",
+      "file": "ransomware-defense.json",
+      "version": "1.1.0",
+      "sha256": "75c6b539d64f2adaae95437b2faf44f1be9de6e53a48ce0ae7dfb558a6a225a3"
+    },
+    {
+      "id": "pack-windows-ad",
+      "file": "windows-ad.json",
+      "version": "1.0.0",
+      "sha256": "4fa3ee21f903d73725fc51811f273f90f1bfd552a59be6db98ec4f3b6e140669"
+    }
+  ]
+}
