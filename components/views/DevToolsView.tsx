@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { t } from '../../services/i18n';
 import { Code, Terminal, RefreshCw } from 'lucide-react';
 import { PageHeader, Card } from '../UI';
 import { api } from '../../services/api';
@@ -30,7 +31,7 @@ export const DevToolsView: React.FC = () => {
           <div className="flex items-center justify-between">
             <div className="flex items-center space-x-2">
               <Terminal className="text-indigo-600 dark:text-indigo-400" size={20} />
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white">Rule & Log Evaluation Sandbox</h3>
+              <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t('Rule & Log Evaluation Sandbox')}</h3>
             </div>
           </div>
           <p className="text-xs text-slate-500 dark:text-gray-400">
@@ -42,7 +43,7 @@ export const DevToolsView: React.FC = () => {
             value={logInput}
             onChange={(e) => setLogInput(e.target.value)}
             className="w-full bg-slate-900 border border-slate-800 rounded-xl p-3 text-xs font-mono text-emerald-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-inner"
-            placeholder="Paste raw log here..."
+            placeholder={t('Paste raw log here...')}
           />
 
           <button 
@@ -58,7 +59,7 @@ export const DevToolsView: React.FC = () => {
         {/* Test Results Output */}
         <Card className="space-y-4 border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-950/60">
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-800 pb-3">
-            <h3 className="text-sm font-bold uppercase tracking-wider text-slate-500 dark:text-gray-400">Evaluation Output</h3>
+            <h3 className="text-sm font-bold uppercase tracking-wider text-slate-500 dark:text-gray-400">{t('Evaluation Output')}</h3>
             {testResult && (
               testResult.ruleMatched ? (
                 <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/30 font-bold">
@@ -75,26 +76,26 @@ export const DevToolsView: React.FC = () => {
           {testResult ? (
             <div className="space-y-4 text-xs font-mono">
               <div>
-                <span className="text-slate-500 dark:text-gray-400 block mb-1 font-sans font-bold">DECODER MATCHED:</span>
+                <span className="text-slate-500 dark:text-gray-400 block mb-1 font-sans font-bold">{t('DECODER MATCHED:')}</span>
                 <span className="text-indigo-700 dark:text-indigo-300 font-bold bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800/50">
                   {testResult.decoderMatched || 'No decoder matched (field extraction only)'}
                 </span>
               </div>
 
               <div>
-                <span className="text-slate-500 dark:text-gray-400 block mb-1 font-sans font-bold">PARSED FIELDS:</span>
+                <span className="text-slate-500 dark:text-gray-400 block mb-1 font-sans font-bold">{t('PARSED FIELDS:')}</span>
                 <pre className="bg-slate-900 p-3 rounded-xl text-emerald-400 overflow-x-auto border border-slate-800">
                   {JSON.stringify(testResult.extractedFields, null, 2)}
                 </pre>
               </div>
 
               <div>
-                <span className="text-slate-500 dark:text-gray-400 block mb-1 font-sans font-bold">TRIGGERED RULE:</span>
+                <span className="text-slate-500 dark:text-gray-400 block mb-1 font-sans font-bold">{t('TRIGGERED RULE:')}</span>
                 {testResult.ruleMatched ? (
                 <div className="bg-slate-900 p-3 rounded-xl border border-slate-800 space-y-1">
-                  <div><span className="text-slate-400">ID:</span> <span className="text-indigo-400 font-bold">{testResult.ruleMatched.id}</span></div>
-                  <div><span className="text-slate-400">Level:</span> <span className="text-red-400 font-bold">Level {testResult.ruleMatched.level}</span></div>
-                  <div><span className="text-slate-400">Description:</span> <span className="text-slate-200">{testResult.ruleMatched.description}</span></div>
+                  <div><span className="text-slate-400">{t('ID:')}</span> <span className="text-indigo-400 font-bold">{testResult.ruleMatched.id}</span></div>
+                  <div><span className="text-slate-400">{t('Level:')}</span> <span className="text-red-400 font-bold">Level {testResult.ruleMatched.level}</span></div>
+                  <div><span className="text-slate-400">{t('Description:')}</span> <span className="text-slate-200">{testResult.ruleMatched.description}</span></div>
                 </div>
                 ) : (
                 <div className="bg-slate-900 p-3 rounded-xl border border-slate-800 text-slate-400">

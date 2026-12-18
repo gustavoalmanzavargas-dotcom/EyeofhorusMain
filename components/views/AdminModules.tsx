@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { t } from '../../services/i18n';
 import { UserPlus, PlusCircle, Trash2, Key, Shield } from 'lucide-react';
 import { PageHeader, Modal } from '../UI';
 import { Table } from '../Table';
@@ -58,15 +59,15 @@ export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () =
 
             <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Create User Account">
                 <div className="space-y-4">
-                    <input type="text" placeholder="Full Name" value={newUser.name} onChange={e => setNewUser({...newUser, name: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
-                    <input type="email" placeholder="Email Address" value={newUser.email} onChange={e => setNewUser({...newUser, email: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
-                    <input type="password" placeholder="Password (min 8 characters)" value={newUser.password} onChange={e => setNewUser({...newUser, password: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
+                    <input type="text" placeholder={t('Full Name')} value={newUser.name} onChange={e => setNewUser({...newUser, name: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
+                    <input type="email" placeholder={t('Email Address')} value={newUser.email} onChange={e => setNewUser({...newUser, email: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
+                    <input type="password" placeholder={t('Password (min 8 characters)')} value={newUser.password} onChange={e => setNewUser({...newUser, password: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
                     <select value={newUser.roleId} onChange={e => setNewUser({...newUser, roleId: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm">
                         {roles.map(role => <option key={role.id} value={role.id}>{role.name}</option>)}
                     </select>
                 </div>
                 <div className="mt-6 flex justify-end">
-                    <button onClick={handleAddUser} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full text-sm">Add Directory Record</button>
+                    <button onClick={handleAddUser} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full text-sm">{t('Add Directory Record')}</button>
                 </div>
             </Modal>
         </div>
@@ -117,9 +118,9 @@ export const RolesView: React.FC<{ data: Role[]; policies: Policy[]; onRefresh?:
 
             <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Create Security Role">
                 <div className="space-y-4">
-                    <input type="text" placeholder="Role Name" value={currentRole.name} onChange={e => setCurrentRole({...currentRole, name: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
-                    <textarea placeholder="Description" value={currentRole.description} onChange={e => setCurrentRole({...currentRole, description: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
-                    <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400 mt-4">Select Attached Policies</h4>
+                    <input type="text" placeholder={t('Role Name')} value={currentRole.name} onChange={e => setCurrentRole({...currentRole, name: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
+                    <textarea placeholder={t('Description')} value={currentRole.description} onChange={e => setCurrentRole({...currentRole, description: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400 mt-4">{t('Select Attached Policies')}</h4>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-48 overflow-y-auto bg-gray-900/50 p-3 rounded-lg border border-gray-700">
                         {policies.map(policy => (
                             <label key={policy.id} className="flex items-center space-x-3 p-2 hover:bg-gray-700 rounded cursor-pointer transition-colors">
@@ -130,7 +131,7 @@ export const RolesView: React.FC<{ data: Role[]; policies: Policy[]; onRefresh?:
                     </div>
                 </div>
                 <div className="mt-6 flex justify-end">
-                    <button onClick={handleSaveRole} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full text-sm">Save Role</button>
+                    <button onClick={handleSaveRole} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full text-sm">{t('Save Role')}</button>
                 </div>
             </Modal>
         </div>
@@ -172,19 +173,19 @@ export const PoliciesView: React.FC<{ data: Policy[]; onRefresh?: () => void }> 
             <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Create Security Policy">
                 <form onSubmit={handleCreate} className="space-y-4">
                     <div>
-                        <label className="block text-sm font-medium text-gray-300 mb-1">Policy ID</label>
+                        <label className="block text-sm font-medium text-gray-300 mb-1">{t('Policy ID')}</label>
                         <input type="text" placeholder="e.g. p5" value={newPolicy.id} onChange={e => setNewPolicy({...newPolicy, id: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" required />
                     </div>
                     <div>
-                        <label className="block text-sm font-medium text-gray-300 mb-1">Target Resource Permission</label>
+                        <label className="block text-sm font-medium text-gray-300 mb-1">{t('Target Resource Permission')}</label>
                         <input type="text" placeholder="e.g. write:system_rules" value={newPolicy.resource} onChange={e => setNewPolicy({...newPolicy, resource: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" required />
                     </div>
                     <div>
-                        <label className="block text-sm font-medium text-gray-300 mb-1">Description</label>
+                        <label className="block text-sm font-medium text-gray-300 mb-1">{t('Description')}</label>
                         <input type="text" placeholder="e.g. Allows modifying custom rules" value={newPolicy.description} onChange={e => setNewPolicy({...newPolicy, description: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" required />
                     </div>
                     <div className="flex justify-end pt-4">
-                        <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full text-sm">Save Policy</button>
+                        <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-full text-sm">{t('Save Policy')}</button>
                     </div>
                 </form>
             </Modal>

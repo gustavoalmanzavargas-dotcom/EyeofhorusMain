@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Shield, CheckCircle, XCircle, AlertTriangle, RefreshCw, FileCode, Download,
   Lock, Zap, ShieldAlert, Globe, Database, Search, PlusCircle, Trash2, Eye, Cpu, Terminal
@@ -102,7 +103,7 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
               </div>
               <div className="text-right">
                 <span className="text-2xl font-black text-emerald-600 dark:text-emerald-400">{pol.scoreRatio}%</span>
-                <span className="block text-[10px] text-slate-400 uppercase font-bold">CIS Compliance Ratio</span>
+                <span className="block text-[10px] text-slate-400 uppercase font-bold">{t('CIS Compliance Ratio')}</span>
               </div>
             </div>
 
@@ -126,7 +127,7 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
 
       {/* SCA Checks Detail Table */}
       <div className="bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl p-6 space-y-4">
-        <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">SCA Control Audit Log</h3>
+        <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">{t('SCA Control Audit Log')}</h3>
         
         <Table<any>
           headers={['CIS Control ID', 'Security Control Title', 'Target Host', 'Status', 'Remediation Action']}
@@ -166,19 +167,19 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
               <h4 className="font-bold text-sm text-slate-900 dark:text-white">{selectedCheck.title}</h4>
               <p className="text-slate-600 dark:text-gray-300 pt-1">{selectedCheck.rationale}</p>
               {selectedCheck.evidence && (
-                <p className="text-slate-600 dark:text-gray-300 pt-1"><span className="font-bold">Evidence from agent:</span> <span className="font-mono">{selectedCheck.evidence}</span></p>
+                <p className="text-slate-600 dark:text-gray-300 pt-1"><span className="font-bold">{t('Evidence from agent:')}</span> <span className="font-mono">{selectedCheck.evidence}</span></p>
               )}
             </div>
 
             <div>
-              <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Recommended CIS Remediation Command</label>
+              <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Recommended CIS Remediation Command')}</label>
               <pre className="bg-slate-900 text-emerald-400 p-3 rounded-xl font-mono text-xs overflow-x-auto border border-slate-800">
                 {selectedCheck.remediation}
               </pre>
             </div>
 
             <div className="flex justify-end pt-2">
-              <button onClick={() => setSelectedCheck(null)} className="px-5 py-2 bg-indigo-600 text-white rounded-xl font-bold shadow-md">Close</button>
+              <button onClick={() => setSelectedCheck(null)} className="px-5 py-2 bg-indigo-600 text-white rounded-xl font-bold shadow-md">{t('Close')}</button>
             </div>
           </div>
         )}
@@ -290,7 +291,7 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
                       <Trash2 size={14} className="mr-1" /> Quarantine Foothold
                     </button>
                   ) : (
-                    <span className="text-xs text-slate-400 italic font-bold">Quarantined (server record)</span>
+                    <span className="text-xs text-slate-400 italic font-bold">{t('Quarantined (server record)')}</span>
                   )}
                 </td>
               </tr>
@@ -429,11 +430,11 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
         <div className="space-y-6">
           {/* Add Domain Form */}
           <div className="p-6 bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl space-y-3">
-            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">Block Domain on Web Threat Shield</h3>
+            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">{t('Block Domain on Web Threat Shield')}</h3>
             <form onSubmit={handleBlockDomain} className="flex gap-3">
               <input 
                 type="text" 
-                placeholder="Enter domain or phishing URL (e.g. evil-phishing-site.com)" 
+                placeholder={t('Enter domain or phishing URL (e.g. evil-phishing-site.com)')} 
                 value={newDomain} 
                 onChange={e => setNewDomain(e.target.value)} 
                 className="flex-1 bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-4 py-2.5 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" 
@@ -492,11 +493,11 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
         <div className="space-y-6">
           {/* Lookup Form */}
           <div className="p-6 bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl space-y-4">
-            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">Threat Intelligence File Hash Lookup (MD5 / SHA256)</h3>
+            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">{t('Threat Intelligence File Hash Lookup (MD5 / SHA256)')}</h3>
             <form onSubmit={handleHashLookup} className="flex gap-3">
               <input 
                 type="text" 
-                placeholder="Paste file MD5 or SHA256 hash (e.g. e4d909c290d0fb1ca068ffaddf22cbd0)" 
+                placeholder={t('Paste file MD5 or SHA256 hash (e.g. e4d909c290d0fb1ca068ffaddf22cbd0)')} 
                 value={queryHash} 
                 onChange={e => setQueryHash(e.target.value)} 
                 className="flex-1 bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-4 py-2.5 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" 
@@ -524,10 +525,10 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2 text-xs font-mono text-slate-600 dark:text-gray-300 pt-1">
-                  <div>MD5: <span className="text-indigo-600 dark:text-indigo-400 font-bold">{hashResult.md5}</span></div>
-                  <div>SHA256: <span className="text-indigo-600 dark:text-indigo-400 font-bold">{hashResult.sha256}</span></div>
-                  <div>Classification: <span className="text-slate-900 dark:text-white font-bold">{hashResult.classification}</span></div>
-                  <div>First Seen: <span className="text-slate-900 dark:text-white font-bold">{hashResult.firstSeen}</span></div>
+                  <div>{t('MD5:')}<span className="text-indigo-600 dark:text-indigo-400 font-bold">{hashResult.md5}</span></div>
+                  <div>{t('SHA256:')}<span className="text-indigo-600 dark:text-indigo-400 font-bold">{hashResult.sha256}</span></div>
+                  <div>{t('Classification:')}<span className="text-slate-900 dark:text-white font-bold">{hashResult.classification}</span></div>
+                  <div>{t('First Seen:')}<span className="text-slate-900 dark:text-white font-bold">{hashResult.firstSeen}</span></div>
                 </div>
               </div>
             )}

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Sliders, ShieldCheck, Filter, Plus, CheckCircle, Trash2, 
   Clock, AlertTriangle, Database, Zap, FileText, ArrowRight
@@ -106,7 +107,7 @@ export const HorusSuppressionView: React.FC = () => {
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-indigo-600/30 transition-all"
           >
             <Plus size={14} />
-            <span>Add Rule / Exception</span>
+            <span>{t('Add Rule / Exception')}</span>
           </button>
         </div>
       </PageHeader>
@@ -117,7 +118,7 @@ export const HorusSuppressionView: React.FC = () => {
             <CheckCircle size={16} className="text-emerald-500 shrink-0" />
             <span>{notification}</span>
           </div>
-          <button onClick={() => setNotification(null)} className="text-emerald-500">Dismiss</button>
+          <button onClick={() => setNotification(null)} className="text-emerald-500">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -156,12 +157,12 @@ export const HorusSuppressionView: React.FC = () => {
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-[11px] uppercase tracking-wider font-mono font-bold text-slate-600 dark:text-gray-400">
                 <tr>
-                  <th className="py-3 px-4">Exception Title</th>
-                  <th className="py-3 px-4">Scope</th>
-                  <th className="py-3 px-4">Target Fingerprint / Hash</th>
-                  <th className="py-3 px-4">Approved Owner</th>
-                  <th className="py-3 px-4">Expiration</th>
-                  <th className="py-3 px-4 text-right">Status</th>
+                  <th className="py-3 px-4">{t('Exception Title')}</th>
+                  <th className="py-3 px-4">{t('Scope')}</th>
+                  <th className="py-3 px-4">{t('Target Fingerprint / Hash')}</th>
+                  <th className="py-3 px-4">{t('Approved Owner')}</th>
+                  <th className="py-3 px-4">{t('Expiration')}</th>
+                  <th className="py-3 px-4 text-right">{t('Status')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-gray-800 font-medium">
@@ -195,13 +196,13 @@ export const HorusSuppressionView: React.FC = () => {
                 <Database size={20} />
               </div>
               <div>
-                <div className="text-sm font-black text-white">Ingestion Pre-Filtering Savings Engine</div>
-                <div className="text-xs text-emerald-300">Configured ingestion filters and their estimated reduction.</div>
+                <div className="text-sm font-black text-white">{t('Ingestion Pre-Filtering Savings Engine')}</div>
+                <div className="text-xs text-emerald-300">{t('Configured ingestion filters and their estimated reduction.')}</div>
               </div>
             </div>
             <div className="text-right">
               <div className="text-2xl font-black font-mono text-emerald-400">-{totalReductionGb} GB / Day</div>
-              <div className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">Estimated reduction from configured filters</div>
+              <div className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">{t('Estimated reduction from configured filters')}</div>
             </div>
           </div>
 
@@ -245,7 +246,7 @@ export const HorusSuppressionView: React.FC = () => {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Match Field</label>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Match Field')}</label>
                   <select
                     value={newSup.field}
                     onChange={(e) => setNewSup({ ...newSup, field: e.target.value })}
@@ -258,7 +259,7 @@ export const HorusSuppressionView: React.FC = () => {
                   </select>
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Match Target Value</label>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Match Target Value')}</label>
                   <input
                     type="text"
                     value={newSup.value}
@@ -298,19 +299,19 @@ export const HorusSuppressionView: React.FC = () => {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Scope</label>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Scope')}</label>
                   <select
                     value={newExc.scope}
                     onChange={(e) => setNewExc({ ...newExc, scope: e.target.value })}
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-semibold"
                   >
-                    <option value="Trusted Hash">Trusted Hash (SHA256)</option>
-                    <option value="Network Excluded">Network Excluded (Subnet/IP)</option>
-                    <option value="Path Excluded">Path Excluded</option>
+                    <option value="Trusted Hash">{t('Trusted Hash (SHA256)')}</option>
+                    <option value="Network Excluded">{t('Network Excluded (Subnet/IP)')}</option>
+                    <option value="Path Excluded">{t('Path Excluded')}</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Expiration Date</label>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Expiration Date')}</label>
                   <input
                     type="date"
                     value={newExc.expiration}
@@ -320,7 +321,7 @@ export const HorusSuppressionView: React.FC = () => {
                 </div>
               </div>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Target Fingerprint / Hash / IP</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Target Fingerprint / Hash / IP')}</label>
                 <input
                   type="text"
                   value={newExc.targetValue}
@@ -330,7 +331,7 @@ export const HorusSuppressionView: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Business Justification</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Business Justification')}</label>
                 <textarea
                   value={newExc.reason}
                   onChange={(e) => setNewExc({ ...newExc, reason: e.target.value })}

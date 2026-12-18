@@ -140,8 +140,8 @@ const AgentCreationModal: React.FC<{
                         <div>
                             <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Operating System')}</label>
                             <select value={os} onChange={(e) => setOs(e.target.value)} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm font-medium">
-                                <option>Linux (Ubuntu / RHEL / Debian)</option>
-                                <option>Windows Server</option>
+                                <option>{t('Linux (Ubuntu / RHEL / Debian)')}</option>
+                                <option>{t('Windows Server')}</option>
                                 <option>macOS</option>
                             </select>
                         </div>

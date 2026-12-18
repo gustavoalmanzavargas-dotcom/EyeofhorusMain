@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Terminal, Play, Server, Shield, CheckCircle, RefreshCw, 
   Layers, Download, Filter, Code, Cpu, Database, Zap
@@ -116,9 +117,9 @@ export const HorusLiveQueryView: React.FC = () => {
             <div className="flex items-center justify-between px-4 py-2.5 bg-gray-900/80 border-b border-gray-800 text-xs font-mono text-gray-400">
               <div className="flex items-center gap-2">
                 <Terminal size={14} className="text-emerald-400" />
-                <span className="font-bold text-gray-200 uppercase tracking-widest text-[10px]">Osquery SQL Interrogation Terminal</span>
+                <span className="font-bold text-gray-200 uppercase tracking-widest text-[10px]">{t('Osquery SQL Interrogation Terminal')}</span>
               </div>
-              <div className="text-[11px] text-gray-500">Queries run on the server</div>
+              <div className="text-[11px] text-gray-500">{t('Queries run on the server')}</div>
             </div>
 
             <div className="p-4">
@@ -132,7 +133,7 @@ export const HorusLiveQueryView: React.FC = () => {
             </div>
 
             <div className="px-4 py-2 bg-gray-900/40 border-t border-gray-800/80 flex flex-wrap items-center gap-2 text-[10px] font-mono text-gray-400">
-              <span className="text-gray-500 font-bold uppercase">Target Tables:</span>
+              <span className="text-gray-500 font-bold uppercase">{t('Target Tables:')}</span>
               {['processes', 'process_open_sockets', 'listening_ports', 'users', 'startup_items', 'scheduled_tasks', 'shadow_copies'].map((tbl) => (
                 <button
                   key={tbl}

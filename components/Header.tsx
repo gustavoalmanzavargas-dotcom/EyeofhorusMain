@@ -132,6 +132,8 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               onClick={onToggleSidebar}
               title={sidebarOpen ? t('Collapse sidebar') : t('Expand sidebar')}
+              aria-label={sidebarOpen ? t('Collapse sidebar') : t('Expand sidebar')}
+              aria-expanded={sidebarOpen}
               className="p-2 rounded-xl bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 text-slate-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-500 transition-all shadow-2xs"
             >
               {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
@@ -144,7 +146,8 @@ export const Header: React.FC<HeaderProps> = ({
               <Search className="text-slate-400 dark:text-gray-400 shrink-0" size={16} />
               <input 
                 type="text" 
-                placeholder={t('Search CVEs, rules, IP, agents...')} 
+                placeholder={t('Search CVEs, rules, IP, agents...')}
+                aria-label={t('Search CVEs, rules, IP, agents...')}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onFocus={() => searchQuery.trim() && setShowSearchDropdown(true)}
@@ -153,7 +156,7 @@ export const Header: React.FC<HeaderProps> = ({
               {isSearching ? (
                 <RefreshCw className="animate-spin text-indigo-500 dark:text-indigo-400 shrink-0" size={14} />
               ) : searchQuery ? (
-                <button onClick={() => setSearchQuery('')} className="text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white">
+                <button onClick={() => setSearchQuery('')} aria-label={t('Clear search')} className="text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white">
                   <X size={14} />
                 </button>
               ) : null}
@@ -320,7 +323,7 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           {instances.length > 1 && (
-            <select value={instanceId} title={t('Instance')}
+            <select value={instanceId} title={t('Instance')} aria-label={t('Instance')}
               onChange={(e) => { setInstanceId(e.target.value); localStorage.setItem('eoh-instance-id', e.target.value); window.location.reload(); }}
               className="bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-2 py-2 text-xs font-bold text-slate-700 dark:text-gray-300">
               {instances.map((i: any) => <option key={i.id} value={i.id}>{i.name}</option>)}
@@ -329,8 +332,11 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Notifications Bell */}
           <div className="relative" ref={notifRef}>
-            <button 
+            <button
               onClick={() => { fetchNotifications(); setNotificationsOpen(!notificationsOpen); }}
+              aria-label={t('Critical Alerts')}
+              aria-expanded={notificationsOpen}
+              aria-haspopup="true"
               className="relative p-2 bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl hover:border-indigo-500 transition-colors shadow-xs"
             >
               <Bell size={18} className="text-slate-600 hover:text-indigo-600 dark:text-gray-400 dark:hover:text-indigo-400" />
@@ -370,16 +376,19 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* User Profile */}
           <div className="relative" ref={profileRef}>
-            <div 
+            <button type="button"
               onClick={() => setProfileOpen(!profileOpen)}
+              aria-label={t('My Account')}
+              aria-expanded={profileOpen}
+              aria-haspopup="menu"
               className="flex items-center space-x-2.5 cursor-pointer bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 p-1.5 px-2.5 rounded-xl transition-all hover:border-indigo-500 shadow-xs"
             >
               <div className="w-7 h-7 rounded-lg bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center font-extrabold text-xs text-white shadow-md">
                 {userInitials}
               </div>
               <span className="hidden md:inline text-xs font-bold text-slate-800 dark:text-gray-200">{userName}</span>
-              <ChevronDown size={12} className="text-gray-500" />
-            </div>
+              <ChevronDown size={12} className="text-gray-500" aria-hidden="true" />
+            </button>
 
             {profileOpen && (
               <div className="absolute right-0 top-11 w-56 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-2 z-50 text-xs space-y-1">

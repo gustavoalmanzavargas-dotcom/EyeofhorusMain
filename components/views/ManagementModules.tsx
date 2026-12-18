@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { PlusCircle, AlertTriangle, BookOpen, List, CheckCircle, XCircle, Search, Terminal, Code, Ban, ShieldCheck, Trash2, ShieldAlert } from 'lucide-react';
 import { PageHeader, Modal, Card } from '../UI';
 import { Table } from '../Table';
@@ -42,7 +43,7 @@ export const RulesView: React.FC<{ data: Rule[]; onRefresh: () => void; focusId?
         <Search size={18} className="text-slate-400 dark:text-gray-400 mr-2 shrink-0" />
         <input 
           type="text" 
-          placeholder="Filter rules by ID, description, category..." 
+          placeholder={t('Filter rules by ID, description, category...')} 
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
           className="bg-transparent focus:outline-none w-full text-xs font-medium placeholder-slate-400 dark:placeholder-gray-500"
@@ -84,31 +85,31 @@ export const RulesView: React.FC<{ data: Rule[]; onRefresh: () => void; focusId?
       <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Create New Detection Rule">
         <form onSubmit={handleCreateRule} className="space-y-4">
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Rule ID (Optional)</label>
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Rule ID (Optional)')}</label>
             <input type="text" placeholder="e.g. 10002" value={newRule.id} onChange={e => setNewRule({...newRule, id: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" />
           </div>
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Alert Severity Level (1 - 15)</label>
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Alert Severity Level (1 - 15)')}</label>
             <input type="number" min="1" max="15" value={newRule.level} onChange={e => setNewRule({...newRule, level: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" required />
           </div>
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Description</label>
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Description')}</label>
             <input type="text" placeholder="e.g. Unauthorized access to sensitive endpoint" value={newRule.description} onChange={e => setNewRule({...newRule, description: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" required />
           </div>
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Category</label>
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Category')}</label>
             <select value={newRule.category} onChange={e => setNewRule({...newRule, category: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium">
-              <option>Authentication</option>
-              <option>Malware</option>
-              <option>Reconnaissance</option>
-              <option>Privilege Escalation</option>
-              <option>Initial Access</option>
-              <option>Web Activity</option>
-              <option>General Security</option>
+              <option>{t('Authentication')}</option>
+              <option>{t('Malware')}</option>
+              <option>{t('Reconnaissance')}</option>
+              <option>{t('Privilege Escalation')}</option>
+              <option>{t('Initial Access')}</option>
+              <option>{t('Web Activity')}</option>
+              <option>{t('General Security')}</option>
             </select>
           </div>
           <div className="flex justify-end pt-4">
-            <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">Save Rule</button>
+            <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">{t('Save Rule')}</button>
           </div>
         </form>
       </Modal>
@@ -153,11 +154,11 @@ export const DecodersView: React.FC<{ data: Decoder[]; onRefresh: () => void }> 
       <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Add Log Decoder">
         <form onSubmit={handleCreate} className="space-y-4">
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Decoder Name</label>
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Decoder Name')}</label>
             <input type="text" placeholder="e.g. nginx-error-decoder" value={newDecoder.name} onChange={e => setNewDecoder({...newDecoder, name: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" required />
           </div>
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Type</label>
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Type')}</label>
             <select value={newDecoder.type} onChange={e => setNewDecoder({...newDecoder, type: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium">
               <option value="syslog">syslog</option>
               <option value="web">web</option>
@@ -166,11 +167,11 @@ export const DecodersView: React.FC<{ data: Decoder[]; onRefresh: () => void }> 
             </select>
           </div>
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Description</label>
-            <textarea placeholder="Describes extracted log fields" value={newDecoder.description} onChange={e => setNewDecoder({...newDecoder, description: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" />
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Description')}</label>
+            <textarea placeholder={t('Describes extracted log fields')} value={newDecoder.description} onChange={e => setNewDecoder({...newDecoder, description: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" />
           </div>
           <div className="flex justify-end pt-4">
-            <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">Save Decoder</button>
+            <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">{t('Save Decoder')}</button>
           </div>
         </form>
       </Modal>
@@ -252,7 +253,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-700 pb-3">
             <div className="flex items-center space-x-2 text-red-600 dark:text-red-400 font-black text-lg">
               <Ban size={22} />
-              <span>IP Blacklist (server record)</span>
+              <span>{t('IP Blacklist (server record)')}</span>
             </div>
             <span className="px-3 py-1 bg-red-500/20 text-red-600 dark:text-red-400 text-xs font-black rounded-full border border-red-500/30">
               {ipLists.blacklist.length} Blacklisted IPs
@@ -265,7 +266,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
           <form onSubmit={handleAddBlacklist} className="flex gap-2">
             <input 
               type="text" 
-              placeholder="Add IP address (e.g. 198.51.100.99)" 
+              placeholder={t('Add IP address (e.g. 198.51.100.99)')} 
               value={newBlacklistIp} 
               onChange={e => setNewBlacklistIp(e.target.value)} 
               className="flex-1 bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-red-500" 
@@ -296,7 +297,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-700 pb-3">
             <div className="flex items-center space-x-2 text-emerald-600 dark:text-emerald-400 font-black text-lg">
               <ShieldCheck size={22} />
-              <span>Trusted Network IP Whitelist</span>
+              <span>{t('Trusted Network IP Whitelist')}</span>
             </div>
             <span className="px-3 py-1 bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs font-black rounded-full border border-emerald-500/30">
               {ipLists.whitelist.length} Allowed IPs
@@ -309,7 +310,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
           <form onSubmit={handleAddWhitelist} className="flex gap-2">
             <input 
               type="text" 
-              placeholder="Add IP address (e.g. 10.0.0.10)" 
+              placeholder={t('Add IP address (e.g. 10.0.0.10)')} 
               value={newWhitelistIp} 
               onChange={e => setNewWhitelistIp(e.target.value)} 
               className="flex-1 bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500" 
@@ -347,7 +348,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
             </div>
             <p className="text-sm text-slate-600 dark:text-gray-400">{list.description}</p>
             <div className="bg-slate-900 text-emerald-400 p-3 rounded-xl font-mono text-xs max-h-32 overflow-y-auto space-y-1 border border-slate-800">
-              <div className="text-slate-400 text-[10px] uppercase font-sans font-bold mb-1">Sample items:</div>
+              <div className="text-slate-400 text-[10px] uppercase font-sans font-bold mb-1">{t('Sample items:')}</div>
               {list.entries?.map((item: string, idx: number) => (
                 <div key={idx} className="truncate">• {item}</div>
               ))}
@@ -359,19 +360,19 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
       <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Create CDB List">
         <form onSubmit={handleCreate} className="space-y-4">
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">List Name</label>
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('List Name')}</label>
             <input type="text" placeholder="e.g. malicious-hashes" value={newList.name} onChange={e => setNewList({...newList, name: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" required />
           </div>
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Description</label>
-            <input type="text" placeholder="Purpose of list" value={newList.description} onChange={e => setNewList({...newList, description: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" />
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Description')}</label>
+            <input type="text" placeholder={t('Purpose of list')} value={newList.description} onChange={e => setNewList({...newList, description: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" />
           </div>
           <div>
-            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Entries (One per line)</label>
+            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Entries (One per line)')}</label>
             <textarea rows={5} placeholder="192.0.2.1&#10;198.51.100.4" value={newList.entriesText} onChange={e => setNewList({...newList, entriesText: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white font-mono text-xs" required />
           </div>
           <div className="flex justify-end pt-4">
-            <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">Save List</button>
+            <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">{t('Save List')}</button>
           </div>
         </form>
       </Modal>

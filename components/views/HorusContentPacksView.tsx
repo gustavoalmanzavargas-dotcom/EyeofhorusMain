@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Package, ShieldCheck, Download, CheckCircle, RefreshCw, 
   Layers, Lock, Sparkles, Filter, ExternalLink
@@ -64,11 +65,11 @@ export const HorusContentPacksView: React.FC = () => {
             onChange={(e) => setFilterCategory(e.target.value)}
             className="px-3.5 py-2 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-xl text-xs font-bold focus:outline-none"
           >
-            <option value="all">All Content Categories</option>
-            <option value="Operating Systems">Operating Systems & Active Directory</option>
-            <option value="Cloud & SaaS">Cloud & SaaS (AWS / M365)</option>
-            <option value="Threat Defense">Threat Defense & Ransomware</option>
-            <option value="Compliance">Compliance & Audit (HIPAA / PCI)</option>
+            <option value="all">{t('All Content Categories')}</option>
+            <option value="Operating Systems">{t('Operating Systems & Active Directory')}</option>
+            <option value="Cloud & SaaS">{t('Cloud & SaaS (AWS / M365)')}</option>
+            <option value="Threat Defense">{t('Threat Defense & Ransomware')}</option>
+            <option value="Compliance">{t('Compliance & Audit (HIPAA / PCI)')}</option>
           </select>
         </div>
       </PageHeader>
@@ -79,7 +80,7 @@ export const HorusContentPacksView: React.FC = () => {
             <CheckCircle size={16} className="text-emerald-500 shrink-0" />
             <span>{notification}</span>
           </div>
-          <button onClick={() => setNotification(null)} className="text-emerald-500">Dismiss</button>
+          <button onClick={() => setNotification(null)} className="text-emerald-500">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -112,19 +113,19 @@ export const HorusContentPacksView: React.FC = () => {
               <div className="grid grid-cols-4 gap-2 bg-slate-50 dark:bg-gray-950 p-3 rounded-xl border border-slate-200 dark:border-gray-800 text-center font-mono text-xs">
                 <div>
                   <div className="font-black text-slate-800 dark:text-white">{pack.rulesCount}</div>
-                  <div className="text-[9px] text-slate-400 uppercase">Detections</div>
+                  <div className="text-[9px] text-slate-400 uppercase">{t('Detections')}</div>
                 </div>
                 <div>
                   <div className="font-black text-slate-800 dark:text-white">{pack.dashboardsCount}</div>
-                  <div className="text-[9px] text-slate-400 uppercase">Dashboards</div>
+                  <div className="text-[9px] text-slate-400 uppercase">{t('Dashboards')}</div>
                 </div>
                 <div>
                   <div className="font-black text-slate-800 dark:text-white">{pack.playbooksCount}</div>
-                  <div className="text-[9px] text-slate-400 uppercase">SOAR Flows</div>
+                  <div className="text-[9px] text-slate-400 uppercase">{t('SOAR Flows')}</div>
                 </div>
                 <div>
                   <div className="font-black text-slate-800 dark:text-white">{pack.complianceCount ?? 0}</div>
-                  <div className="text-[9px] text-slate-400 uppercase">Compliance</div>
+                  <div className="text-[9px] text-slate-400 uppercase">{t('Compliance')}</div>
                 </div>
               </div>
               <div className="text-[10px] font-mono text-slate-400 dark:text-gray-500 break-all">

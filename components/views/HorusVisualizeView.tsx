@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import {
   Activity, Shield
 } from 'lucide-react';
@@ -139,23 +140,23 @@ export const HorusVisualizeView: React.FC = () => {
       {/* KPI Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <Card className="p-4 space-y-1">
-          <div className="text-[10px] uppercase font-bold text-slate-400">Total Alerts</div>
+          <div className="text-[10px] uppercase font-bold text-slate-400">{t('Total Alerts')}</div>
           <div className="text-2xl font-black font-mono text-slate-900 dark:text-white">{dashboard ? dashboard.stats.totalAlerts.toLocaleString() : 'No data yet'}</div>
-          <div className="text-[11px] text-slate-400 font-bold">As returned by the server</div>
+          <div className="text-[11px] text-slate-400 font-bold">{t('As returned by the server')}</div>
         </Card>
         <Card className="p-4 space-y-1">
-          <div className="text-[10px] uppercase font-bold text-slate-400">Critical Alerts (Lvl 12+)</div>
+          <div className="text-[10px] uppercase font-bold text-slate-400">{t('Critical Alerts (Lvl 12+)')}</div>
           <div className="text-2xl font-black font-mono text-red-500">{dashboard ? dashboard.stats.level12Alerts.toLocaleString() : 'No data yet'}</div>
-          <div className="text-[11px] text-slate-400 font-bold">As returned by the server</div>
+          <div className="text-[11px] text-slate-400 font-bold">{t('As returned by the server')}</div>
         </Card>
         <Card className="p-4 space-y-1">
-          <div className="text-[10px] uppercase font-bold text-slate-400">Auth Failures</div>
+          <div className="text-[10px] uppercase font-bold text-slate-400">{t('Auth Failures')}</div>
           <div className="text-2xl font-black font-mono text-amber-600 dark:text-orange-300">{dashboard ? dashboard.stats.authFailure.toLocaleString() : 'No data yet'}</div>
-          <div className="text-[11px] text-slate-400 font-bold">As returned by the server</div>
+          <div className="text-[11px] text-slate-400 font-bold">{t('As returned by the server')}</div>
         </Card>
         <Card className="p-4 space-y-1">
-          <div className="text-[10px] uppercase font-bold text-slate-400">Mean Time to Detect / Respond</div>
-          <div className="text-2xl font-black font-mono text-slate-900 dark:text-white">No data yet</div>
+          <div className="text-[10px] uppercase font-bold text-slate-400">{t('Mean Time to Detect / Respond')}</div>
+          <div className="text-2xl font-black font-mono text-slate-900 dark:text-white">{t('No data yet')}</div>
           <div className="text-[11px] text-slate-400">Not measured yet — connect an agent</div>
         </Card>
       </div>
@@ -168,7 +169,7 @@ export const HorusVisualizeView: React.FC = () => {
             <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white flex items-center gap-2">
               <Activity size={14} className="text-indigo-500" /> Alerts Evolution
             </h3>
-            <span className="text-[10px] font-mono text-slate-400">Server buckets</span>
+            <span className="text-[10px] font-mono text-slate-400">{t('Server buckets')}</span>
           </div>
 
           {evolution.length === 0 ? (
@@ -207,7 +208,7 @@ export const HorusVisualizeView: React.FC = () => {
             <h3 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white flex items-center gap-2">
               <Shield size={14} className="text-amber-500" /> MITRE ATT&CK Tactic Breakdown
             </h3>
-            <span className="text-[10px] font-mono text-slate-400">From server alerts</span>
+            <span className="text-[10px] font-mono text-slate-400">{t('From server alerts')}</span>
           </div>
 
           {tactics.length === 0 ? (

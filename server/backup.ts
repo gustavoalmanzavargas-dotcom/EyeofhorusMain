@@ -4,6 +4,7 @@ import path from 'path';
 import zlib from 'zlib';
 import type { Express } from 'express';
 import { getDb } from './db/index';
+import { markRestorePendingRestart } from './db/stateStore';
 import { requireFeature } from './suites';
 import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
@@ -412,6 +413,10 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
     const { key } = resolveKey(state.config.localDir);
     const payload = parseBackupFile(file, key);
     const counts = await restoreIntoDatabase(payload);
+    // Database contents were replaced; in-memory state is now stale.
+    // Freeze write-through (and refuse mutations) until restart, or the
+    // next persist would clobber the restore with pre-restore state.
+    markRestorePendingRestart();
     res.json({
       success: true, restoredFrom: record.fileName, counts,
       restartRequired: true,

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Database, Activity, HardDrive, Layers, Sparkles, CheckCircle, 
   AlertTriangle, RefreshCw, Server, ArrowRight, Code, Download, Shield
@@ -115,32 +116,32 @@ export const HorusDataPlatformView: React.FC = () => {
           {healthSummary && (
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               <Card className="p-4 space-y-1">
-                <div className="text-[10px] uppercase font-bold text-slate-400">Total Ingestion Rate</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400">{t('Total Ingestion Rate')}</div>
                 <div className="text-2xl font-black font-mono text-slate-900 dark:text-white">
                   {healthSummary.totalEventsPerSec.toLocaleString()} EPS
                 </div>
                 <div className="text-[11px] text-emerald-500 font-bold">{healthSummary.totalGbPerDay} GB / Day volume</div>
               </Card>
               <Card className="p-4 space-y-1">
-                <div className="text-[10px] uppercase font-bold text-slate-400">Active Ingestion Pipelines</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400">{t('Active Ingestion Pipelines')}</div>
                 <div className="text-2xl font-black font-mono text-emerald-500">
                   {healthSummary.activeConnectors} Operational
                 </div>
-                <div className="text-[11px] text-slate-400">As returned by the server</div>
+                <div className="text-[11px] text-slate-400">{t('As returned by the server')}</div>
               </Card>
               <Card className="p-4 space-y-1">
-                <div className="text-[10px] uppercase font-bold text-slate-400">Connector Health Status</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400">{t('Connector Health Status')}</div>
                 <div className="text-2xl font-black font-mono text-red-500">
                   {healthSummary.failingConnectors} Offline
                 </div>
                 <div className="text-[11px] text-red-400">{healthSummary.failingConnectors > 0 ? 'See connector list below' : 'No offline connectors reported'}</div>
               </Card>
               <Card className="p-4 space-y-1">
-                <div className="text-[10px] uppercase font-bold text-slate-400">Average Parsing Latency</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400">{t('Average Parsing Latency')}</div>
                 <div className="text-2xl font-black font-mono text-indigo-600 dark:text-indigo-400">
                   {healthSummary.avgPipelineLatencyMs} ms
                 </div>
-                <div className="text-[11px] text-emerald-500 font-bold">As returned by the server</div>
+                <div className="text-[11px] text-emerald-500 font-bold">{t('As returned by the server')}</div>
               </Card>
             </div>
           )}
@@ -149,13 +150,13 @@ export const HorusDataPlatformView: React.FC = () => {
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-[11px] uppercase tracking-wider font-mono font-bold text-slate-600 dark:text-gray-400">
                 <tr>
-                  <th className="py-3 px-4">Log Source / Connector</th>
-                  <th className="py-3 px-4">Category</th>
-                  <th className="py-3 px-4">Current Rate</th>
-                  <th className="py-3 px-4">Daily Volume</th>
-                  <th className="py-3 px-4">Queue Depth</th>
-                  <th className="py-3 px-4">Parser Errors</th>
-                  <th className="py-3 px-4 text-right">Status</th>
+                  <th className="py-3 px-4">{t('Log Source / Connector')}</th>
+                  <th className="py-3 px-4">{t('Category')}</th>
+                  <th className="py-3 px-4">{t('Current Rate')}</th>
+                  <th className="py-3 px-4">{t('Daily Volume')}</th>
+                  <th className="py-3 px-4">{t('Queue Depth')}</th>
+                  <th className="py-3 px-4">{t('Parser Errors')}</th>
+                  <th className="py-3 px-4 text-right">{t('Status')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-gray-800 font-medium">
@@ -221,11 +222,11 @@ export const HorusDataPlatformView: React.FC = () => {
 
                 <div className="space-y-1.5 pt-3 border-t border-slate-100 dark:border-gray-800 text-xs font-mono">
                   <div className="flex justify-between text-slate-500">
-                    <span>Search Latency:</span>
+                    <span>{t('Search Latency:')}</span>
                     <strong className="text-slate-700 dark:text-gray-300">{tier.searchLatency}</strong>
                   </div>
                   <div className="flex justify-between text-slate-500">
-                    <span>Monthly Tier Cost:</span>
+                    <span>{t('Monthly Tier Cost:')}</span>
                     <strong className="text-emerald-500">{tier.costMonthly}</strong>
                   </div>
                 </div>
@@ -251,7 +252,7 @@ export const HorusDataPlatformView: React.FC = () => {
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-indigo-600/30 disabled:opacity-50 transition-all"
               >
                 {isParsing ? <RefreshCw className="animate-spin" size={13} /> : <Sparkles size={13} />}
-                <span>Parse & Map to HSC</span>
+                <span>{t('Parse & Map to HSC')}</span>
               </button>
             </div>
 
@@ -260,7 +261,7 @@ export const HorusDataPlatformView: React.FC = () => {
               onChange={(e) => setRawLogInput(e.target.value)}
               rows={3}
               className="w-full p-3 bg-gray-950 text-slate-200 font-mono text-xs rounded-xl border border-gray-800 focus:outline-none focus:border-indigo-500"
-              placeholder="Paste raw syslog, CEF, JSON, or text log..."
+              placeholder={t('Paste raw syslog, CEF, JSON, or text log...')}
             />
 
             {parsedHscJson && (
@@ -295,8 +296,8 @@ export const HorusDataPlatformView: React.FC = () => {
                 Migrate smoothly from legacy SIEM platforms. Paste your Elasticsearch EQL/KQL, Splunk SPL, or Microsoft Sentinel KQL query to convert it directly into equivalent HQL.
               </p>
               <div className="p-3 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 text-xs font-mono space-y-2">
-                <div className="text-slate-400 text-[10px]">No data yet</div>
-                <div className="text-slate-700 dark:text-gray-300">Query transpilation is not configured yet.</div>
+                <div className="text-slate-400 text-[10px]">{t('No data yet')}</div>
+                <div className="text-slate-700 dark:text-gray-300">{t('Query transpilation is not configured yet.')}</div>
               </div>
             </Card>
 
@@ -309,8 +310,8 @@ export const HorusDataPlatformView: React.FC = () => {
               </p>
               <div className="space-y-2 text-xs font-mono">
                 <div className="p-2.5 bg-slate-50 dark:bg-gray-950 rounded-lg border border-slate-200 dark:border-gray-800 flex items-center justify-between">
-                  <span className="text-slate-700 dark:text-gray-300">No clusters configured</span>
-                  <span className="text-slate-400 font-bold">Configure integration</span>
+                  <span className="text-slate-700 dark:text-gray-300">{t('No clusters configured')}</span>
+                  <span className="text-slate-400 font-bold">{t('Configure integration')}</span>
                 </div>
               </div>
             </Card>

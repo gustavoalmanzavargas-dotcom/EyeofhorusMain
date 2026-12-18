@@ -38,7 +38,7 @@ import { HorusDataPlatformView } from './components/views/HorusDataPlatformView'
 import { HorusContentPacksView } from './components/views/HorusContentPacksView';
 
 import { api } from './services/api';
-import { useLanguage } from './services/i18n';
+import { t, useLanguage } from './services/i18n';
 import { fetchCurrentUser, logout } from './services/auth';
 import { DashboardData } from './types';
 
@@ -334,6 +334,7 @@ export default function App() {
 
   return (
     <div className="flex h-screen bg-slate-50 dark:bg-gray-950 text-slate-900 dark:text-gray-100 font-sans overflow-hidden">
+      <a href="#main-content" className="skip-link">{t('Skip to main content')}</a>
       <Sidebar 
         isOpen={sidebarOpen} 
         setIsOpen={handleToggleSidebar} 
@@ -356,7 +357,7 @@ export default function App() {
           themeMode={themeMode}
           onThemeChange={setThemeMode}
         />
-        <main className="flex-1 overflow-y-auto bg-slate-50 dark:bg-gray-950 relative">
+        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto bg-slate-50 dark:bg-gray-950 relative">
           {renderView()}
         </main>
         <ToastViewport />

@@ -162,7 +162,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
 
         {/* Error Alert */}
         {error && (
-          <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-500/30 rounded-xl flex items-start space-x-2 text-red-700 dark:text-red-300 text-xs">
+          <div role="alert" className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-500/30 rounded-xl flex items-start space-x-2 text-red-700 dark:text-red-300 text-xs">
             <AlertCircle size={16} className="shrink-0 mt-0.5 text-red-500 dark:text-red-400" />
             <span>{error}</span>
           </div>
@@ -172,11 +172,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         <form onSubmit={handleSubmit} className="space-y-4">
           {isSignUp && (
             <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Full Name / Operator ID')}</label>
+              <label htmlFor="login-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Full Name / Operator ID')}</label>
               <div className="relative">
                 <User size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
                 <input
+                  id="login-name"
                   type="text"
+                  autoComplete="name"
                   required
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
@@ -188,11 +190,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           )}
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Email Address')}</label>
+            <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Email Address')}</label>
             <div className="relative">
               <Mail size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
               <input
+                id="login-email"
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -203,11 +207,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Password')}</label>
+            <label htmlFor="login-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Password')}</label>
             <div className="relative">
               <Lock size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
               <input
+                id="login-password"
                 type="password"
+                autoComplete={isSignUp ? 'new-password' : 'current-password'}
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -238,7 +244,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         {!branding.hidePoweredBy && (
           <div className="pt-2 text-center text-[11px] text-slate-500 flex items-center justify-center space-x-1">
             <Shield size={12} className="text-amber-500 dark:text-amber-400" />
-            <span>Cyverax Eye of Horus</span>
+            <span>{t('Cyverax Eye of Horus')}</span>
           </div>
         )}
       </div>

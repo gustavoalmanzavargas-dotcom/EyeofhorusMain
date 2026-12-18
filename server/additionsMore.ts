@@ -419,11 +419,102 @@ export async function generateReport(opts: { client?: string; instanceId?: strin
   return record;
 }
 
+// Scheduled reporting: daily / weekly / monthly cadences (monthly was the
+// original; existing schedules without a cadence keep monthly behaviour).
+// The scheduler ticks hourly and runs each schedule at most once per
+// cadence period (UTC day / ISO week / calendar month). Delivery result
+// is recorded on the schedule, including honest not-configured failures.
+type ReportCadence = 'daily' | 'weekly' | 'monthly';
+const CADENCE_PERIOD_DAYS: Record<ReportCadence, number> = { daily: 1, weekly: 7, monthly: 30 };
+function normalizeCadence(v: any): ReportCadence {
+  return v === 'daily' || v === 'weekly' ? v : 'monthly';
+}
+function cadenceKey(cadence: ReportCadence, now: Date): string {
+  if (cadence === 'daily') return now.toISOString().slice(0, 10);
+  if (cadence === 'weekly') {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const day = d.getUTCDay() || 7;
+    d.setUTCDate(d.getUTCDate() + 4 - day);
+    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+    const week = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+    return `${d.getUTCFullYear()}-W${week}`;
+  }
+  return `${now.getUTCFullYear()}-${now.getUTCMonth() + 1}`;
+}
+function scheduleDue(sched: any, now: Date): boolean {
+  if (!sched.enabled) return false;
+  const cadence = normalizeCadence(sched.cadence);
+  if (sched.lastRunKey === cadenceKey(cadence, now)) return false;
+  // Legacy monthly schedules tracked lastRunMonth instead of lastRunKey.
+  if (cadence === 'monthly' && sched.lastRunMonth === cadenceKey('monthly', now)) return false;
+  if (cadence === 'weekly' && now.getUTCDay() !== (Number(sched.dayOfWeek) || 1)) return false;
+  if (cadence === 'monthly' && now.getUTCDate() < (Number(sched.dayOfMonth) || 1)) return false;
+  return true;
+}
+function nextRunAt(sched: any, now = new Date()): string | null {
+  if (!sched.enabled) return null;
+  if (scheduleDue(sched, now)) return now.toISOString();
+  const cadence = normalizeCadence(sched.cadence);
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  for (let i = 0; i < 370; i++) {
+    const probe = { ...sched, lastRunKey: null, lastRunMonth: null };
+    if (cadence === 'daily') return d.toISOString();
+    if (cadence === 'weekly' && d.getUTCDay() === (Number(sched.dayOfWeek) || 1)) return d.toISOString();
+    if (cadence === 'monthly' && d.getUTCDate() === (Number(sched.dayOfMonth) || 1)) return d.toISOString();
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return null;
+}
+async function runSchedule(sched: any, generatedBy: string) {
+  const cadence = normalizeCadence(sched.cadence);
+  const record = await generateReport({
+    client: sched.client, instanceId: sched.instanceId,
+    periodDays: sched.periodDays || CADENCE_PERIOD_DAYS[cadence], generatedBy,
+  });
+  let delivery: any = null;
+  if (sched.emailTo) delivery = await sendEmail(
+    smtpCfg(sched.emailTo, `Security Value Report — ${record.client}`, record.markdown),
+    { level: 0, rule: 'Scheduled report' });
+  const now = new Date();
+  await store.mutate((st) => {
+    const sc = st.reports.schedules.find((x) => x.id === sched.id);
+    if (sc) {
+      sc.lastRunKey = cadenceKey(cadence, now);
+      sc.lastRunMonth = cadenceKey('monthly', now);
+      sc.lastRunAt = nowIso();
+      sc.lastReportId = record.id;
+      sc.lastDelivery = delivery;
+    }
+  });
+  return { record, delivery };
+}
+function reportCsv(r: any): string {
+  const rows: [string, any][] = [
+    ['client', r.client], ['instanceId', r.instanceId], ['periodDays', r.periodDays],
+    ['generatedAt', r.generatedAt], ['generatedBy', r.generatedBy],
+    ['endpoints.total', r.endpoints?.total], ['endpoints.onlineNow', r.endpoints?.onlineNow],
+    ['endpoints.isolated', r.endpoints?.isolated],
+    ['detections.total', r.detections?.total], ['detections.critical', r.detections?.critical],
+    ['detections.malware', r.detections?.malware], ['detections.identity', r.detections?.identity],
+    ['cases.opened', r.cases?.opened], ['cases.open', r.cases?.open],
+    ['vulnerabilities.open', r.vulnerabilities?.open],
+    ['vulnerabilities.patchedVerified', r.vulnerabilities?.patchedVerified],
+    ['compliance.lastScanAt', r.compliance?.lastScanAt ?? 'not assessed'],
+    ['canaryEvents', r.canaryEvents], ['trainingCompletions', r.trainingCompletions],
+    ['unmanagedAssets', r.unmanagedAssets],
+    ...(r.detections?.byRule || []).map(([rule, n]: any) => [`detections.byRule.${rule}`, n]),
+  ];
+  const cell = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  return ['metric,value', ...rows.map(([k, v]) => `${cell(k)},${cell(v)}`)].join('\n') + '\n';
+}
+
 function registerReports(app: any) {
   app.get('/api/additions/reports', async (req: any, res: any) => {
     const s = await store.load();
     res.json({
-      schedules: scopedAdd(req, s.reports.schedules),
+      schedules: scopedAdd(req, s.reports.schedules).map((sc: any) => ({
+        ...sc, cadence: normalizeCadence(sc.cadence), nextRunAt: nextRunAt(sc),
+      })),
       generated: scopedAdd(req, s.reports.generated).map(({ html, markdown, ...r }) => r),
     });
   });
@@ -440,56 +531,93 @@ function registerReports(app: any) {
       { level: 0, rule: 'Monthly report' });
     res.status(201).json({ report: record, delivery });
   });
-  app.get('/api/additions/reports/:id.html', async (req: any, res: any) => {
+  const findReport = async (req: any) => {
     const s = await store.load();
-    const r = s.reports.generated.find((x) => x.id === req.params.id && inScopeAdd(req, x));
+    return s.reports.generated.find((x) => x.id === req.params.id && inScopeAdd(req, x));
+  };
+  app.get('/api/additions/reports/:id.html', async (req: any, res: any) => {
+    const r = await findReport(req);
     if (!r) return res.status(404).send('Report not found');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(r.html);
   });
   app.get('/api/additions/reports/:id.md', async (req: any, res: any) => {
-    const s = await store.load();
-    const r = s.reports.generated.find((x) => x.id === req.params.id && inScopeAdd(req, x));
+    const r = await findReport(req);
     if (!r) return res.status(404).send('Report not found');
     res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="eyeofhorus-report-${r.id}.md"`);
     res.send(r.markdown);
   });
+  app.get('/api/additions/reports/:id.json', async (req: any, res: any) => {
+    const r = await findReport(req);
+    if (!r) return res.status(404).json({ error: 'Report not found' });
+    const { html, markdown, ...data } = r;
+    res.setHeader('Content-Disposition', `attachment; filename="eyeofhorus-report-${r.id}.json"`);
+    res.json(data);
+  });
+  app.get('/api/additions/reports/:id.csv', async (req: any, res: any) => {
+    const r = await findReport(req);
+    if (!r) return res.status(404).send('Report not found');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="eyeofhorus-report-${r.id}.csv"`);
+    res.send(reportCsv(r));
+  });
+  const scheduleFields = (body: any, base: any = {}) => {
+    const cadence = normalizeCadence(body?.cadence ?? base.cadence);
+    return {
+      cadence,
+      dayOfMonth: Math.min(Math.max(Number(body?.dayOfMonth ?? base.dayOfMonth ?? 1) || 1, 1), 28),
+      dayOfWeek: Math.min(Math.max(Number(body?.dayOfWeek ?? base.dayOfWeek ?? 1) || 0, 0), 6),
+      periodDays: Math.min(Math.max(Number(body?.periodDays ?? base.periodDays ?? CADENCE_PERIOD_DAYS[cadence]) || CADENCE_PERIOD_DAYS[cadence], 1), 366),
+    };
+  };
   app.post('/api/additions/reports/schedules', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const sched = {
       id: uid('rsched'), client: cleanStr(req.body?.client, 160),
       instanceId: createInstanceAdd(req, req.body?.instanceId),
-      dayOfMonth: Math.min(Math.max(Number(req.body?.dayOfMonth || 1), 1), 28),
+      ...scheduleFields(req.body),
       emailTo: cleanStr(req.body?.emailTo, 200), enabled: req.body?.enabled !== false,
       createdAt: nowIso(), lastRunMonth: null as string | null,
+      lastRunKey: null as string | null, lastRunAt: null as string | null,
     };
     await store.mutate((s) => { s.reports.schedules.unshift(sched); });
-    res.status(201).json(sched);
+    res.status(201).json({ ...sched, nextRunAt: nextRunAt(sched) });
+  });
+  app.patch('/api/additions/reports/schedules/:id', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    let updated: any = null;
+    await store.mutate((s) => {
+      const sc = s.reports.schedules.find((x) => x.id === req.params.id && inScopeAdd(req, x));
+      if (!sc) return;
+      Object.assign(sc, scheduleFields(req.body, sc));
+      if (req.body?.enabled !== undefined) sc.enabled = req.body.enabled === true;
+      if (req.body?.emailTo !== undefined) sc.emailTo = cleanStr(req.body.emailTo, 200);
+      if (req.body?.client !== undefined) sc.client = cleanStr(req.body.client, 160);
+      updated = sc;
+    });
+    if (!updated) return res.status(404).json({ error: 'Schedule not found' });
+    res.json({ ...updated, nextRunAt: nextRunAt(updated) });
+  });
+  app.post('/api/additions/reports/schedules/:id/run', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const s = await store.load();
+    const sched = s.reports.schedules.find((x) => x.id === req.params.id && inScopeAdd(req, x));
+    if (!sched) return res.status(404).json({ error: 'Schedule not found' });
+    const { record, delivery } = await runSchedule(sched, req.auth?.email || 'operator');
+    res.status(201).json({ report: record, delivery });
   });
   app.delete('/api/additions/reports/schedules/:id', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     await store.mutate((s) => { s.reports.schedules = s.reports.schedules.filter((x) => !(x.id === req.params.id && inScopeAdd(req, x))); });
     res.json({ success: true });
   });
-  // Monthly scheduler: checks hourly; generates (and emails if configured)
-  // once per month on/after the scheduled day. Delivery result is recorded
-  // on the schedule, including honest not-configured failures.
   const tick = async () => {
     try {
       const s = await store.load();
       const now = new Date();
-      const monthKey = `${now.getUTCFullYear()}-${now.getUTCMonth() + 1}`;
       for (const sched of s.reports.schedules) {
-        if (!sched.enabled || sched.lastRunMonth === monthKey || now.getUTCDate() < sched.dayOfMonth) continue;
-        const record = await generateReport({ client: sched.client, instanceId: sched.instanceId, generatedBy: 'scheduler' });
-        let delivery: any = null;
-        if (sched.emailTo) delivery = await sendEmail(
-          smtpCfg(sched.emailTo, `Monthly Security Value Report — ${record.client}`, record.markdown),
-          { level: 0, rule: 'Monthly report' });
-        await store.mutate((st) => {
-          const sc = st.reports.schedules.find((x) => x.id === sched.id);
-          if (sc) { sc.lastRunMonth = monthKey; sc.lastReportId = record.id; sc.lastDelivery = delivery; }
-        });
+        if (scheduleDue(sched, now)) await runSchedule(sched, 'scheduler');
       }
     } catch (e) { console.error('[Eyeofhorus] report scheduler:', e); }
   };

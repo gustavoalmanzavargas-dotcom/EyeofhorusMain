@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   Search, Terminal, Play, Bookmark, Clock, Filter, Download, 
   ChevronRight, ChevronDown, CheckCircle, AlertTriangle, Eye, 
@@ -163,7 +164,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
             }`}
           >
             <Terminal size={14} />
-            <span>HQL Query Editor</span>
+            <span>{t('HQL Query Editor')}</span>
           </button>
           <button
             onClick={() => setActiveTab('discover')}
@@ -174,14 +175,14 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
             }`}
           >
             <Layers size={14} />
-            <span>Horus Discover</span>
+            <span>{t('Horus Discover')}</span>
           </button>
           <button
             onClick={handleExportJson}
             className="px-3.5 py-2 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-xl text-xs font-bold text-slate-700 dark:text-gray-300 hover:text-indigo-600 flex items-center gap-1.5 shadow-xs"
           >
             <Download size={13} />
-            <span>Export JSON</span>
+            <span>{t('Export JSON')}</span>
           </button>
         </div>
       </PageHeader>
@@ -192,7 +193,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
             <CheckCircle size={16} className="text-emerald-500 shrink-0" />
             <span>{actionSuccess}</span>
           </div>
-          <button onClick={() => setActionSuccess(null)} className="text-emerald-500 hover:text-emerald-800 dark:hover:text-white">Dismiss</button>
+          <button onClick={() => setActionSuccess(null)} className="text-emerald-500 hover:text-emerald-800 dark:hover:text-white">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -215,7 +216,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                 value={aiPrompt}
                 onChange={(e) => setAiPrompt(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleAiGenerateHql()}
-                placeholder="Ask Oracle to write an HQL search..."
+                placeholder={t('Ask Oracle to write an HQL search...')}
                 className="flex-1 px-3.5 py-2 bg-white dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs text-slate-900 dark:text-gray-100 focus:outline-none focus:border-indigo-500"
               />
               <button
@@ -224,7 +225,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shrink-0 flex items-center gap-1.5 shadow-md shadow-indigo-600/30 disabled:opacity-50"
               >
                 {isAiGenerating ? <RefreshCw className="animate-spin" size={13} /> : <Sparkles size={13} />}
-                <span>Generate</span>
+                <span>{t('Generate')}</span>
               </button>
             </div>
           </div>
@@ -241,16 +242,16 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                     <span className="w-2.5 h-2.5 rounded-full bg-red-500"></span>
                     <span className="w-2.5 h-2.5 rounded-full bg-yellow-500"></span>
                     <span className="w-2.5 h-2.5 rounded-full bg-green-500"></span>
-                    <span className="ml-2 font-bold text-gray-200 uppercase tracking-widest text-[10px]">HQL Execution Console</span>
+                    <span className="ml-2 font-bold text-gray-200 uppercase tracking-widest text-[10px]">{t('HQL Execution Console')}</span>
                   </div>
                   <div className="flex items-center gap-3">
-                    <span className="text-[11px] text-gray-500">Schema: HSC</span>
+                    <span className="text-[11px] text-gray-500">{t('Schema: HSC')}</span>
                     <button
                       onClick={handleSaveQuery}
                       className="px-3.5 py-1.5 bg-slate-700 hover:bg-slate-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-all"
                     >
                       <Bookmark size={13} />
-                      <span>Save Query</span>
+                      <span>{t('Save Query')}</span>
                     </button>
                     <button
                       onClick={() => executeHql()}
@@ -258,7 +259,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                       className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-md shadow-emerald-600/30 disabled:opacity-50 transition-all"
                     >
                       {isExecuting ? <RefreshCw className="animate-spin" size={13} /> : <Play size={13} />}
-                      <span>Run Query (Ctrl+Enter)</span>
+                      <span>{t('Run Query (Ctrl+Enter)')}</span>
                     </button>
                   </div>
                 </div>
@@ -275,7 +276,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
 
                 {/* HQL Syntax Cheat Sheet Bar */}
                 <div className="px-4 py-2 bg-gray-900/40 border-t border-gray-800/80 flex flex-wrap items-center gap-2 text-[10px] font-mono text-gray-400">
-                  <span className="text-gray-500 font-bold uppercase">Tokens:</span>
+                  <span className="text-gray-500 font-bold uppercase">{t('Tokens:')}</span>
                   {['FROM', '| WHERE', '| GROUP BY', '| SORT', '| LIMIT', '| STATS COUNT()', '| CORRELATE'].map((token) => (
                     <button
                       key={token}
@@ -295,7 +296,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                     <span className="text-indigo-600 dark:text-indigo-400 font-bold">{hqlResult.totalHits} Matches Found</span>
                     <span>Execution Latency: {hqlResult.executionTimeMs} ms</span>
                   </div>
-                  <span>Dataset: Normalized HSC</span>
+                  <span>{t('Dataset: Normalized HSC')}</span>
                 </div>
               )}
 
@@ -305,14 +306,14 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-[11px] uppercase tracking-wider font-mono font-bold text-slate-600 dark:text-gray-400">
                       <tr>
-                        <th className="py-3 px-4">Timestamp</th>
-                        <th className="py-3 px-4">Category</th>
-                        <th className="py-3 px-4">Action</th>
-                        <th className="py-3 px-4">Host</th>
-                        <th className="py-3 px-4">User</th>
-                        <th className="py-3 px-4">Process / Threat</th>
-                        <th className="py-3 px-4">Severity</th>
-                        <th className="py-3 px-4 text-right">Actions</th>
+                        <th className="py-3 px-4">{t('Timestamp')}</th>
+                        <th className="py-3 px-4">{t('Category')}</th>
+                        <th className="py-3 px-4">{t('Action')}</th>
+                        <th className="py-3 px-4">{t('Host')}</th>
+                        <th className="py-3 px-4">{t('User')}</th>
+                        <th className="py-3 px-4">{t('Process / Threat')}</th>
+                        <th className="py-3 px-4">{t('Severity')}</th>
+                        <th className="py-3 px-4 text-right">{t('Actions')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-gray-800 font-medium">
@@ -376,7 +377,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                     type="text"
                     value={saveQueryName}
                     onChange={(e) => setSaveQueryName(e.target.value)}
-                    placeholder="Name for current query"
+                    placeholder={t('Name for current query')}
                     className="flex-1 min-w-0 px-2.5 py-1.5 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs focus:outline-none focus:border-indigo-500"
                   />
                   <button
@@ -445,7 +446,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                 value={discoverFilter}
                 onChange={(e) => setDiscoverFilter(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && loadDiscoverEvents()}
-                placeholder="Search raw logs, IPs, users, hosts, process names, or techniques..."
+                placeholder={t('Search raw logs, IPs, users, hosts, process names, or techniques...')}
                 className="w-full pl-9 pr-4 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs focus:outline-none focus:border-indigo-500"
               />
             </div>
@@ -455,13 +456,13 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                 onChange={(e) => { setSelectedCategory(e.target.value); }}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs font-semibold focus:outline-none"
               >
-                <option value="all">All Event Categories</option>
-                <option value="process">Process Execution</option>
-                <option value="authentication">Authentication & Identity</option>
-                <option value="dns">DNS Queries</option>
-                <option value="network">Network & SMB</option>
-                <option value="file">File Integrity (FIM)</option>
-                <option value="cloud">Cloud Audit</option>
+                <option value="all">{t('All Event Categories')}</option>
+                <option value="process">{t('Process Execution')}</option>
+                <option value="authentication">{t('Authentication & Identity')}</option>
+                <option value="dns">{t('DNS Queries')}</option>
+                <option value="network">{t('Network & SMB')}</option>
+                <option value="file">{t('File Integrity (FIM)')}</option>
+                <option value="cloud">{t('Cloud Audit')}</option>
               </select>
             </div>
             <div className="flex items-center gap-2">
@@ -470,11 +471,11 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                 onChange={(e) => { setSelectedSeverity(e.target.value); }}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs font-semibold focus:outline-none"
               >
-                <option value="all">All Severity Levels</option>
-                <option value="CRITICAL">Critical Severity</option>
-                <option value="HIGH">High Severity</option>
-                <option value="MEDIUM">Medium Severity</option>
-                <option value="LOW">Low Severity</option>
+                <option value="all">{t('All Severity Levels')}</option>
+                <option value="CRITICAL">{t('Critical Severity')}</option>
+                <option value="HIGH">{t('High Severity')}</option>
+                <option value="MEDIUM">{t('Medium Severity')}</option>
+                <option value="LOW">{t('Low Severity')}</option>
               </select>
               <button
                 onClick={loadDiscoverEvents}
@@ -490,14 +491,14 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-[11px] uppercase tracking-wider font-mono font-bold text-slate-600 dark:text-gray-400">
                   <tr>
-                    <th className="py-3 px-4">Event ID / Time</th>
-                    <th className="py-3 px-4">Category</th>
-                    <th className="py-3 px-4">Action & Outcome</th>
-                    <th className="py-3 px-4">Host / Workload</th>
-                    <th className="py-3 px-4">User / Account</th>
-                    <th className="py-3 px-4">Target Process / Detail</th>
-                    <th className="py-3 px-4">MITRE Technique</th>
-                    <th className="py-3 px-4 text-right">Investigation Pivots</th>
+                    <th className="py-3 px-4">{t('Event ID / Time')}</th>
+                    <th className="py-3 px-4">{t('Category')}</th>
+                    <th className="py-3 px-4">{t('Action & Outcome')}</th>
+                    <th className="py-3 px-4">{t('Host / Workload')}</th>
+                    <th className="py-3 px-4">{t('User / Account')}</th>
+                    <th className="py-3 px-4">{t('Target Process / Detail')}</th>
+                    <th className="py-3 px-4">{t('MITRE Technique')}</th>
+                    <th className="py-3 px-4 text-right">{t('Investigation Pivots')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-gray-800 font-medium">
@@ -568,26 +569,26 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
           <div className="space-y-4 text-xs">
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-slate-50 dark:bg-gray-950 p-4 rounded-xl border border-slate-200 dark:border-gray-800 font-mono">
               <div>
-                <div className="text-[10px] uppercase font-bold text-slate-400">Category</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400">{t('Category')}</div>
                 <div className="font-bold text-indigo-600 dark:text-indigo-400">{selectedEvent.event.category}</div>
               </div>
               <div>
-                <div className="text-[10px] uppercase font-bold text-slate-400">Action</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400">{t('Action')}</div>
                 <div className="font-bold text-slate-800 dark:text-white">{selectedEvent.event.action}</div>
               </div>
               <div>
-                <div className="text-[10px] uppercase font-bold text-slate-400">Outcome</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400">{t('Outcome')}</div>
                 <div className="font-bold text-slate-800 dark:text-white uppercase">{selectedEvent.event.outcome}</div>
               </div>
               <div>
-                <div className="text-[10px] uppercase font-bold text-slate-400">Severity</div>
+                <div className="text-[10px] uppercase font-bold text-slate-400">{t('Severity')}</div>
                 <div className="font-bold text-red-500">{selectedEvent.risk?.severity || 'No data yet'} ({selectedEvent.risk?.score ?? 'No data yet'})</div>
               </div>
             </div>
 
             {/* Normalized Entity Pivot Links */}
             <div className="bg-slate-100 dark:bg-gray-900 p-4 rounded-xl space-y-2 border border-slate-200 dark:border-gray-800">
-              <div className="text-[11px] font-black uppercase text-slate-700 dark:text-gray-300">Entity Associations (HSC Normalized)</div>
+              <div className="text-[11px] font-black uppercase text-slate-700 dark:text-gray-300">{t('Entity Associations (HSC Normalized)')}</div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-mono">
                 <div><span className="text-slate-400">host.name:</span> <strong className="text-slate-800 dark:text-white">{selectedEvent.host?.name || 'No data yet'}</strong></div>
                 <div><span className="text-slate-400">host.ip:</span> <strong className="text-slate-800 dark:text-white">{selectedEvent.host?.ip || 'No data yet'}</strong></div>
@@ -601,7 +602,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
 
             {/* Raw JSON Record */}
             <div className="space-y-1">
-              <div className="text-[11px] font-black uppercase text-slate-700 dark:text-gray-300">Raw Document JSON</div>
+              <div className="text-[11px] font-black uppercase text-slate-700 dark:text-gray-300">{t('Raw Document JSON')}</div>
               <pre className="p-4 bg-gray-950 text-emerald-400 font-mono text-[11px] rounded-xl overflow-x-auto border border-gray-800 max-h-56">
                 {selectedEvent.rawJson || JSON.stringify(selectedEvent, null, 2)}
               </pre>
@@ -613,7 +614,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs flex items-center gap-1.5"
               >
                 <Plus size={14} />
-                <span>Add to Security Timeline</span>
+                <span>{t('Add to Security Timeline')}</span>
               </button>
               <button
                 onClick={() => setSelectedEvent(null)}

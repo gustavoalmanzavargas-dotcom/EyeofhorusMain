@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { PageHeader, Modal, Card } from '../UI';
 import { Table } from '../Table';
 import { getAlertLevelColor, getSeverityColor } from '../../constants';
@@ -67,7 +68,7 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
                     <Search size={16} className="text-slate-400 dark:text-gray-400 mr-2 shrink-0" />
                     <input 
                         type="text" 
-                        placeholder="Search event description, agent, rule..." 
+                        placeholder={t('Search event description, agent, rule...')} 
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         className="bg-transparent focus:outline-none w-full text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-gray-500 text-xs font-medium"
@@ -76,16 +77,16 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
 
                 <div className="flex items-center space-x-3 w-full sm:w-auto">
                     <Filter size={16} className="text-slate-400 dark:text-gray-400" />
-                    <span className="text-xs text-slate-500 dark:text-gray-400 font-bold">Min Severity Level:</span>
+                    <span className="text-xs text-slate-500 dark:text-gray-400 font-bold">{t('Min Severity Level:')}</span>
                     <select 
                         value={filterLevel} 
                         onChange={(e) => setFilterLevel(Number(e.target.value))}
                         className="bg-slate-50 dark:bg-gray-900 border border-slate-200 dark:border-gray-700 rounded-xl px-3 py-1.5 text-xs text-slate-800 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500 font-bold"
                     >
-                        <option value={0}>All Levels (0+)</option>
-                        <option value={5}>Medium (5+)</option>
-                        <option value={8}>High (8+)</option>
-                        <option value={12}>Critical (12+)</option>
+                        <option value={0}>{t('All Levels (0+)')}</option>
+                        <option value={5}>{t('Medium (5+)')}</option>
+                        <option value={8}>{t('High (8+)')}</option>
+                        <option value={12}>{t('Critical (12+)')}</option>
                     </select>
                 </div>
             </div>
@@ -126,22 +127,22 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
                             </div>
                             <p className="text-slate-700 dark:text-gray-300">{selectedAlert.description}</p>
                             <div className="grid grid-cols-2 gap-2 text-slate-500 dark:text-gray-400 text-[11px] pt-2">
-                                <div>Agent: <span className="text-indigo-600 dark:text-indigo-300 font-bold">{selectedAlert.agent || selectedAlert.agentName}</span></div>
-                                <div>Rule ID: <span className="text-indigo-600 dark:text-indigo-300 font-mono font-bold">{selectedAlert.ruleId}</span></div>
-                                <div>Technique: <span className="text-indigo-600 dark:text-indigo-300 font-mono font-bold">{selectedAlert.technique || selectedAlert.Mitre}</span></div>
-                                <div>Tactic: <span className="text-indigo-600 dark:text-indigo-300 font-bold">{selectedAlert.tactic}</span></div>
+                                <div>{t('Agent:')}<span className="text-indigo-600 dark:text-indigo-300 font-bold">{selectedAlert.agent || selectedAlert.agentName}</span></div>
+                                <div>{t('Rule ID:')}<span className="text-indigo-600 dark:text-indigo-300 font-mono font-bold">{selectedAlert.ruleId}</span></div>
+                                <div>{t('Technique:')}<span className="text-indigo-600 dark:text-indigo-300 font-mono font-bold">{selectedAlert.technique || selectedAlert.Mitre}</span></div>
+                                <div>{t('Tactic:')}<span className="text-indigo-600 dark:text-indigo-300 font-bold">{selectedAlert.tactic}</span></div>
                             </div>
                         </div>
 
                         <div>
-                            <span className="text-slate-400 dark:text-gray-400 text-[10px] uppercase font-bold block mb-1">Raw Syslog Payload</span>
+                            <span className="text-slate-400 dark:text-gray-400 text-[10px] uppercase font-bold block mb-1">{t('Raw Syslog Payload')}</span>
                             <pre className="bg-slate-900 text-emerald-400 p-3 rounded-xl text-[11px] font-mono overflow-x-auto border border-slate-800">
                                 {JSON.stringify(selectedAlert, null, 2)}
                             </pre>
                         </div>
 
                         <div className="flex justify-end space-x-3 pt-2">
-                            <button onClick={() => setSelectedAlert(null)} className="px-4 py-2 bg-slate-100 dark:bg-gray-700 text-slate-700 dark:text-gray-300 rounded-xl font-bold">Close</button>
+                            <button onClick={() => setSelectedAlert(null)} className="px-4 py-2 bg-slate-100 dark:bg-gray-700 text-slate-700 dark:text-gray-300 rounded-xl font-bold">{t('Close')}</button>
                             <button onClick={() => handleAcknowledge(selectedAlert.id)} title="Acknowledges this event (record is preserved)" className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow-md">
                                 Acknowledge & Resolve
                             </button>
@@ -154,19 +155,19 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
             <Modal isOpen={isCreateModalOpen} onClose={() => setIsCreateModalOpen(false)} title="Log Security Incident">
                 <form onSubmit={handleCreateEvent} className="space-y-4">
                     <div>
-                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Event Description</label>
+                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Event Description')}</label>
                         <input type="text" placeholder="e.g. Unauthorized file download" value={newEvent.description} onChange={e => setNewEvent({...newEvent, description: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" required />
                     </div>
                     <div>
-                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Rule Name</label>
+                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Rule Name')}</label>
                         <input type="text" placeholder="e.g. Data Exfiltration Alert" value={newEvent.rule} onChange={e => setNewEvent({...newEvent, rule: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" required />
                     </div>
                     <div>
-                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Level Severity (1-15)</label>
+                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Level Severity (1-15)')}</label>
                         <input type="number" min="1" max="15" value={newEvent.level} onChange={e => setNewEvent({...newEvent, level: Number(e.target.value)})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm" required />
                     </div>
                     <div className="flex justify-end pt-4">
-                        <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">Transmit Event</button>
+                        <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">{t('Transmit Event')}</button>
                     </div>
                 </form>
             </Modal>
@@ -227,7 +228,7 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                                     Patch via Agent
                                 </button>
                             ) : (
-                                <span className="text-xs text-slate-400 dark:text-gray-500 italic">Resolved</span>
+                                <span className="text-xs text-slate-400 dark:text-gray-500 italic">{t('Resolved')}</span>
                             )}
                         </td>
                     </tr>
@@ -276,23 +277,23 @@ export const FimView: React.FC<{ data: FimEvent[]; onRefresh?: () => void }> = (
             <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Add FIM File Event">
                 <form onSubmit={handleCreate} className="space-y-4">
                     <div>
-                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Agent Name</label>
+                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Agent Name')}</label>
                         <input type="text" value={newEvent.agent} onChange={e => setNewEvent({...newEvent, agent: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium" required />
                     </div>
                     <div>
-                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Event Type</label>
+                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Event Type')}</label>
                         <select value={newEvent.type} onChange={e => setNewEvent({...newEvent, type: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white text-sm font-medium">
-                            <option>Modified</option>
-                            <option>Added</option>
-                            <option>Deleted</option>
+                            <option>{t('Modified')}</option>
+                            <option>{t('Added')}</option>
+                            <option>{t('Deleted')}</option>
                         </select>
                     </div>
                     <div>
-                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Path</label>
+                        <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Path')}</label>
                         <input type="text" value={newEvent.path} onChange={e => setNewEvent({...newEvent, path: e.target.value})} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white font-mono text-xs" required />
                     </div>
                     <div className="flex justify-end pt-4">
-                        <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">Log Event</button>
+                        <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-6 rounded-xl shadow-md">{t('Log Event')}</button>
                     </div>
                 </form>
             </Modal>

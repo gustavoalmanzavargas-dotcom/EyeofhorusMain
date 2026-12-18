@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { t } from '../../services/i18n';
 import { 
   ShieldAlert, GitCommit, ChevronRight, AlertTriangle, CheckCircle, 
   BrainCircuit, Activity, Lock, Users, Monitor, Globe, ArrowRight, 
@@ -97,7 +98,7 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
             <CheckCircle size={16} className="text-emerald-400 shrink-0" />
             <span>{containmentResult}</span>
           </div>
-          <button onClick={() => setContainmentResult(null)} className="text-emerald-400 hover:text-white">Dismiss</button>
+          <button onClick={() => setContainmentResult(null)} className="text-emerald-400 hover:text-white">{t('Dismiss')}</button>
         </div>
       )}
 
@@ -167,7 +168,7 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
                       className="px-3.5 py-2 bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-600 hover:text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all"
                     >
                       {isGeneratingAiAnalysis ? <RefreshCw className="animate-spin" size={13} /> : <Sparkles size={13} />}
-                      <span>Oracle Briefing</span>
+                      <span>{t('Oracle Briefing')}</span>
                     </button>
                     <button
                       onClick={() => handleContainAttack(selectedStory.id)}
@@ -189,7 +190,7 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
                   <div className="p-4 bg-indigo-950/60 border border-indigo-500/40 rounded-2xl space-y-2 text-xs text-indigo-100">
                     <div className="flex items-center justify-between font-bold text-indigo-300">
                       <span className="flex items-center gap-1.5"><Sparkles size={14} /> Horus Oracle AI Executive Briefing</span>
-                      <button onClick={() => setAiReport(null)} className="text-indigo-400 hover:text-white">Dismiss</button>
+                      <button onClick={() => setAiReport(null)} className="text-indigo-400 hover:text-white">{t('Dismiss')}</button>
                     </div>
                     <div className="whitespace-pre-line text-[11px] leading-relaxed font-mono">
                       {aiReport}
@@ -306,17 +307,17 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
 
                 <div className="space-y-1.5 text-[11px] bg-slate-50 dark:bg-gray-950 p-2.5 rounded-xl border border-slate-200 dark:border-gray-800">
                   <div>
-                    <span className="font-bold text-slate-400 uppercase text-[9px] block">Baseline Profile:</span>
+                    <span className="font-bold text-slate-400 uppercase text-[9px] block">{t('Baseline Profile:')}</span>
                     <span className="text-slate-600 dark:text-gray-400">{anom.baselineDescription}</span>
                   </div>
                   <div>
-                    <span className="font-bold text-slate-400 uppercase text-[9px] block">Observed Anomaly:</span>
+                    <span className="font-bold text-slate-400 uppercase text-[9px] block">{t('Observed Anomaly:')}</span>
                     <span className="font-mono text-red-500 font-bold">{anom.observedValue}</span>
                   </div>
                 </div>
 
                 <div className="text-[11px] text-slate-500 dark:text-gray-400 font-medium">
-                  <strong>Why unusual:</strong> {anom.whyUnusual}
+                  <strong>{t('Why unusual:')}</strong> {anom.whyUnusual}
                 </div>
               </Card>
             ))}
