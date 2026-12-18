@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 . agent/packaging/node-runtime.sh
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.9.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.10.0)"
 ARCH="${ARCH:-x64}"
 case "$ARCH" in x64|arm64) ;; *) echo "ARCH must be x64 or arm64" >&2; exit 2 ;; esac
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
