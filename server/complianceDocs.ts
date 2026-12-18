@@ -1,3 +1,4 @@
+import { csvCell } from './security';
 // Compliance documentation generation: policies, evidence pack, gap /
 // remediation report and framework readiness report.
 //
@@ -208,7 +209,7 @@ export function allDocs(scan: any, org: any, audit: any[], remediations: any[]):
 }
 
 export function gapsCsv(scan: any): string {
-  const cell = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const cell = csvCell;
   const rows = [['framework', 'control', 'check_id', 'check', 'severity', 'status', 'evidence', 'remediation_kind', 'remediation'].join(',')];
   for (const fw of scan.frameworks) {
     for (const c of scan.checks) {

@@ -5,6 +5,8 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, cleanStrArray, nowIso,
   requireAdmin, sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
+import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
+import { sanitizeValue } from './security';
 
 // ---------------------------------------------------------------------------
 // MDM (mobile device management) -- server/protocol surface.
@@ -28,6 +30,7 @@ import {
 type CommandType = 'lock' | 'wipe' | 'locate' | 'retire' | 'message' | 'sync_policy';
 
 interface MdmPolicy {
+  instanceId?: string;
   id: string; name: string;
   passcodeRequired: boolean; passcodeMinLength: number;
   encryptionRequired: boolean;
@@ -37,6 +40,7 @@ interface MdmPolicy {
 }
 
 interface MdmDevice {
+  instanceId?: string;
   id: string; name: string; platform: string; model: string;
   osVersion: string; serial: string; owner: string;
   secretHash: string;
@@ -48,6 +52,7 @@ interface MdmDevice {
 }
 
 interface MdmCommand {
+  instanceId?: string;
   id: string; deviceId: string; type: CommandType; payload: Record<string, any>;
   status: 'pending' | 'delivered' | 'acknowledged' | 'failed' | 'cancelled';
   createdAt: string; createdBy: string;
@@ -55,6 +60,7 @@ interface MdmCommand {
 }
 
 interface EnrollmentToken {
+  instanceId?: string;
   id: string; codeHash: string; label: string;
   expiresAt: string; maxUses: number; uses: number;
   policyId: string | null; createdAt: string; createdBy: string; revoked: boolean;
@@ -130,13 +136,13 @@ function deviceFromAuth(state: MdmState, req: Request): MdmDevice | null {
 export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
   const gate = requireFeature('mdm');
 
-  app.get('/api/mdm/status', gate, asyncRoute(async (_req, res) => {
+  app.get('/api/mdm/status', gate, asyncRoute(async (req: any, res) => {
     const state = await store.load();
     res.json({
       mode: 'unmanaged_agent',
-      devices: state.devices.filter((d) => !d.retired).length,
-      policies: state.policies.length,
-      pendingCommands: state.commands.filter((c) => c.status === 'pending').length,
+      devices: scopedAdd(req, state.devices).filter((d: any) => !d.retired).length,
+      policies: scopedAdd(req, state.policies).length,
+      pendingCommands: scopedAdd(req, state.commands).filter((c: any) => c.status === 'pending').length,
       platformPrograms: {
         ios: {
           configured: false,
@@ -157,7 +163,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
   app.post('/api/mdm/enrollment-tokens', gate, requireAdmin, asyncRoute(async (req, res) => {
     const state = await store.load();
     const policyId = cleanStr(req.body?.policyId, 100) || null;
-    if (policyId && !state.policies.some((p) => p.id === policyId)) {
+    if (policyId && !state.policies.some((p) => p.id === policyId && inScopeAdd(req, p))) {
       res.status(400).json({ error: 'policyId does not match an existing policy.' });
       return;
     }
@@ -165,7 +171,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
     const code = crypto.randomBytes(6).toString('hex').toUpperCase().replace(/(.{4})(?=.)/g, '$1-');
     const ttlHours = Math.min(Math.max(Number(req.body?.ttlHours) || 72, 1), 24 * 30);
     const token: EnrollmentToken = {
-      id: uid('mdmtok'), codeHash: sha256Hex(code.replace(/-/g, '')),
+      id: uid('mdmtok'), instanceId: createInstanceAdd(req, req.body?.instanceId), codeHash: sha256Hex(code.replace(/-/g, '')),
       label: cleanStr(req.body?.label, 200) || 'Device enrollment',
       expiresAt: new Date(Date.now() + ttlHours * 3600_000).toISOString(),
       maxUses: Math.min(Math.max(Number(req.body?.maxUses) || 1, 1), 1000),
@@ -183,14 +189,14 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
     });
   }));
 
-  app.get('/api/mdm/enrollment-tokens', gate, asyncRoute(async (_req, res) => {
+  app.get('/api/mdm/enrollment-tokens', gate, asyncRoute(async (req: any, res) => {
     const state = await store.load();
-    res.json(state.tokens.map(({ codeHash: _omit, ...t }) => t));
+    res.json(scopedAdd(req, state.tokens).map(({ codeHash: _omit, ...t }: any) => t));
   }));
 
   app.delete('/api/mdm/enrollment-tokens/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
     const found = await store.mutate((s) => {
-      const t = s.tokens.find((x) => x.id === req.params.id);
+      const t = s.tokens.find((x) => x.id === req.params.id && inScopeAdd(req, x));
       if (t) t.revoked = true;
       return !!t;
     });
@@ -199,8 +205,8 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
   }));
 
   // --- Operator: policies --------------------------------------------------
-  app.get('/api/mdm/policies', gate, asyncRoute(async (_req, res) => {
-    res.json((await store.load()).policies);
+  app.get('/api/mdm/policies', gate, asyncRoute(async (req: any, res) => {
+    res.json(scopedAdd(req, (await store.load()).policies));
   }));
 
   app.post('/api/mdm/policies', gate, requireAdmin, asyncRoute(async (req, res) => {
@@ -208,7 +214,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
       res.status(400).json({ error: 'name is required.' }); return;
     }
     const policy: MdmPolicy = {
-      id: uid('mdmpol'), name: cleanStr(req.body.name, 200),
+      id: uid('mdmpol'), instanceId: createInstanceAdd(req, req.body?.instanceId), name: cleanStr(req.body.name, 200),
       passcodeRequired: req.body.passcodeRequired === true,
       passcodeMinLength: Math.min(Math.max(Number(req.body.passcodeMinLength) || 6, 4), 32),
       encryptionRequired: req.body.encryptionRequired === true,
@@ -223,7 +229,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
 
   app.put('/api/mdm/policies/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
     const updated = await store.mutate((s) => {
-      const p = s.policies.find((x) => x.id === req.params.id);
+      const p = s.policies.find((x) => x.id === req.params.id && inScopeAdd(req, x));
       if (!p) return null;
       if (req.body?.name !== undefined) p.name = cleanStr(req.body.name, 200) || p.name;
       if (req.body?.passcodeRequired !== undefined) p.passcodeRequired = req.body.passcodeRequired === true;
@@ -247,6 +253,8 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
 
   app.delete('/api/mdm/policies/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
     await store.mutate((s) => {
+      const victim = s.policies.find((p) => p.id === req.params.id && inScopeAdd(req, p));
+      if (!victim) return;
       s.policies = s.policies.filter((p) => p.id !== req.params.id);
       for (const d of s.devices) if (d.policyId === req.params.id) d.policyId = null;
     });
@@ -254,19 +262,19 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
   }));
 
   // --- Operator: devices & commands ---------------------------------------
-  app.get('/api/mdm/devices', gate, asyncRoute(async (_req, res) => {
+  app.get('/api/mdm/devices', gate, asyncRoute(async (req: any, res) => {
     const state = await store.load();
-    res.json(state.devices.map(publicDevice));
+    res.json(scopedAdd(req, state.devices).map(publicDevice));
   }));
 
   app.put('/api/mdm/devices/:id/policy', gate, requireAdmin, asyncRoute(async (req, res) => {
     const state = await store.load();
     const policyId = cleanStr(req.body?.policyId, 100) || null;
-    if (policyId && !state.policies.some((p) => p.id === policyId)) {
+    if (policyId && !state.policies.some((p) => p.id === policyId && inScopeAdd(req, p))) {
       res.status(400).json({ error: 'policyId does not match an existing policy.' }); return;
     }
     const device = await store.mutate((s) => {
-      const d = s.devices.find((x) => x.id === req.params.id);
+      const d = s.devices.find((x) => x.id === req.params.id && inScopeAdd(req, x));
       if (!d) return null;
       d.policyId = policyId;
       d.compliance = evaluateCompliance(d, s.policies.find((p) => p.id === policyId) || null);
@@ -278,7 +286,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
 
   app.delete('/api/mdm/devices/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
     const found = await store.mutate((s) => {
-      const d = s.devices.find((x) => x.id === req.params.id);
+      const d = s.devices.find((x) => x.id === req.params.id && inScopeAdd(req, x));
       if (d) d.retired = true;
       return !!d;
     });
@@ -297,10 +305,10 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
       return;
     }
     const state = await store.load();
-    const device = state.devices.find((d) => d.id === req.params.id && !d.retired);
+    const device = state.devices.find((d) => d.id === req.params.id && !d.retired && inScopeAdd(req, d));
     if (!device) { res.status(404).json({ error: 'Device not found (or retired).' }); return; }
     const command: MdmCommand = {
-      id: uid('mdmcmd'), deviceId: device.id, type,
+      id: uid('mdmcmd'), instanceId: recInstance(device), deviceId: device.id, type,
       payload: type === 'message' ? { text: cleanStr(req.body?.text, 500) } : {},
       status: 'pending', createdAt: nowIso(), createdBy: actorOf(req),
       deliveredAt: null, ackedAt: null, result: '',
@@ -317,7 +325,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
   app.get('/api/mdm/commands', gate, asyncRoute(async (req, res) => {
     const state = await store.load();
     const deviceId = cleanStr(req.query.deviceId as string, 100);
-    res.json(state.commands.filter((c) => !deviceId || c.deviceId === deviceId).slice(-200));
+    res.json(scopedAdd(req, state.commands).filter((c: any) => !deviceId || c.deviceId === deviceId).slice(-200));
   }));
 
   // --- Device-facing (token/secret auth; exempted from operator auth) -----
@@ -335,7 +343,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
     }
     const secret = crypto.randomBytes(32).toString('base64url');
     const device: MdmDevice = {
-      id: uid('mdmdev'),
+      id: uid('mdmdev'), instanceId: recInstance(token),
       name: cleanStr(req.body?.name, 200) || 'Unnamed device',
       platform: cleanStr(req.body?.platform, 50) || 'unknown',
       model: cleanStr(req.body?.model, 200),
@@ -345,17 +353,26 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
       secretHash: sha256Hex(secret),
       policyId: token.policyId,
       enrolledAt: nowIso(), lastCheckinAt: nowIso(),
-      inventory: (req.body?.inventory && typeof req.body.inventory === 'object') ? req.body.inventory : {},
+      inventory: (req.body?.inventory && typeof req.body.inventory === 'object') ? sanitizeValue(req.body.inventory, 0) : {},
       compliance: { compliant: true, violations: [], evaluatedAt: null },
       retired: false,
     };
-    await store.mutate((s) => {
+    const enrolled = await store.mutate((s) => {
+      // Re-validate inside the mutation so concurrent enrollments cannot
+      // both spend the last use of a token.
       const t = s.tokens.find((x) => x.id === token.id);
-      if (t) t.uses += 1;
+      if (!t || t.revoked || t.uses >= t.maxUses || new Date(t.expiresAt).getTime() <= Date.now())
+        return false;
+      t.uses += 1;
       device.compliance = evaluateCompliance(
         device, s.policies.find((p) => p.id === device.policyId) || null);
       s.devices.push(device);
+      return true;
     });
+    if (!enrolled) {
+      res.status(401).json({ error: 'Invalid, expired, revoked, or exhausted enrollment code.' });
+      return;
+    }
     res.status(201).json({
       deviceId: device.id, deviceSecret: secret,
       policy: state.policies.find((p) => p.id === device.policyId) || null,
@@ -373,7 +390,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
       d.lastCheckinAt = nowIso();
       if (cleanStr(req.body?.osVersion, 50)) d.osVersion = cleanStr(req.body.osVersion, 50);
       if (req.body?.inventory && typeof req.body.inventory === 'object') {
-        d.inventory = { ...d.inventory, ...req.body.inventory };
+        d.inventory = { ...d.inventory, ...sanitizeValue(req.body.inventory, 0) };
       }
       d.compliance = evaluateCompliance(d, s.policies.find((p) => p.id === d.policyId) || null);
       const due = s.commands.filter((c) => c.deviceId === d.id && c.status === 'pending');
@@ -395,6 +412,7 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
     const command = await store.mutate((s) => {
       const c = s.commands.find((x) => x.id === req.params.id && x.deviceId === device.id);
       if (!c) return null;
+      if (c.status !== 'delivered') return { conflict: c.status } as any;
       c.status = req.body?.success === false ? 'failed' : 'acknowledged';
       c.ackedAt = nowIso();
       c.result = cleanStr(req.body?.result, 1000);
@@ -404,11 +422,15 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
       }
       if (c.type === 'locate' && req.body?.location && typeof req.body.location === 'object') {
         const d = s.devices.find((x) => x.id === device.id);
-        if (d) d.inventory = { ...d.inventory, lastLocation: req.body.location, lastLocationAt: nowIso() };
+        if (d) d.inventory = { ...d.inventory, lastLocation: sanitizeValue(req.body.location, 0), lastLocationAt: nowIso() };
       }
       return c;
     });
     if (!command) { res.status(404).json({ error: 'Command not found for this device.' }); return; }
+    if ((command as any).conflict) {
+      res.status(409).json({ error: `Command already ${(command as any).conflict}; ack replay refused.` });
+      return;
+    }
     res.json({ success: true, command });
   }));
 }

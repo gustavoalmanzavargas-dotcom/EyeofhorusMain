@@ -1,4 +1,5 @@
 import type { Express, NextFunction, Request, Response } from 'express';
+import { csvCell } from './security';
 import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin, uid,
   type SuitesContext,
@@ -272,7 +273,7 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
       paymentProcessing: 'not_configured',
     };
     if (String(req.query.format || '').toLowerCase() === 'csv') {
-      const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const esc = csvCell;
       const csv = [
         'tenant,instance_id,suite,period,description,quantity,unit_price_usd,amount_usd',
         ...lines.map((l) => [license.tenantName, license.instanceId, license.suiteId, period,
@@ -280,7 +281,7 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
         ['', '', '', period, 'TOTAL', '', '', payload.totalUsd].map(esc).join(','),
       ].join('\n');
       res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename="cyverax-billing-${period}.csv"`);
+      res.setHeader('Content-Disposition', `attachment; filename="cyverax-billing-${String(period).replace(/[^A-Za-z0-9._-]/g, '')}.csv"`);
       res.send(csv);
       return;
     }

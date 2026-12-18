@@ -1,3 +1,4 @@
+import { safeRegExp } from '../security';
 // SIEM pipeline engine: parsing, HSC normalization, decoders, CDB lookups,
 // suppression/exceptions, MITRE inference, rule matching and SOC analytics.
 // Pure functions over plain records so server.ts stays a thin wiring layer
@@ -183,14 +184,14 @@ export function applyDecoders(event: any, decoders: any[]): string | null {
       if (dec.prematch && !text.toLowerCase().includes(String(dec.prematch).toLowerCase())) continue;
       let matched = false;
       if (dec.pattern) {
-        const m = new RegExp(dec.pattern, 'i').exec(text);
+        const m = safeRegExp(dec.pattern)?.exec(String(text).slice(0, 20000));
         if (!m) continue;
         matched = true;
         if (m.groups) for (const [k, v] of Object.entries(m.groups)) if (v) setField(event, k, v);
       }
       if (dec.extract && typeof dec.extract === 'object') {
         for (const [field, pattern] of Object.entries(dec.extract)) {
-          const m = new RegExp(String(pattern), 'i').exec(text);
+          const m = safeRegExp(String(pattern))?.exec(String(text).slice(0, 20000));
           if (m) { matched = true; setField(event, field, m[1] ?? m[0]); }
         }
       }
@@ -291,7 +292,7 @@ export function ruleMatches(rule: any, event: any): boolean {
   if (rule.cdbList) { hasCondition = true; if (!(event.cdbMatches || []).includes(rule.cdbList)) return false; }
   return hasCondition;
 }
-function safeRegex(p: any): RegExp { try { return new RegExp(String(p), 'i'); } catch { return /$^/; } }
+function safeRegex(p: any): RegExp { return safeRegExp(String(p)) || /$^/; }
 
 export function parseDurationMs(text: any, fallback = 0): number {
   const m = /(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr|d|day)/i.exec(String(text || ''));

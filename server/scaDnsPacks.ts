@@ -394,8 +394,8 @@ export function registerScaDnsPackRoutes(app: any, ctx: ScaDnsPacksContext) {
   app.get('/api/agents/:id/dns-blocklist', (req: any, res: any) => {
     const agent = ctx.getAgents().find((a) => a.id === req.params.id || a.name === req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
-    if (req.auth?.agent && !req.auth?.uid && req.auth.viaGlobalKey)
-      return res.status(403).json({ error: 'Per-agent key required; enroll first' });
+    if (!req.auth?.agent || req.auth?.uid || req.auth.agentId !== agent.id)
+      return res.status(403).json({ error: 'Per-agent key for this agent required; enroll first' });
     const domains = ctx.getDnsBlocklist()
       .filter((b) => ctx.recordInstance(b) === (agent.instanceId || 'default'))
       .map((b) => b.domain);

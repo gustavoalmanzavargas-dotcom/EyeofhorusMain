@@ -8,6 +8,7 @@ import { sendEmail } from './siem/alerting';
 import { getComplianceState } from './compliance';
 import {
   store, getCtx, pushAlert, uid, nowIso, cleanStr, cleanStrArray, esc, requireOperator,
+  recInstance, inScopeAdd, scopedAdd, createInstanceAdd,
 } from './additionsShared';
 
 function smtpCfg(to: string, subject: string, body: string) {
@@ -39,13 +40,13 @@ async function findTarget(token: string) {
 }
 
 function registerPhishing(app: any) {
-  app.get('/api/additions/phishing/status', async (_req: any, res: any) => {
+  app.get('/api/additions/phishing/status', async (req: any, res: any) => {
     const s = await store.load();
     const { integrationsConfig } = getCtx().getConfig();
     res.json({
-      templates: s.phishing.templates, training: s.phishing.training,
-      campaigns: s.phishing.campaigns.map((c) => ({ ...c, stats: campaignStats(c) })),
-      completions: s.phishing.completions.slice(0, 200),
+      templates: scopedAdd(req, s.phishing.templates), training: scopedAdd(req, s.phishing.training),
+      campaigns: scopedAdd(req, s.phishing.campaigns).map((c) => ({ ...c, stats: campaignStats(c) })),
+      completions: scopedAdd(req, s.phishing.completions).slice(0, 200),
       smtpConfigured: !!(integrationsConfig?.email?.host || process.env.SMTP_HOST),
       limits: 'Sending uses the configured SMTP integration; without it campaigns stay unsent and say so. Open tracking depends on the mail client loading the pixel (many block it) -- clicks/reports are the reliable signals. The landing page is educational and collects no credentials.',
     });
@@ -55,7 +56,7 @@ function registerPhishing(app: any) {
     const name = cleanStr(req.body?.name, 160), subject = cleanStr(req.body?.subject, 300);
     const body = cleanStr(req.body?.body, 20000);
     if (!name || !subject || !body) return res.status(400).json({ error: 'name, subject, body are required. Use {{link}} for the tracked link and {{name}} for the recipient name.' });
-    const tpl = { id: uid('ptpl'), name, subject, body, createdAt: nowIso(), createdBy: req.auth?.email || '' };
+    const tpl = { id: uid('ptpl'), instanceId: createInstanceAdd(req, req.body?.instanceId), name, subject, body, createdAt: nowIso(), createdBy: req.auth?.email || '' };
     await store.mutate((s) => { s.phishing.templates.unshift(tpl); });
     res.status(201).json(tpl);
   });
@@ -63,25 +64,25 @@ function registerPhishing(app: any) {
     if (!requireOperator(req, res)) return;
     const title = cleanStr(req.body?.title, 200), content = cleanStr(req.body?.content, 50000);
     if (!title || !content) return res.status(400).json({ error: 'title and content are required' });
-    const mod = { id: uid('train'), title, content, createdAt: nowIso(), createdBy: req.auth?.email || '' };
+    const mod = { id: uid('train'), instanceId: createInstanceAdd(req, req.body?.instanceId), title, content, createdAt: nowIso(), createdBy: req.auth?.email || '' };
     await store.mutate((s) => { s.phishing.training.unshift(mod); });
     res.status(201).json(mod);
   });
   app.post('/api/additions/phishing/training/:id/complete', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const s = await store.load();
-    const mod = s.phishing.training.find((m) => m.id === req.params.id);
+    const mod = s.phishing.training.find((m) => m.id === req.params.id && inScopeAdd(req, m));
     if (!mod) return res.status(404).json({ error: 'Training module not found' });
     const email = cleanStr(req.body?.email, 200);
     if (!email) return res.status(400).json({ error: 'email is required' });
-    const rec = { id: uid('tcomp'), moduleId: mod.id, moduleTitle: mod.title, email, completedAt: nowIso(), recordedBy: req.auth?.email || '' };
+    const rec = { id: uid('tcomp'), instanceId: recInstance(mod), moduleId: mod.id, moduleTitle: mod.title, email, completedAt: nowIso(), recordedBy: req.auth?.email || '' };
     await store.mutate((st) => { st.phishing.completions.unshift(rec); });
     res.status(201).json(rec);
   });
   app.post('/api/additions/phishing/campaigns', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const s = await store.load();
-    const tpl = s.phishing.templates.find((t) => t.id === req.body?.templateId);
+    const tpl = s.phishing.templates.find((t) => t.id === req.body?.templateId && inScopeAdd(req, t));
     if (!tpl) return res.status(404).json({ error: 'Template not found' });
     const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [];
     const targets = rawTargets.slice(0, 500).map((t: any) => ({
@@ -92,7 +93,8 @@ function registerPhishing(app: any) {
     })).filter((t: any) => /.+@.+\..+/.test(t.email));
     if (!targets.length) return res.status(400).json({ error: 'targets[] with valid emails is required' });
     const campaign = {
-      id: uid('phish'), name: cleanStr(req.body?.name, 160) || tpl.name,
+      id: uid('phish'), instanceId: recInstance(tpl),
+      name: cleanStr(req.body?.name, 160) || tpl.name,
       templateId: tpl.id, client: cleanStr(req.body?.client, 160),
       baseUrl: cleanStr(req.body?.baseUrl, 300).replace(/\/$/, ''),
       status: 'draft', targets, createdAt: nowIso(), createdBy: req.auth?.email || '',
@@ -104,7 +106,7 @@ function registerPhishing(app: any) {
   app.post('/api/additions/phishing/campaigns/:id/launch', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const s = await store.load();
-    const campaign = s.phishing.campaigns.find((c) => c.id === req.params.id);
+    const campaign = s.phishing.campaigns.find((c) => c.id === req.params.id && inScopeAdd(req, c));
     if (!campaign) return res.status(404).json({ error: 'Campaign not found' });
     const tpl = s.phishing.templates.find((t) => t.id === campaign.templateId);
     if (!tpl) return res.status(404).json({ error: 'Campaign template no longer exists' });
@@ -140,7 +142,7 @@ function registerPhishing(app: any) {
   });
   app.get('/api/additions/phishing/campaigns/:id/results', async (req: any, res: any) => {
     const s = await store.load();
-    const c = s.phishing.campaigns.find((x) => x.id === req.params.id);
+    const c = s.phishing.campaigns.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!c) return res.status(404).json({ error: 'Campaign not found' });
     res.json({ campaign: { ...c, stats: campaignStats(c) } });
   });
@@ -167,13 +169,13 @@ function registerPhishing(app: any) {
       if (t && !t.clickedAt) t.clickedAt = nowIso();
     });
     pushAlert({
-      tactic: 'Phishing Simulation',
+      instanceId: recInstance(hit.campaign), tactic: 'Phishing Simulation',
       description: `Phishing simulation "${hit.campaign.name}": ${hit.target.email} clicked the simulated link. Assign training; no credentials were collected.`,
       level: 8, ruleId: '90800', rule: 'Phishing Simulation Click',
     });
     getCtx().saveState();
     const s = await store.load();
-    const training = s.phishing.training[0];
+    const training = s.phishing.training.find((t) => recInstance(t) === recInstance(hit.campaign));
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html><html><head><title>Security awareness</title></head>
 <body style="font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px">
@@ -246,11 +248,12 @@ const SAAS_CATALOG: [RegExp, string][] = [
 ];
 
 function registerShadow(app: any) {
-  app.get('/api/additions/shadow/status', async (_req: any, res: any) => {
+  app.get('/api/additions/shadow/status', async (req: any, res: any) => {
     const s = await store.load();
     res.json({
-      scans: s.shadow.scans.slice(0, 50), assets: s.shadow.assets.slice(0, 500),
-      saas: s.shadow.saas.slice(0, 200),
+      scans: scopedAdd(req, s.shadow.scans).slice(0, 50),
+      assets: scopedAdd(req, s.shadow.assets).slice(0, 500),
+      saas: scopedAdd(req, s.shadow.saas).slice(0, 200),
       limits: 'TCP connect scan from the Eyeofhorus server only, authorized scope required, capped at 512 hosts / 32 ports. It finds hosts reachable from the server -- it is not a full internal-network sweep unless the server sits on that network (or an agent-side scan is added). SaaS discovery needs DNS/proxy logs you supply.',
     });
   });
@@ -265,10 +268,11 @@ function registerShadow(app: any) {
     const ports = (Array.isArray(req.body?.ports) ? req.body.ports : [22, 80, 443, 445, 3389, 8080])
       .map(Number).filter((p: number) => p > 0 && p < 65536).slice(0, 32);
     const scan: any = {
-      id: uid('shadow'), targets: req.body.targets, hostsScanned: hosts.length, ports,
+      id: uid('shadow'), instanceId: createInstanceAdd(req, req.body?.instanceId),
+      targets: cleanStrArray(req.body.targets, 50, 100), hostsScanned: hosts.length, ports,
       authorizedBy: req.auth?.email || '', startedAt: nowIso(), status: 'running',
     };
-    const agents = getCtx().getAgents();
+    const agents = getCtx().getAgents().filter((a) => recInstance(a) === scan.instanceId);
     const managedIps = new Set(agents.map((a) => a.ip).filter(Boolean));
     const found: any[] = [];
     const queue = [...hosts];
@@ -278,7 +282,7 @@ function registerShadow(app: any) {
         const open: number[] = [];
         for (const port of ports) if (await tcpProbe(host, port)) open.push(port);
         if (open.length) found.push({
-          id: uid('asset'), ip: host, openPorts: open,
+          id: uid('asset'), instanceId: scan.instanceId, ip: host, openPorts: open,
           managed: managedIps.has(host),
           agentName: agents.find((a) => a.ip === host)?.name || '',
           firstSeenAt: nowIso(), lastSeenAt: nowIso(), scanId: scan.id,
@@ -293,7 +297,7 @@ function registerShadow(app: any) {
     await store.mutate((s) => {
       s.shadow.scans.unshift(scan);
       for (const f of found) {
-        const existing = s.shadow.assets.find((a) => a.ip === f.ip);
+        const existing = s.shadow.assets.find((a) => a.ip === f.ip && recInstance(a) === scan.instanceId);
         if (existing) Object.assign(existing, { openPorts: f.openPorts, managed: f.managed, lastSeenAt: nowIso(), scanId: scan.id });
         else s.shadow.assets.unshift(f);
       }
@@ -301,7 +305,7 @@ function registerShadow(app: any) {
     const unmanaged = found.filter((f) => !f.managed);
     if (unmanaged.length) {
       pushAlert({
-        tactic: 'Shadow IT Discovery',
+        instanceId: scan.instanceId, tactic: 'Shadow IT Discovery',
         description: `Shadow-IT scan found ${unmanaged.length} unmanaged asset(s) with open ports: ${unmanaged.map((u) => `${u.ip} (${u.openPorts.join(',')})`).join('; ').slice(0, 800)}`,
         level: 10, ruleId: '90900', rule: 'Unmanaged Assets Discovered',
       });
@@ -324,13 +328,14 @@ function registerShadow(app: any) {
       const cur = counts.get(domain) || { domain, service: hit[1], count: 0 };
       cur.count++; counts.set(domain, cur);
     }
+    const saasInstance = createInstanceAdd(req, req.body?.instanceId);
     const discovered = [...counts.values()].map((d) => ({
-      id: uid('saas'), ...d, sanctioned: allowlist.some((a) => d.domain === a || d.domain.endsWith(`.${a}`)),
+      id: uid('saas'), instanceId: saasInstance, ...d, sanctioned: allowlist.some((a) => d.domain === a || d.domain.endsWith(`.${a}`)),
       discoveredAt: nowIso(),
     }));
     await store.mutate((s) => {
       for (const d of discovered) {
-        const existing = s.shadow.saas.find((x) => x.domain === d.domain);
+        const existing = s.shadow.saas.find((x) => x.domain === d.domain && recInstance(x) === saasInstance);
         if (existing) Object.assign(existing, { count: existing.count + d.count, sanctioned: d.sanctioned, discoveredAt: d.discoveredAt });
         else s.shadow.saas.unshift(d);
       }
@@ -356,9 +361,9 @@ export async function generateReport(opts: { client?: string; instanceId?: strin
   const alerts = ctx.getAlerts().filter((a) => (a.instanceId || 'default') === inst &&
     inPeriod(a.timestamp?.replace(' ', 'T') || a.createdAt || ''));
   const cases = ctx.getCases().filter((c) => (c.instanceId || 'default') === inst && inPeriod(c.createdAt));
-  const vulns = ctx.getVulns();
+  const vulns = ctx.getVulns().filter((v) => recInstance(v) === inst);
   const compliance = getComplianceState();
-  const lastScan = compliance.scans?.[0] || null;
+  const lastScan = (compliance.scans || []).find((x: any) => recInstance(x) === inst) || null;
   const s = await store.load();
   const online = agents.filter((a) => a.lastSeen && Date.now() - Date.parse(a.lastSeen) < 15 * 60000).length;
   const data = {
@@ -381,10 +386,10 @@ export async function generateReport(opts: { client?: string; instanceId?: strin
     compliance: lastScan
       ? { lastScanAt: lastScan.at || lastScan.finishedAt || null, summary: lastScan.summary || null }
       : { lastScanAt: null, note: 'No compliance scan has run; posture not assessed.' },
-    canaryEvents: s.canaryEvents.filter((e) => inPeriod(e.receivedAt)).length,
-    phishing: s.phishing.campaigns.map((c) => ({ name: c.name, stats: campaignStats(c) })),
-    trainingCompletions: s.phishing.completions.filter((c) => inPeriod(c.completedAt)).length,
-    unmanagedAssets: s.shadow.assets.filter((a) => !a.managed).length,
+    canaryEvents: s.canaryEvents.filter((e) => recInstance(e) === inst && inPeriod(e.receivedAt)).length,
+    phishing: s.phishing.campaigns.filter((c) => recInstance(c) === inst).map((c) => ({ name: c.name, stats: campaignStats(c) })),
+    trainingCompletions: s.phishing.completions.filter((c) => recInstance(c) === inst && inPeriod(c.completedAt)).length,
+    unmanagedAssets: s.shadow.assets.filter((a) => recInstance(a) === inst && !a.managed).length,
   };
   const md = [
     `# Monthly Security Value Report — ${data.client}`,
@@ -415,17 +420,17 @@ export async function generateReport(opts: { client?: string; instanceId?: strin
 }
 
 function registerReports(app: any) {
-  app.get('/api/additions/reports', async (_req: any, res: any) => {
+  app.get('/api/additions/reports', async (req: any, res: any) => {
     const s = await store.load();
     res.json({
-      schedules: s.reports.schedules,
-      generated: s.reports.generated.map(({ html, markdown, ...r }) => r),
+      schedules: scopedAdd(req, s.reports.schedules),
+      generated: scopedAdd(req, s.reports.generated).map(({ html, markdown, ...r }) => r),
     });
   });
   app.post('/api/additions/reports/generate', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const record = await generateReport({
-      client: cleanStr(req.body?.client, 160), instanceId: cleanStr(req.body?.instanceId, 80) || 'default',
+      client: cleanStr(req.body?.client, 160), instanceId: createInstanceAdd(req, req.body?.instanceId),
       periodDays: req.body?.periodDays, generatedBy: req.auth?.email || '',
     });
     let delivery: any = null;
@@ -437,14 +442,14 @@ function registerReports(app: any) {
   });
   app.get('/api/additions/reports/:id.html', async (req: any, res: any) => {
     const s = await store.load();
-    const r = s.reports.generated.find((x) => x.id === req.params.id);
+    const r = s.reports.generated.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!r) return res.status(404).send('Report not found');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(r.html);
   });
   app.get('/api/additions/reports/:id.md', async (req: any, res: any) => {
     const s = await store.load();
-    const r = s.reports.generated.find((x) => x.id === req.params.id);
+    const r = s.reports.generated.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!r) return res.status(404).send('Report not found');
     res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
     res.send(r.markdown);
@@ -453,7 +458,7 @@ function registerReports(app: any) {
     if (!requireOperator(req, res)) return;
     const sched = {
       id: uid('rsched'), client: cleanStr(req.body?.client, 160),
-      instanceId: cleanStr(req.body?.instanceId, 80) || 'default',
+      instanceId: createInstanceAdd(req, req.body?.instanceId),
       dayOfMonth: Math.min(Math.max(Number(req.body?.dayOfMonth || 1), 1), 28),
       emailTo: cleanStr(req.body?.emailTo, 200), enabled: req.body?.enabled !== false,
       createdAt: nowIso(), lastRunMonth: null as string | null,
@@ -463,7 +468,7 @@ function registerReports(app: any) {
   });
   app.delete('/api/additions/reports/schedules/:id', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    await store.mutate((s) => { s.reports.schedules = s.reports.schedules.filter((x) => x.id !== req.params.id); });
+    await store.mutate((s) => { s.reports.schedules = s.reports.schedules.filter((x) => !(x.id === req.params.id && inScopeAdd(req, x))); });
     res.json({ success: true });
   });
   // Monthly scheduler: checks hourly; generates (and emails if configured)
@@ -507,13 +512,13 @@ const INSURANCE_ITEMS = [
   { id: 'logging', label: 'Centralized logging & monitoring (SIEM/SOC)', weight: 5, insurer: 'Logging/monitoring retention' },
   { id: 'vendor', label: 'Vendor / supply-chain risk management', weight: 5, insurer: 'Third-party risk process' },
 ];
-async function insuranceAssessment() {
+async function insuranceAssessment(instanceId = 'default') {
   const s = await store.load();
   const ctx = getCtx();
-  const agents = ctx.getAgents();
-  const vulns = ctx.getVulns();
+  const agents = ctx.getAgents().filter((a) => recInstance(a) === instanceId);
+  const vulns = ctx.getVulns().filter((v) => recInstance(v) === instanceId);
   const compliance = getComplianceState();
-  const identityUsers = Object.values(s.identity.users);
+  const identityUsers = Object.values(s.identity.users).filter((u: any) => recInstance(u) === instanceId);
   const evidence: Record<string, { status: string; detail: string } | null> = {
     mfa: identityUsers.length
       ? { status: identityUsers.every((u: any) => u.mfa !== false) ? 'met' : 'partial',
@@ -530,18 +535,18 @@ async function insuranceAssessment() {
     backup: compliance.settings?.lastBackupAt
       ? { status: 'partial', detail: `Last recorded backup ${compliance.settings.lastBackupAt}; restore-test evidence must be attested` }
       : null,
-    training: s.phishing.completions.length || s.phishing.campaigns.length
-      ? { status: s.phishing.completions.length ? 'met' : 'partial',
-          detail: `${s.phishing.completions.length} training completion(s), ${s.phishing.campaigns.length} phishing campaign(s)` }
+    training: s.phishing.completions.filter((c) => recInstance(c) === instanceId).length || s.phishing.campaigns.filter((c) => recInstance(c) === instanceId).length
+      ? { status: s.phishing.completions.filter((c) => recInstance(c) === instanceId).length ? 'met' : 'partial',
+          detail: `${s.phishing.completions.filter((c) => recInstance(c) === instanceId).length} training completion(s), ${s.phishing.campaigns.filter((c) => recInstance(c) === instanceId).length} phishing campaign(s)` }
       : null,
-    logging: ctx.getAlerts().length
-      ? { status: 'met', detail: `${ctx.getAlerts().length} alert(s) in console; SIEM ingestion active` }
+    logging: ctx.getAlerts().filter((a) => recInstance(a) === instanceId).length
+      ? { status: 'met', detail: `${ctx.getAlerts().filter((a) => recInstance(a) === instanceId).length} alert(s) in console; SIEM ingestion active` }
       : null,
     ir_plan: null, access_control: null, email_security: null, vendor: null,
   };
   const items = INSURANCE_ITEMS.map((item) => {
     const ev = evidence[item.id];
-    const answer = s.insurance.answers[item.id];
+    const answer = s.insurance.answers[`${instanceId}:${item.id}`] || (instanceId === 'default' ? s.insurance.answers[item.id] : undefined);
     const status = ev?.status || (answer ? (answer.met ? 'met (attested)' : 'not met (attested)') : 'NOT ASSESSED');
     const points = status.startsWith('met') ? item.weight : status === 'partial' ? item.weight / 2 : 0;
     return { ...item, status, evidence: ev?.detail || (answer ? `Attested by ${answer.by} at ${answer.at}: ${answer.note || ''}` : 'No evidence collected and no attestation recorded.'), points };
@@ -551,27 +556,28 @@ async function insuranceAssessment() {
     ? Math.round((assessed.reduce((n, i) => n + i.points, 0) / assessed.reduce((n, i) => n + i.weight, 0)) * 100)
     : null;
   return {
-    generatedAt: nowIso(), score, assessedItems: assessed.length, totalItems: items.length,
+    instanceId, generatedAt: nowIso(), score, assessedItems: assessed.length, totalItems: items.length,
     items, gaps: items.filter((i) => !i.status.startsWith('met')),
     note: 'Score covers assessed items only; NOT ASSESSED items are excluded, never counted as met. This is a readiness aid mapped to common carrier requirements, not a guarantee of insurability or premium.',
   };
 }
 function registerInsurance(app: any) {
-  app.get('/api/additions/insurance', async (_req: any, res: any) => res.json(await insuranceAssessment()));
+  app.get('/api/additions/insurance', async (req: any, res: any) => res.json(await insuranceAssessment(createInstanceAdd(req, req.query?.instanceId))));
   app.put('/api/additions/insurance/answers', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const answers = req.body?.answers || {};
+    const inst = createInstanceAdd(req, req.body?.instanceId);
     await store.mutate((s) => {
       for (const [id, v] of Object.entries<any>(answers)) {
         if (!INSURANCE_ITEMS.some((i) => i.id === id)) continue;
-        s.insurance.answers[id] = { met: !!v?.met, note: cleanStr(v?.note, 500), by: req.auth?.email || '', at: nowIso() };
+        s.insurance.answers[`${inst}:${id}`] = { met: !!v?.met, note: cleanStr(v?.note, 500), by: req.auth?.email || '', at: nowIso() };
       }
     });
-    res.json(await insuranceAssessment());
+    res.json(await insuranceAssessment(inst));
   });
   app.post('/api/additions/insurance/assess', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const assessment = await insuranceAssessment();
+    const assessment = await insuranceAssessment(createInstanceAdd(req, req.body?.instanceId));
     await store.mutate((s) => { s.insurance.assessments.unshift(assessment); });
     res.status(201).json(assessment);
   });

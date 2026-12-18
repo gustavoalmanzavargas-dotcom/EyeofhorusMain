@@ -21,6 +21,7 @@ import {
   type FrameworkId,
 } from './complianceCatalog';
 import { allDocs, gapsCsv, markdownToHtml } from './complianceDocs';
+import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
 import { getDb, getDbConfig } from './db/index';
 
 export interface ComplianceContext {
@@ -451,7 +452,7 @@ function summarize(frameworks: FrameworkId[], checks: any[]) {
   return summary;
 }
 
-export async function runComplianceScan(ctx: ComplianceContext, frameworks: FrameworkId[], actor: string) {
+export async function runComplianceScan(ctx: ComplianceContext, frameworks: FrameworkId[], actor: string, instanceId = 'default') {
   const startedAt = new Date().toISOString();
   const { results, host, snap } = await runChecks(ctx);
   const agents: any[] = snap.agents || [];
@@ -461,7 +462,7 @@ export async function runComplianceScan(ctx: ComplianceContext, frameworks: Fram
     return { ...def, status: res.status, evidence: res.evidence, detail: res.detail };
   });
   const scan: any = {
-    id: crypto.randomUUID(), startedAt, finishedAt: new Date().toISOString(),
+    id: crypto.randomUUID(), instanceId, startedAt, finishedAt: new Date().toISOString(),
     frameworks, checks,
     host: {
       hostname: os.hostname(), platform: process.platform, arch: process.arch,
@@ -471,7 +472,7 @@ export async function runComplianceScan(ctx: ComplianceContext, frameworks: Fram
         ? 'Console host scanned locally (whole-host config checks) + agent-reported inventory for enrolled endpoints. Endpoints without a reporting agent are NOT ASSESSED.'
         : 'Console host scanned locally (whole-host config checks). No agents enrolled, so no other endpoint was assessed.',
     },
-    attestations: state.attestations.filter((a) => frameworks.includes(a.framework)),
+    attestations: state.attestations.filter((a) => frameworks.includes(a.framework) && recInstance(a) === instanceId),
   };
   scan.summary = summarize(frameworks, checks);
   scan.gaps = checks.filter((c) => c.status !== 'PASS' && frameworks.some((fw) => c.mappings[fw]));
@@ -484,7 +485,7 @@ export async function runComplianceScan(ctx: ComplianceContext, frameworks: Fram
 // --- one-click remediation (real changes only, then re-verify) -------------
 function redactedSnapshot(ctx: ComplianceContext): any {
   const snap = JSON.parse(JSON.stringify(ctx.getSnapshot()));
-  for (const a of snap.agents || []) delete a.key;
+  for (const a of snap.agents || []) { delete a.key; delete a.keyHash; }
   for (const k of snap.apiKeys || []) { delete k.token; delete k.tokenHash; }
   if (snap.systemConfig) snap.systemConfig.webhookUrl = snap.systemConfig.webhookUrl ? '[redacted]' : '';
   const scrub = (o: any) => {
@@ -498,19 +499,20 @@ function redactedSnapshot(ctx: ComplianceContext): any {
   return snap;
 }
 
-export function generateDocPack(ctx: ComplianceContext, frameworks: FrameworkId[], actor: string) {
-  const found = state.scans.find((s) => frameworks.every((fw) => s.frameworks.includes(fw))) || state.scans[0];
+export function generateDocPack(ctx: ComplianceContext, frameworks: FrameworkId[], actor: string, instanceId = 'default') {
+  const found = state.scans.find((s) => recInstance(s) === instanceId && frameworks.every((fw) => s.frameworks.includes(fw)))
+    || state.scans.find((s) => recInstance(s) === instanceId);
   if (!found) throw Object.assign(new Error('Run a compliance scan first; documentation is generated from real scan state, never invented.'), { status: 409 });
   // Documentation covers exactly the requested frameworks, even when the
   // underlying scan assessed a superset.
   const scan = {
     ...found, frameworks,
     summary: Object.fromEntries(frameworks.map((fw) => [fw, found.summary[fw]]).filter(([, v]) => v)),
-    attestations: state.attestations.filter((a) => frameworks.includes(a.framework)),
+    attestations: state.attestations.filter((a) => frameworks.includes(a.framework) && recInstance(a) === instanceId),
   };
   const snap = ctx.getSnapshot();
   const org = { serverName: snap.systemConfig?.serverName || '', adminEmail: snap.systemConfig?.adminEmail || '' };
-  const docs = allDocs(scan, org, state.audit, state.remediations);
+  const docs = allDocs(scan, org, state.audit.filter((a) => recInstance(a) === instanceId), state.remediations.filter((r) => recInstance(r) === instanceId));
   const packId = new Date().toISOString().replace(/[:.]/g, '-');
   const dir = path.join(process.cwd(), 'data', 'compliance-docs', packId);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -521,7 +523,7 @@ export function generateDocPack(ctx: ComplianceContext, frameworks: FrameworkId[
   fs.writeFileSync(path.join(dir, 'gap-register.csv'), gapsCsv(scan), { mode: 0o600 });
   state.settings.lastDocPackAt = new Date().toISOString();
   const pack = {
-    id: packId, generatedAt: state.settings.lastDocPackAt, scanId: scan.id, frameworks,
+    id: packId, instanceId, generatedAt: state.settings.lastDocPackAt, scanId: scan.id, frameworks,
     files: [...docs.flatMap((d) => [d.filename, d.filename.replace(/\.md$/, '.html')]), 'gap-register.csv'],
   };
   state.docPacks.unshift(pack);
@@ -613,8 +615,8 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     res.json({ frameworks: FRAMEWORKS, checks: CHECKS.map(({ id, title, category, severity, mappings, remediation }) => ({ id, title, category, severity, mappings, remediation })), manualControls: MANUAL_CONTROLS });
   });
 
-  app.get('/api/compliance/status', (_req: any, res: any) => {
-    const latest = state.scans[0] || null;
+  app.get('/api/compliance/status', (req: any, res: any) => {
+    const latest = scopedAdd(req, state.scans)[0] || null;
     res.json({
       assessed: !!latest,
       latestScan: latest ? { id: latest.id, finishedAt: latest.finishedAt, frameworks: latest.frameworks, summary: latest.summary, host: latest.host } : null,
@@ -625,28 +627,28 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
       })),
       settings: state.settings,
       aiConfigured: !!process.env.GEMINI_API_KEY,
-      audit: state.audit.slice(-50).reverse(),
-      remediations: state.remediations.slice(-50).reverse(),
-      docPacks: state.docPacks,
-      attestations: state.attestations,
+      audit: scopedAdd(req, state.audit).slice(-50).reverse(),
+      remediations: scopedAdd(req, state.remediations).slice(-50).reverse(),
+      docPacks: scopedAdd(req, state.docPacks),
+      attestations: scopedAdd(req, state.attestations),
     });
   });
 
   app.post('/api/compliance/scan', async (req: any, res: any) => {
     try {
-      const scan = await runComplianceScan(ctx, parseFrameworks(req.body?.frameworks), actorOf(req));
+      const scan = await runComplianceScan(ctx, parseFrameworks(req.body?.frameworks), actorOf(req), createInstanceAdd(req, req.body?.instanceId));
       res.status(201).json(scan);
     } catch (e: any) {
       res.status(500).json({ error: `Compliance scan failed: ${e?.message || e}` });
     }
   });
 
-  app.get('/api/compliance/scans', (_req: any, res: any) => {
-    res.json(state.scans.map((s) => ({ id: s.id, startedAt: s.startedAt, finishedAt: s.finishedAt, frameworks: s.frameworks, summary: s.summary, host: s.host })));
+  app.get('/api/compliance/scans', (req: any, res: any) => {
+    res.json(scopedAdd(req, state.scans).map((s) => ({ id: s.id, startedAt: s.startedAt, finishedAt: s.finishedAt, frameworks: s.frameworks, summary: s.summary, host: s.host })));
   });
 
   app.get('/api/compliance/scans/:id', (req: any, res: any) => {
-    const scan = state.scans.find((s) => s.id === req.params.id);
+    const scan = state.scans.find((s) => s.id === req.params.id && inScopeAdd(req, s));
     if (!scan) return res.status(404).json({ error: 'Scan not found (only the 20 most recent scans are retained).' });
     res.json(scan);
   });
@@ -662,7 +664,8 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
       const { results } = await runChecks(ctx);
       const verification = results.get(checkId) || na('Verification collector did not run.');
       const record = {
-        id: crypto.randomUUID(), at: new Date().toISOString(), actor: actorOf(req),
+        id: crypto.randomUUID(), instanceId: createInstanceAdd(req, req.body?.instanceId),
+        at: new Date().toISOString(), actor: actorOf(req),
         checkId, detail, verification: { status: verification.status, evidence: verification.evidence },
       };
       state.remediations.push(record);
@@ -676,7 +679,7 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
   app.post('/api/compliance/guidance', async (req: any, res: any) => {
     const def = CHECK_BY_ID.get(String(req.body?.checkId || ''));
     if (!def) return res.status(404).json({ error: 'Unknown check.' });
-    const scan = state.scans[0];
+    const scan = scopedAdd(req, state.scans)[0];
     const found = scan?.checks?.find((c: any) => c.id === def.id);
     const ai = ctx.getAiClient();
     if (!ai) {
@@ -706,8 +709,8 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     if (!MANUAL_CONTROLS[framework].some((m) => m.id === controlId)) return res.status(400).json({ error: 'Control is not a manual-only control for that framework.' });
     if (note.length < 10) return res.status(400).json({ error: 'Attestation requires a note (≥10 chars) describing the evidence (e.g. where the training records live).' });
     if (req.body?.confirm !== true) return res.status(400).json({ error: 'Send { confirm: true } to record a self-attestation. It is labelled self-reported/unverified in all reports.' });
-    const att = { framework, controlId, note, actor: actorOf(req), at: new Date().toISOString() };
-    state.attestations = state.attestations.filter((a) => !(a.framework === framework && a.controlId === controlId));
+    const att = { framework, controlId, note, instanceId: createInstanceAdd(req, req.body?.instanceId), actor: actorOf(req), at: new Date().toISOString() };
+    state.attestations = state.attestations.filter((a) => !(a.framework === framework && a.controlId === controlId && recInstance(a) === att.instanceId));
     state.attestations.push(att);
     audit(actorOf(req), 'compliance.attest', `${framework} ${controlId} self-attested (unverified): ${note}`);
     res.status(201).json({ success: true, attestation: att, note: 'Self-attested and unverified; auditors will still request the underlying evidence.' });
@@ -715,7 +718,7 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
 
   app.post('/api/compliance/docs/generate', (req: any, res: any) => {
     try {
-      const pack = generateDocPack(ctx, parseFrameworks(req.body?.frameworks), actorOf(req));
+      const pack = generateDocPack(ctx, parseFrameworks(req.body?.frameworks), actorOf(req), createInstanceAdd(req, req.body?.instanceId));
       res.status(201).json({ success: true, pack });
     } catch (e: any) {
       res.status(e?.status || 500).json({ error: e?.message || 'Documentation generation failed.' });
@@ -726,7 +729,7 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
   app.get('/api/compliance/docs/:packId/:file', (req: any, res: any) => {
     const packId = path.basename(String(req.params.packId));
     const file = path.basename(String(req.params.file));
-    if (!state.docPacks.some((p) => p.id === packId && p.files.includes(file))) {
+    if (!state.docPacks.some((p) => p.id === packId && p.files.includes(file) && inScopeAdd(req, p))) {
       return res.status(404).json({ error: 'Document not found. Generate a documentation pack first.' });
     }
     const full = path.join(process.cwd(), 'data', 'compliance-docs', packId, file);
@@ -738,8 +741,8 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
 
   // Real CSV export from the latest scan (replaces the old hardcoded
   // NOT ASSESSED export). 409 until a scan exists — never fabricated rows.
-  app.get('/api/compliance/export.csv', (_req: any, res: any) => {
-    const scan = state.scans[0];
+  app.get('/api/compliance/export.csv', (req: any, res: any) => {
+    const scan = scopedAdd(req, state.scans)[0];
     if (!scan) return res.status(409).json({ error: 'No compliance scan has run yet; there is no evidence to export.' });
     res.setHeader('Content-Disposition', 'attachment; filename="compliance-gap-register.csv"');
     res.type('text/csv').send(gapsCsv(scan));

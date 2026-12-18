@@ -63,6 +63,8 @@ export function getCtx(): AdditionsContext {
 
 export function pushAlert(alert: any) {
   const ctx = getCtx();
+  if (!alert.instanceId && alert.agentId)
+    alert.instanceId = ctx.getAgents().find((a) => a.id === alert.agentId)?.instanceId || 'default';
   ctx.getAlerts().unshift({
     id: `al-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     time: new Date().toTimeString().split(' ')[0],
@@ -73,12 +75,12 @@ export function pushAlert(alert: any) {
     Mitre: alert.technique || alert.Mitre || '',
   });
 }
-export function pushCase(title: string, description: string, agent: any, severity = 'High') {
+export function pushCase(title: string, description: string, agent: any, severity = 'High', instanceId?: string) {
   getCtx().getCases().unshift({
     id: `case-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     title, description, severity, status: 'Open',
     agentId: agent?.id || '', agentName: agent?.name || '',
-    instanceId: agent?.instanceId || 'default',
+    instanceId: instanceId || agent?.instanceId || 'default',
     createdAt: nowIso(), source: 'eyeofhorus-additions',
   });
 }
@@ -119,4 +121,35 @@ export function requireOperator(req: any, res: any): boolean {
     return false;
   }
   return true;
+}
+
+// --- Tenant scoping (Workstream E) ------------------------------------------
+// Records created before instance stamping have no instanceId and belong
+// to 'default' only; they are never visible to other tenants.
+export const recInstance = (r: any): string => String(r?.instanceId || 'default');
+export function reqInstance(req: any): string {
+  return req?.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default';
+}
+export function inScopeAdd(req: any, r: any): boolean {
+  if (req?.instanceId === 'all')
+    return !req.allowedInstances || req.allowedInstances.includes(recInstance(r));
+  return recInstance(r) === reqInstance(req);
+}
+export const scopedAdd = (req: any, list: any[]) => (list || []).filter((r) => inScopeAdd(req, r));
+/** Instance to stamp on a new record: body value honoured only for a
+ *  super-admin viewing 'all'; tenant operators write to their own tenant. */
+export function createInstanceAdd(req: any, requested?: unknown): string {
+  const want = typeof requested === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(requested) ? requested : '';
+  if (req?.auth?.role === 'admin' && req?.instanceId === 'all') return want || 'default';
+  if (req?.instanceId && req.instanceId !== 'all') return req.instanceId;
+  const allowed: string[] = req?.allowedInstances?.length ? req.allowedInstances
+    : (req?.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']);
+  return want && allowed.includes(want) ? want : allowed[0];
+}
+export function findAgentScopedAdd(req: any, id: string): any | undefined {
+  const agent = getCtx().getAgents().find((a) => a.id === id || a.name === id);
+  if (!agent) return undefined;
+  const ctx: any = getCtx();
+  if (ctx.inScope) return ctx.inScope(req, agent) ? agent : undefined;
+  return inScopeAdd(req, agent) ? agent : undefined;
 }

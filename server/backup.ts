@@ -9,6 +9,7 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, uid, type SuitesContext,
 } from './suitesStore';
+import { safeFetch } from './security';
 
 // ---------------------------------------------------------------------------
 // Tier 3 backup: scheduled, encrypted, retention-tiered, restore-tested.
@@ -138,7 +139,7 @@ async function s3Request(
     crypto.createHmac('sha256', k).update(data).digest();
   const signingKey = hmac(hmac(hmac(hmac(`AWS4${creds.secretKey}`, dateStamp), cfg.region), 's3'), 'aws4_request');
   const signature = crypto.createHmac('sha256', signingKey).update(toSign).digest('hex');
-  const res = await fetch(url, {
+  const res = await safeFetch(url.toString(), {
     method,
     headers: {
       ...headers,
@@ -146,7 +147,7 @@ async function s3Request(
         `SignedHeaders=${signedHeaders}, Signature=${signature}`,
     },
     body: body ? new Uint8Array(body) : undefined,
-  });
+  }, 512_000_000);
   return { status: res.status, body: Buffer.from(await res.arrayBuffer()) };
 }
 

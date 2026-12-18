@@ -7,6 +7,7 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
+import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
 
 // ---------------------------------------------------------------------------
 // Email archiving.
@@ -26,18 +27,21 @@ import {
 // ---------------------------------------------------------------------------
 
 interface RetentionPolicy {
+  instanceId?: string;
   id: string; name: string; retentionDays: number;
   matchDomain: string; // '' = applies to all
   createdAt: string; createdBy: string;
 }
 
 interface LegalHold {
+  instanceId?: string;
   id: string; name: string; reason: string;
   matchQuery: string; // substring matched against from/to/subject/body; '' = all messages
   active: boolean; createdAt: string; createdBy: string; releasedAt: string | null;
 }
 
 interface ArchivedMessage {
+  instanceId?: string;
   id: string; hash: string; messageId: string;
   from: string; to: string; cc: string; subject: string;
   date: string; bodyText: string; sizeBytes: number;
@@ -50,6 +54,7 @@ interface ArchiveState {
   policies: RetentionPolicy[]; holds: LegalHold[];
   messages: ArchivedMessage[];
   webhookTokenHash: string;
+  webhookInstanceId?: string;
   imap: { host: string; port: number; secure: boolean; user: string; mailbox: string };
 }
 
@@ -143,10 +148,11 @@ export function splitMbox(content: string): string[] {
 
 // --- Ingestion core ---------------------------------------------------------
 
-function policyFor(state: ArchiveState, from: string, to: string): RetentionPolicy | null {
+function policyFor(state: ArchiveState, from: string, to: string, instanceId = 'default'): RetentionPolicy | null {
   const hay = `${from} ${to}`.toLowerCase();
-  return state.policies.find((p) => p.matchDomain && hay.includes(p.matchDomain.toLowerCase()))
-    || state.policies.find((p) => !p.matchDomain)
+  const mine = state.policies.filter((p) => recInstance(p) === instanceId);
+  return mine.find((p) => p.matchDomain && hay.includes(p.matchDomain.toLowerCase()))
+    || mine.find((p) => !p.matchDomain)
     || null;
 }
 
@@ -156,18 +162,18 @@ export function normalizeRaw(raw: string): string {
   return raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
 }
 
-function ingestRaw(state: ArchiveState, raw: string, source: string, by: string) {
+function ingestRaw(state: ArchiveState, raw: string, source: string, by: string, instanceId = 'default') {
   const hash = sha256Hex(normalizeRaw(raw));
-  const existing = state.messages.find((m) => m.hash === hash);
+  const existing = state.messages.find((m) => m.hash === hash && recInstance(m) === instanceId);
   if (existing) return { status: 'duplicate' as const, id: existing.id, hash };
   const parsed = parseEml(raw);
-  const policy = policyFor(state, parsed.from, parsed.to);
+  const policy = policyFor(state, parsed.from, parsed.to, instanceId);
   const baseDate = parsed.date ? new Date(parsed.date) : new Date();
   const retentionUntil = policy
     ? new Date(baseDate.getTime() + policy.retentionDays * 86400_000).toISOString()
     : null;
   const message: ArchivedMessage = {
-    id: uid('msg'), hash, ...parsed,
+    id: uid('msg'), instanceId, hash, ...parsed,
     sizeBytes: Buffer.byteLength(raw, 'utf8'),
     source, ingestedAt: nowIso(), ingestedBy: by,
     retentionPolicyId: policy?.id || null, retentionUntil,
@@ -179,7 +185,7 @@ function ingestRaw(state: ArchiveState, raw: string, source: string, by: string)
 
 function holdsFor(state: ArchiveState, m: ArchivedMessage): LegalHold[] {
   const hay = `${m.from} ${m.to} ${m.subject} ${m.bodyText}`.toLowerCase();
-  return state.holds.filter((h) => h.active &&
+  return state.holds.filter((h) => h.active && recInstance(h) === recInstance(m) &&
     (!h.matchQuery || hay.includes(h.matchQuery.toLowerCase())));
 }
 
@@ -193,13 +199,14 @@ function publicMessage(state: ArchiveState, m: ArchivedMessage, includeBody = fa
   };
 }
 
-function searchMessages(state: ArchiveState, query: Record<string, any>): ArchivedMessage[] {
+function searchMessages(state: ArchiveState, query: Record<string, any>, req?: any): ArchivedMessage[] {
   const q = cleanStr(query.q, 500).toLowerCase();
   const from = cleanStr(query.from, 200).toLowerCase();
   const to = cleanStr(query.to, 200).toLowerCase();
   const after = query.after ? new Date(String(query.after)).getTime() : NaN;
   const before = query.before ? new Date(String(query.before)).getTime() : NaN;
   return state.messages.filter((m) => {
+    if (req && !inScopeAdd(req, m)) return false;
     if (q && !`${m.from} ${m.to} ${m.cc} ${m.subject} ${m.bodyText}`.toLowerCase().includes(q)) return false;
     if (from && !m.from.toLowerCase().includes(from)) return false;
     if (to && !m.to.toLowerCase().includes(to)) return false;
@@ -281,15 +288,16 @@ async function imapFetchAll(cfg: ArchiveState['imap'], password: string, limit: 
 export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
   const gate = requireFeature('emailArchiving');
 
-  app.get('/api/archive/status', gate, asyncRoute(async (_req, res) => {
+  app.get('/api/archive/status', gate, asyncRoute(async (req: any, res) => {
     const state = await store.load();
+    const msgs = scopedAdd(req, state.messages);
     res.json({
-      messages: state.messages.length,
-      totalBytes: state.messages.reduce((n, m) => n + m.sizeBytes, 0),
-      policies: state.policies.length,
-      activeLegalHolds: state.holds.filter((h) => h.active).length,
+      messages: msgs.length,
+      totalBytes: msgs.reduce((n: number, m: any) => n + m.sizeBytes, 0),
+      policies: scopedAdd(req, state.policies).length,
+      activeLegalHolds: scopedAdd(req, state.holds).filter((h: any) => h.active).length,
       webhookConfigured: !!state.webhookTokenHash,
-      imap: { ...state.imap, passwordStored: false },
+      imap: req.auth?.role === 'admin' ? { ...state.imap, passwordStored: false } : { configured: !!state.imap.host, passwordStored: false },
       storage: 'app_database_base64',
       limits: 'Raw messages are stored in the app database; very large mailboxes should move ' +
         'to object storage (needs-Gustavo storage decision). Uploads capped at 25 MB.',
@@ -297,8 +305,8 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
   }));
 
   // Retention policies
-  app.get('/api/archive/policies', gate, asyncRoute(async (_req, res) => {
-    res.json((await store.load()).policies);
+  app.get('/api/archive/policies', gate, asyncRoute(async (req: any, res) => {
+    res.json(scopedAdd(req, (await store.load()).policies));
   }));
   app.post('/api/archive/policies', gate, requireAdmin, asyncRoute(async (req, res) => {
     const retentionDays = Number(req.body?.retentionDays);
@@ -306,7 +314,8 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
       res.status(400).json({ error: 'name and retentionDays (>=1) are required.' }); return;
     }
     const policy: RetentionPolicy = {
-      id: uid('ret'), name: cleanStr(req.body.name, 200),
+      id: uid('ret'), instanceId: createInstanceAdd(req, req.body?.instanceId),
+      name: cleanStr(req.body.name, 200),
       retentionDays: Math.floor(retentionDays),
       matchDomain: cleanStr(req.body.matchDomain, 200).toLowerCase(),
       createdAt: nowIso(), createdBy: actorOf(req),
@@ -315,20 +324,21 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     res.status(201).json(policy);
   }));
   app.delete('/api/archive/policies/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
-    await store.mutate((s) => { s.policies = s.policies.filter((p) => p.id !== req.params.id); });
+    await store.mutate((s) => { s.policies = s.policies.filter((p) => !(p.id === req.params.id && inScopeAdd(req, p))); });
     res.json({ success: true, note: 'Existing messages keep the retention date stamped at ingest.' });
   }));
 
   // Legal holds
-  app.get('/api/archive/legal-holds', gate, asyncRoute(async (_req, res) => {
-    res.json((await store.load()).holds);
+  app.get('/api/archive/legal-holds', gate, asyncRoute(async (req: any, res) => {
+    res.json(scopedAdd(req, (await store.load()).holds));
   }));
   app.post('/api/archive/legal-holds', gate, requireAdmin, asyncRoute(async (req, res) => {
     if (!cleanStr(req.body?.name, 200)) {
       res.status(400).json({ error: 'name is required.' }); return;
     }
     const hold: LegalHold = {
-      id: uid('hold'), name: cleanStr(req.body.name, 200),
+      id: uid('hold'), instanceId: createInstanceAdd(req, req.body?.instanceId),
+      name: cleanStr(req.body.name, 200),
       reason: cleanStr(req.body.reason, 1000),
       matchQuery: cleanStr(req.body.matchQuery, 500),
       active: true, createdAt: nowIso(), createdBy: actorOf(req), releasedAt: null,
@@ -341,7 +351,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
   }));
   app.post('/api/archive/legal-holds/:id/release', gate, requireAdmin, asyncRoute(async (req, res) => {
     const hold = await store.mutate((s) => {
-      const h = s.holds.find((x) => x.id === req.params.id);
+      const h = s.holds.find((x) => x.id === req.params.id && inScopeAdd(req, x));
       if (h) { h.active = false; h.releasedAt = nowIso(); }
       return h || null;
     });
@@ -360,7 +370,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     }
     const raws = mbox ? splitMbox(mbox) : [raw];
     const results = await store.mutate((s) =>
-      raws.map((r) => ingestRaw(s, r, mbox ? 'mbox_upload' : 'eml_upload', actorOf(req))));
+      raws.slice(0, 1000).map((r) => ingestRaw(s, r, mbox ? 'mbox_upload' : 'eml_upload', actorOf(req), createInstanceAdd(req, req.body?.instanceId))));
     res.status(201).json({
       received: raws.length,
       archived: results.filter((r) => r.status === 'archived').length,
@@ -378,7 +388,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
       const format = cleanStr(req.query.format as string, 20).toLowerCase();
       const raws = format === 'mbox' ? splitMbox(content) : [content];
       const results = await store.mutate((s) =>
-        raws.map((r) => ingestRaw(s, r, format === 'mbox' ? 'mbox_upload' : 'eml_upload', actorOf(req))));
+        raws.slice(0, 1000).map((r) => ingestRaw(s, r, format === 'mbox' ? 'mbox_upload' : 'eml_upload', actorOf(req), createInstanceAdd(req, req.query?.instanceId))));
       res.status(201).json({
         received: raws.length,
         archived: results.filter((r) => r.status === 'archived').length,
@@ -388,11 +398,12 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     }));
 
   // Journaling webhook (token auth; exempted from operator auth)
-  app.post('/api/archive/webhook-token', gate, requireAdmin, asyncRoute(async (_req, res) => {
+  app.post('/api/archive/webhook-token', gate, requireAdmin, asyncRoute(async (req: any, res) => {
     const token = `eoh_arc_${crypto.randomBytes(24).toString('base64url')}`;
-    await store.mutate((s) => { s.webhookTokenHash = sha256Hex(token); });
+    const instanceId = createInstanceAdd(req, req.body?.instanceId);
+    await store.mutate((s) => { s.webhookTokenHash = sha256Hex(token); s.webhookInstanceId = instanceId; });
     res.status(201).json({
-      token, header: 'x-archive-token',
+      token, instanceId, header: 'x-archive-token',
       endpoint: 'POST /api/archive/ingest/webhook',
       note: 'Shown once; only its hash is stored. Point mail journaling at this endpoint.',
     });
@@ -410,7 +421,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
         ? req.body
         : (typeof (req.body as any)?.raw === 'string' ? (req.body as any).raw : '');
       if (!raw) { res.status(400).json({ error: 'Message body is required (raw .eml text or JSON {raw}).' }); return; }
-      const result = await store.mutate((s) => ingestRaw(s, raw, 'journaling_webhook', 'webhook'));
+      const result = await store.mutate((s) => ingestRaw(s, raw, 'journaling_webhook', 'webhook', s.webhookInstanceId || 'default'));
       res.status(201).json(result);
     }));
 
@@ -451,7 +462,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
       return;
     }
     const results = await store.mutate((s) =>
-      raws.map((r) => ingestRaw(s, r, 'imap_sync', actorOf(req))));
+      raws.map((r) => ingestRaw(s, r, 'imap_sync', actorOf(req), createInstanceAdd(req, req.body?.instanceId))));
     res.json({
       fetched: raws.length,
       archived: results.filter((r) => r.status === 'archived').length,
@@ -462,21 +473,21 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
   // Search / read / export
   app.get('/api/archive/messages', gate, asyncRoute(async (req, res) => {
     const state = await store.load();
-    const found = searchMessages(state, req.query as Record<string, any>);
+    const found = searchMessages(state, req.query as Record<string, any>, req);
     const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
     res.json({ total: found.length, messages: found.slice(0, limit).map((m) => publicMessage(state, m)) });
   }));
 
   app.get('/api/archive/messages/:id', gate, asyncRoute(async (req, res) => {
     const state = await store.load();
-    const m = state.messages.find((x) => x.id === req.params.id);
+    const m = state.messages.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!m) { res.status(404).json({ error: 'Message not found.' }); return; }
     res.json(publicMessage(state, m, true));
   }));
 
   app.get('/api/archive/messages/:id/eml', gate, asyncRoute(async (req, res) => {
     const state = await store.load();
-    const m = state.messages.find((x) => x.id === req.params.id);
+    const m = state.messages.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!m) { res.status(404).json({ error: 'Message not found.' }); return; }
     const raw = Buffer.from(m.rawBase64, 'base64').toString('utf8');
     // Integrity check on every export (hash is over the normalized form).
@@ -490,10 +501,11 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
 
   app.post('/api/archive/export', gate, asyncRoute(async (req, res) => {
     const state = await store.load();
-    const found = searchMessages(state, req.body || {});
+    const foundAll = searchMessages(state, req.body || {}, req);
+    const found = foundAll.slice(0, 500);
     const format = cleanStr(req.body?.format, 20).toLowerCase() || 'mbox';
     if (format === 'json') {
-      res.json({ total: found.length, messages: found.map((m) => publicMessage(state, m, true)) });
+      res.json({ total: foundAll.length, exported: found.length, truncated: foundAll.length > found.length, messages: found.map((m) => publicMessage(state, m, true)) });
       return;
     }
     const mbox = found.map((m) =>
@@ -507,7 +519,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
   // Immutable retention: delete only after retention expiry and with no hold.
   app.delete('/api/archive/messages/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
     const state = await store.load();
-    const m = state.messages.find((x) => x.id === req.params.id);
+    const m = state.messages.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!m) { res.status(404).json({ error: 'Message not found.' }); return; }
     const holds = holdsFor(state, m);
     if (holds.length > 0) {
@@ -522,14 +534,15 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     res.json({ success: true, deleted: m.id });
   }));
 
-  app.post('/api/archive/purge-expired', gate, requireAdmin, asyncRoute(async (_req, res) => {
+  app.post('/api/archive/purge-expired', gate, requireAdmin, asyncRoute(async (req: any, res) => {
     const result = await store.mutate((s) => {
       const before = s.messages.length;
       s.messages = s.messages.filter((m) => {
+        if (!inScopeAdd(req, m)) return true;
         const expired = m.retentionUntil && new Date(m.retentionUntil).getTime() <= Date.now();
         return !expired || holdsFor(s, m).length > 0;
       });
-      return { purged: before - s.messages.length, remaining: s.messages.length };
+      return { purged: before - s.messages.length, remaining: scopedAdd(req, s.messages).length };
     });
     res.json({ success: true, ...result });
   }));

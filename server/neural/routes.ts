@@ -214,16 +214,16 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
 
   // --- Auditability: every AI action, suppressed items searchable -----------
   app.get('/api/neural/actions', (req: any, res: any) => {
-    const q = String(req.query.q || '').toLowerCase();
+    const q = String(req.query.q || '').slice(0, 500).toLowerCase();
     const action = String(req.query.action || '');
-    let list = state().actions.filter((a) => inScope(req, a) || !a.instanceId);
+    let list = state().actions.filter((a) => inScope(req, a));
     if (action) list = list.filter((a) => a.action === action || a.action.startsWith(action));
     if (q) list = list.filter((a) => JSON.stringify(a).toLowerCase().includes(q));
     res.json({ total: list.length, actions: list.slice(0, Math.min(1000, Number(req.query.limit) || 200)) });
   });
 
   app.get('/api/neural/suppressed', (req: any, res: any) => {
-    const q = String(req.query.q || '').toLowerCase();
+    const q = String(req.query.q || '').slice(0, 500).toLowerCase();
     let list = ctx.getAlerts().filter((a) => a.status === 'AI-Suppressed' && inScope(req, a));
     if (q) list = list.filter((a) => JSON.stringify(a).toLowerCase().includes(q));
     res.json({ total: list.length, suppressed: list,

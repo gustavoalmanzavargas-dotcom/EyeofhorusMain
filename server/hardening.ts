@@ -155,12 +155,12 @@ export function validateProductionEnv(): void {
 // The console still loads Tailwind from its CDN (index.html) with an inline
 // tailwind.config script, and React/Recharts use inline styles, so the CSP
 // must allow that CDN plus inline script/style for the UI to render exactly
-// as designed. 'unsafe-eval' is required by the Tailwind Play CDN compiler.
+// Tailwind is bundled at build time, so no inline/eval scripts are needed.
 // Tighten script-src to 'self' once Tailwind is bundled. Operators can
 // replace the whole policy with CONTENT_SECURITY_POLICY.
 const DEFAULT_CSP = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
