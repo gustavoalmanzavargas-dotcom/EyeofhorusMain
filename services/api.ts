@@ -383,6 +383,21 @@ export const api = {
     return handleResponse<Policy[]>(await authFetch(`${API_BASE}/policies`));
   },
 
+  async updateRole(id: string, role: Partial<Role>): Promise<Role> {
+    return handleResponse<Role>(await authFetch(`${API_BASE}/roles/${id}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(role)
+    }));
+  },
+
+  async deleteRole(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/roles/${id}`, { method: 'DELETE' }));
+  },
+
+  async deletePolicy(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/policies/${id}`, { method: 'DELETE' }));
+  },
+
   async createPolicy(policy: Partial<Policy>): Promise<Policy> {
     return handleResponse<Policy>(await authFetch(`${API_BASE}/policies`, {
       method: 'POST',

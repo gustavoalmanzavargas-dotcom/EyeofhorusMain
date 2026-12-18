@@ -15,7 +15,7 @@ Windows/macOS rows stay PARTIAL until tested on real machines.
 
 | Module | Capability | Status |
 |---|---|---|
-| Console & auth | Local operator accounts (argon2 + JWT), registration gating, dark/light/auto theme, EN/ES core navigation | **WORKING** |
+| Console & auth | Local operator accounts (argon2 + JWT), registration gating, MFA/TOTP, RBAC (admin/operator/viewer) plus enforced access policies (directory role -> permission resources read:events/write:remediation/read:agents/write:agents/read:users/read:compliance/admin:system gating route categories; custom roles/policies with built-in guardrails), dark/light/auto theme, EN/ES core navigation | **WORKING** (access-policy E2E `scripts/access-policies-e2e.mjs`; admins always pass so policy edits cannot lock out the last administrator; custom resources with no route category are label-only and say so) |
 | Databases | PostgreSQL primary; MySQL/MariaDB, SQLite and SQL Server 2022 live-tested (2026-12-17: migrations/admin/login/enroll/ingest/restart) | **WORKING** |
 | Installers | Linux one-click (bundled PostgreSQL + Node), live-tested; Windows one-click built/inspected, needs a real-Windows test; macOS one-click arm64 tarball (bundled PostgreSQL + Node, launchd) built/inspected on Linux; Intel x64 bundle + .pkg build on a Mac (argon2 has no darwin-x64 prebuild), needs a real-Mac test; Windows/macOS unsigned/un-notarized | **PARTIAL** |
 | Offline styling | Tailwind bundled at build time; console fully styled with no CDN/network | **WORKING** |

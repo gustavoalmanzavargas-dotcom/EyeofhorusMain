@@ -33,7 +33,7 @@ export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () =
             </PageHeader>
 
             <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200">
-                Directory records only: adding a user here does not create a login account or password, and deleting one does not disable an existing login. Operator accounts are created by the admin seed / create-admin CLI (or gated registration).
+{t('Adding a user here creates a real login account with the password you set; deleting one removes the login. The assigned role carries access policies that the server enforces per route category.')}
             </div>
 
             <Table<User> 
@@ -76,13 +76,25 @@ export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () =
 
 export const RolesView: React.FC<{ data: Role[]; policies: Policy[]; onRefresh?: () => void }> = ({ data, policies, onRefresh }) => {
     const [isModalOpen, setIsModalOpen] = useState(false);
+    const [editingId, setEditingId] = useState<string | null>(null);
+    const [error, setError] = useState<string | null>(null);
     const [currentRole, setCurrentRole] = useState<{name: string, description: string, policyIds: string[]}>({ name: '', description: '', policyIds: [] });
 
     const handleSaveRole = async () => {
-        await api.createRole(currentRole);
-        setIsModalOpen(false);
-        setCurrentRole({ name: '', description: '', policyIds: [] });
-        if (onRefresh) onRefresh();
+        try {
+            if (editingId) await api.updateRole(editingId, currentRole);
+            else await api.createRole(currentRole);
+            setIsModalOpen(false);
+            setEditingId(null);
+            setError(null);
+            setCurrentRole({ name: '', description: '', policyIds: [] });
+            if (onRefresh) onRefresh();
+        } catch (e: any) { setError(e?.message || 'Failed to save role.'); }
+    };
+
+    const handleDeleteRole = async (role: Role) => {
+        try { await api.deleteRole(role.id); setError(null); if (onRefresh) onRefresh(); }
+        catch (e: any) { setError(e?.message || 'Failed to delete role.'); }
     };
 
     const handlePolicyChange = (policyId: string) => {
@@ -95,13 +107,14 @@ export const RolesView: React.FC<{ data: Role[]; policies: Policy[]; onRefresh?:
     return (
         <div className="p-8 space-y-6">
             <PageHeader title="Role-Based Access Control (RBAC)">
-                <button onClick={() => { setCurrentRole({ name: '', description: '', policyIds: [] }); setIsModalOpen(true); }} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
+                <button onClick={() => { setEditingId(null); setCurrentRole({ name: '', description: '', policyIds: [] }); setIsModalOpen(true); }} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
                     <PlusCircle size={18} className="mr-2" />Add Role
                 </button>
             </PageHeader>
 
-            <Table<Role> 
-                headers={['Role Name', 'Description', 'Attached Policies']} 
+            {error && <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-2xl text-xs font-semibold text-red-800 dark:text-red-200">{error}</div>}
+            <Table<Role>
+                headers={['Role Name', 'Description', 'Attached Policies', 'Actions']}
                 data={data} 
                 renderRow={(role) => (
                     <tr key={role.id} className="border-b border-gray-700 hover:bg-gray-700/50 transition-colors">
@@ -111,12 +124,25 @@ export const RolesView: React.FC<{ data: Role[]; policies: Policy[]; onRefresh?:
                             <span className="px-2.5 py-1 bg-indigo-900/40 text-indigo-300 rounded text-xs font-bold">
                                 {role.policyIds?.length || 0} Policies Enabled
                             </span>
+                            <div className="text-[11px] text-gray-400 font-mono mt-1">
+                                {(role.permissions || role.policyIds.map(id => policies.find(p => p.id === id)?.resource).filter(Boolean)).join(', ') || t('No permissions granted')}
+                            </div>
+                        </td>
+                        <td className="p-3">
+                            <div className="flex items-center gap-2">
+                                <button onClick={() => { setEditingId(role.id); setCurrentRole({ name: role.name, description: role.description, policyIds: role.policyIds || [] }); setIsModalOpen(true); }} className="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white rounded-lg text-xs font-bold">{t('Edit')}</button>
+                                {!role.builtin && (
+                                    <button onClick={() => handleDeleteRole(role)} className="p-1.5 hover:bg-red-950/40 text-red-400 rounded transition-colors" title={t('Delete role')}>
+                                        <Trash2 size={16} />
+                                    </button>
+                                )}
+                            </div>
                         </td>
                     </tr>
                 )} 
             />
 
-            <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Create Security Role">
+            <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title={editingId ? 'Edit Security Role' : 'Create Security Role'}>
                 <div className="space-y-4">
                     <input type="text" placeholder={t('Role Name')} value={currentRole.name} onChange={e => setCurrentRole({...currentRole, name: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
                     <textarea placeholder={t('Description')} value={currentRole.description} onChange={e => setCurrentRole({...currentRole, description: e.target.value})} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-white text-sm" />
@@ -125,7 +151,7 @@ export const RolesView: React.FC<{ data: Role[]; policies: Policy[]; onRefresh?:
                         {policies.map(policy => (
                             <label key={policy.id} className="flex items-center space-x-3 p-2 hover:bg-gray-700 rounded cursor-pointer transition-colors">
                                 <input type="checkbox" checked={currentRole.policyIds.includes(policy.id)} onChange={() => handlePolicyChange(policy.id)} className="form-checkbox h-4 w-4 text-indigo-600 bg-gray-800 border-gray-600 rounded" />
-                                <span className="text-xs text-gray-300 font-mono">{policy.id}</span>
+                                <span className="text-xs text-gray-300 font-mono">{policy.resource}</span>
                             </label>
                         ))}
                     </div>
@@ -138,16 +164,27 @@ export const RolesView: React.FC<{ data: Role[]; policies: Policy[]; onRefresh?:
     );
 };
 
-export const PoliciesView: React.FC<{ data: Policy[]; onRefresh?: () => void }> = ({ data, onRefresh }) => {
+export const PoliciesView: React.FC<{ data: Policy[]; roles?: Role[]; onRefresh?: () => void }> = ({ data, roles = [], onRefresh }) => {
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [newPolicy, setNewPolicy] = useState({ id: '', resource: '', description: '' });
+    const [error, setError] = useState<string | null>(null);
+    const [notice, setNotice] = useState<string | null>(null);
 
     const handleCreate = async (e: React.FormEvent) => {
         e.preventDefault();
-        await api.createPolicy(newPolicy);
-        setIsModalOpen(false);
-        setNewPolicy({ id: '', resource: '', description: '' });
-        if (onRefresh) onRefresh();
+        try {
+            const created: any = await api.createPolicy(newPolicy);
+            setNotice(created?.note || null);
+            setError(null);
+            setIsModalOpen(false);
+            setNewPolicy({ id: '', resource: '', description: '' });
+            if (onRefresh) onRefresh();
+        } catch (err: any) { setError(err?.message || 'Failed to create policy.'); }
+    };
+
+    const handleDelete = async (policy: Policy) => {
+        try { await api.deletePolicy(policy.id); setError(null); if (onRefresh) onRefresh(); }
+        catch (err: any) { setError(err?.message || 'Failed to delete policy.'); }
     };
 
     return (
@@ -158,14 +195,35 @@ export const PoliciesView: React.FC<{ data: Policy[]; onRefresh?: () => void }> 
                 </button>
             </PageHeader>
 
-            <Table<Policy> 
-                headers={['Policy ID', 'Target Resource', 'Description']} 
+            {error && <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-2xl text-xs font-semibold text-red-800 dark:text-red-200">{error}</div>}
+            {notice && <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200">{notice}</div>}
+            <div className="text-xs text-gray-400">{t('Policies attached to a role are enforced by the server on matching route categories. Custom resources with no matching route category are stored labels only.')}</div>
+            <Table<Policy>
+                headers={['Policy ID', 'Target Resource', 'Description', 'Actions']}
                 data={data} 
                 renderRow={(policy) => (
                     <tr key={policy.id} className="border-b border-gray-700 hover:bg-gray-700/50 transition-colors">
                         <td className="p-3 font-mono text-indigo-300 text-xs font-bold">{policy.id}</td>
-                        <td className="p-3 text-gray-300 font-mono text-xs">{policy.resource}</td>
-                        <td className="p-3 text-gray-300 text-sm">{policy.description}</td>
+                        <td className="p-3 text-gray-300 font-mono text-xs">
+                            {policy.resource}
+                            <span className={`ml-2 px-2 py-0.5 rounded text-[10px] font-bold ${policy.enforced ? 'bg-emerald-900/40 text-emerald-300' : 'bg-gray-700 text-gray-300'}`}>
+                                {policy.enforced ? t('Enforced') : t('Label only')}
+                            </span>
+                        </td>
+                        <td className="p-3 text-gray-300 text-sm">
+                            {policy.description}
+                            <div className="text-[11px] text-gray-400 mt-1">
+                                {t('Attached to:')} {(policy.attachedRoleIds || roles.filter(r => r.policyIds?.includes(policy.id)).map(r => r.id))
+                                    .map(id => roles.find(r => r.id === id)?.name || id).join(', ') || t('no roles')}
+                            </div>
+                        </td>
+                        <td className="p-3">
+                            {!policy.builtin && (
+                                <button onClick={() => handleDelete(policy)} className="p-1.5 hover:bg-red-950/40 text-red-400 rounded transition-colors" title={t('Delete policy')}>
+                                    <Trash2 size={16} />
+                                </button>
+                            )}
+                        </td>
                     </tr>
                 )} 
             />

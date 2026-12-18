@@ -305,7 +305,7 @@ export default function App() {
       case 'roles':
         return <RolesView data={data.roles || []} policies={data.policies || []} onRefresh={reloadData} />;
       case 'policies':
-        return <PoliciesView data={data.policies || []} onRefresh={reloadData} />;
+        return <PoliciesView data={data.policies || []} roles={data.roles || []} onRefresh={reloadData} />;
       case 'rules':
         return <RulesView data={data.rules || []} onRefresh={reloadData} focusId={focusItem?.view === 'rules' ? focusItem.id : undefined} />;
       case 'decoders':

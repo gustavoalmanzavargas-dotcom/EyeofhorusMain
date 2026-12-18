@@ -137,12 +137,17 @@ export interface Role {
   name: string;
   description: string;
   policyIds: string[];
+  builtin?: boolean;
+  permissions?: string[];
 }
 
 export interface Policy {
   id: string;
   resource: string;
   description: string;
+  builtin?: boolean;
+  enforced?: boolean;
+  attachedRoleIds?: string[];
 }
 
 export interface InventoryData {
