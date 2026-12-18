@@ -59,10 +59,10 @@ The current builds are for authorized development and testing. Production, comme
 
 ## 📦 Getting Started
 
-### One-click installers (v0.5.0)
+### One-click installers (v0.6.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.5.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.5.0).
+[v0.6.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.6.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -72,7 +72,7 @@ and opens the web UI at <http://localhost:3000> (app port **3000**).
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.5.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.6.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt, create the first
 admin account when asked, and finish the wizard; program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -84,11 +84,11 @@ folder) and choose whether to keep or remove the data in
 `%ProgramData%\Eyeofhorus`.
 
 **Linux** (x86_64, glibc) — download
-`eyeofhorus-0.5.0-linux-x64.tar.gz`, extract it, and run the installer:
+`eyeofhorus-0.6.0-linux-x64.tar.gz`, extract it, and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.5.0-linux-x64.tar.gz
-cd eyeofhorus-0.5.0-linux-x64
+tar -xzf eyeofhorus-0.6.0-linux-x64.tar.gz
+cd eyeofhorus-0.6.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -115,7 +115,7 @@ installer upgrades in place and keeps existing data and secrets. See
 
 **macOS** (Apple Silicon `arm64`; Intel `x64` bundle builds on an Intel
 Mac — upstream argon2 has no darwin-x64 prebuild) — download
-`eyeofhorus-0.5.0-macos-arm64.tar.gz`, extract it, and run
+`eyeofhorus-0.6.0-macos-arm64.tar.gz`, extract it, and run
 `sudo ./install.sh` for a system install with launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`), or
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
@@ -131,10 +131,10 @@ A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 > test run on a real Mac, and they are unsigned/un-notarized until an Apple
 > Developer ID is available — Gatekeeper will warn on first open.
 
-Agent packages (`eyeofhorus-agent-0.5.0-linux-x64.tar.gz`,
-`eyeofhorus-agent_0.5.0_amd64.deb`,
-`eyeofhorus-agent-0.5.0-windows-x64-setup.exe`,
-`eyeofhorus-agent-0.5.0-macos-arm64.tar.gz` / `-macos-x64`) are
+Agent packages (`eyeofhorus-agent-0.6.0-linux-x64.tar.gz`,
+`eyeofhorus-agent_0.6.0_amd64.deb`,
+`eyeofhorus-agent-0.6.0-windows-x64-setup.exe`,
+`eyeofhorus-agent-0.6.0-macos-arm64.tar.gz` / `-macos-x64`) are
 self-contained with a bundled Node.js runtime; normally you deploy agents
 from the console's Deploy Agent flow, which binds each agent to its
 instance and license. See [`docs/AGENT.md`](docs/AGENT.md).
