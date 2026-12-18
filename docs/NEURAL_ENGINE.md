@@ -91,6 +91,32 @@ Sources, in order of authority:
 Retrain any time: `POST /api/neural/train` (admin, optional
 `{"bootstrap":"auto|off|on"}`) or offline with
 `npm run train:neural -- [--no-bootstrap] dataset.jsonl`.
+
+**Champion/challenger gate:** a retrain never silently replaces the serving
+model. The challenger is judged against the champion on the *same* held-out
+rows (real-only when ≥20 with both classes, otherwise the mixed test split,
+labelled `judgedOn`) and must not regress F1 / false-positive rate / recall /
+Brier beyond tolerances (`NEURAL_GATE_MAX_F1_REGRESSION` 0.02,
+`NEURAL_GATE_MAX_FPR_REGRESSION` 0.02, `NEURAL_GATE_MAX_RECALL_REGRESSION`
+0.05, `NEURAL_GATE_MAX_BRIER_REGRESSION` 0.05). A rejected challenger is
+retained (`GET /api/neural/models/challengers`), the champion keeps serving,
+and the decision with both metric sets is on the model card (`gate`) and in
+the action log. Admin `{"force":true}` overrides and is logged as forced.
+
+**Calibration:** raw MLP scores are Platt-scaled on the validation split;
+thresholds, test metrics and live scoring all use calibrated probabilities
+(raw score kept as `pEscalateRaw`/`pMaliciousRaw`). Model cards carry
+reliability reports (ECE, max calibration error, Brier, per-bin
+predicted-vs-observed) for validation/test/real-test. Severity calibration
+from real outcomes — analyst-confirmed escalation rate per assigned
+severity 1–10, with the 1–6 vs 7+ policy check — is at
+`GET /api/neural/calibration` (empty buckets reported empty).
+
+**Explanations:** every score carries a plain-language `explanation`
+(gradient×input factors with direction and distance from the training mean,
+plus the smallest single-feature counterfactual crossing the decision
+threshold, labelled model-level because guardrails may still floor
+severity). `POST /api/neural/explain` returns it for a record or file.
 Models are versioned (`v1`, `v2`, …); the last 5 replaced versions keep
 their weights as **rollback targets**
 (`POST /api/neural/models/:kind/rollback`, reversible). **Drift
@@ -98,7 +124,12 @@ monitoring** (`GET /api/neural/drift`) compares the rolling window of
 scored inputs against each card's training feature baseline (shift in
 training-std units; ≥1.0 drift, ≥0.5 watch, honest insufficient-data
 below 30 scored inputs) and audit-logs drift at most hourly. Weights +
-snapshots + samples + action log persist in the database.
+snapshots + samples + action log persist in the database. Drift reporting
+adds per-feature PSI vs the training baseline, prediction-above-threshold
+rate vs training positive rate, and **concept drift** (performance on labels
+recorded *after* the champion trained — never in-sample).
+`POST /api/neural/drift/check` snapshots drift history and, on drift, raises
+one deduped (24h/kind) severity-7+ alert + escalation so drift is acted on.
 
 ## API
 
@@ -128,6 +159,10 @@ and other Nova apps integrate.
 | `POST /api/neural/anomaly/scan` / `GET /api/neural/anomalies` | Behavioral anomaly scan |
 | `POST /api/neural/compliance/suggest` | Prioritized remediation suggestion for a compliance check (`checkId`) or free-form gap |
 | `POST /api/neural/enrich` | Local decision + optional labelled Gemini enrichment |
+| `POST /api/neural/drift/check` / `GET /api/neural/drift/history` | Record drift snapshot; raise deduped drift alert on drift |
+| `GET /api/neural/calibration` | Platt reliability + analyst-confirmed rate per severity 1–10 |
+| `GET /api/neural/models/challengers` | Gate-rejected challengers retained for inspection |
+| `POST /api/neural/explain` | Plain-language explanation + counterfactual for a record/file |
 
 Alert pipeline wiring: every alert created by ingestion is triaged in
 `createAlertFromEvent`. Severity ≤ 6 alerts are marked `AI-Triaged` /
@@ -145,6 +180,7 @@ outbound dispatch; severity ≥ 7 keep status `New` and escalate.
 | `NEURAL_BOOTSTRAP` | `auto` | `off` removes the synthetic seed immediately |
 | `NEURAL_BOOTSTRAP_MIN_REAL_PER_CLASS` | `100` | Real samples/class at which bootstrap fully phases out |
 | `GEMINI_API_KEY` | unset | Optional labelled enrichment only |
+| `NEURAL_GATE_MAX_*_REGRESSION` | 0.02/0.02/0.05/0.05 | Champion/challenger gate tolerances (F1/FPR/recall/Brier) |
 
 ## Honest limits
 

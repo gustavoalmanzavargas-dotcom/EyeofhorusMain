@@ -23,12 +23,16 @@ import {
 import { allDocs, gapsCsv, markdownToHtml } from './complianceDocs';
 import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
 import { getDb, getDbConfig } from './db/index';
+import { crossMapping, evidenceFreshness, evidenceTtlDays, scanRegressions } from './complianceDepth';
 
 export interface ComplianceContext {
   getSnapshot(): any;
   updateSystemConfig(patch: Record<string, any>): void;
   revokeApiKeys(ids: string[]): number;
   getAiClient(): any | null;
+  /** Called with alert-worthy PASS->FAIL regressions after a scan so the
+   *  console can raise a real alert (server.ts wires alert + dispatch). */
+  onRegression?: (regressions: any[], scan: any) => void;
 }
 
 type Status = 'PASS' | 'FAIL' | 'NOT_ASSESSED';
@@ -40,18 +44,19 @@ const na = (evidence: string, detail = ''): CheckResult => ({ status: 'NOT_ASSES
 // --- module state (persisted through server.ts snapshot kv.compliance) ---
 interface ComplianceState {
   scans: any[]; remediations: any[]; audit: any[]; attestations: any[];
-  docPacks: any[];
+  docPacks: any[]; regressions: any[];
   settings: { passwordMinLength: number; lastDocPackAt: string | null; lastBackupAt: string | null };
 }
 const freshState = (): ComplianceState => ({
-  scans: [], remediations: [], audit: [], attestations: [], docPacks: [],
+  scans: [], remediations: [], audit: [], attestations: [], docPacks: [], regressions: [],
   settings: { passwordMinLength: 8, lastDocPackAt: null, lastBackupAt: null },
 });
 let state: ComplianceState = freshState();
 export function getComplianceState(): ComplianceState { return state; }
 export function setComplianceState(v: any): void {
   if (!v || typeof v !== 'object') return;
-  state = { ...freshState(), ...v, settings: { ...freshState().settings, ...(v.settings || {}) } };
+  state = { ...freshState(), ...v, regressions: Array.isArray(v.regressions) ? v.regressions : [],
+    settings: { ...freshState().settings, ...(v.settings || {}) } };
 }
 export function clearComplianceState(): void { state = freshState(); }
 export function getPasswordMinLength(): number { return state.settings.passwordMinLength || 8; }
@@ -457,12 +462,16 @@ export async function runComplianceScan(ctx: ComplianceContext, frameworks: Fram
   const { results, host, snap } = await runChecks(ctx);
   const agents: any[] = snap.agents || [];
   const recent = agents.filter((a) => a.lastSeen && Date.now() - new Date(a.lastSeen).getTime() < 7 * 86400000).length;
+  const finishedAt = new Date().toISOString();
   const checks = CHECKS.map((def) => {
     const res = results.get(def.id) || na('Collector did not run for this check.');
-    return { ...def, status: res.status, evidence: res.evidence, detail: res.detail };
+    const ttl = evidenceTtlDays(def.severity);
+    return { ...def, status: res.status, evidence: res.evidence, detail: res.detail,
+      collectedAt: finishedAt, evidenceTtlDays: ttl,
+      evidenceExpiresAt: new Date(Date.parse(finishedAt) + ttl * 86400000).toISOString() };
   });
   const scan: any = {
-    id: crypto.randomUUID(), instanceId, startedAt, finishedAt: new Date().toISOString(),
+    id: crypto.randomUUID(), instanceId, startedAt, finishedAt,
     frameworks, checks,
     host: {
       hostname: os.hostname(), platform: process.platform, arch: process.arch,
@@ -476,6 +485,28 @@ export async function runComplianceScan(ctx: ComplianceContext, frameworks: Fram
   };
   scan.summary = summarize(frameworks, checks);
   scan.gaps = checks.filter((c) => c.status !== 'PASS' && frameworks.some((fw) => c.mappings[fw]));
+  // Regression detection vs the previous scan of this instance: PASS->FAIL
+  // is recorded, audit-logged, and alert-worthy regressions (critical/high)
+  // are handed to the console alert path -- compliance going backwards
+  // must page someone, not just change a dashboard number.
+  const previous = state.scans.find((x) => recInstance(x) === instanceId);
+  const diff = scanRegressions(previous, scan);
+  scan.regressions = diff.comparable ? diff.regressions : [];
+  scan.improvements = diff.comparable ? diff.improvements : [];
+  if (diff.comparable && diff.regressions.length) {
+    const record = { id: crypto.randomUUID(), instanceId, at: finishedAt, actor,
+      scanId: scan.id, previousScanId: previous.id,
+      regressions: diff.regressions, improvements: diff.improvements,
+      frameworkDeltas: diff.frameworkDeltas };
+    state.regressions.unshift(record);
+    state.regressions = state.regressions.slice(0, 100);
+    audit(actor, 'compliance.regression',
+      `${diff.regressions.length} regression(s) vs scan ${previous.id}: ` +
+      diff.regressions.map((r) => `${r.checkId} ${r.from}->${r.to}`).join(', '));
+    if (diff.alertWorthy.length && ctx.onRegression) {
+      try { ctx.onRegression(diff.alertWorthy, scan); } catch { /* alert path must not fail the scan */ }
+    }
+  }
   state.scans.unshift(scan);
   state.scans = state.scans.slice(0, 20);
   audit(actor, 'compliance.scan', `Scanned ${frameworks.join(', ')} on ${scan.host.hostname}: ${checks.filter((c) => c.status === 'PASS').length} PASS, ${checks.filter((c) => c.status === 'FAIL').length} FAIL, ${checks.filter((c) => c.status === 'NOT_ASSESSED').length} NOT ASSESSED.`);
@@ -626,6 +657,10 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
         summary: latest?.summary?.[f.id] || null,
       })),
       settings: state.settings,
+      freshness: evidenceFreshness({ latestScan: latest,
+        attestations: scopedAdd(req, state.attestations),
+        docPacks: scopedAdd(req, state.docPacks) }),
+      regressions: scopedAdd(req, state.regressions).slice(0, 20),
       aiConfigured: !!process.env.GEMINI_API_KEY,
       audit: scopedAdd(req, state.audit).slice(-50).reverse(),
       remediations: scopedAdd(req, state.remediations).slice(-50).reverse(),
@@ -737,6 +772,26 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     res.setHeader('Content-Disposition', `attachment; filename="${file}"`);
     res.type(file.endsWith('.html') ? 'text/html' : file.endsWith('.csv') ? 'text/csv' : 'text/markdown');
     res.send(fs.readFileSync(full, 'utf8'));
+  });
+
+  // Cross-framework mapping analytics + fix-leverage ranking.
+  app.get('/api/compliance/cross-mapping', (req: any, res: any) => {
+    res.json(crossMapping(scopedAdd(req, state.scans)[0] || null));
+  });
+
+  // Evidence freshness: stale PASS evidence is flagged, never silently
+  // relied on; historical scans are not mutated.
+  app.get('/api/compliance/freshness', (req: any, res: any) => {
+    res.json(evidenceFreshness({ latestScan: scopedAdd(req, state.scans)[0] || null,
+      attestations: scopedAdd(req, state.attestations),
+      docPacks: scopedAdd(req, state.docPacks) }));
+  });
+
+  // Scan-to-scan regressions (latest vs previous, plus recorded history).
+  app.get('/api/compliance/regressions', (req: any, res: any) => {
+    const scans = scopedAdd(req, state.scans);
+    res.json({ ...scanRegressions(scans[1] || null, scans[0] || null),
+      history: scopedAdd(req, state.regressions).slice(0, 50) });
   });
 
   // Real CSV export from the latest scan (replaces the old hardcoded
