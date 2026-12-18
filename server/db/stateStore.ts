@@ -51,6 +51,21 @@ const INSERT_CHUNK = 200; // stays well under SQL Server's parameter limit
 let writeQueue: Promise<void> = Promise.resolve();
 let pendingSnapshot: StateSnapshot | null = null;
 
+// Persist-queue metrics (phase 4D): real counters for /api/metrics.
+const persistMetrics = {
+  snapshotsQueued: 0, writesCompleted: 0, writesCoalesced: 0,
+  writeErrors: 0, lastWriteMs: 0, maxWriteMs: 0, totalWriteMs: 0,
+  queueDepth: 0, maxQueueDepth: 0, lastWriteAt: null as string | null,
+};
+export function getPersistMetrics() {
+  return {
+    ...persistMetrics,
+    avgWriteMs: persistMetrics.writesCompleted
+      ? Math.round((persistMetrics.totalWriteMs / persistMetrics.writesCompleted) * 10) / 10 : 0,
+    pendingSnapshot: pendingSnapshot !== null,
+  };
+}
+
 // --- Fingerprinting ---------------------------------------------------------
 
 const identityIds = new WeakMap<object, number>();
@@ -428,14 +443,27 @@ export function persistState(snapshot: StateSnapshot): Promise<void> {
     console.warn('[Eyeofhorus] Persist skipped: backup restore pending restart.');
     return Promise.resolve();
   }
+  if (pendingSnapshot) persistMetrics.writesCoalesced++;
   pendingSnapshot = snapshot;
+  persistMetrics.snapshotsQueued++;
+  persistMetrics.queueDepth++;
+  persistMetrics.maxQueueDepth = Math.max(persistMetrics.maxQueueDepth, persistMetrics.queueDepth);
   writeQueue = writeQueue.then(async () => {
+    persistMetrics.queueDepth = Math.max(0, persistMetrics.queueDepth - 1);
     const toWrite = pendingSnapshot;
     pendingSnapshot = null;
     if (!toWrite) return;
+    const t0 = Date.now();
     try {
       await writeSnapshot(toWrite);
+      const ms = Date.now() - t0;
+      persistMetrics.writesCompleted++;
+      persistMetrics.lastWriteMs = ms;
+      persistMetrics.totalWriteMs += ms;
+      persistMetrics.maxWriteMs = Math.max(persistMetrics.maxWriteMs, ms);
+      persistMetrics.lastWriteAt = new Date().toISOString();
     } catch (e) {
+      persistMetrics.writeErrors++;
       // Baseline was not advanced, so the next persist retries the diff
       // against the last durably-written state.
       console.error('[Eyeofhorus] Failed to persist state to database:', e);

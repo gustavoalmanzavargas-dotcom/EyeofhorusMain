@@ -139,3 +139,135 @@ entries; 678 checked UI strings). `scripts/i18n-check.mjs`
 table header lacks a Spanish entry, so new copy cannot silently ship
 English-only. Dynamic/server-supplied strings and technical examples
 (URLs, DNs, hashes, query syntax) intentionally stay as-is.
+
+## Phase 4D: proven scale + threat-intel depth (2026-12-18)
+
+### Multi-agent simulation + sustained ingest
+
+`scripts/agent-simulation.mjs` (`npm run agent-sim`) enrolls N simulated
+agents through the real enrollment route (server-issued per-agent keys),
+runs concurrent heartbeat rounds, per-agent ingest, a sustained batch
+ingest window, and console reads. Measured on the shared sandbox VM
+(SQLite, 120 agents, concurrency 30, batch 50, 20 s sustained; absolutes
+indicative, before/after delta is the signal). "Before" is v0.5.0
+(`aa5fe79`); "after" is this phase. Zero request errors in both runs
+(the before-run's only errors were `GET /api/metrics` 404s — the endpoint
+did not exist yet).
+
+| Phase | Before | After |
+|---|---|---|
+| Enroll x120 | 99.6/s, p50 83.5 ms | 152.8/s, p50 57.8 ms |
+| Heartbeat x120 @30 (3 rounds) | 150–226/s, p50 86–157 ms | 726–1,082/s, p50 15–21 ms |
+| Agent ingest 5 ev/agent x120 | 121 ev/s, p50 297 ms/req | 181 ev/s, p50 212 ms/req |
+| Sustained ingest batch 50, 20 s | 383 ev/s, p50 896 ms/req | 899 ev/s, p50 389 ms/req |
+| GET /api/metrics x20 | 404 (did not exist) | p50 7.4 ms |
+
+Note: dashboard reads are not compared — the after-run ingested ~2.3x
+more events in the sustained window, so its store was larger.
+
+### Bottlenecks found and fixed
+
+1. **Retention scan on every event.** `pruneRetention()` walked every
+   stored event with `Date.parse` inside each `ingestEvent` call.
+   Now throttled (≤1/min on the ingest path), scheduled
+   (`retentionIntervalHours`, default 24), forced on config change /
+   manual run, and a single partition pass.
+2. **Heartbeat write-through.** Every heartbeat waited for a full
+   state-diff persist before responding. Heartbeats (liveness only) now
+   persist via the coalesced scheduled save (≤1 s behind; a crash loses
+   at most the last second of lastSeen/telemetry, never acknowledged
+   work). Enrollment and all other mutations keep write-through.
+3. **IOC match recording** rewrote the whole persisted IOC set per
+   matched event; records are now coalesced for up to 2 s. The IOC
+   match index is rebuilt only when the IOC set changes, not per
+   status/list call.
+4. **CIDR matching** was a linear scan over 1,763 Spamhaus netblocks
+   per event (retro-hunt over 10,000 events took ~a minute). CIDRs are
+   now sorted intervals with binary search + prefix-max-end walk-back;
+   the same E2E (two retro-hunts over 10,000 events at 15.6k IOCs)
+   completes in ~9 s total.
+
+### Backpressure + metrics
+
+- Ingest admission control (`server/scale.ts`): `INGEST_MAX_CONCURRENT`
+  (default 32), `INGEST_MAX_QUEUE` (256), `INGEST_QUEUE_TIMEOUT_MS`
+  (10,000). Overflow gets `429` + `Retry-After: 2` with queue metrics in
+  the body. The slot is held until the response finishes (including the
+  persist wait). Honest limit: the pipeline itself is synchronous on one
+  thread, so at default limits the queue rarely forms — the limiter is
+  the guardrail for persist-bound bursts and tuned-down limits; its
+  admit/queue/reject/timeout logic is unit-verified.
+- `GET /api/metrics`: ingest queue (in-flight, depth, admitted,
+  rejected full/timeout, max depth, avg wait), per-event pipeline
+  latency histogram (bucket p50/p95/p99 labelled approximate), persist
+  write-queue counters (queued/coalesced/completed/errors, avg/max
+  write ms), ingestion counters by source, store sizes vs caps,
+  retention state, process memory/uptime.
+
+### Retention + archival job
+
+Config: `logRetentionDays` (existing), `retentionArchiveEnabled`
+(default true), `retentionIntervalHours` (default 24) via
+`PUT /api/config`. Pruned events are appended to
+`$EVENT_ARCHIVE_DIR/events-YYYY-MM-DD.ndjson` (default
+`./data/event-archive/`) with a SHA-256 manifest
+(`manifest.ndjson`) **before** removal; if the archive write fails,
+nothing is pruned and the error is returned. `POST
+/api/data-health/retention/run` forces a run; `GET
+/api/data-health/retention` reports last run + archive inventory.
+Verified E2E: 10-day-old event archived (manifest + sha256), removed
+from the store, archive totals recorded.
+
+### DB index/query audit
+
+Hot paths audited with SQLite `EXPLAIN QUERY PLAN` at 20,416 document
+rows: state load (`documents ORDER BY collection, sort_order`) uses
+`documents_collection_order_idx`; diff deletes (`collection + id IN`)
+use the PK; `app_state` by key uses its PK; auth by email/id covered.
+Migration `004_scale_indexes` adds `documents(collection, updated_at)`
+(recency/verification queries) and `auth_users(created_at)` (operator
+list ordering) — both verified index-backed after migration. No index
+on the JSON `data` payload by design: the read model is in-memory, and
+a payload index would only tax writes.
+
+### Threat-intel depth
+
+- New keyless feeds, each verified live 2026-12-18 (counts from the
+  live refresh): OpenPhish (600 url+host IOCs), Spamhaus DROP (1,763
+  CIDR netblocks), ipsum level 3 (5,000 IPs, capped), Tor bulk exit
+  list (1,349 IPs, MEDIUM, labelled anonymity context — not proof of
+  malice), CISA KEV (1,853 CVEs). Combined with existing feeds the
+  store held 15,632 IOCs (11,433 ip / 1,763 cidr / 1,854 cve / 300 url /
+  282 domain). URLhaus/ThreatFox/MalwareBazaar remain honestly
+  `not-configured` without an abuse.ch Auth-Key.
+- New IOC types `cidr` (any IP inside the netblock matches) and `cve`
+  (telemetry naming the CVE matches), manual import included.
+- Aging/decay + confidence: computed per IOC (source reliability base +
+  corroboration across feeds + observed hits, decayed by age since
+  last seen; `decayHalfLifeDays` default 14, `minConfidence` gate
+  default 0 — both via `POST /api/threat-feed/config`). Status reports
+  aging + confidence buckets; the IOC list carries
+  confidence/ageDays/decayFactor. Expired IOCs score 0 and never match.
+- Retro-hunt: `POST /api/threat-feed/retro-hunt {days, limit}` matches
+  current IOCs against historical stored events and alerts
+  (*Threat Intel IOC Match (retro-hunt)*, rule 90601) only for events
+  not already IOC-alerted — idempotent on re-run (verified).
+- STIX 2.1 sharing export: `GET /api/threat-feed/export/stix`
+  (`?type=&minConfidence=&limit=`) generates a bundle from real stored
+  IOCs only — indicators with STIX patterns (incl. CIDR `ISSUBSET`),
+  computed confidence, validity window, source references; CVEs as
+  vulnerability objects. `scripts/scale-intel-test.mjs` is the E2E
+  (22 checks + 7 live-feed checks, all passing).
+
+### Honest limits
+
+- Still single-instance, in-memory read model, 50,000-event cap.
+  ~900 ev/s sustained batch ingest and ~1,000 heartbeats/s are proven
+  on SQLite/shared VM; PostgreSQL was not load-measured in this phase,
+  and neither was a real 100+ host fleet (agents are simulated through
+  the real API with real keys, but from one host/IP — raise
+  `RATE_LIMIT_API_MAX` for single-IP fleets behind NAT).
+- Intel is public-feed depth, not a proprietary/global intel network;
+  Tor exits and ipsum entries are context signals with lower base
+  confidence, and confidence is a transparent heuristic, not a
+  calibrated probability.

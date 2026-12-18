@@ -24,19 +24,20 @@
 import { KvStore, uid, nowIso, cleanStr } from './suitesStore';
 import { safeFetch, readBodyCapped } from './security';
 
-export type IocType = 'ip' | 'domain' | 'url' | 'sha256' | 'md5';
+export type IocType = 'ip' | 'domain' | 'url' | 'sha256' | 'md5' | 'cidr' | 'cve';
 export interface Ioc {
   id: string; type: IocType; value: string; source: string;
   threatType: string; malwareFamily: string; severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
   firstSeenAt: string; lastSeenAt: string; expiresAt: string | null;
   referenceUrl: string; hits: number; lastHitAt: string | null;
+  sources?: string[]; // every feed that corroborated this IOC
   geo?: { country: string; countryCode: string; city: string; lat: number | null; lng: number | null; asn: string; org: string };
   port?: number | null; reporter?: string; attackReportsCount?: number;
 }
 interface FeedState {
   iocs: Ioc[];
   matches: any[];
-  config: { abuseChAuthKey: string; ttlDays: number };
+  config: { abuseChAuthKey: string; ttlDays: number; decayHalfLifeDays?: number; minConfidence?: number };
   feeds: Record<string, { lastRefreshAt: string | null; lastOkAt: string | null; lastError: string | null; count: number }>;
 }
 
@@ -46,16 +47,44 @@ const store = new KvStore<FeedState>('threat_feed_v1', () => ({
   feeds: {},
 }));
 
-const MAX_IOCS = 20000;
+const MAX_IOCS = 50000;
 const keyOf = (type: string, value: string) => `${type}:${value.toLowerCase()}`;
 // In-memory match index rebuilt from persisted state; ingest is synchronous.
 let index = new Map<string, Ioc>();
 let indexReady = false;
+let cidrIndex: Array<{ ioc: Ioc; start: number; end: number }> = [];
+let cidrPrefixMaxEnd: number[] = [];
+let cachedConfig: FeedState['config'] = { abuseChAuthKey: '', ttlDays: 30 };
+let indexVersion = 0;
+let builtVersion = -1;
+function rebuildIndex(s: FeedState) {
+  index = new Map(s.iocs.map((i) => [keyOf(i.type, i.value), i]));
+  // CIDR intervals sorted by network start for binary-search matching:
+  // a linear scan over 1,700+ Spamhaus netblocks per event made
+  // retro-hunt (10k events) take ~a minute.
+  cidrIndex = s.iocs.filter((i) => i.type === 'cidr').flatMap((ioc) => {
+    const [net, bitsRaw] = ioc.value.split('/');
+    const start0 = ipv4ToInt(net);
+    const bits = Number(bitsRaw);
+    if (start0 === null || !(bits >= 0 && bits <= 32)) return [];
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    const start = (start0 & mask) >>> 0;
+    return [{ ioc, start, end: (start | (~mask >>> 0)) >>> 0 }];
+  }).sort((a, b) => a.start - b.start);
+  cidrPrefixMaxEnd = [];
+  for (const c of cidrIndex)
+    cidrPrefixMaxEnd.push(Math.max(c.end, cidrPrefixMaxEnd[cidrPrefixMaxEnd.length - 1] || 0));
+  cachedConfig = s.config;
+  indexReady = true;
+  builtVersion = indexVersion;
+}
 
 async function loadIndex(): Promise<FeedState> {
   const s = await store.load();
-  index = new Map(s.iocs.map((i) => [keyOf(i.type, i.value), i]));
-  indexReady = true;
+  // Rebuilding a 10k+ entry Map on every status/list call was pure waste;
+  // only rebuild when the IOC set actually changed (upsert/delete bump).
+  if (builtVersion !== indexVersion || !indexReady) rebuildIndex(s);
+  else cachedConfig = s.config;
   return s;
 }
 // Warm the index at boot so the first ingested events can already match
@@ -74,6 +103,12 @@ export function normalizeIocValue(type: IocType, raw: string): string | null {
   if (type === 'url') { try { const u = new URL(v); return /^https?:$/.test(u.protocol) ? v : null; } catch { return null; } }
   if (type === 'sha256') return /^[a-f0-9]{64}$/i.test(v) ? v.toLowerCase() : null;
   if (type === 'md5') return /^[a-f0-9]{32}$/i.test(v) ? v.toLowerCase() : null;
+  if (type === 'cidr') {
+    const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(v);
+    if (!m || Number(m[2]) > 32 || m[1].split('.').some((o) => Number(o) > 255)) return null;
+    return `${m[1]}/${Number(m[2])}`;
+  }
+  if (type === 'cve') return /^CVE-\d{4}-\d{4,}$/i.test(v) ? v.toUpperCase() : null;
   return null;
 }
 export function detectIocType(raw: string): IocType | null {
@@ -82,6 +117,8 @@ export function detectIocType(raw: string): IocType | null {
   if (/^https?:\/\//i.test(v)) return 'url';
   if (/^[a-f0-9]{64}$/i.test(v)) return 'sha256';
   if (/^[a-f0-9]{32}$/i.test(v)) return 'md5';
+  if (/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(v)) return 'cidr';
+  if (/^CVE-\d{4}-\d{4,}$/i.test(v)) return 'cve';
   if (normalizeIocValue('domain', v)) return 'domain';
   return null;
 }
@@ -99,6 +136,9 @@ function upsertIocs(s: FeedState, incoming: Array<Partial<Ioc> & { type: IocType
     const existing = byKey.get(k);
     if (existing) {
       existing.lastSeenAt = now;
+      const srcs = new Set(existing.sources || [existing.source]);
+      if (inc.source) srcs.add(inc.source);
+      existing.sources = [...srcs];
       if (expiresAt) existing.expiresAt = expiresAt;
       if (inc.geo) existing.geo = inc.geo;
       if (inc.malwareFamily) existing.malwareFamily = inc.malwareFamily;
@@ -109,6 +149,7 @@ function upsertIocs(s: FeedState, incoming: Array<Partial<Ioc> & { type: IocType
         threatType: inc.threatType || '', malwareFamily: inc.malwareFamily || '',
         severity: inc.severity || 'HIGH', firstSeenAt: now, lastSeenAt: now,
         expiresAt, referenceUrl: inc.referenceUrl || '', hits: 0, lastHitAt: null,
+        sources: [inc.source || 'manual'],
         geo: inc.geo, port: inc.port ?? null, reporter: inc.reporter,
         attackReportsCount: inc.attackReportsCount,
       };
@@ -120,9 +161,37 @@ function upsertIocs(s: FeedState, incoming: Array<Partial<Ioc> & { type: IocType
   s.iocs = s.iocs.filter((i) => !i.expiresAt || Date.parse(i.expiresAt) > nowMs);
   if (s.iocs.length > MAX_IOCS)
     s.iocs = s.iocs.sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt)).slice(0, MAX_IOCS);
-  index = new Map(s.iocs.map((i) => [keyOf(i.type, i.value), i]));
-  indexReady = true;
+  indexVersion++;
+  rebuildIndex(s);
   return { added, updated, total: s.iocs.length };
+}
+
+// --- IOC aging / decay + confidence -----------------------------------------
+// Confidence is computed, never stored/fabricated: a per-source reliability
+// base, +corroboration from independent feeds, +observed hits, decayed by
+// age since last seen with a configurable half-life (default 14 days).
+// Manual IOCs start highest (operator asserted); Tor exits are context,
+// not malice, so they start low. Expired IOCs score 0 and never match.
+const SOURCE_BASE: Array<[RegExp, number]> = [
+  [/manual/i, 90], [/Feodo/i, 90], [/Spamhaus/i, 85], [/URLhaus|ThreatFox|MalwareBazaar/i, 85],
+  [/CISA/i, 85], [/OpenPhish/i, 80], [/Emerging Threats/i, 75], [/DShield|SANS/i, 70],
+  [/blocklist\.de/i, 65], [/ipsum/i, 65], [/Tor/i, 40],
+];
+export function iocConfidence(ioc: Ioc, nowMs = Date.now()): {
+  confidence: number; ageDays: number; decayFactor: number; base: number; corroborations: number;
+} {
+  const halfLife = Math.max(1, Number(cachedConfig.decayHalfLifeDays) || 14);
+  const ageDays = Math.max(0, (nowMs - Date.parse(ioc.lastSeenAt || ioc.firstSeenAt)) / 864e5);
+  const decayFactor = Math.pow(0.5, ageDays / halfLife);
+  const base = SOURCE_BASE.find(([re]) => re.test(ioc.source))?.[1] ?? 60;
+  const corroborations = Math.max(1, (ioc.sources || [ioc.source]).length);
+  const corroborationBonus = Math.min(15, (corroborations - 1) * 7);
+  const hitBonus = Math.min(10, (ioc.hits || 0) * 2);
+  const expired = ioc.expiresAt ? Date.parse(ioc.expiresAt) <= nowMs : false;
+  const confidence = expired ? 0
+    : Math.max(1, Math.min(100, Math.round((base + corroborationBonus + hitBonus) * decayFactor)));
+  return { confidence, ageDays: Math.round(ageDays * 10) / 10,
+    decayFactor: Math.round(decayFactor * 1000) / 1000, base, corroborations };
 }
 
 async function fetchJson(url: string, init: RequestInit = {}, maxBytes = 8_000_000): Promise<any> {
@@ -266,6 +335,94 @@ export async function refreshThreatFeeds(): Promise<RefreshResult> {
     return n;
   });
 
+  // Additional free, keyless feeds (each verified live 2026-12-18):
+  // OpenPhish phishing URLs, Spamhaus DROP hijacked netblocks (CIDR),
+  // ipsum aggregated IP blacklist (level 3 = on >=3 source lists),
+  // Tor bulk exit list (anonymity context, labelled as such, MEDIUM),
+  // CISA KEV known-exploited CVEs (matched when telemetry names a CVE).
+  await run('openphish', async () => {
+    const res = await safeFetch('https://openphish.com/feed.txt', {
+      headers: { 'User-Agent': 'Eyeofhorus-ThreatFeed' }, signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} from openphish.com`);
+    const text = await readBodyCapped(res, 4_000_000);
+    let n = 0;
+    for (const line of text.split(/\r?\n/)) {
+      const url = line.trim();
+      if (!/^https?:\/\//i.test(url)) continue;
+      incoming.push({ type: 'url', value: url, source: 'OpenPhish',
+        threatType: 'Phishing', malwareFamily: 'OpenPhish verified phishing URL', severity: 'HIGH',
+        referenceUrl: 'https://openphish.com/' });
+      n++;
+      try {
+        const host = new URL(url).hostname;
+        const hostType = detectIocType(host);
+        if (hostType === 'ip' || hostType === 'domain') {
+          incoming.push({ type: hostType, value: host, source: 'OpenPhish',
+            threatType: 'Phishing', malwareFamily: 'OpenPhish phishing host', severity: 'HIGH',
+            referenceUrl: 'https://openphish.com/' });
+          n++;
+        }
+      } catch { /* url IOC already recorded */ }
+      if (n >= 1000) break;
+    }
+    return n;
+  });
+  await run('spamhaus-drop', async () => {
+    const res = await safeFetch('https://www.spamhaus.org/drop/drop.txt', {
+      headers: { 'User-Agent': 'Eyeofhorus-ThreatFeed' }, signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} from spamhaus.org`);
+    const text = await readBodyCapped(res, 4_000_000);
+    let n = 0;
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^(\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2})\s*;\s*(\S+)?/.exec(line.trim());
+      if (!m) continue;
+      incoming.push({ type: 'cidr', value: m[1], source: 'Spamhaus DROP',
+        threatType: 'Hijacked Netblock', severity: 'HIGH',
+        malwareFamily: `Spamhaus DROP ${m[2] || ''}`.trim(),
+        referenceUrl: 'https://www.spamhaus.org/drop/' });
+      if (++n >= 3000) break;
+    }
+    return n;
+  });
+  await run('ipsum', () => textFeed(
+    'https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt',
+    'ipsum (level 3)', 'Blacklisted IP', 'ipsum aggregated blacklist (>=3 source lists)'));
+  await run('tor-exit', async () => {
+    const res = await safeFetch('https://check.torproject.org/torbulkexitlist', {
+      headers: { 'User-Agent': 'Eyeofhorus-ThreatFeed' }, signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} from check.torproject.org`);
+    const text = await readBodyCapped(res, 4_000_000);
+    let n = 0;
+    for (const line of text.split(/\r?\n/)) {
+      const ip = line.trim();
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) continue;
+      incoming.push({ type: 'ip', value: ip, source: 'Tor Project exit list',
+        threatType: 'Tor Exit Node', severity: 'MEDIUM',
+        malwareFamily: 'Tor exit node (anonymity context, not proof of malice)',
+        referenceUrl: 'https://check.torproject.org/torbulkexitlist' });
+      if (++n >= 3000) break;
+    }
+    return n;
+  });
+  await run('cisa-kev', async () => {
+    const data = await fetchJson(
+      'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',
+      {}, 8_000_000);
+    let n = 0;
+    for (const v of data?.vulnerabilities || []) {
+      if (!v?.cveID) continue;
+      incoming.push({ type: 'cve', value: v.cveID, source: 'CISA KEV',
+        threatType: 'Known Exploited Vulnerability', severity: 'HIGH',
+        malwareFamily: `${v.vendorProject || ''} ${v.product || ''} — ${v.vulnerabilityName || ''}`.trim(),
+        referenceUrl: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog' });
+      if (++n >= 3000) break;
+    }
+    return n;
+  });
+
   // Credential-gated abuse.ch feeds (Auth-Key). Without a key: honest
   // not-configured, no request made, no data invented.
   if (!authKey) {
@@ -330,6 +487,12 @@ export async function refreshThreatFeeds(): Promise<RefreshResult> {
   return { ok: anyOk, ...result, feeds };
 }
 
+function ipv4ToInt(ip: string): number | null {
+  const parts = String(ip || '').split('.');
+  if (parts.length !== 4 || parts.some((o) => !/^\d{1,3}$/.test(o) || Number(o) > 255)) return null;
+  return parts.reduce((acc, o) => ((acc << 8) | Number(o)) >>> 0, 0);
+}
+
 /** Synchronous IOC match for the ingestion pipeline. Returns matched IOCs. */
 export function matchEventIocs(event: any): Ioc[] {
   if (!indexReady || index.size === 0) return [];
@@ -348,6 +511,8 @@ export function matchEventIocs(event: any): Ioc[] {
   for (const m of msg.match(/\b[a-f0-9]{64}\b/gi) || []) push('sha256', m);
   for (const m of msg.match(/\b(?:[a-z0-9-]+\.)+(?:com|net|org|info|xyz|top|io|ru|su|click|zip|mov)\b/gi) || [])
     push('domain', m);
+  for (const m of msg.match(/\bCVE-\d{4}-\d{4,}\b/gi) || []) push('cve', m);
+  if (event.cve) push('cve', event.cve);
   const hits: Ioc[] = [];
   const seen = new Set<string>();
   for (const [type, raw] of candidates) {
@@ -364,13 +529,56 @@ export function matchEventIocs(event: any): Ioc[] {
     if (ioc.expiresAt && Date.parse(ioc.expiresAt) <= nowMs) continue;
     seen.add(ioc.id); hits.push(ioc);
   }
-  return hits;
+  // CIDR IOCs (e.g. Spamhaus DROP netblocks) match any IP inside them.
+  if (cidrIndex.length) {
+    const ips = candidates.filter(([t]) => t === 'ip').map(([, v]) => v);
+    for (const rawIp of ips) {
+      const ipNum = ipv4ToInt(rawIp);
+      if (ipNum === null) continue;
+      // Binary search: last interval with start <= ip, then walk back
+      // over the few overlapping intervals whose end still covers ip.
+      let lo = 0, hi = cidrIndex.length - 1, at = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (cidrIndex[mid].start <= ipNum) { at = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      for (let i = at; i >= 0 && cidrPrefixMaxEnd[i] >= ipNum; i--) {
+        const { ioc, start, end } = cidrIndex[i];
+        if (ipNum < start || ipNum > end) continue;
+        if (seen.has(ioc.id)) continue;
+        if (ioc.expiresAt && Date.parse(ioc.expiresAt) <= nowMs) continue;
+        seen.add(ioc.id); hits.push(ioc);
+      }
+    }
+  }
+  const minConfidence = Number(cachedConfig.minConfidence) || 0;
+  return minConfidence > 0
+    ? hits.filter((h) => iocConfidence(h, nowMs).confidence >= minConfidence)
+    : hits;
 }
 
 /** Record a match (hit count + match log) without blocking ingestion. */
+// Match records are coalesced for up to 2s: store.mutate() rewrites the
+// whole persisted IOC set, so one write per matched event would make
+// intel matching the ingest bottleneck at 10k+ IOCs.
+let pendingMatches: Array<{ event: any; hits: Ioc[] }> = [];
+let matchFlushTimer: any = null;
 export function recordIocMatches(event: any, hits: Ioc[]) {
   if (!hits.length) return;
-  store.mutate((s) => {
+  pendingMatches.push({ event, hits });
+  if (matchFlushTimer) return;
+  matchFlushTimer = setTimeout(() => {
+    matchFlushTimer = null;
+    const batch = pendingMatches;
+    pendingMatches = [];
+    store.mutate((s) => {
+      for (const { event: ev, hits: hs } of batch) recordMatchesInto(s, ev, hs);
+    }).catch((e) => console.warn('[ThreatFeed] match record failed:', e?.message || e));
+  }, 2000);
+  matchFlushTimer.unref?.();
+}
+function recordMatchesInto(s: FeedState, event: any, hits: Ioc[]) {
+  {
     for (const hit of hits) {
       const stored = s.iocs.find((i) => i.id === hit.id);
       if (stored) { stored.hits = (stored.hits || 0) + 1; stored.lastHitAt = nowIso(); }
@@ -383,7 +591,7 @@ export function recordIocMatches(event: any, hits: Ioc[]) {
       });
     }
     s.matches = s.matches.slice(0, 1000);
-  }).catch((e) => console.warn('[ThreatFeed] match record failed:', e?.message || e));
+  }
 }
 
 export async function threatFeedStatus() {
@@ -391,12 +599,30 @@ export async function threatFeedStatus() {
   const byType: Record<string, number> = {};
   const bySource: Record<string, number> = {};
   for (const i of s.iocs) { byType[i.type] = (byType[i.type] || 0) + 1; bySource[i.source] = (bySource[i.source] || 0) + 1; }
+  const nowMs = Date.now();
+  const aging = { fresh0to1d: 0, age1to7d: 0, age7to30d: 0, older30d: 0, expired: 0 };
+  const confidenceBuckets = { high80plus: 0, medium50to79: 0, low1to49: 0, zero: 0 };
+  for (const i of s.iocs) {
+    const c = iocConfidence(i, nowMs);
+    if (c.confidence === 0) aging.expired++;
+    else if (c.ageDays <= 1) aging.fresh0to1d++;
+    else if (c.ageDays <= 7) aging.age1to7d++;
+    else if (c.ageDays <= 30) aging.age7to30d++;
+    else aging.older30d++;
+    if (c.confidence >= 80) confidenceBuckets.high80plus++;
+    else if (c.confidence >= 50) confidenceBuckets.medium50to79++;
+    else if (c.confidence >= 1) confidenceBuckets.low1to49++;
+    else confidenceBuckets.zero++;
+  }
   return {
     totalIocs: s.iocs.length, byType, bySource, feeds: s.feeds,
     matches: s.matches.length,
     abuseChConfigured: !!(process.env.ABUSE_CH_AUTH_KEY || s.config.abuseChAuthKey),
     ttlDays: s.config.ttlDays,
-    limits: 'Public feeds (Feodo, SANS DShield, Emerging Threats, blocklist.de) need outbound HTTPS. URLhaus/ThreatFox/MalwareBazaar need an abuse.ch Auth-Key (not-configured without one). IOCs expire after ttlDays unless manual/no-expiry.',
+    decayHalfLifeDays: Number(s.config.decayHalfLifeDays) || 14,
+    minConfidence: Number(s.config.minConfidence) || 0,
+    aging, confidenceBuckets,
+    limits: 'Keyless feeds (Feodo, SANS DShield, Emerging Threats, blocklist.de, OpenPhish, Spamhaus DROP, ipsum, Tor exit list, CISA KEV) need outbound HTTPS. URLhaus/ThreatFox/MalwareBazaar need an abuse.ch Auth-Key (not-configured without one). IOCs expire after ttlDays unless manual/no-expiry; confidence decays with age (half-life configurable).',
   };
 }
 
@@ -448,13 +674,77 @@ export async function persistedStats() {
     error: errors.length ? errors.join('; ') : null,
     verifiedSources: ['abuse.ch Feodo Tracker', 'abuse.ch URLhaus', 'SANS Internet Storm Center (DShield)',
       'abuse.ch URLhaus (Auth-Key)', 'abuse.ch ThreatFox (Auth-Key)', 'abuse.ch MalwareBazaar (Auth-Key)',
-      'Emerging Threats compromised-ips', 'blocklist.de'],
+      'Emerging Threats compromised-ips', 'blocklist.de', 'OpenPhish',
+      'Spamhaus DROP', 'ipsum (level 3)', 'Tor Project exit list', 'CISA KEV'],
     iocMatches: s.matches.length,
   };
 }
 
+// --- STIX 2.1 export ----------------------------------------------------------
+// Bundle generated only from real stored IOCs. Indicators carry the STIX
+// pattern for their type, computed confidence, first/last seen validity,
+// and source external references. CVEs export as vulnerability objects.
+import crypto from 'crypto';
+function stixId(kind: string, seed: string): string {
+  const h = crypto.createHash('sha256').update(`${kind}:${seed}`).digest('hex');
+  return `${kind}--${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+const stixEscape = (v: string) => v.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+export function buildStixBundle(iocs: Ioc[], opts: { minConfidence?: number } = {}) {
+  const now = nowIso();
+  const objects: any[] = [{
+    type: 'identity', spec_version: '2.1', id: stixId('identity', 'eyeofhorus'),
+    created: now, modified: now, name: 'Eyeofhorus Threat Feed',
+    identity_class: 'system',
+    description: 'IOCs aggregated by this Eyeofhorus instance from public feeds and operator imports; see each indicator external_references for its source.',
+  }];
+  let skipped = 0;
+  for (const ioc of iocs) {
+    const { confidence } = iocConfidence(ioc);
+    if (confidence <= 0 || confidence < (opts.minConfidence || 0)) { skipped++; continue; }
+    if (ioc.type === 'cve') {
+      objects.push({
+        type: 'vulnerability', spec_version: '2.1', id: stixId('vulnerability', ioc.value),
+        created: ioc.firstSeenAt, modified: ioc.lastSeenAt,
+        name: ioc.value, description: ioc.malwareFamily || ioc.threatType || '',
+        external_references: [{ source_name: ioc.source, external_id: ioc.value,
+          ...(ioc.referenceUrl ? { url: ioc.referenceUrl } : {}) }],
+      });
+      continue;
+    }
+    const pattern =
+      ioc.type === 'ip' ? `[ipv4-addr:value = '${stixEscape(ioc.value)}']` :
+      ioc.type === 'cidr' ? `[ipv4-addr:value ISSUBSET '${stixEscape(ioc.value)}']` :
+      ioc.type === 'domain' ? `[domain-name:value = '${stixEscape(ioc.value)}']` :
+      ioc.type === 'url' ? `[url:value = '${stixEscape(ioc.value)}']` :
+      ioc.type === 'sha256' ? `[file:hashes.'SHA-256' = '${stixEscape(ioc.value)}']` :
+      `[file:hashes.MD5 = '${stixEscape(ioc.value)}']`;
+    objects.push({
+      type: 'indicator', spec_version: '2.1', id: stixId('indicator', `${ioc.type}:${ioc.value}`),
+      created: ioc.firstSeenAt, modified: ioc.lastSeenAt,
+      name: `${ioc.type} ${ioc.value}`,
+      description: [ioc.threatType, ioc.malwareFamily].filter(Boolean).join(' — '),
+      indicator_types: ['malicious-activity'],
+      pattern, pattern_type: 'stix', pattern_version: '2.1',
+      valid_from: ioc.firstSeenAt,
+      ...(ioc.expiresAt ? { valid_until: ioc.expiresAt } : {}),
+      confidence,
+      labels: [ioc.severity.toLowerCase(), ...(ioc.sources || [ioc.source])],
+      external_references: [{ source_name: ioc.source,
+        ...(ioc.referenceUrl ? { url: ioc.referenceUrl } : {}) }],
+    });
+  }
+  return {
+    bundle: { type: 'bundle', id: stixId('bundle', `${now}:${objects.length}`), objects },
+    exported: objects.length - 1, skipped,
+  };
+}
+
 // --- Routes -----------------------------------------------------------------
-export function registerThreatFeedRoutes(app: any, ctx: { audit: (req: any, a: string, d?: string) => void }) {
+export function registerThreatFeedRoutes(app: any, ctx: {
+  audit: (req: any, a: string, d?: string) => void;
+  retroHunt?: (req: any, opts: { days: number; limit: number }) => Promise<any>;
+}) {
   const requireOperator = (req: any, res: any) =>
     req.auth?.role === 'viewer' ? (res.status(403).json({ error: 'Forbidden: viewer role is read-only' }), false) : true;
 
@@ -466,7 +756,9 @@ export function registerThreatFeedRoutes(app: any, ctx: { audit: (req: any, a: s
     const list = s.iocs
       .filter((i) => (!type || i.type === type) && (!q || i.value.toLowerCase().includes(q) || i.malwareFamily.toLowerCase().includes(q)))
       .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
-    res.json({ total: list.length, iocs: list.slice(0, limit) });
+    res.json({ total: list.length, iocs: list.slice(0, limit).map((i) => ({
+      ...i, ...iocConfidence(i),
+    })) });
   });
   app.get('/api/threat-feed/matches', async (req: any, res: any) => {
     const s = await loadIndex();
@@ -486,6 +778,10 @@ export function registerThreatFeedRoutes(app: any, ctx: { audit: (req: any, a: s
     await store.mutate((s) => {
       if (typeof req.body?.abuseChAuthKey === 'string') s.config.abuseChAuthKey = req.body.abuseChAuthKey.trim();
       if (Number(req.body?.ttlDays) > 0) s.config.ttlDays = Math.min(365, Number(req.body.ttlDays));
+      if (Number(req.body?.decayHalfLifeDays) > 0)
+        s.config.decayHalfLifeDays = Math.min(365, Number(req.body.decayHalfLifeDays));
+      if (req.body?.minConfidence !== undefined)
+        s.config.minConfidence = Math.max(0, Math.min(100, Number(req.body.minConfidence) || 0));
     });
     ctx.audit(req, 'threat-feed.config', 'updated (secret value not logged)');
     res.json(await threatFeedStatus());
@@ -497,7 +793,7 @@ export function registerThreatFeedRoutes(app: any, ctx: { audit: (req: any, a: s
     const items: Array<Partial<Ioc> & { type: IocType; value: string }> = [];
     const rejected: string[] = [];
     const addOne = (rawValue: any, rawType?: any, extra: any = {}) => {
-      const type = (['ip', 'domain', 'url', 'sha256', 'md5'].includes(rawType) ? rawType : detectIocType(String(rawValue || ''))) as IocType | null;
+      const type = (['ip', 'domain', 'url', 'sha256', 'md5', 'cidr', 'cve'].includes(rawType) ? rawType : detectIocType(String(rawValue || ''))) as IocType | null;
       const value = type ? normalizeIocValue(type, String(rawValue || '')) : null;
       if (!type || !value) { rejected.push(String(rawValue).slice(0, 120)); return; }
       items.push({ type, value, source: extra.source || 'manual',
@@ -516,7 +812,7 @@ export function registerThreatFeedRoutes(app: any, ctx: { audit: (req: any, a: s
     } else {
       addOne(req.body?.value, req.body?.type, req.body || {});
     }
-    if (!items.length) return res.status(400).json({ error: 'No valid IOCs supplied (ip/domain/url/sha256/md5).', rejected });
+    if (!items.length) return res.status(400).json({ error: 'No valid IOCs supplied (ip/domain/url/sha256/md5/cidr/cve).', rejected });
     let result: any;
     await store.mutate((s) => { result = upsertIocs(s, items, 0); });
     ctx.audit(req, 'threat-feed.iocs.import', `${items.length} IOCs`);
@@ -528,10 +824,39 @@ export function registerThreatFeedRoutes(app: any, ctx: { audit: (req: any, a: s
       const before = s.iocs.length;
       s.iocs = s.iocs.filter((i) => i.id !== req.params.id);
       removed = before - s.iocs.length;
-      index = new Map(s.iocs.map((i) => [keyOf(i.type, i.value), i]));
+      indexVersion++;
+      rebuildIndex(s);
     });
     if (!removed) return res.status(404).json({ error: 'IOC not found' });
     res.json({ success: true });
+  });
+  // STIX 2.1 sharing export (real IOCs only; ?minConfidence=&type=&limit=).
+  app.get('/api/threat-feed/export/stix', async (req: any, res: any) => {
+    const s = await loadIndex();
+    const type = cleanStr(req.query?.type, 20);
+    const limit = Math.min(50000, Math.max(1, Number(req.query?.limit) || 5000));
+    const minConfidence = Math.max(0, Math.min(100, Number(req.query?.minConfidence) || 0));
+    const list = s.iocs.filter((i) => !type || i.type === type).slice(0, limit);
+    const { bundle, exported, skipped } = buildStixBundle(list, { minConfidence });
+    ctx.audit(req, 'threat-feed.export.stix', `${exported} objects (${skipped} skipped)`);
+    res.setHeader('Content-Disposition', 'attachment; filename="eyeofhorus-threat-feed.stix.json"');
+    res.setHeader('X-STIX-Exported', String(exported));
+    res.setHeader('X-STIX-Skipped', String(skipped));
+    res.json(bundle);
+  });
+  // Retro-hunt: match current IOCs against historical stored events and
+  // alert on hits that were ingested before the IOC was known.
+  app.post('/api/threat-feed/retro-hunt', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    if (!ctx.retroHunt)
+      return res.status(501).json({ error: 'Retro-hunt is not wired in this deployment.' });
+    await loadIndex();
+    const days = Math.min(365, Math.max(1, Number(req.body?.days) || 30));
+    const limit = Math.min(50000, Math.max(1, Number(req.body?.limit) || 10000));
+    const result = await ctx.retroHunt(req, { days, limit });
+    ctx.audit(req, 'threat-feed.retro-hunt',
+      `${result.eventsScanned} events, ${result.matches} matches, ${result.alertsCreated} alerts`);
+    res.json({ success: true, days, ...result });
   });
   // Dry-run match check (no hit recorded).
   app.post('/api/threat-feed/match-test', async (req: any, res: any) => {

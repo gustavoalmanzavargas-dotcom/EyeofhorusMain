@@ -28,7 +28,11 @@ import {
 import { libraryCatalog, LIBRARY_DECODERS, LIBRARY_RULES } from './server/siem/packs';
 import { soarLibraryCatalog, LIBRARY_PLAYBOOKS } from './server/soarLibrary';
 import { initDb } from './server/db/index';
-import { isRestorePendingRestart, loadState, persistState, type StateSnapshot } from './server/db/stateStore';
+import { isRestorePendingRestart, loadState, persistState, getPersistMetrics, type StateSnapshot } from './server/db/stateStore';
+import {
+  acquireIngestSlot, releaseIngestSlot, ingestQueueMetrics,
+  recordIngestLatency, ingestLatencyMetrics, archiveEvents, archiveStatus,
+} from './server/scale';
 import {
   verifyCredentials,
   createAuthUser,
@@ -338,6 +342,8 @@ let systemConfig = {
   alertThresholdLevel: 7,
   autoAcknowledgeLowLevel: false,
   logRetentionDays: 90,
+  retentionArchiveEnabled: true,
+  retentionIntervalHours: 24,
   syslogPort: 514,
   webhookUrl: process.env.WEBHOOK_URL || '',
   webhookEnabled: false,
@@ -683,17 +689,56 @@ function audit(req: any, action: string, detail = '') {
   if (auditLog.length > 2000) auditLog.length = 2000;
 }
 
-function pruneRetention(): { eventsRemoved: number; alertsRemoved: number } {
+// Retention/archival job (phase 4D). Previously pruneRetention() ran a
+// full O(stored-events) scan with Date.parse on EVERY ingested event --
+// the dominant ingest cost at volume. Now: ingest-path calls are
+// throttled to once a minute, the scheduled job runs every
+// retentionIntervalHours, manual/config runs force it, pruned events are
+// archived to NDJSON first (archive failure = no prune, honest error),
+// and the prune itself is a single partition pass.
+let lastRetentionRunAt = 0;
+let lastRetentionResult: any = null;
+function pruneRetention(force = false): any {
   const days = Number(systemConfig.logRetentionDays) || 0;
-  if (!days || days <= 0) return { eventsRemoved: 0, alertsRemoved: 0 };
-  const cutoff = Date.now() - days * 864e5;
-  const beforeE = hscEvents.length, beforeA = securityAlerts.length;
-  for (let i = hscEvents.length - 1; i >= 0; i--)
-    if (Date.parse(hscEvents[i].timestamp) < cutoff) hscEvents.splice(i, 1);
+  if (!days || days <= 0)
+    return { eventsRemoved: 0, alertsRemoved: 0, archived: 0, skipped: 'retention disabled (logRetentionDays <= 0)' };
+  const now = Date.now();
+  if (!force && now - lastRetentionRunAt < 60000)
+    return { eventsRemoved: 0, alertsRemoved: 0, archived: 0, skipped: 'throttled (ran <60s ago)' };
+  lastRetentionRunAt = now;
+  const cutoff = now - days * 864e5;
+  const kept: any[] = [];
+  const pruned: any[] = [];
+  for (const e of hscEvents) {
+    const ts = Date.parse(e.timestamp);
+    if (Number.isFinite(ts) && ts < cutoff) pruned.push(e);
+    else kept.push(e);
+  }
+  let archive: any = null;
+  if (pruned.length && (systemConfig as any).retentionArchiveEnabled !== false) {
+    try {
+      archive = archiveEvents(pruned, days);
+    } catch (err: any) {
+      lastRetentionResult = { at: new Date().toISOString(), eventsRemoved: 0,
+        alertsRemoved: 0, archived: 0, error: `archive failed, nothing pruned: ${err?.message || err}` };
+      return lastRetentionResult;
+    }
+  }
+  if (pruned.length) {
+    hscEvents.length = 0;
+    hscEvents.push(...kept);
+  }
+  const beforeA = securityAlerts.length;
   securityAlerts = securityAlerts.filter((a) =>
     Date.parse(String(a.timestamp || '').replace(' ', 'T')) >= cutoff ||
     !/closed|resolved/i.test(a.status || ''));
-  return { eventsRemoved: beforeE - hscEvents.length, alertsRemoved: beforeA - securityAlerts.length };
+  lastRetentionResult = {
+    at: new Date().toISOString(), retentionDays: days,
+    eventsRemoved: pruned.length, alertsRemoved: beforeA - securityAlerts.length,
+    archived: archive?.eventsArchived || 0,
+    archiveFile: archive?.file || null, archiveSha256: archive?.sha256 || null,
+  };
+  return lastRetentionResult;
 }
 
 function createAlertFromEvent(event: any, ruleInfo: any): any {
@@ -798,6 +843,14 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
 /** Full ingestion pipeline: normalize -> decoders -> CDB -> filters ->
  *  suppression/exceptions -> HSC store -> rule engine -> alerts. */
 function ingestEvent(rawInput: any, opts: { source: string; instanceId?: string; remoteIp?: string; explicitAlert?: boolean }) {
+  const t0 = performance.now();
+  try {
+    return ingestEventInner(rawInput, opts);
+  } finally {
+    recordIngestLatency(performance.now() - t0);
+  }
+}
+function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: string; remoteIp?: string; explicitAlert?: boolean }) {
   const instanceId = opts.instanceId || 'default';
   const event = normalizeEvent(rawInput, { source: opts.source, instanceId, remoteIp: opts.remoteIp });
   ingestionCounters.total += 1;
@@ -1122,7 +1175,10 @@ function startSiemBackgroundJobs() {
       if (rule.lastRunAt && Date.now() - Date.parse(rule.lastRunAt) < everyMs) continue;
       try { runDetectionRule(rule); changed = true; } catch (e) { console.warn('[Eyeofhorus] Detection run failed:', e); }
     }
-    const pruned = pruneRetention();
+    const intervalHours = Math.min(720, Math.max(1,
+      Number((systemConfig as any).retentionIntervalHours) || 24));
+    const retentionDue = Date.now() - lastRetentionRunAt >= intervalHours * 3600e3;
+    const pruned = retentionDue ? pruneRetention(true) : { eventsRemoved: 0, alertsRemoved: 0 };
     if (changed || pruned.eventsRemoved || pruned.alertsRemoved) saveState();
   }, Math.max(5000, intervalMs));
   timer.unref?.();
@@ -1168,6 +1224,12 @@ async function startServer() {
     }
     if (req.method === 'POST' && (READ_ONLY_POSTS.has(req.path) ||
         /^\/horus-detections\/[^/]+\/test$/.test(req.path))) return next();
+    // Heartbeats are high-frequency liveness only: persisting the whole
+    // state diff before every heartbeat response was the fleet-scale
+    // bottleneck (120 agents: p50 ~100ms+). Heartbeat state persists via
+    // the coalesced scheduled save (<=1s behind; a crash loses at most
+    // the last second of lastSeen/telemetry, never acknowledged work).
+    if (req.method === 'POST' && /^\/agents\/[^/]+\/heartbeat$/.test(req.path)) return next();
     const originalEnd = res.end.bind(res);
     let persisted = false;
     res.end = (...args: any[]) => {
@@ -1439,6 +1501,7 @@ async function startServer() {
     getCdbLists: () => cdbLists,
     getInstances: () => instances,
     saveState,
+    scheduleSaveState,
     sanitizeAgent,
     generateSecret,
     getScaIntervalHours: () => Number((systemConfig as any).scaIntervalHours ?? 24),
@@ -1716,11 +1779,34 @@ async function startServer() {
     res.json(filtered.slice(offset, offset + limit));
   });
 
-  const ingestHandler = (source: string) => (req: any, res: any) => {
+  const ingestHandler = (source: string) => async (req: any, res: any) => {
     const body = req.body || {};
     const items = Array.isArray(body.events) ? body.events : [body];
     if (items.length > MAX_BATCH)
       return res.status(413).json({ error: `Batch too large: at most ${MAX_BATCH} events per request.` });
+    // Backpressure: bounded concurrency + bounded queue, honest 429.
+    if (!(await acquireIngestSlot())) {
+      res.setHeader('Retry-After', '2');
+      return res.status(429).json({
+        error: 'Ingest queue full; retry with backoff (batch ingest is the high-throughput path).',
+        queue: ingestQueueMetrics(),
+      });
+    }
+    // Hold the slot until the response actually finishes -- that
+    // includes the write-through persist wait in res.end, which is
+    // where concurrent ingest really queues.
+    let released = false;
+    const release = () => { if (!released) { released = true; releaseIngestSlot(); } };
+    res.on('finish', release);
+    res.on('close', release);
+    try {
+      return ingestHandlerInner(source, req, res, body, items);
+    } catch (e) {
+      release();
+      throw e;
+    }
+  };
+  const ingestHandlerInner = (source: string, req: any, res: any, body: any, items: any[]) => {
     const results = items.map((item: any) => ingestEvent(sanitizeValue(item, 0), {
       source,
       instanceId: req.auth?.apiKey ? (req.instanceId || 'default')
@@ -2368,7 +2454,8 @@ async function startServer() {
     const { webhookUrl } = req.body || {};
     const rest: any = {};
     for (const f of ['serverName', 'alertThresholdLevel', 'autoAcknowledgeLowLevel',
-      'logRetentionDays', 'syslogPort', 'syslogInstanceId', 'webhookEnabled',
+      'logRetentionDays', 'retentionArchiveEnabled', 'retentionIntervalHours',
+      'syslogPort', 'syslogInstanceId', 'webhookEnabled',
       'emailNotifications', 'adminEmail', 'scaIntervalHours'])
       if (req.body?.[f] !== undefined) rest[f] = sanitizeValue(req.body[f], 0);
     if (rest.syslogPort !== undefined &&
@@ -2385,7 +2472,7 @@ async function startServer() {
     let syslog = syslogStatus();
     if (Number(systemConfig.syslogPort) !== oldPort)
       syslog = await startSyslog(Number(systemConfig.syslogPort), syslogMessageHandler);
-    const pruned = pruneRetention();
+    const pruned = pruneRetention(true);
     audit(req, 'config.update', `syslogPort=${systemConfig.syslogPort} threshold=${systemConfig.alertThresholdLevel}`);
     res.json({ ...sanitizeSystemConfig(systemConfig), syslogStatus: syslog, retentionPruned: pruned });
   });
@@ -2975,9 +3062,60 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     });
   });
   app.post('/api/data-health/retention/run', (req: any, res) => {
-    const pruned = pruneRetention();
+    const pruned = pruneRetention(true);
     audit(req, 'retention.run', JSON.stringify(pruned));
-    res.json({ success: true, retentionDays: systemConfig.logRetentionDays, ...pruned });
+    res.status(pruned.error ? 500 : 200).json({
+      success: !pruned.error, retentionDays: systemConfig.logRetentionDays,
+      archiveEnabled: (systemConfig as any).retentionArchiveEnabled !== false,
+      intervalHours: Number((systemConfig as any).retentionIntervalHours) || 24,
+      ...pruned,
+    });
+  });
+  app.get('/api/data-health/retention', (req: any, res) => {
+    res.json({
+      retentionDays: systemConfig.logRetentionDays,
+      archiveEnabled: (systemConfig as any).retentionArchiveEnabled !== false,
+      intervalHours: Number((systemConfig as any).retentionIntervalHours) || 24,
+      lastRun: lastRetentionResult,
+      archive: archiveStatus(),
+      storedEvents: scoped(req, hscEvents).length,
+    });
+  });
+
+  // Backpressure / queue / pipeline metrics (phase 4D): real in-process
+  // counters for ingest admission, pipeline latency, and the persist
+  // write queue, plus store sizes and process memory.
+  app.get('/api/metrics', (req: any, res) => {
+    const mem = process.memoryUsage();
+    res.json({
+      at: new Date().toISOString(),
+      uptimeSec: Math.round(process.uptime()),
+      ingestQueue: ingestQueueMetrics(),
+      ingestLatency: ingestLatencyMetrics(),
+      persistQueue: getPersistMetrics(),
+      ingestion: {
+        total: ingestionCounters.total, bytes: ingestionCounters.bytes,
+        suppressed: ingestionCounters.suppressed, filtered: ingestionCounters.filtered,
+        parserErrors: ingestionCounters.parserErrors, lastEventAt: ingestionCounters.lastEventAt,
+        bySource: ingestionCounters.bySource,
+      },
+      stores: {
+        events: hscEvents.length, eventsCap: 50000,
+        alerts: securityAlerts.length, agents: agents.length,
+        agentsActive: agents.filter((a: any) => a.status === 'Active').length,
+        auditLog: auditLog.length,
+      },
+      retention: {
+        retentionDays: systemConfig.logRetentionDays,
+        archiveEnabled: (systemConfig as any).retentionArchiveEnabled !== false,
+        intervalHours: Number((systemConfig as any).retentionIntervalHours) || 24,
+        lastRun: lastRetentionResult,
+      },
+      process: {
+        rssMb: Math.round(mem.rss / 1048576 * 10) / 10,
+        heapUsedMb: Math.round(mem.heapUsed / 1048576 * 10) / 10,
+      },
+    });
   });
 
   app.get('/api/data-lifecycle', (req: any, res) => {
@@ -2991,8 +3129,12 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
         currentSizeGb: 0, searchLatency: 'database', costMonthly: 'self-hosted' },
       { tier: 'COLD', storageMedium: 'not configured', retentionDays: 0,
         currentSizeGb: 0, searchLatency: 'n/a', costMonthly: 'n/a' },
-      { tier: 'ARCHIVE', storageMedium: 'not configured', retentionDays: 0,
-        currentSizeGb: 0, searchLatency: 'n/a', costMonthly: 'n/a' },
+      { tier: 'ARCHIVE',
+        storageMedium: (systemConfig as any).retentionArchiveEnabled !== false
+          ? `NDJSON files (${archiveStatus().dir})` : 'disabled by config',
+        retentionDays: 0,
+        currentSizeGb: Math.round(archiveStatus().files.reduce((n: number, f: any) => n + f.bytes, 0) / 1e9 * 10000) / 10000,
+        searchLatency: 'offline file scan', costMonthly: 'self-hosted' },
     ];
     res.json(tiers);
   });
@@ -3088,7 +3230,57 @@ Return strictly a valid JSON object representing the HSC mapping.`;
 
 
 
-  registerThreatFeedRoutes(app, { audit });
+  registerThreatFeedRoutes(app, {
+    audit,
+    // Retro-hunt: current IOCs vs historical events. Alerts only for
+    // events not already IOC-alerted; stored events are never mutated
+    // (append-only persistence invariant) -- the match log + alert carry
+    // the retro-hunt provenance.
+    retroHunt: async (req: any, opts: { days: number; limit: number }) => {
+      const cutoff = Date.now() - opts.days * 864e5;
+      const alreadyAlerted = new Set<string>();
+      for (const a of securityAlerts)
+        if (/Threat Intel IOC Match/.test(a.rule || ''))
+          for (const id of a.eventIds || []) alreadyAlerted.add(id);
+      const events = scoped(req, hscEvents)
+        .filter((e: any) => Date.parse(e.timestamp) >= cutoff)
+        .slice(0, opts.limit);
+      let matches = 0;
+      let alertsCreated = 0;
+      const alertIds: string[] = [];
+      const matchedEvents: any[] = [];
+      for (const event of events) {
+        const hits = matchEventIocs(event);
+        if (!hits.length) continue;
+        matches++;
+        if (alreadyAlerted.has(event.id)) continue;
+        const hit = hits[0];
+        const before = securityAlerts.length;
+        const { alert, deduped } = createAlertFromEvent(event, {
+          level: Math.max(Number(event.level) || 0, hit.severity === 'CRITICAL' ? 14 : 12),
+          ruleId: '90601', rule: 'Threat Intel IOC Match (retro-hunt)',
+          technique: 'T1071.001', tactic: 'Command and Control',
+          description: `Retro-hunt IOC match: ${hit.type} ${hit.value} (${hit.source}) in historical event from ${event.host?.name || event.agentName || 'unknown host'} at ${event.timestamp}.`,
+        });
+        alert.indicator = hit.value;
+        alert.iocMatches = hits.map((h: any) => ({
+          iocId: h.id, type: h.type, value: h.value, source: h.source,
+          malwareFamily: h.malwareFamily, severity: h.severity, retroHunt: true,
+        }));
+        if (!deduped && securityAlerts.length > before) {
+          alertsCreated++;
+          alertIds.push(alert.id);
+        }
+        recordIocMatches(event, hits);
+        matchedEvents.push({ eventId: event.id, timestamp: event.timestamp,
+          host: event.host?.name || event.agentName || '',
+          iocs: hits.map((h: any) => ({ type: h.type, value: h.value, source: h.source })) });
+      }
+      if (alertsCreated) saveState();
+      return { eventsScanned: events.length, matches, alertsCreated,
+        alertIds: alertIds.slice(0, 50), matchedEvents: matchedEvents.slice(0, 50) };
+    },
+  });
 
   // Built-in compliance automation (frameworks, host scan, gaps,
   // one-click remediation, documentation) -- see server/compliance.ts.

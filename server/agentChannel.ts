@@ -29,6 +29,7 @@ export interface AgentChannelContext {
   getCdbLists: () => any[];
   getInstances?: () => any[];
   saveState: () => Promise<void> | void;
+  scheduleSaveState?: () => void;
   sanitizeAgent: (agent: any) => any;
   generateSecret: (prefix: string, bytes?: number) => string;
   // Phase-2 hooks (server/scaDnsPacks.ts): agent-scheduled SCA results and
@@ -902,7 +903,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     applyTelemetry(agent, sanitizeValue(req.body || {}, 0));
     agent.lastSeen = nowIso();
     agent.status = agent.isolated ? 'Isolated' : 'Active';
-    ctx.saveState();
+    // Coalesced persistence (<=1s): heartbeats must not each pay a full
+    // state-diff write at fleet scale (phase 4D).
+    if (ctx.scheduleSaveState) ctx.scheduleSaveState(); else ctx.saveState();
     return res.json({ success: true, status: agent.status, lastSeen: agent.lastSeen, online: true,
       updateDirective: updateDirectiveFor(agent),
       scaIntervalHours: ctx.getScaIntervalHours ? ctx.getScaIntervalHours() : undefined });
