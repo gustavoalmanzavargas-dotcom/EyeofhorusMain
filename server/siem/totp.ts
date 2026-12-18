@@ -29,12 +29,19 @@ export function totpCode(secret: string, atMs = Date.now()): string {
   return String(code).padStart(6, '0');
 }
 export function verifyTotp(secret: string, code: string): boolean {
+  return totpCounter(secret, code) !== null;
+}
+/** Counter of the matching time step, for one-time-use (replay) checks. */
+export function totpCounter(secret: string, code: string): number | null {
   const presented = String(code || '').replace(/\s/g, '');
-  if (!/^\d{6}$/.test(presented) || !secret) return false;
-  return [-1, 0, 1].some((drift) => {
-    const expected = totpCode(secret, Date.now() + drift * 30000);
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(presented));
-  });
+  if (!/^\d{6}$/.test(presented) || !secret) return null;
+  for (const drift of [-1, 0, 1]) {
+    const at = Date.now() + drift * 30000;
+    const expected = totpCode(secret, at);
+    if (crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(presented)))
+      return Math.floor(at / 30000);
+  }
+  return null;
 }
 export const otpauthUrl = (secret: string, email: string) =>
   `otpauth://totp/Eyeofhorus:${encodeURIComponent(email)}?secret=${secret}&issuer=Eyeofhorus&digits=6&period=30`;

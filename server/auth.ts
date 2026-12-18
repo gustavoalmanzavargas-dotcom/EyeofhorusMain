@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { totpCounter } from './siem/totp';
 import argon2 from 'argon2';
 import { getDb } from './db/index';
 import { getStateValue, setStateValue } from './db/stateStore';
@@ -29,6 +30,7 @@ export interface AuthUser {
   createdAt: string;
   mfaEnabled?: boolean;
   instanceIds?: string[];
+  tokenVersion?: number;
 }
 
 function toAuthUser(row: any): AuthUser {
@@ -40,6 +42,7 @@ function toAuthUser(row: any): AuthUser {
     disabled: !!row.disabled,
     createdAt: row.created_at,
     mfaEnabled: !!row.mfa_enabled,
+    tokenVersion: Number(row.token_version || 0),
     instanceIds: (() => { try { return row.instance_ids ? JSON.parse(row.instance_ids) : []; } catch { return []; } })(),
   };
 }
@@ -147,6 +150,7 @@ export async function issueToken(user: AuthUser): Promise<string> {
       email: user.email,
       name: user.name,
       role: user.role,
+      tv: Number(user.tokenVersion || 0),
       iat: now,
       exp: now + Math.max(1, ttlHours) * 3600,
     })
@@ -213,6 +217,10 @@ export async function updateAuthUser(id: string, patch: {
   if (patch.role !== undefined) update.role = patch.role;
   if (patch.disabled !== undefined) update.disabled = patch.disabled ? 1 : 0;
   if (patch.instanceIds !== undefined) update.instance_ids = JSON.stringify(patch.instanceIds);
+  if (patch.role !== undefined || patch.disabled !== undefined || patch.instanceIds !== undefined) {
+    const current = await findAuthUserById(id);
+    update.token_version = Number(current?.tokenVersion || 0) + 1;
+  }
   await getDb()('auth_users').where({ id }).update(update);
   return findAuthUserById(id);
 }
@@ -220,16 +228,51 @@ export async function deleteAuthUser(id: string): Promise<boolean> {
   return (await getDb()('auth_users').where({ id }).delete()) > 0;
 }
 export async function setAuthUserPasswordById(id: string, password: string): Promise<boolean> {
+  const user = await findAuthUserById(id);
   return (await getDb()('auth_users').where({ id }).update({
     password_hash: await argon2.hash(password), updated_at: new Date().toISOString(),
+    token_version: Number(user?.tokenVersion || 0) + 1,
   })) > 0;
 }
-export async function getMfaState(id: string): Promise<{ secret: string | null; enabled: boolean }> {
+/** Revoke every outstanding session for an account (logout, disable,
+ *  role/tenant change, password change, MFA change). */
+export async function revokeSessions(id: string): Promise<void> {
+  const user = await findAuthUserById(id);
+  if (!user) return;
+  await getDb()('auth_users').where({ id }).update({
+    token_version: Number(user.tokenVersion || 0) + 1,
+    updated_at: new Date().toISOString(),
+  });
+}
+export async function getMfaState(id: string): Promise<{
+  secret: string | null; enabled: boolean; pendingSecret: string | null; lastCounter: number | null;
+}> {
   const row = await getDb()('auth_users').where({ id }).first();
-  return { secret: row?.mfa_secret || null, enabled: !!row?.mfa_enabled };
+  return {
+    secret: row?.mfa_secret || null, enabled: !!row?.mfa_enabled,
+    pendingSecret: row?.mfa_pending_secret || null,
+    lastCounter: row?.mfa_last_counter == null ? null : Number(row.mfa_last_counter),
+  };
 }
 export async function setMfaSecret(id: string, secret: string | null, enabled: boolean): Promise<void> {
   await getDb()('auth_users').where({ id }).update({
-    mfa_secret: secret, mfa_enabled: enabled ? 1 : 0, updated_at: new Date().toISOString(),
+    mfa_secret: secret, mfa_enabled: enabled ? 1 : 0,
+    mfa_pending_secret: null,
+    updated_at: new Date().toISOString(),
   });
+  await revokeSessions(id);
+}
+export async function setMfaPendingSecret(id: string, secret: string): Promise<void> {
+  await getDb()('auth_users').where({ id }).update({
+    mfa_pending_secret: secret, updated_at: new Date().toISOString(),
+  });
+}
+/** Verify a TOTP code AND consume its time step: replay is refused. */
+export async function consumeTotp(id: string, secret: string, code: string): Promise<boolean> {
+  const counter = totpCounter(secret, code);
+  if (counter === null) return false;
+  const updated = await getDb()('auth_users').where({ id })
+    .where((qb: any) => qb.whereNull('mfa_last_counter').orWhere('mfa_last_counter', '<', counter))
+    .update({ mfa_last_counter: counter, updated_at: new Date().toISOString() });
+  return updated > 0;
 }

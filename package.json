@@ -5,11 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "lint": "tsc --noEmit",
     "create-admin": "tsx scripts/create-admin.ts",
-    "train:neural": "tsx scripts/train-neural.ts"
+    "train:neural": "tsx scripts/train-neural.ts",
+    "test:security": "node scripts/security-regression.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

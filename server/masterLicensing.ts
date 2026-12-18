@@ -146,8 +146,12 @@ export function verifyBindingTokenSync(token: unknown):
   const v = verifySignedToken(token, pub);
   if (!v.valid || v.kind !== 'bind') return null;
   const rec = store.peek()?.bindings.find((b) => b.jti === v.payload.jti);
-  if (rec?.revokedAt) return null;
-  return { instanceId: v.payload.instanceId, licenseId: v.payload.licenseId || null, jti: v.payload.jti };
+  // Unknown jti (never issued here, or store not loaded) is NOT valid:
+  // revocation/existence must be positively confirmed.
+  if (!rec || rec.revokedAt) return null;
+  if (rec.instanceId !== v.payload.instanceId) return null;
+  if (Date.parse(rec.expiresAt) <= Date.now()) return null;
+  return { instanceId: rec.instanceId, licenseId: rec.licenseId || null, jti: rec.jti };
 }
 
 export function getAutoIsolatePolicySync(): AutoIsolatePolicy {
@@ -336,12 +340,18 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     if (!v.valid) { res.json({ valid: false, error: v.error, payload: v.payload || null }); return; }
     if (v.kind === 'lic') {
       const rec = state.licenses.find((l) => l.id === v.payload.licenseId);
+      if (rec && !canAccessInstance(req, rec.instanceId)) {
+        res.status(403).json({ error: 'Forbidden: no access to that client' }); return;
+      }
       res.json({ valid: !!rec && !rec.revokedAt, kind: 'license', payload: v.payload,
         revoked: !!rec?.revokedAt, known: !!rec,
         usage: rec ? usageFor(state, ctx.getAgents(), rec.instanceId) : null });
       return;
     }
     const rec = state.bindings.find((b) => b.jti === v.payload.jti);
+    if (rec && !canAccessInstance(req, rec.instanceId)) {
+      res.status(403).json({ error: 'Forbidden: no access to that client' }); return;
+    }
     res.json({ valid: !!rec && !rec.revokedAt, kind: 'binding', payload: v.payload, revoked: !!rec?.revokedAt });
   }));
 
@@ -448,7 +458,7 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     }
     const state0 = await store.load();
     const license = activeLicenseFor(state0, instanceId);
-    const ttlDays = Math.min(365, Math.max(1, Number(req.body?.ttlDays) || 30));
+    const ttlDays = Math.min(90, Math.max(1, Number(req.body?.ttlDays) || 30));
     const binding = await store.mutate((s) => {
       const jti = uid('bind');
       const expiresAt = new Date(Date.now() + ttlDays * 86400000).toISOString();

@@ -3,6 +3,7 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   timingSafeEqualStr, uid,
 } from './suitesStore';
+import { safeFetch, readBodyCapped } from './security';
 import { applyBackupS3Preset, testBackupS3Connection } from './backup';
 
 // ---------------------------------------------------------------------------
@@ -265,11 +266,11 @@ async function connectorRequest(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), r.config.timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await safeFetch(url.toString(), {
       method, headers, signal: controller.signal,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    const text = await res.text();
+    const text = await readBodyCapped(res, 2_000_000);
     let data: any = null;
     if (text) { try { data = JSON.parse(text); } catch { data = text.slice(0, 2000); } }
     if (res.status === 401 || res.status === 403) {

@@ -86,6 +86,27 @@ export const migrations: Migration[] = [
       });
     },
   },
+  {
+    // Workstream E: session revocation (token version), TOTP replay
+    // protection (last consumed counter), pending MFA secret so the
+    // active factor is never disabled before a replacement confirms.
+    name: '003_session_revocation_totp_replay',
+    async up(knex) {
+      if (!(await knex.schema.hasColumn('auth_users', 'token_version'))) {
+        await knex.schema.alterTable('auth_users', (t) => {
+          t.integer('token_version').notNullable().defaultTo(0);
+          t.bigInteger('mfa_last_counter').nullable();
+          t.text('mfa_pending_secret', 'longtext').nullable();
+        });
+      }
+    },
+    async down(knex) {
+      await knex.schema.alterTable('auth_users', (t) => {
+        t.dropColumn('token_version'); t.dropColumn('mfa_last_counter');
+        t.dropColumn('mfa_pending_secret');
+      });
+    },
+  },
 ];
 
 /** Knex custom migration source backed by the in-code list above. */

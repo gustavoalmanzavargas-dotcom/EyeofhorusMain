@@ -18,6 +18,7 @@
 import crypto from 'crypto';
 import type { Express, Request, Response } from 'express';
 import { KvStore, actorOf, asyncRoute, cleanStr, isAdmin, nowIso, requireAdmin } from './suitesStore';
+import { assertOutboundUrl, safeFetch, readBodyCapped } from './security';
 
 export interface UpdateConfig {
   updateServerUrl: string;
@@ -157,6 +158,10 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
   }));
 
   app.put('/api/agent-updates/config', requireAdmin, asyncRoute(async (req, res) => {
+    if (req.body?.updateServerUrl) {
+      try { await assertOutboundUrl(cleanStr(req.body.updateServerUrl, 500)); }
+      catch (e: any) { res.status(400).json({ error: e.message }); return; }
+    }
     const state = await store.mutate((s) => {
       const c = s.config;
       if (req.body?.updateServerUrl !== undefined)
@@ -223,16 +228,16 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
 
   // Console-side manifest check against the separate update server:
   // fetch + Ed25519-verify, exactly what the agent will do.
-  app.post('/api/agent-updates/check-manifest', asyncRoute(async (req, res) => {
+  app.post('/api/agent-updates/check-manifest', requireAdmin, asyncRoute(async (req, res) => {
     const cfg = await getUpdateConfig();
     const base = cleanStr(req.body?.updateServerUrl, 500).replace(/\/+$/, '') || cfg.updateServerUrl;
     if (!base) { res.status(400).json({ error: 'No update server URL configured.' }); return; }
     const channel = cleanStr(req.body?.channel, 50) || cfg.channel;
     try {
-      const r = await fetch(`${base}/manifest?channel=${encodeURIComponent(channel)}`,
+      const r = await safeFetch(`${base}/manifest?channel=${encodeURIComponent(channel)}`,
         { signal: AbortSignal.timeout(10000) });
       if (!r.ok) { res.status(502).json({ error: `Update server manifest HTTP ${r.status}` }); return; }
-      const manifest: any = await r.json();
+      const manifest: any = JSON.parse(await readBodyCapped(r, 500_000));
       const pub = String(req.body?.signingPublicKeyPem || cfg.signingPublicKeyPem || '');
       res.json({ manifest, signatureValid: pub ? verifyManifestSignature(manifest, pub) : null,
         note: pub ? undefined : 'No signing public key configured; signature not verified.' });
@@ -242,12 +247,12 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
   }));
 
   // Push an update action to agents now (command channel), scoped.
-  app.post('/api/agent-updates/push', asyncRoute(async (req: Request, res: Response) => {
+  app.post('/api/agent-updates/push', requireAdmin, asyncRoute(async (req: Request, res: Response) => {
     const action = cleanStr(req.body?.action, 30) || 'apply';
     const type = action === 'check' ? 'check_update'
       : action === 'rollback' ? 'rollback_update' : 'apply_update';
     if (!ctx.queueCommand) { res.status(501).json({ error: 'Command channel not wired.' }); return; }
-    const ids: string[] = Array.isArray(req.body?.agentIds) ? req.body.agentIds.map(String) : [];
+    const ids: string[] = Array.isArray(req.body?.agentIds) ? req.body.agentIds.slice(0, 500).map(String) : [];
     const targets = scopedAgents(req, ctx).filter((a) => !ids.length || ids.includes(a.id));
     if (!targets.length) { res.status(404).json({ error: 'No matching agents in your scope.' }); return; }
     const commands = targets.map((a) => ctx.queueCommand!(a, type,
@@ -260,6 +265,9 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
   app.post('/api/agents/:id/update-report', asyncRoute(async (req, res) => {
     const agent = (ctx.getAgents() || []).find((a) => a.id === String(req.params.id) || a.name === String(req.params.id));
     if (!agent) { res.status(404).json({ error: 'Agent not found' }); return; }
+    if (!(req as any).auth?.agent || (req as any).auth?.uid || (req as any).auth?.agentId !== agent.id) {
+      res.status(403).json({ error: 'Per-agent key for this agent required' }); return;
+    }
     const b = req.body || {};
     agent.updateStatus = {
       state: cleanStr(b.state, 50) || 'reported',

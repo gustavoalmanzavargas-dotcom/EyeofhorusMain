@@ -14,6 +14,7 @@ import { checkEnrollmentGate, getAutoIsolatePolicySync, verifyBindingTokenSync }
 import { updateDirectiveFor } from './agentUpdates';
 import { addFeedback } from './neural/engine';
 import { EICAR_SHA256 } from './neural/features';
+import { agentKeyMatches, sha256Hex, withLock, sanitizeValue } from './security';
 
 export interface AgentChannelContext {
   getAgents: () => any[];
@@ -23,6 +24,8 @@ export interface AgentChannelContext {
   getInventories: () => Record<string, any>;
   setInventories: (inv: Record<string, any>) => void;
   getIpLists: () => { blacklist: string[]; whitelist: string[] };
+  getIpListsFor?: (instanceId: string) => { blacklist: string[]; whitelist: string[] };
+  inScope?: (req: any, record: any) => boolean;
   getCdbLists: () => any[];
   getInstances?: () => any[];
   saveState: () => Promise<void> | void;
@@ -248,7 +251,7 @@ export function sweepOfflineAgents(ctx: AgentChannelContext) {
       agent.status = 'Disconnected';
       changed = true;
       pushAlert(ctx, {
-        agentId: agent.id, agentName: agent.name, tactic: 'Agent Connectivity',
+        agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Connectivity',
         description: `Endpoint "${agent.name}" stopped heartbeating (last seen ${agent.lastSeen}); marked Disconnected.`,
         level: 7, ruleId: '80110', rule: 'Endpoint Agent Offline',
       });
@@ -260,6 +263,15 @@ export function sweepOfflineAgents(ctx: AgentChannelContext) {
 
 function findAgent(ctx: AgentChannelContext, id: string) {
   return ctx.getAgents().find((a) => a.id === id || a.name === id);
+}
+/** Operator lookup: cross-tenant agents are invisible (404), never
+ *  reachable by id/name from another instance. */
+function findAgentScoped(ctx: AgentChannelContext, req: any, id: string) {
+  const agent = findAgent(ctx, id);
+  if (!agent) return undefined;
+  if (req?.auth?.agent && !req?.auth?.uid) return req.auth.agentId === agent.id ? agent : undefined;
+  if (ctx.inScope) return ctx.inScope(req, agent) ? agent : undefined;
+  return agent;
 }
 function commandResponse(ctx: AgentChannelContext, res: any, cmd: any, extra: any = {}) {
   if (cmd.status === 'completed') return res.json({ success: true, command: cmd, ...extra });
@@ -547,80 +559,120 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   sweepOfflineAgents(ctx);
 
   const requireOperator = (req: any, res: any) => {
-    if (req.auth?.agent && !req.auth?.uid) {
+    if (!req.auth?.uid) {
       res.status(403).json({ error: 'Operator session required for this action' });
       return false;
     }
     return true;
   };
-  const requireAgentSelf = (req: any, res: any, agent: any) => {
-    if (req.auth?.agent && !req.auth?.uid) {
-      // Auth middleware verified the key belongs to this agent (or global).
-      if (req.auth.viaGlobalKey) {
-        res.status(403).json({ error: 'Per-agent key required for the command channel; enroll first' });
-        return false;
-      }
-      return true;
+  const requireAdmin = (req: any, res: any) => {
+    if (!requireOperator(req, res)) return false;
+    if (req.auth?.role !== 'admin') {
+      res.status(403).json({ error: 'Forbidden: administrator role required' });
+      return false;
     }
-    return requireOperator(req, res);
+    return true;
+  };
+  // Agent-self routes: ONLY the agent's own per-agent key (verified in
+  // server.ts middleware, which pins req.auth.agentId). Binding/global
+  // keys and operator JWTs are not agent credentials.
+  const requireAgentSelf = (req: any, res: any, agent: any) => {
+    if (req.auth?.agent && !req.auth?.uid && req.auth.agentId === agent.id &&
+        !req.auth.viaGlobalKey && !req.auth.boundInstanceId) return true;
+    res.status(403).json({ error: 'Per-agent key for this agent required' });
+    return false;
   };
 
   // --- Enrollment / auto-promotion ---
-  const enroll = async (req: any, res: any) => {
+  const enrollInner = async (req: any, res: any) => {
     const { name, hostname, ip, os, key, hardware, version, machineId, telemetry } = req.body || {};
-    const resolvedName = name || hostname || '';
+    const resolvedName = String(name || hostname || '').slice(0, 200);
     if (!resolvedName) return res.status(400).json({ error: 'name or hostname is required for enrollment.' });
-    const rawKey = key || req.get('x-agent-key') || '';
-    // Client-bound distribution: a signed binding token (presented as the
-    // key or as bindingToken/licenseToken) pins enrollment to its tenant
-    // + license, whatever instanceId the host claims.
+    const rawKey = String(key || req.get('x-agent-key') || '');
     const bound = verifyBindingTokenSync(req.body?.bindingToken || req.body?.licenseToken || rawKey);
-    const presentedKey = (req.auth?.viaGlobalKey || bound) ? '' : rawKey;
+    // Credential identity, as pinned by server.ts middleware. A binding or
+    // global key proves tenant/enrollment rights only -- it is NOT proof
+    // of being an existing agent.
+    const isBindingOrGlobal = !!(bound || req.auth?.viaGlobalKey);
     const agents = ctx.getAgents();
-    // Match by per-agent key first, then machineId (reinstall). Never match
-    // by hostname alone: a different host with the same name must not
-    // hijack an existing agent record.
-    let agent = presentedKey ? agents.find((a) => a.key && a.key === presentedKey) : undefined;
-    if (!agent && machineId) agent = agents.find((a) => a.machineId && a.machineId === machineId);
+    let agent = !isBindingOrGlobal && rawKey
+      ? agents.find((a) => agentKeyMatches(a, rawKey)) : undefined;
+    const authenticatedAsAgent = !!agent;
+    if (!agent && machineId) {
+      const byMachine = agents.find((a) => a.machineId && a.machineId === String(machineId).slice(0, 200));
+      if (byMachine) {
+        // Identity-hijack guard: matching an existing agent by machineId
+        // (or hostname) must never return/rotate its per-agent key or
+        // mutate its record. Reinstalls must present the per-agent key,
+        // or an admin removes the record first.
+        return res.status(409).json({
+          error: 'This device is already enrolled. Re-enrollment requires its per-agent key; ' +
+            'an administrator can remove the existing device record to allow a fresh enrollment.',
+          agentId: byMachine.id,
+        });
+      }
+    }
     const isNew = !agent;
-    const targetInstance = bound?.instanceId
-      || (agent ? (agent.instanceId || 'default')
-        : (ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
+    let targetInstance: string;
+    if (bound) targetInstance = bound.instanceId;
+    else if (agent) targetInstance = agent.instanceId || 'default';
+    else if (req.auth?.uid) {
+      // Operator-driven enroll: tenant from the operator's scope only.
+      targetInstance = req.instanceId && req.instanceId !== 'all' ? req.instanceId
+        : ((ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
           ? req.body.instanceId : 'default');
+    } else if (req.auth?.viaGlobalKey) {
+      // Shared enrollment key: body instanceId is not trusted beyond a
+      // known instance (global key is a deployment-wide credential).
+      targetInstance = (ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
+        ? req.body.instanceId : 'default';
+    } else {
+      return res.status(401).json({ error: 'Unauthorized: enrollment credential required' });
+    }
     if (agent && bound && (agent.instanceId || 'default') !== bound.instanceId) {
       return res.status(403).json({ error: 'This device is already enrolled to a different client; the binding token does not match its tenant.' });
     }
-    // Master licensing: a device that has never connected consumes a
-    // license seat; re-enrollment of a known device does not.
+    if (agent && req.auth?.uid && ctx.inScope && !ctx.inScope(req, agent)) {
+      return res.status(404).json({ error: 'Agent not found' });
+    }
+    // Licensing gate under the enroll lock (see enroll wrapper): concurrent
+    // enrollments cannot both pass the seat check.
     let gate: any = null;
     if (!agent || !agent.lastSeen) {
       gate = await checkEnrollmentGate(agents, targetInstance);
       if (!gate.allowed) return res.status(gate.status).json({ error: gate.error, usage: gate.usage });
     }
+    let issuedKey: string | null = null;
     if (!agent) {
+      issuedKey = ctx.generateSecret('eoh_reg_');
       agent = {
         id: `ag-${crypto.randomBytes(6).toString('hex')}`,
         name: resolvedName, ip: '', os: '', version: '', status: 'Active',
-        dateAdded: nowIso().split('T')[0], key: presentedKey || ctx.generateSecret('eoh_reg_'),
-        lastSeen: null, machineId: machineId || '', isolated: false,
-        instanceId: targetInstance,
+        dateAdded: nowIso().split('T')[0],
+        key: '', keyHash: sha256Hex(issuedKey),
+        lastSeen: null, machineId: machineId ? String(machineId).slice(0, 200) : '',
+        isolated: false, instanceId: targetInstance,
       };
       agents.unshift(agent);
     }
-    // Mint a per-agent key only for a brand-new record; re-enrollment
-    // (incl. via binding/global key) must not rotate the stored key.
-    if (!agent.key) agent.key = ctx.generateSecret('eoh_reg_');
+    if (!agent.keyHash && !agent.key) {
+      // Legacy record with no credential: only its authenticated owner
+      // (impossible here) or a fresh mint on first connect. Mint + return
+      // once; stored hashed.
+      issuedKey = ctx.generateSecret('eoh_reg_');
+      agent.keyHash = sha256Hex(issuedKey);
+    }
     if (gate) { agent.licenseId = gate.licenseId || bound?.licenseId || agent.licenseId || null;
       agent.licenseOverage = !!gate.overage; }
     agent.name = resolvedName;
-    agent.hostname = hostname || resolvedName;
-    if (ip || req.ip) agent.ip = ip || req.ip;
-    if (os) agent.os = os;
-    if (version) agent.version = version;
-    if (machineId) agent.machineId = machineId;
+    agent.hostname = String(hostname || resolvedName).slice(0, 200);
+    if (ip || req.ip) agent.ip = String(ip || req.ip).slice(0, 100);
+    if (os) agent.os = String(os).slice(0, 200);
+    if (version) agent.version = String(version).slice(0, 100);
+    if (machineId && (isNew || authenticatedAsAgent)) agent.machineId = String(machineId).slice(0, 200);
     agent.status = agent.isolated ? 'Isolated' : 'Active';
     agent.lastSeen = nowIso();
-    if (telemetry) applyTelemetry(agent, telemetry);
+    if (telemetry) applyTelemetry(agent, sanitizeValue(telemetry, 0));
 
     const inventories = ctx.getInventories();
     const existing = inventories[agent.id] || { hardware: [], network: [], packages: [], processes: [] };
@@ -634,12 +686,15 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     inventories[agent.id] = {
       hardware: reportedHardware.length ? reportedHardware : existing.hardware || [],
       network: agent.ip ? [{ interface: '', type: '', address: agent.ip, mac: '', gateway: '' }] : existing.network || [],
-      packages: Array.isArray(req.body.packages) && req.body.packages.length ? req.body.packages : existing.packages || [],
-      processes: Array.isArray(req.body.processes) && req.body.processes.length ? req.body.processes : existing.processes || [],
+      packages: Array.isArray(req.body.packages) && req.body.packages.length
+        ? sanitizeValue(req.body.packages.slice(0, 2000), 0) : existing.packages || [],
+      processes: Array.isArray(req.body.processes) && req.body.processes.length
+        ? sanitizeValue(req.body.processes.slice(0, 1000), 0) : existing.processes || [],
     };
     if (isNew) {
       pushAlert(ctx, {
-        agentId: agent.id, agentName: agent.name, tactic: 'Agent Enrollment',
+        agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
+        tactic: 'Agent Enrollment',
         description: `Endpoint "${agent.name}"${agent.ip ? ` (${agent.ip})` : ''} enrolled and auto-promoted into the console.`,
         level: 3, ruleId: '80100', rule: 'Endpoint Agent Registration Succeeded',
       });
@@ -647,9 +702,10 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     ctx.saveState();
     return res.status(201).json({
       success: true, agent: enrichAgent(ctx, agent), agentId: agent.id,
-      // Returned only to the enrolling host over its authenticated channel
-      // so the daemon can store its per-agent key.
-      agentKey: agent.key,
+      // Plaintext per-agent key is returned exactly once, only when newly
+      // minted for a brand-new agent. Existing agents keep their key; it
+      // is never echoed back (stored hashed at rest).
+      agentKey: issuedKey,
       message: isNew ? 'Agent enrolled and auto-promoted' : 'Agent re-enrolled',
       instanceId: agent.instanceId || 'default',
       licenseOverage: !!agent.licenseOverage,
@@ -657,11 +713,15 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       scanResult: null,
     });
   };
+  // Serialize enrollment so licensing seat checks + machineId uniqueness
+  // cannot race (two concurrent enrolls both passing the gate).
+  const enroll = (req: any, res: any) => withLock('agent-enroll', () => enrollInner(req, res));
 
   const heartbeat = (req: any, res: any) => {
     const agent = findAgent(ctx, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not registered' });
-    applyTelemetry(agent, req.body || {});
+    if (!requireAgentSelf(req, res, agent)) return;
+    applyTelemetry(agent, sanitizeValue(req.body || {}, 0));
     agent.lastSeen = nowIso();
     agent.status = agent.isolated ? 'Isolated' : 'Active';
     ctx.saveState();
@@ -671,28 +731,32 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   };
 
   const createAgent = (req: any, res: any) => {
-    if (!requireOperator(req, res)) return;
+    if (!requireAdmin(req, res)) return;
     if (!req.body.name) return res.status(400).json({ error: 'name is required to register an agent.' });
-    const newAgent = {
+    const instanceId = req.instanceId && req.instanceId !== 'all' ? req.instanceId
+      : ((ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
+        ? req.body.instanceId : 'default');
+    const plainKey = ctx.generateSecret('eoh_reg_');
+    const newAgent: any = {
       id: `ag-${crypto.randomBytes(6).toString('hex')}`,
-      name: req.body.name, ip: req.body.ip || '', os: req.body.os || '',
-      version: req.body.version || '', status: 'Never connected',
-      dateAdded: nowIso().split('T')[0], key: ctx.generateSecret('eoh_reg_'),
+      name: String(req.body.name).slice(0, 200), ip: String(req.body.ip || '').slice(0, 100),
+      os: String(req.body.os || '').slice(0, 200),
+      version: String(req.body.version || '').slice(0, 100), status: 'Never connected',
+      dateAdded: nowIso().split('T')[0], key: '', keyHash: sha256Hex(plainKey),
       lastSeen: null as string | null, machineId: '', isolated: false,
-      instanceId: (ctx.getInstances?.() || []).some((i) => i.id === req.body.instanceId)
-        ? req.body.instanceId
-        : (req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default'),
+      instanceId,
     };
     ctx.getAgents().unshift(newAgent);
     ctx.getInventories()[newAgent.id] = { hardware: [], network: [], packages: [], processes: [] };
     ctx.saveState();
-    return res.status(201).json({ ...newAgent, scanResult: null });
+    // Plaintext key shown exactly once to the creating admin.
+    return res.status(201).json({ ...ctx.sanitizeAgent(newAgent), key: plainKey, scanResult: null });
   };
 
   // --- Console actions wired to the command channel (were 501) ---
   const scan = async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(ctx, req.params.id);
+    const agent = findAgentScoped(ctx, req, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const cmd = await queueAndWait(ctx, agent, 'scan', {
       paths: Array.isArray(req.body?.paths) ? req.body.paths : undefined,
@@ -705,7 +769,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   };
   const isolate = async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(ctx, req.params.id);
+    const agent = findAgentScoped(ctx, req, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const isolateIt = req.body?.isolate !== false;
     const cmd = await queueAndWait(ctx, agent, isolateIt ? 'isolate' : 'release_isolation',
@@ -724,15 +788,19 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   };
   const xdrAction = async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(ctx, req.params.id);
+    const agent = findAgentScoped(ctx, req, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const { action, target } = req.body || {};
     if (action === 'block_ip') {
       if (!target) return res.status(400).json({ error: 'target IP is required for block_ip.' });
-      const ipLists = ctx.getIpLists();
+      if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(String(target)) ||
+          String(target).split('.').some((o: string) => Number(o) > 255))
+        return res.status(400).json({ error: 'target must be a valid IPv4 address.' });
+      const ipLists = ctx.getIpListsFor ? ctx.getIpListsFor(agent.instanceId || 'default') : ctx.getIpLists();
       if (!ipLists.blacklist.includes(target)) {
         ipLists.blacklist.unshift(target);
-        const cdb = ctx.getCdbLists().find((c) => c.id === 'cdb-1' || c.name === 'blacklisted-ips');
+        const cdb = ctx.getCdbLists().find((c) => (c.instanceId || 'default') === (agent.instanceId || 'default') &&
+          (c.id === 'cdb-1' || c.name === 'blacklisted-ips'));
         if (cdb) { cdb.entries = ipLists.blacklist; cdb.entriesCount = ipLists.blacklist.length; }
       }
       const cmd = await queueAndWait(ctx, agent, 'block_ip', { ip: target }, req.body?.waitSec ?? 20, req.auth?.email || '');
@@ -775,12 +843,13 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   };
   const liveQuery = async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const query = String(req.body?.query || '');
+    const query = String(req.body?.query || '').slice(0, 4000);
     if (!query) return res.status(400).json({ error: 'query is required' });
-    const targets: string[] = Array.isArray(req.body?.targetAgents) ? req.body.targetAgents : [];
+    const targets: string[] = Array.isArray(req.body?.targetAgents)
+      ? req.body.targetAgents.slice(0, 50).map(String) : [];
     let agents = targets.length
-      ? targets.map((t) => findAgent(ctx, String(t))).filter(Boolean)
-      : ctx.getAgents().filter((a) => isAgentOnline(a));
+      ? targets.map((t) => findAgentScoped(ctx, req, t)).filter(Boolean)
+      : ctx.getAgents().filter((a) => isAgentOnline(a) && (!ctx.inScope || ctx.inScope(req, a)));
     if (!agents.length)
       return res.status(409).json({
         success: false, id: null, query, targetAgents: targets, executedAt: null,
@@ -792,7 +861,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     for (const agent of agents) {
       const cmd = await queueAndWait(ctx, agent, 'live_query', { query }, req.body?.waitSec ?? 30, req.auth?.email || '');
       if (cmd.status === 'completed') {
-        for (const row of cmd.result?.rows || []) rows.push({ agent: agent.name, ...row });
+        for (const row of (cmd.result?.rows || []).slice(0, 500)) rows.push({ agent: agent.name, ...sanitizeValue(row, 0) });
         perAgent.push({ agentId: agent.id, agentName: agent.name, status: 'completed', rows: cmd.result?.rows?.length || 0 });
       } else {
         perAgent.push({ agentId: agent.id, agentName: agent.name, status: cmd.status, error: cmd.error || 'timed out waiting for agent' });
@@ -814,8 +883,8 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   // record is deleted when it acks; offline removal is record-only and
   // must be explicitly forced (the daemon stays on the host).
   const removeDevice = async (req: any, res: any) => {
-    if (!requireOperator(req, res)) return;
-    const agent = findAgent(ctx, req.params.id);
+    if (!requireAdmin(req, res)) return;
+    const agent = findAgentScoped(ctx, req, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const force = req.query.force === 'true' || req.body?.force === true;
     if (isAgentOnline(agent) && !force) {
@@ -862,21 +931,24 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     return res.send(installerPs1());
   };
   const inventoryGet = (req: any, res: any) => {
-    const agent = findAgent(ctx, req.params.id);
-    const id = agent?.id || req.params.id;
-    return res.json(ctx.getInventories()[id] || { hardware: [], network: [], packages: [], processes: [] });
+    if (!requireOperator(req, res)) return;
+    const agent = findAgentScoped(ctx, req, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    return res.json(ctx.getInventories()[agent.id] || { hardware: [], network: [], packages: [], processes: [] });
   };
   const inventoryPost = (req: any, res: any) => {
     const agent = findAgent(ctx, req.params.id);
-    const id = agent?.id || req.params.id;
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    if (!requireAgentSelf(req, res, agent)) return;
+    const id = agent.id;
     const inventories = ctx.getInventories();
     if (req.body?.inventory && typeof req.body.inventory === 'object') {
       const inv = req.body.inventory;
       inventories[id] = {
-        hardware: Array.isArray(inv.hardware) ? inv.hardware : [],
-        network: Array.isArray(inv.network) ? inv.network : [],
-        packages: Array.isArray(inv.packages) ? inv.packages : [],
-        processes: Array.isArray(inv.processes) ? inv.processes : [],
+        hardware: Array.isArray(inv.hardware) ? sanitizeValue(inv.hardware.slice(0, 200), 0) : [],
+        network: Array.isArray(inv.network) ? sanitizeValue(inv.network.slice(0, 200), 0) : [],
+        packages: Array.isArray(inv.packages) ? sanitizeValue(inv.packages.slice(0, 5000), 0) : [],
+        processes: Array.isArray(inv.processes) ? sanitizeValue(inv.processes.slice(0, 2000), 0) : [],
         collectedAt: inv.collectedAt || nowIso(),
       };
       if (agent) { agent.lastSeen = nowIso(); agent.status = agent.isolated ? 'Isolated' : 'Active'; }
@@ -885,8 +957,11 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     }
     const { category, item } = req.body || {};
     if (!inventories[id]) inventories[id] = { hardware: [], network: [], packages: [], processes: [] };
-    if (category && Array.isArray(inventories[id][category])) {
-      inventories[id][category].unshift(item);
+    if (['hardware', 'network', 'packages', 'processes'].includes(category) &&
+        Array.isArray(inventories[id][category])) {
+      if (inventories[id][category].length >= 5000)
+        return res.status(413).json({ error: 'Inventory category is full' });
+      inventories[id][category].unshift(sanitizeValue(item, 0));
       ctx.saveState();
       return res.status(201).json(inventories[id]);
     }
@@ -916,21 +991,28 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       return res.json({ commands: deliverable.slice(0, 10) });
     }
     if (!requireOperator(req, res)) return;
+    if (ctx.inScope && !ctx.inScope(req, agent))
+      return res.status(404).json({ error: 'Agent not found' });
     return res.json({ commands: commands.filter((c) => c.agentId === agent.id).slice(0, 100) });
   });
   app.post('/api/agents/:id/commands', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(ctx, req.params.id);
+    const agent = findAgentScoped(ctx, req, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const type = String(req.body?.type || '');
     if (!(COMMAND_TYPES as readonly string[]).includes(type))
       return res.status(400).json({ error: `unsupported command type '${type}'; supported: ${COMMAND_TYPES.join(', ')}` });
-    const cmd = await queueAndWait(ctx, agent, type, req.body?.params || {}, req.body?.waitSec ?? 0, req.auth?.email || '');
+    if (['uninstall', 'kill_process', 'quarantine_delete', 'rollback_restore',
+      'apply_update', 'rollback_update', 'patch_package'].includes(type) &&
+      !requireAdmin(req, res)) return;
+    const cmd = await queueAndWait(ctx, agent, type, sanitizeValue(req.body?.params || {}, 0), req.body?.waitSec ?? 0, req.auth?.email || '');
     return commandResponse(ctx, res, cmd, { agent: enrichAgent(ctx, agent) });
   });
   app.get('/api/agents/:id/commands/:commandId', (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const cmd = commands.find((c) => c.id === req.params.commandId && c.agentId === req.params.id);
+    const agent = findAgentScoped(ctx, req, req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    const cmd = commands.find((c) => c.id === req.params.commandId && c.agentId === agent.id);
     if (!cmd) return res.status(404).json({ error: 'Command not found' });
     return res.json({ command: cmd });
   });
@@ -940,6 +1022,10 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     if (!requireAgentSelf(req, res, agent)) return;
     const cmd = commands.find((c) => c.id === req.params.commandId && c.agentId === agent.id);
     if (!cmd) return res.status(404).json({ error: 'Command not found' });
+    if (!['queued', 'delivered'].includes(cmd.status))
+      return res.status(409).json({ error: `Command already ${cmd.status}; result replay refused.` });
+    if (!['completed', 'failed'].includes(String(req.body?.status || 'completed')))
+      return res.status(400).json({ error: 'status must be completed or failed' });
     cmd.status = req.body?.status === 'failed' ? 'failed' : 'completed';
     if (cmd.status === 'failed' && cmd.type === 'isolate' && agent.autoIsolatePending) {
       pushAlert(ctx, { agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
@@ -947,8 +1033,8 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
         description: `Auto-isolate FAILED on "${agent.name}": ${req.body?.error || 'agent could not apply isolation'}. Host is NOT isolated; intervene from the console.` });
       delete agent.autoIsolatePending;
     }
-    cmd.result = req.body?.result ?? null;
-    cmd.error = req.body?.error || null;
+    cmd.result = sanitizeValue(req.body?.result ?? null, 0);
+    cmd.error = req.body?.error ? String(req.body.error).slice(0, 2000) : null;
     cmd.completedAt = nowIso();
     agent.lastSeen = nowIso();
     // Side effects from real agent results.
@@ -1003,11 +1089,11 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     if (!requireAgentSelf(req, res, agent)) return;
     let detectionsCreated = 0;
-    if (req.body?.kind === 'scan' && req.body.scan) detectionsCreated = applyScanResult(ctx, agent, req.body.scan);
+    if (req.body?.kind === 'scan' && req.body.scan) detectionsCreated = applyScanResult(ctx, agent, sanitizeValue(req.body.scan, 0));
     else if ((req.body?.kind === 'sca' || req.body?.kind === 'dns') && ctx.onAgentTelemetry) {
       try { ctx.onAgentTelemetry(agent, req.body); } catch (e) { console.error('[Eyeofhorus] sca/dns telemetry hook:', e); }
     }
-    else applyTelemetry(agent, req.body || {});
+    else applyTelemetry(agent, sanitizeValue(req.body || {}, 0));
     agent.lastSeen = nowIso();
     ctx.saveState();
     return res.json({ success: true, detectionsCreated });
@@ -1029,11 +1115,11 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
 
   // Console-issued one-time unlock token for local uninstall.
   app.post('/api/agents/:id/unlock-token', (req: any, res: any) => {
-    if (!requireOperator(req, res)) return;
-    const agent = findAgent(ctx, req.params.id);
+    if (!requireAdmin(req, res)) return;
+    const agent = findAgentScoped(ctx, req, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const token = ctx.generateSecret('eoh_unlock_', 18);
-    const ttlMinutes = Math.min(Math.max(Number(req.body?.ttlMinutes || 60), 5), 1440);
+    const ttlMinutes = Math.min(Math.max(Number(req.body?.ttlMinutes || 60), 5), 240);
     unlockTokens = unlockTokens.filter((t) => !(t.agentId === agent.id && !t.used));
     unlockTokens.push({
       agentId: agent.id,
@@ -1056,7 +1142,8 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const presented = String(req.body?.token || '');
     const hash = crypto.createHash('sha256').update(presented).digest('hex');
     const record = unlockTokens.find((t) => t.agentId === agent.id && !t.used &&
-      crypto.timingSafeEqual(Buffer.from(t.tokenHash), Buffer.from(hash)));
+      String(t.tokenHash).length === hash.length &&
+      crypto.timingSafeEqual(Buffer.from(String(t.tokenHash)), Buffer.from(hash)));
     if (!record || Date.parse(record.expiresAt) <= Date.now())
       return res.json({ valid: false });
     record.used = true;
@@ -1075,13 +1162,13 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   app.post('/api/agents/:id/uninstall', removeDevice);
   app.get('/api/agents/:id/quarantine', (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(ctx, req.params.id);
+    const agent = findAgentScoped(ctx, req, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     return res.json({ entries: agent.quarantine || [], reportedCount: agent.quarantineCount ?? (agent.quarantine || []).length });
   });
   app.post('/api/agents/:id/quarantine', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(ctx, req.params.id);
+    const agent = findAgentScoped(ctx, req, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     if (!req.body?.path) return res.status(400).json({ error: 'path is required' });
     const cmd = await queueAndWait(ctx, agent, 'quarantine_file', { path: req.body.path }, req.body?.waitSec ?? 30, req.auth?.email || '');
@@ -1089,8 +1176,8 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   });
   for (const action of ['restore', 'delete'] as const) {
     app.post(`/api/agents/:id/quarantine/:quarantineId/${action}`, async (req: any, res: any) => {
-      if (!requireOperator(req, res)) return;
-      const agent = findAgent(ctx, req.params.id);
+      if (!requireAdmin(req, res)) return;
+      const agent = findAgentScoped(ctx, req, req.params.id);
       if (!agent) return res.status(404).json({ error: 'Agent not found' });
       const cmd = await queueAndWait(ctx, agent, action === 'restore' ? 'quarantine_restore' : 'quarantine_delete',
         { id: req.params.quarantineId }, req.body?.waitSec ?? 30, req.auth?.email || '');

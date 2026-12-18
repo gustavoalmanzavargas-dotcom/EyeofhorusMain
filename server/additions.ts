@@ -10,8 +10,10 @@ import {
   store, getCtx, setAdditionsContext, pushAlert, pushCase, uid, nowIso,
   cleanStr, cleanStrArray, haversineKm, sha256Hex, timingSafeEqualStr,
   compareVersions, isAdmin, requireOperator, type AdditionsContext,
+  recInstance, inScopeAdd, scopedAdd, createInstanceAdd, findAgentScopedAdd,
 } from './additionsShared';
 import { registerAdditionsMore } from './additionsMore';
+import { safeFetch, readBodyCapped, assertOutboundUrl, safeMapKey, sanitizeValue } from './security';
 
 async function queueAndWait(agent: any, type: string, params: any, waitSec: any, createdBy = '') {
   const cmd = queueCommand(getCtx(), agent, type, params, createdBy);
@@ -38,17 +40,17 @@ function cmdReply(res: any, cmd: any, extra: any = {}) {
 // ---------------------------------------------------------------------------
 // Ransomware canary + snapshot rollback
 // ---------------------------------------------------------------------------
-export async function canaryListHandler(_req: any, res: any) {
+export async function canaryListHandler(req: any, res: any) {
   const s = await store.load();
-  res.json(s.canaries);
+  res.json(scopedAdd(req, s.canaries));
 }
 export async function canaryTriggerTestHandler(req: any, res: any) {
   // Real test: ask the agent to verify its canary files right now and
   // report intact/triggered. It does not fake a trigger.
   const s = await store.load();
-  const rec = s.canaries.find((c) => c.id === req.params.id);
+  const rec = s.canaries.find((c) => c.id === req.params.id && inScopeAdd(req, c));
   if (!rec) return res.status(404).json({ error: 'Canary set not found' });
-  const agent = findAgent(rec.agentId);
+  const agent = findAgentScopedAdd(req, rec.agentId);
   if (!agent) return res.status(404).json({ error: 'Agent for this canary set no longer exists' });
   const cmd = await queueAndWait(agent, 'canary_check', {}, req.body?.waitSec ?? 30, req.auth?.email || '');
   if (cmd.status === 'completed') {
@@ -62,12 +64,12 @@ export async function canaryTriggerTestHandler(req: any, res: any) {
 
 function registerCanary(app: any) {
   app.get('/api/additions/canaries', canaryListHandler);
-  app.get('/api/additions/canary-events', async (_req: any, res: any) => {
-    res.json((await store.load()).canaryEvents.slice(0, 200));
+  app.get('/api/additions/canary-events', async (req: any, res: any) => {
+    res.json(scopedAdd(req, (await store.load()).canaryEvents).slice(0, 200));
   });
   app.post('/api/additions/canaries/deploy', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(String(req.body?.agentId || ''));
+    const agent = findAgentScopedAdd(req, String(req.body?.agentId || ''));
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const dirs = cleanStrArray(req.body?.dirs, 20, 500);
     const autoIsolate = req.body?.autoIsolate !== false;
@@ -98,7 +100,7 @@ function registerCanary(app: any) {
     if (!requireOperator(req, res)) return;
     const removed = await store.mutate((s) => {
       const before = s.canaries.length;
-      s.canaries = s.canaries.filter((c) => c.id !== req.params.id);
+      s.canaries = s.canaries.filter((c) => !(c.id === req.params.id && inScopeAdd(req, c)));
       return before - s.canaries.length;
     });
     if (!removed) return res.status(404).json({ error: 'Canary set not found' });
@@ -109,15 +111,16 @@ function registerCanary(app: any) {
   app.post('/api/agents/:id/canary-event', async (req: any, res: any) => {
     const agent = findAgent(req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
-    if (req.auth?.agent && req.auth?.viaGlobalKey)
-      return res.status(403).json({ error: 'Per-agent key required' });
+    if (!req.auth?.agent || req.auth?.uid || req.auth?.agentId !== agent.id)
+      return res.status(403).json({ error: 'Per-agent key for this agent required' });
     const kind = cleanStr(req.body?.kind, 60) || 'canary-modified';
     const detail = cleanStr(req.body?.detail, 1000);
     const files = cleanStrArray(req.body?.files, 100, 500);
     const event = {
-      id: uid('cev'), agentId: agent.id, agentName: agent.name, kind, detail, files,
+      id: uid('cev'), instanceId: recInstance(agent),
+      agentId: agent.id, agentName: agent.name, kind, detail, files,
       at: req.body?.at || nowIso(), receivedAt: nowIso(),
-      stats: req.body?.stats || null,
+      stats: req.body?.stats ? sanitizeValue(req.body.stats, 0) : null,
     };
     const s = await store.load();
     const armed = s.canaries.filter((c) => c.agentId === agent.id);
@@ -145,12 +148,12 @@ function registerCanary(app: any) {
   });
 
   // Snapshots (protected copies on the agent) + rollback.
-  app.get('/api/additions/snapshots', async (_req: any, res: any) => {
-    res.json((await store.load()).snapshots.slice(0, 200));
+  app.get('/api/additions/snapshots', async (req: any, res: any) => {
+    res.json(scopedAdd(req, (await store.load()).snapshots).slice(0, 200));
   });
   app.post('/api/additions/snapshots', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(String(req.body?.agentId || ''));
+    const agent = findAgentScopedAdd(req, String(req.body?.agentId || ''));
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const paths = cleanStrArray(req.body?.paths, 50, 500);
     if (!paths.length) return res.status(400).json({ error: 'paths[] is required (files/dirs to capture into the protected snapshot store)' });
@@ -158,7 +161,8 @@ function registerCanary(app: any) {
     let record: any = null;
     if (cmd.status === 'completed') {
       record = {
-        id: cmd.result?.snapshotId || uid('snap'), agentId: agent.id, agentName: agent.name,
+        id: cmd.result?.snapshotId || uid('snap'), instanceId: recInstance(agent),
+        agentId: agent.id, agentName: agent.name,
         paths, files: cmd.result?.files ?? null, bytes: cmd.result?.bytes ?? null,
         errors: cmd.result?.errors || [], createdAt: nowIso(), createdBy: req.auth?.email || '',
         limits: 'Agent-local protected copies (not immutable/off-host backup). Rollback restores these paths only; files created after the snapshot are not removed unless quarantine is used.',
@@ -170,9 +174,9 @@ function registerCanary(app: any) {
   app.post('/api/additions/snapshots/:id/rollback', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const s = await store.load();
-    const snap = s.snapshots.find((x) => x.id === req.params.id);
+    const snap = s.snapshots.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!snap) return res.status(404).json({ error: 'Snapshot not found' });
-    const agent = findAgent(snap.agentId);
+    const agent = findAgentScopedAdd(req, snap.agentId);
     if (!agent) return res.status(404).json({ error: 'Agent for this snapshot no longer exists' });
     const cmd = await queueAndWait(agent, 'rollback_restore',
       { snapshotId: snap.id, quarantineCurrent: req.body?.quarantineCurrent !== false },
@@ -209,9 +213,9 @@ function publicConnector(c: any) {
 }
 
 /** Normalize + run identity detections. Returns alerts created. */
-export async function ingestIdentityEvent(raw: any, source: string): Promise<{ event: any; detections: string[] }> {
+export async function ingestIdentityEvent(raw: any, source: string, instanceId = 'default'): Promise<{ event: any; detections: string[] }> {
   const ev = {
-    id: uid('idev'), source,
+    id: uid('idev'), instanceId, source,
     user: cleanStr(raw.user || raw.userPrincipalName || raw.account || raw.sAMAccountName, 200),
     type: cleanStr(raw.type || raw.eventType || raw.operation || 'login', 80).toLowerCase(),
     success: raw.success !== false && !/fail|denied/i.test(String(raw.result || raw.status || '')),
@@ -228,11 +232,15 @@ export async function ingestIdentityEvent(raw: any, source: string): Promise<{ e
   const detections: string[] = [];
   const alert = (rule: string, level: number, description: string, technique = '') => {
     detections.push(rule);
-    pushAlert({ tactic: 'Identity', technique, description, level, ruleId: '90500', rule, agentName: ev.user });
-    if (level >= 12) pushCase(`Identity: ${rule} (${ev.user})`, description, null, 'Critical');
+    pushAlert({ instanceId, tactic: 'Identity', technique, description, level, ruleId: '90500', rule, agentName: ev.user });
+    if (level >= 12) pushCase(`Identity: ${rule} (${ev.user})`, description, null, 'Critical', instanceId);
   };
   await store.mutate((s) => {
-    const prev = s.identity.users[ev.user] || {};
+    // Prototype-pollution safe key: a username of '__proto__' must never
+    // resolve to (or assign) Object.prototype.
+    const userKey = safeMapKey(instanceId, ev.user);
+    const prev = Object.prototype.hasOwnProperty.call(s.identity.users, userKey)
+      ? s.identity.users[userKey] : { user: ev.user, instanceId };
     const atMs = Date.parse(ev.at) || Date.now();
     if (ev.type.includes('login') || ev.type.includes('sign')) {
       if (ev.success) {
@@ -274,7 +282,8 @@ export async function ingestIdentityEvent(raw: any, source: string): Promise<{ e
     if (ev.type.includes('account_created') || ev.type.includes('user_created'))
       alert('New Identity Created', 7, `New account "${ev.user}" created. ${ev.detail}`.trim());
     prev.lastEventAt = ev.at;
-    s.identity.users[ev.user] = prev;
+    prev.user = ev.user; prev.instanceId = instanceId;
+    s.identity.users[userKey] = prev;
     s.identity.events.unshift({ ...ev, detections });
     s.identity.events = s.identity.events.slice(0, 1000);
   });
@@ -283,12 +292,12 @@ export async function ingestIdentityEvent(raw: any, source: string): Promise<{ e
 }
 
 function registerIdentity(app: any) {
-  app.get('/api/additions/identity/status', async (_req: any, res: any) => {
+  app.get('/api/additions/identity/status', async (req: any, res: any) => {
     const s = await store.load();
     res.json({
-      connectors: s.identity.connectors.map(publicConnector),
-      events: s.identity.events.slice(0, 100),
-      trackedUsers: Object.keys(s.identity.users).length,
+      connectors: scopedAdd(req, s.identity.connectors).map(publicConnector),
+      events: scopedAdd(req, s.identity.events).slice(0, 100),
+      trackedUsers: Object.values(s.identity.users).filter((u: any) => inScopeAdd(req, u)).length,
       detections: ['impossible-travel', 'privilege-escalation', 'dormant-account (90d)', 'mfa-off/not-used', 'brute-force (5 fails/10m)'],
       limits: 'Webhook/syslog ingestion is live. Direct AD (LDAP/event-log) and Microsoft Graph polling require tenant/domain credentials and network access to the directory; a poll connector without credentials reports needs-credentials and ingests nothing.',
     });
@@ -301,8 +310,10 @@ function registerIdentity(app: any) {
     if (!['webhook', 'syslog', 'poll'].includes(mode)) return res.status(400).json({ error: 'mode must be webhook, syslog, or poll' });
     const secret = `eoh_idw_${crypto.randomBytes(18).toString('base64url')}`;
     const connector = {
-      id: uid('idc'), name: cleanStr(req.body?.name, 120) || `${type} connector`,
-      type, mode, config: req.body?.config && typeof req.body.config === 'object' ? req.body.config : {},
+      id: uid('idc'), instanceId: createInstanceAdd(req, req.body?.instanceId),
+      name: cleanStr(req.body?.name, 120) || `${type} connector`,
+      type, mode, config: req.body?.config && typeof req.body.config === 'object'
+        ? sanitizeValue(req.body.config, 0) : {},
       secretHash: sha256Hex(secret), createdAt: nowIso(), createdBy: req.auth?.email || '',
       lastEventAt: null, eventsReceived: 0,
     };
@@ -318,7 +329,7 @@ function registerIdentity(app: any) {
     if (!requireOperator(req, res)) return;
     const n = await store.mutate((s) => {
       const b = s.identity.connectors.length;
-      s.identity.connectors = s.identity.connectors.filter((c) => c.id !== req.params.id);
+      s.identity.connectors = s.identity.connectors.filter((c) => !(c.id === req.params.id && inScopeAdd(req, c)));
       return b - s.identity.connectors.length;
     });
     if (!n) return res.status(404).json({ error: 'Connector not found' });
@@ -329,13 +340,12 @@ function registerIdentity(app: any) {
     const s = await store.load();
     const c = s.identity.connectors.find((x) => x.id === req.params.id);
     if (!c) return res.status(404).json({ error: 'Connector not found' });
-    if (!timingSafeEqualStr(req.get('x-webhook-secret') || '', '') &&
-        sha256Hex(req.get('x-webhook-secret') || '') !== c.secretHash)
+    if (!timingSafeEqualStr(sha256Hex(req.get('x-webhook-secret') || ''), String(c.secretHash || '')))
       return res.status(401).json({ error: 'Invalid webhook secret' });
     const items = Array.isArray(req.body) ? req.body : [req.body];
     const results = [];
     for (const item of items.slice(0, 100)) {
-      try { results.push(await ingestIdentityEvent(item, `${c.type}:${c.name}`)); }
+      try { results.push(await ingestIdentityEvent(item, `${c.type}:${c.name}`, recInstance(c))); }
       catch (e: any) { results.push({ error: e.message }); }
     }
     await store.mutate((st) => {
@@ -348,7 +358,7 @@ function registerIdentity(app: any) {
   app.post('/api/additions/identity/events', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     try {
-      const r = await ingestIdentityEvent(req.body || {}, 'operator-api');
+      const r = await ingestIdentityEvent(req.body || {}, 'operator-api', createInstanceAdd(req, req.body?.instanceId));
       res.status(201).json({ success: true, ...r });
     } catch (e: any) { res.status(400).json({ error: e.message }); }
   });
@@ -371,7 +381,7 @@ function registerIdentity(app: any) {
     const r = await ingestIdentityEvent({
       user, ip, type: typeById[eventId] || 'login',
       success: eventId !== '4625', detail: line.slice(0, 500),
-    }, 'syslog');
+    }, 'syslog', createInstanceAdd(req, req.body?.instanceId));
     res.status(201).json({ success: true, parsed: { user, eventId, ip }, ...r });
   });
 }
@@ -392,13 +402,13 @@ async function osvScan(packages: any[], ecosystem: string) {
     const queries = chunk.map((p) => ({
       package: { name: p.name, ecosystem }, version: p.version || undefined,
     }));
-    const res = await fetch('https://api.osv.dev/v1/querybatch', {
+    const res = await safeFetch('https://api.osv.dev/v1/querybatch', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ queries }), signal: AbortSignal.timeout(60000),
     });
     if (!res.ok)
-      throw new Error(`OSV querybatch returned HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
-    const data: any = await res.json();
+      throw new Error(`OSV querybatch returned HTTP ${res.status}: ${(await readBodyCapped(res, 100_000).catch(() => '')).slice(0, 200)}`);
+    const data: any = JSON.parse(await readBodyCapped(res, 5_000_000));
     (data.results || []).forEach((r: any, i: number) => {
       for (const v of r.vulns || [])
         matches.push({ package: chunk[i].name, installedVersion: chunk[i].version || '', id: v.id });
@@ -411,9 +421,9 @@ async function osvScan(packages: any[], ecosystem: string) {
   for (let i = 0; i < enrichIds.length; i += 20) {
     await Promise.all(enrichIds.slice(i, i + 20).map(async (id) => {
       try {
-        const r = await fetch(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`,
+        const r = await safeFetch(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`,
           { signal: AbortSignal.timeout(15000) });
-        if (r.ok) byId.set(id, await r.json());
+        if (r.ok) byId.set(id, JSON.parse(await readBodyCapped(r, 1_000_000)));
       } catch { /* keep id-only record, honestly unenriched */ }
     }));
   }
@@ -435,7 +445,7 @@ function recordVulnMatches(agent: any, matches: any[], source: string) {
   for (const m of matches) {
     const existing = vulns.find((v) => v.cve === m.cve && v.package === m.package && v.agentId === agent.id);
     const rec = {
-      cve: m.cve, severity: m.severity || '', package: m.package,
+      instanceId: recInstance(agent), cve: m.cve, severity: m.severity || '', package: m.package,
       installedVersion: m.installedVersion || '', fixedVersion: m.fixedVersion || '',
       summary: m.summary || '', agentId: agent.id, agentName: agent.name,
       affected_agents: 1, source, lastSeenAt: nowIso(),
@@ -447,17 +457,17 @@ function recordVulnMatches(agent: any, matches: any[], source: string) {
 }
 
 function registerVuln(app: any) {
-  app.get('/api/additions/vuln/status', async (_req: any, res: any) => {
+  app.get('/api/additions/vuln/status', async (req: any, res: any) => {
     const s = await store.load();
     res.json({
-      scans: s.vulnScans.slice(0, 50), patchJobs: s.patchJobs.slice(0, 50),
+      scans: scopedAdd(req, s.vulnScans).slice(0, 50), patchJobs: scopedAdd(req, s.patchJobs).slice(0, 50),
       feed: 'OSV (api.osv.dev) querybatch by ecosystem; local-feed matching for air-gapped use',
       limits: 'OSV matching is by package name+version in the selected ecosystem; distro backported fixes can cause false positives (version strings do not always reflect security backports). Windows/macOS packages have no OSV ecosystem here and are reported as unscannable, not clean.',
     });
   });
   app.post('/api/additions/vuln/scan', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const agent = findAgent(String(req.body?.agentId || ''));
+    const agent = findAgentScopedAdd(req, String(req.body?.agentId || ''));
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     // Optionally refresh inventory first so the package list is current.
     if (req.body?.refreshInventory) {
@@ -477,7 +487,7 @@ function registerVuln(app: any) {
     if (!ecosystem)
       return res.status(422).json({ error: `No OSV ecosystem for OS "${agent.os || 'unknown'}". Pass ecosystem explicitly (e.g. Debian, Ubuntu, Alpine) or use local-feed matching. Nothing was scanned; the host is not reported clean.` });
     const scan: any = {
-      id: uid('vscan'), agentId: agent.id, agentName: agent.name, ecosystem,
+      id: uid('vscan'), instanceId: recInstance(agent), agentId: agent.id, agentName: agent.name, ecosystem,
       packagesScanned: Math.min(packages.length, 1000), startedAt: nowIso(),
       source: 'OSV (api.osv.dev)', status: 'running',
     };
@@ -504,11 +514,12 @@ function registerVuln(app: any) {
   // Air-gapped / local CVE feed matching against a supplied package list.
   app.post('/api/additions/vuln/match', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const packages = Array.isArray(req.body?.packages) ? req.body.packages : [];
-    const feed = Array.isArray(req.body?.feed) ? req.body.feed : [];
+    const packages = Array.isArray(req.body?.packages) ? req.body.packages.slice(0, 1000) : [];
+    const feed = Array.isArray(req.body?.feed) ? req.body.feed.slice(0, 5000) : [];
     if (!packages.length || !feed.length)
       return res.status(400).json({ error: 'packages[] and feed[] are required (feed entries: {package, cve, fixedVersion, severity?})' });
-    const agent = req.body?.agentId ? findAgent(String(req.body.agentId)) : null;
+    const agent = req.body?.agentId ? findAgentScopedAdd(req, String(req.body.agentId)) : null;
+    if (req.body?.agentId && !agent) return res.status(404).json({ error: 'Agent not found' });
     const matches: any[] = [];
     for (const p of packages) for (const f of feed) {
       if (String(f.package).toLowerCase() !== String(p.name).toLowerCase()) continue;
@@ -519,7 +530,8 @@ function registerVuln(app: any) {
     let recorded = null;
     if (agent) recorded = recordVulnMatches(agent, matches, 'local-feed');
     const scan = {
-      id: uid('vscan'), agentId: agent?.id || '', agentName: agent?.name || '',
+      id: uid('vscan'), instanceId: agent ? recInstance(agent) : createInstanceAdd(req, req.body?.instanceId),
+      agentId: agent?.id || '', agentName: agent?.name || '',
       ecosystem: 'local-feed', packagesScanned: packages.length, feedEntries: feed.length,
       startedAt: nowIso(), finishedAt: nowIso(), status: 'completed',
       matches: matches.length, source: 'local-feed (operator-supplied)',
@@ -534,13 +546,13 @@ function registerVuln(app: any) {
   // marked 'Patch command completed' -- never silently 'Patched').
   app.post('/api/additions/vuln/:id/patch', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const vuln = getCtx().getVulns().find((v) => v.id === req.params.id);
+    const vuln = getCtx().getVulns().find((v) => v.id === req.params.id && inScopeAdd(req, v));
     if (!vuln) return res.status(404).json({ error: 'Vulnerability not found' });
-    const agent = findAgent(String(req.body?.agentId || vuln.agentId || ''));
+    const agent = findAgentScopedAdd(req, String(req.body?.agentId || vuln.agentId || ''));
     if (!agent) return res.status(404).json({ error: 'Agent not found (pass agentId)' });
     if (!vuln.package) return res.status(400).json({ error: 'Vulnerability record has no package to patch' });
     const job: any = {
-      id: uid('patch'), vulnId: vuln.id, cve: vuln.cve, package: vuln.package,
+      id: uid('patch'), instanceId: recInstance(agent), vulnId: vuln.id, cve: vuln.cve, package: vuln.package,
       agentId: agent.id, agentName: agent.name, status: 'queued',
       createdAt: nowIso(), createdBy: req.auth?.email || '',
     };
@@ -577,41 +589,45 @@ function registerVuln(app: any) {
 // Dark-web credential monitoring (breach-check API; no dark-web scraping)
 // ---------------------------------------------------------------------------
 function registerDarkweb(app: any) {
-  const masked = async () => {
+  const masked = async (req: any) => {
     const s = await store.load();
     const key = s.darkweb.config.apiKey || process.env.HIBP_API_KEY || '';
     return {
       configured: !!key,
-      apiKeyMasked: key ? `••••${key.slice(-4)}` : '',
-      baseUrl: s.darkweb.config.baseUrl,
-      domains: s.darkweb.domains, checks: s.darkweb.checks.slice(0, 100),
+      apiKeyMasked: isAdmin(req) && key ? `••••${key.slice(-4)}` : '',
+      baseUrl: isAdmin(req) ? s.darkweb.config.baseUrl : '',
+      domains: scopedAdd(req, s.darkweb.domains), checks: scopedAdd(req, s.darkweb.checks).slice(0, 100),
       limits: 'Uses a breach-check API (Have I Been Pwned v3 shape) with your API key. Without a key it reports not-configured and checks nothing. It does not scrape dark-web forums/marketplaces.',
     };
   };
-  app.get('/api/additions/darkweb/status', async (_req: any, res: any) => res.json(await masked()));
+  app.get('/api/additions/darkweb/status', async (req: any, res: any) => res.json(await masked(req)));
   app.put('/api/additions/darkweb/config', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     if (!isAdmin(req)) return res.status(403).json({ error: 'Admin required to set the breach-check API key' });
+    if (req.body?.baseUrl) {
+      try { await assertOutboundUrl(cleanStr(req.body.baseUrl, 300)); }
+      catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
     await store.mutate((s) => {
       if (typeof req.body?.apiKey === 'string') s.darkweb.config.apiKey = req.body.apiKey.trim();
       if (req.body?.baseUrl) s.darkweb.config.baseUrl = cleanStr(req.body.baseUrl, 300).replace(/\/$/, '');
       if (req.body?.userAgent) s.darkweb.config.userAgent = cleanStr(req.body.userAgent, 120);
     });
-    res.json(await masked());
+    res.json(await masked(req));
   });
   app.post('/api/additions/darkweb/domains', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const domain = cleanStr(req.body?.domain, 200).toLowerCase();
     if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) return res.status(400).json({ error: 'Valid domain required' });
-    const rec = { id: uid('dwd'), domain, addedAt: nowIso(), addedBy: req.auth?.email || '', lastCheckedAt: null, lastResult: null };
+    const rec: any = { id: uid('dwd'), instanceId: createInstanceAdd(req, req.body?.instanceId), domain, addedAt: nowIso(), addedBy: req.auth?.email || '', lastCheckedAt: null, lastResult: null };
     await store.mutate((s) => {
-      if (!s.darkweb.domains.some((d) => d.domain === domain)) s.darkweb.domains.unshift(rec);
+      if (!s.darkweb.domains.some((d) => d.domain === domain && recInstance(d) === rec.instanceId)) s.darkweb.domains.unshift(rec);
     });
     res.status(201).json(rec);
   });
   app.delete('/api/additions/darkweb/domains/:id', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    await store.mutate((s) => { s.darkweb.domains = s.darkweb.domains.filter((d) => d.id !== req.params.id); });
+    await store.mutate((s) => { s.darkweb.domains = s.darkweb.domains.filter((d) => !(d.id === req.params.id && inScopeAdd(req, d))); });
     res.json({ success: true });
   });
   app.post('/api/additions/darkweb/check', async (req: any, res: any) => {
@@ -630,19 +646,19 @@ function registerDarkweb(app: any) {
     const url = email
       ? `${base}/breachedaccount/${encodeURIComponent(email)}?truncateResponse=false`
       : `${base}/breacheddomain/${encodeURIComponent(domain)}`;
-    const check: any = { id: uid('dwc'), target: email || domain, kind: email ? 'email' : 'domain', at: nowIso(), by: req.auth?.email || '' };
+    const check: any = { id: uid('dwc'), instanceId: createInstanceAdd(req, req.body?.instanceId), target: email || domain, kind: email ? 'email' : 'domain', at: nowIso(), by: req.auth?.email || '' };
     try {
-      const r = await fetch(url, {
+      const r = await safeFetch(url, {
         headers: { 'hibp-api-key': key, 'User-Agent': s.darkweb.config.userAgent || 'Eyeofhorus' },
         signal: AbortSignal.timeout(20000),
       });
       if (r.status === 404) Object.assign(check, { status: 'clean', breaches: [] });
       else if (r.ok) {
-        const data: any = await r.json();
+        const data: any = JSON.parse(await readBodyCapped(r, 1_000_000));
         const breaches = Array.isArray(data) ? data : Object.keys(data || {});
         Object.assign(check, { status: breaches.length ? 'exposed' : 'clean', breaches: breaches.slice(0, 100) });
       } else {
-        const text = (await r.text().catch(() => '')).slice(0, 300);
+        const text = (await readBodyCapped(r, 100_000).catch(() => '')).slice(0, 300);
         Object.assign(check, { status: 'failed', error: `Breach API HTTP ${r.status}: ${text}` });
       }
     } catch (e: any) {
@@ -650,17 +666,17 @@ function registerDarkweb(app: any) {
     }
     await store.mutate((st) => {
       st.darkweb.checks.unshift(check);
-      const d = st.darkweb.domains.find((x) => x.domain === domain);
+      const d = st.darkweb.domains.find((x) => x.domain === domain && recInstance(x) === check.instanceId);
       if (d) { d.lastCheckedAt = check.at; d.lastResult = check.status; }
     });
     if (check.status === 'exposed') {
       pushAlert({
-        tactic: 'Dark Web Monitoring', technique: 'T1589 Gather Victim Identity Information',
+        instanceId: check.instanceId, tactic: 'Dark Web Monitoring', technique: 'T1589 Gather Victim Identity Information',
         description: `Credential exposure for ${check.target}: found in ${check.breaches.length} breach(es) via breach-check API. Force password reset + MFA review.`,
         level: 12, ruleId: '90700', rule: 'Breached Credentials Found',
       });
       pushCase(`Breached credentials: ${check.target}`,
-        `Found in ${check.breaches.length} breach(es). Force reset, revoke sessions, confirm MFA.`, null, 'High');
+        `Found in ${check.breaches.length} breach(es). Force reset, revoke sessions, confirm MFA.`, null, 'High', check.instanceId);
       getCtx().saveState();
     }
     res.status(check.status === 'failed' ? 502 : 200).json({ success: check.status !== 'failed', check });

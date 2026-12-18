@@ -3,6 +3,7 @@
 // report configured:false instead of claiming success.
 import net from 'net';
 import tls from 'tls';
+import { safeFetch, readBodyCapped } from '../security';
 
 export interface DeliveryResult {
   channel: string; ok: boolean; configured: boolean;
@@ -12,11 +13,11 @@ export interface DeliveryResult {
 async function postJson(channel: string, url: string, body: any, headers: any = {}): Promise<DeliveryResult> {
   if (!url) return { channel, ok: false, configured: false, error: `${channel} destination is not configured` };
   try {
-    const res = await fetch(url, {
+    const res = await safeFetch(url, {
       method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
       body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
     });
-    const text = (await res.text().catch(() => '')).slice(0, 300);
+    const text = (await readBodyCapped(res, 100_000).catch(() => '')).slice(0, 300);
     return { channel, ok: res.ok, configured: true, status: res.status, detail: text || undefined,
       error: res.ok ? undefined : `Destination returned HTTP ${res.status}` };
   } catch (e: any) {
@@ -69,15 +70,19 @@ export async function sendJira(cfg: any, alert: any): Promise<DeliveryResult> {
 /** Minimal real SMTP client (plain / implicit TLS / STARTTLS + AUTH LOGIN). */
 export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
   const host = cfg?.host || process.env.SMTP_HOST || '';
-  const to = cfg?.to || cfg?.adminEmail || '';
-  const from = cfg?.from || cfg?.username || 'eyeofhorus@localhost';
+  const to = String(cfg?.to || cfg?.adminEmail || '').replace(/[\r\n<>]/g, '');
+  const from = String(cfg?.from || cfg?.username || 'eyeofhorus@localhost').replace(/[\r\n<>]/g, '');
   if (!host || !to) return Promise.resolve({ channel: 'email', ok: false, configured: false,
     error: 'SMTP host and recipient are not configured' });
+  if (/^(169\.254\.|metadata\.google|100\.100\.100\.200)/i.test(String(host)))
+    return Promise.resolve({ channel: 'email', ok: false, configured: true,
+      error: 'SMTP host is a link-local/metadata address (SSRF guard)' });
   const port = Number(cfg?.port || process.env.SMTP_PORT || 587);
   const secure = cfg?.secure === true || port === 465;
   const username = cfg?.username || process.env.SMTP_USER || '';
   const password = cfg?.password || process.env.SMTP_PASSWORD || '';
-  const subject = cfg?.subject || `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`;
+  const cleanHeader = (v: string) => String(v).replace(/[\r\n]+/g, ' ').slice(0, 500);
+  const subject = cleanHeader(cfg?.subject || `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`);
   const body = cfg?.body || `${alertText(alert)}\r\n\r\n${JSON.stringify(alert, null, 2)}`;
   return new Promise((resolve) => {
     let socket: net.Socket | tls.TLSSocket;
