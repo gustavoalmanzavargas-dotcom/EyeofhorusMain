@@ -44,12 +44,13 @@ interface ModalProps {
 }
 
 export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children }) => {
+  useLanguage();
   if (!isOpen) return null;
   return (
     <div className="fixed inset-0 bg-slate-900/50 dark:bg-black/70 backdrop-blur-xs z-50 flex items-center justify-center p-4" onClick={onClose}>
       <div className="bg-white dark:bg-gray-900 text-slate-900 dark:text-gray-100 rounded-2xl shadow-2xl border border-slate-200 dark:border-gray-800 w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100 dark:border-gray-800">
-          <h2 className="text-lg font-bold text-slate-900 dark:text-white">{title}</h2>
+          <h2 className="text-lg font-bold text-slate-900 dark:text-white">{t(title)}</h2>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white text-2xl leading-none">&times;</button>
         </div>
         {children}
@@ -71,6 +72,7 @@ interface ToastItem extends ToastEvent {
 }
 
 export const ToastViewport: React.FC = () => {
+  useLanguage();
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   useEffect(() => {
@@ -105,11 +107,11 @@ export const ToastViewport: React.FC = () => {
             : toast.kind === 'success'
               ? <CheckCircle size={16} className="shrink-0 mt-0.5" />
               : <Info size={16} className="shrink-0 mt-0.5" />}
-          <span className="flex-1">{toast.message}</span>
+          <span className="flex-1">{t(toast.message)}</span>
           <button
             onClick={() => setToasts((prev) => prev.filter((item) => item.id !== toast.id))}
             className="shrink-0 opacity-60 hover:opacity-100"
-            aria-label="Dismiss"
+            aria-label={t('Dismiss')}
           >
             <X size={14} />
           </button>

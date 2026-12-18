@@ -3,6 +3,7 @@ import {
   ShieldCheck, Download, Loader2, Play, FileText, Sparkles, CheckCircle, AlertTriangle, Clock,
 } from 'lucide-react';
 import { PageHeader } from '../UI';
+import { t } from '../../services/i18n';
 import { api, authFetch } from '../../services/api';
 
 // Built-in compliance automation: select framework(s) -> scan the whole
@@ -38,7 +39,7 @@ export const HorusComplianceView: React.FC = () => {
     setSelected((prev) => (prev.includes(id) ? prev.filter((f) => f !== id) : [...prev, id]));
 
   const runScan = async () => {
-    if (!selected.length) { setMessage('Select at least one framework first.'); return; }
+    if (!selected.length) { setMessage(t('Select at least one framework first.')); return; }
     setBusy('scan'); setMessage(null);
     try {
       const result = await api.runComplianceScan(selected);
@@ -115,21 +116,21 @@ export const HorusComplianceView: React.FC = () => {
               .catch((e: any) => setMessage(`Export unavailable: ${e?.message || e}`))}
             className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 px-4 rounded-xl flex items-center text-xs shadow-md shadow-emerald-600/30 transition-all hover:scale-[1.01]"
           >
-            <Download size={15} className="mr-1.5" /> Export Audit Report
+            <Download size={15} className="mr-1.5" /> {t('Export Audit Report')}
           </button>
           <button
             onClick={generateDocs} disabled={busy === 'docs' || !scan}
             className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold py-2.5 px-4 rounded-xl flex items-center text-xs shadow-md shadow-indigo-600/30 transition-all hover:scale-[1.01]"
           >
             {busy === 'docs' ? <Loader2 size={15} className="mr-1.5 animate-spin" /> : <FileText size={15} className="mr-1.5" />}
-            Generate All Documentation
+            {t('Generate All Documentation')}
           </button>
         </div>
       </PageHeader>
 
       <div className="bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 p-6 shadow-xl space-y-4">
         <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
-          <ShieldCheck size={18} className="mr-2 text-indigo-500" /> 1. Select framework(s) &amp; scan the whole host/system
+          <ShieldCheck size={18} className="mr-2 text-indigo-500" /> {t('1. Select framework(s) & scan the whole host/system')}
         </h3>
         <div className="flex flex-wrap gap-2">
           {frameworks.map((f: any) => (
@@ -149,11 +150,11 @@ export const HorusComplianceView: React.FC = () => {
             className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold py-2.5 px-5 rounded-xl flex items-center text-xs shadow-md shadow-emerald-600/30 transition-all hover:scale-[1.01]"
           >
             {busy === 'scan' ? <Loader2 size={15} className="mr-1.5 animate-spin" /> : <Play size={15} className="mr-1.5" />}
-            {busy === 'scan' ? 'Scanning host…' : 'Run Compliance Scan'}
+            {busy === 'scan' ? t('Scanning host…') : t('Run Compliance Scan')}
           </button>
           <span className="text-[11px] text-slate-500 dark:text-gray-400">
-            Evidence-based checks on this host + agent-reported inventory. NOT ASSESSED = no evidence collected, never a guessed score.
-            {status && !status.aiConfigured ? ' AI guidance: not configured (set GEMINI_API_KEY); built-in guidance is used and labelled.' : ''}
+            {t('Evidence-based checks on this host + agent-reported inventory. NOT ASSESSED = no evidence collected, never a guessed score.')}
+            {status && !status.aiConfigured ? t(' AI guidance: not configured (set GEMINI_API_KEY); built-in guidance is used and labelled.') : ''}
           </span>
         </div>
         {message && (
@@ -169,15 +170,15 @@ export const HorusComplianceView: React.FC = () => {
             <div key={f.id} className="p-6 bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 shadow-xl space-y-3 text-center">
               <span className="text-xs font-bold text-slate-500 dark:text-gray-400 uppercase tracking-wider block">{f.name}</span>
               <p className="text-4xl font-black text-emerald-500 dark:text-emerald-400">
-                {assessed ? (s.readinessPercent === null ? 'n/a' : `${s.readinessPercent}%`) : 'No data yet'}
+                {assessed ? (s.readinessPercent === null ? 'n/a' : `${s.readinessPercent}%`) : t('No data yet')}
               </p>
               <span className="text-[11px] font-mono text-slate-500 dark:text-gray-400 block">
                 {assessed
                   ? `${s.pass} pass · ${s.fail} gaps · ${s.notAssessed} not assessed · coverage ${s.coveragePercent}%`
-                  : 'No controls assessed yet'}
+                  : t('No controls assessed yet')}
               </span>
               <span className={`inline-block px-3 py-1 rounded-full text-[10px] font-black border ${statusBadge(assessed ? (s.fail ? 'FAIL' : 'PASS') : 'NOT_ASSESSED')}`}>
-                {assessed ? (s.fail ? `${s.fail} GAPS TO CLOSE` : 'NO AUTOMATED GAPS') : 'NOT ASSESSED'}
+                {assessed ? (s.fail ? `${s.fail} ${t('GAPS TO CLOSE')}` : t('NO AUTOMATED GAPS')) : t('NOT ASSESSED')}
               </span>
             </div>
           );
@@ -188,10 +189,10 @@ export const HorusComplianceView: React.FC = () => {
         <div className="bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 p-6 shadow-xl space-y-4">
           <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
             <AlertTriangle size={18} className="mr-2 text-indigo-500" />
-            2. What must be done — gap list ({gaps.length}) · {scan.host.hostname} · {new Date(scan.finishedAt).toLocaleString()}
+            {t('2. What must be done — gap list')} ({gaps.length}) · {scan.host.hostname} · {new Date(scan.finishedAt).toLocaleString()}
           </h3>
           <p className="text-[11px] text-slate-500 dark:text-gray-400">{scan.host.scope}</p>
-          {gaps.length === 0 && <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center"><CheckCircle size={14} className="mr-1.5" /> No automated gaps in the selected frameworks. Manual-only controls below still require human evidence.</p>}
+          {gaps.length === 0 && <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center"><CheckCircle size={14} className="mr-1.5" /> {t('No automated gaps in the selected frameworks. Manual-only controls below still require human evidence.')}</p>}
           <div className="space-y-3">
             {gaps.map((c: any) => (
               <div key={c.id} className="p-4 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 text-xs space-y-2">
@@ -215,18 +216,18 @@ export const HorusComplianceView: React.FC = () => {
                       className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold py-2 px-3 rounded-xl flex items-center text-[11px] shadow-md shadow-emerald-600/30 transition-all"
                     >
                       {busy === c.id ? <Loader2 size={13} className="mr-1 animate-spin" /> : <Sparkles size={13} className="mr-1" />}
-                      I can do that for you
+                      {t('I can do that for you')}
                     </button>
                   ) : (
                     <span className="px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-extrabold text-[10px] border border-amber-300 dark:border-amber-800">
-                      MANUAL ACTION REQUIRED — {c.remediation.label}
+                      {t('MANUAL ACTION REQUIRED')} — {c.remediation.label}
                     </span>
                   )}
                   <button
                     onClick={() => askGuidance(c)} disabled={busy === 'guide-' + c.id}
                     className="bg-slate-100 dark:bg-gray-800 hover:bg-slate-200 dark:hover:bg-gray-700 text-slate-700 dark:text-gray-200 font-bold py-2 px-3 rounded-xl text-[11px] transition-all"
                   >
-                    How do I fix this?
+                    {t('How do I fix this?')}
                   </button>
                 </div>
               </div>
@@ -234,7 +235,7 @@ export const HorusComplianceView: React.FC = () => {
           </div>
 
           <button onClick={() => setShowAllChecks((v) => !v)} className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
-            {showAllChecks ? 'Hide' : 'Show'} all checks &amp; evidence ({scan.checks.length})
+            {showAllChecks ? t('Hide') : t('Show')} {t('all checks & evidence')} ({scan.checks.length})
           </button>
           {showAllChecks && (
             <div className="space-y-3">
@@ -258,7 +259,7 @@ export const HorusComplianceView: React.FC = () => {
       {scan && (
         <div className="bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 p-6 shadow-xl space-y-4">
           <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
-            <Clock size={18} className="mr-2 text-indigo-500" /> Manual-only controls (human evidence / auditor required)
+            <Clock size={18} className="mr-2 text-indigo-500" /> {t('Manual-only controls (human evidence / auditor required)')}
           </h3>
           {(scan.frameworks || []).map((fw: string) => (
             <div key={fw} className="space-y-2">
@@ -272,7 +273,7 @@ export const HorusComplianceView: React.FC = () => {
       {status?.docPacks?.length > 0 && (
         <div className="bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 p-6 shadow-xl space-y-4">
           <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
-            <FileText size={18} className="mr-2 text-indigo-500" /> 3. Generated compliance documentation
+            <FileText size={18} className="mr-2 text-indigo-500" /> {t('3. Generated compliance documentation')}
           </h3>
           {status.docPacks.slice(0, 3).map((pack: any) => (
             <div key={pack.id} className="space-y-2">
@@ -327,10 +328,10 @@ const ManualControls: React.FC<{ framework: string; attestations: any[]; onAttes
               <p className="text-slate-500 dark:text-gray-400 text-[11px]">{att ? `Self-attested by ${att.actor}: ${att.note} (unverified)` : c.guidance}</p>
             </div>
             {att ? (
-              <span className="px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-extrabold text-[10px] border border-amber-300 dark:border-amber-800 shrink-0">SELF-ATTESTED</span>
+              <span className="px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-extrabold text-[10px] border border-amber-300 dark:border-amber-800 shrink-0">{t('SELF-ATTESTED')}</span>
             ) : (
               <button onClick={() => onAttest(framework, c)} className="bg-slate-100 dark:bg-gray-800 hover:bg-slate-200 dark:hover:bg-gray-700 text-slate-700 dark:text-gray-200 font-bold py-1.5 px-3 rounded-xl text-[11px] shrink-0 transition-all">
-                Record attestation
+                {t('Record attestation')}
               </button>
             )}
           </div>

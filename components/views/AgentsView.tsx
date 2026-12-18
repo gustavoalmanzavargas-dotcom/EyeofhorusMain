@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { PlusCircle, Loader2, HardDrive, Trash2, Copy, Check, Download, Terminal, ShieldCheck, ShieldAlert, Search, Lock, Unlock, Zap, Ban, ShieldOff, AlertOctagon } from 'lucide-react';
 import { PageHeader, Modal } from '../UI';
+import { t } from '../../services/i18n';
 import { Table } from '../Table';
 import { getAgentStatusColor } from '../../constants';
 import { Agent } from '../../types';
@@ -97,11 +98,11 @@ const AgentCreationModal: React.FC<{
                     <div className="p-4 bg-emerald-100 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/30 rounded-xl flex items-center space-x-3 text-emerald-900 dark:text-emerald-300">
                         <ShieldCheck size={28} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
                         <div>
-                            <div className="font-bold text-sm">Agent Registered</div>
+                            <div className="font-bold text-sm">{t('Agent Registered')}</div>
                             <div className="text-xs text-emerald-800 dark:text-emerald-200/80 mt-0.5">
-                                Host: <span className="font-bold">{createdAgent.name}</span> • IP: <span className="font-mono font-bold">{createdAgent.ip}</span> • Key: <span className="font-mono font-bold">{createdAgent.key}</span>
+                                {t('Host:')} <span className="font-bold">{createdAgent.name}</span> {t('• IP:')} <span className="font-mono font-bold">{createdAgent.ip}</span> {t('• Key:')} <span className="font-mono font-bold">{createdAgent.key}</span>
                             </div>
-                            <div className="text-xs text-emerald-900 dark:text-emerald-300 mt-1 font-semibold">Run the install command on the host to connect the agent.</div>
+                            <div className="text-xs text-emerald-900 dark:text-emerald-300 mt-1 font-semibold">{t('Run the install command on the host to connect the agent.')}</div>
                         </div>
                     </div>
 
@@ -112,7 +113,7 @@ const AgentCreationModal: React.FC<{
                             </label>
                             <button onClick={copyCommand} className="text-xs bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-3 py-1.5 rounded-lg flex items-center transition-colors">
                                 {copied ? <Check size={14} className="mr-1" /> : <Copy size={14} className="mr-1" />}
-                                {copied ? 'Copied!' : 'Copy Command'}
+                                {copied ? t('Copied!') : t('Copy Command')}
                             </button>
                         </div>
                         <div className="bg-slate-900 p-3.5 rounded-xl border border-slate-800 font-mono text-xs text-emerald-400 break-all select-all shadow-inner">
@@ -122,10 +123,10 @@ const AgentCreationModal: React.FC<{
 
                     <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-gray-700">
                         <button onClick={downloadScript} className="text-xs bg-slate-100 dark:bg-gray-700 hover:bg-slate-200 dark:hover:bg-gray-600 text-slate-800 dark:text-gray-200 font-semibold px-4 py-2 rounded-xl flex items-center border border-slate-200 dark:border-gray-600 transition-colors">
-                            <Download size={15} className="mr-2 text-indigo-600 dark:text-indigo-400" /> Download Installer Script
+                            <Download size={15} className="mr-2 text-indigo-600 dark:text-indigo-400" /> {t('Download Installer Script')}
                         </button>
                         <button onClick={handleClose} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-xl text-sm shadow-md transition-transform hover:scale-105">
-                            Verify & Finish Setup
+                            {t('Verify & Finish Setup')}
                         </button>
                     </div>
                 </div>
@@ -133,11 +134,11 @@ const AgentCreationModal: React.FC<{
                 <form onSubmit={handleSubmit}>
                     <div className="space-y-4">
                         <div>
-                            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Agent Name / Hostname</label>
-                            <input type="text" value={agentName} onChange={(e) => setAgentName(e.target.value)} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm font-medium" required placeholder="e.g. production-k8s-01" />
+                            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Agent Name / Hostname')}</label>
+                            <input type="text" value={agentName} onChange={(e) => setAgentName(e.target.value)} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm font-medium" required placeholder={t('e.g. production-k8s-01')} />
                         </div>
                         <div>
-                            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">Operating System</label>
+                            <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Operating System')}</label>
                             <select value={os} onChange={(e) => setOs(e.target.value)} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm font-medium">
                                 <option>Linux (Ubuntu / RHEL / Debian)</option>
                                 <option>Windows Server</option>
@@ -146,10 +147,10 @@ const AgentCreationModal: React.FC<{
                         </div>
                     </div>
                     <div className="mt-6 flex justify-end space-x-3">
-                        <button type="button" onClick={onClose} className="text-slate-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white px-4 py-2 text-sm font-medium">Cancel</button>
+                        <button type="button" onClick={onClose} className="text-slate-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white px-4 py-2 text-sm font-medium">{t('Cancel')}</button>
                         <button type="submit" disabled={isDeploying} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-xl flex items-center disabled:bg-indigo-600/50 transition-all text-sm shadow-md">
                             {isDeploying ? <Loader2 className="animate-spin mr-2" size={16} /> : <PlusCircle size={16} className="mr-2" />}
-                            {isDeploying ? 'Registering...' : 'Register Agent'}
+                            {isDeploying ? t('Registering...') : t('Register Agent')}
                         </button>
                     </div>
                 </form>
@@ -244,7 +245,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
         <div className="p-8 space-y-6">
             <PageHeader title="Agents Management">
                 <button onClick={() => setIsModalOpen(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
-                    <PlusCircle size={18} className="mr-2" />Deploy Agent
+                    <PlusCircle size={18} className="mr-2" />{t('Deploy Agent')}
                 </button>
             </PageHeader>
 
@@ -258,8 +259,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                     </span>
                 ) : (
                     <span>{signaturesChecked
-                        ? 'AV signature status: not configured — no scanner/signature feed is connected yet, so no freshness data exists.'
-                        : 'AV signature status: checking…'}</span>
+                        ? t('AV signature status: not configured — no scanner/signature feed is connected yet, so no freshness data exists.')
+                        : t('AV signature status: checking…')}</span>
                 )}
             </div>
 
@@ -270,7 +271,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                         {fleet ? `Fleet health: ${fleet.summary.online}/${fleet.summary.total} online, average score ${fleet.summary.averageScore ?? '—'}/100 (${fleet.summary.bands.healthy} healthy, ${fleet.summary.bands.degraded} degraded, ${fleet.summary.bands.critical} critical), ${fleet.summary.signatureStale} stale signatures, ${fleet.summary.isolated} isolated. ` : ''}
                         {updates ? (updates.configured
                             ? `Updates: target ${updates.config.targetVersion || '—'} on ${updates.config.channel} at ${updates.config.rolloutPercent}% rollout (${Object.entries(updates.byCompliance || {}).map(([k, v]) => `${k}: ${v}`).join(', ') || 'no agents'}).`
-                            : 'Updates: no update server configured yet (separate system; set it via the agent-updates API).') : ''}
+                            : t('Updates: no update server configured yet (separate system; set it via the agent-updates API).')) : ''}
                     </span>
                 </div>
             )}
@@ -297,18 +298,18 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                                 {agent.status}
                             </span>
                             <div className="text-[10px] text-slate-400 mt-1">
-                                {agent.lastSeen ? `Last seen ${new Date(agent.lastSeen).toLocaleString()}` : 'Never connected'}
-                                {agent.signatureStale ? <span className="text-red-500 font-bold"> · signatures stale/missing</span> : null}
+                                {agent.lastSeen ? `${t('Last seen')} ${new Date(agent.lastSeen).toLocaleString()}` : t('Never connected')}
+                                {agent.signatureStale ? <span className="text-red-500 font-bold"> {t('· signatures stale/missing')}</span> : null}
                             </div>
                         </td>
-                        <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{(agent as any).lastSeen || 'Never reported'}</td>
+                        <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{(agent as any).lastSeen || t('Never reported')}</td>
                         <td className="p-3 text-slate-500 dark:text-gray-400 text-xs">{agent.dateAdded}</td>
                         <td className="p-3">
                             <div className="flex items-center space-x-2">
                                 <button 
                                     onClick={() => handleIsolateAgent(agent)}
                                     className={`p-1.5 rounded-lg border transition-all ${agent.status === 'Isolated' || agent.isolated ? 'bg-red-600 text-white border-red-700 shadow-sm animate-pulse' : 'bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/80 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/50'}`} 
-                                    title={agent.status === 'Isolated' || agent.isolated ? "Release Network Isolation" : "Lockdown Endpoint (Network Isolation)"}
+                                    title={agent.status === 'Isolated' || agent.isolated ? t("Release Network Isolation") : t("Lockdown Endpoint (Network Isolation)")}
                                 >
                                     {agent.status === 'Isolated' || agent.isolated ? <Lock size={15} /> : <ShieldOff size={15} />}
                                 </button>
@@ -316,21 +317,21 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                                     onClick={() => handleScanAgent(agent)}
                                     disabled={scanningAgentId === agent.id}
                                     className="p-1.5 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/80 text-emerald-700 dark:text-emerald-300 rounded-lg border border-emerald-200 dark:border-emerald-800/50 transition-colors disabled:opacity-50" 
-                                    title="Run agent security scan (requires a connected agent scanner)"
+                                    title={t('Run agent security scan (requires a connected agent scanner)')}
                                 >
                                     {scanningAgentId === agent.id ? <Loader2 size={15} className="animate-spin text-emerald-600" /> : <ShieldAlert size={15} />}
                                 </button>
                                 <button 
                                     onClick={() => onAgentSelect(agent)}
                                     className="p-1.5 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/80 text-indigo-700 dark:text-indigo-300 rounded-lg border border-indigo-200 dark:border-indigo-800/50 transition-colors" 
-                                    title="View System Inventory & Security Posture"
+                                    title={t('View System Inventory & Security Posture')}
                                 >
                                     <HardDrive size={15} />
                                 </button>
                                 <button 
                                     onClick={() => handleDeleteAgent(agent)}
                                     className="p-1.5 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/60 text-red-700 dark:text-red-300 rounded-lg border border-red-200 dark:border-red-800/50 transition-colors" 
-                                    title="Remove device (uninstalls the agent from the console)"
+                                    title={t('Remove device (uninstalls the agent from the console)')}
                                 >
                                     <Trash2 size={15} />
                                 </button>
