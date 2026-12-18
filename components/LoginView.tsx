@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
-import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, exchangeSsoCode } from '../services/auth';
+import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, fetchLdapStatus, loginLdap, exchangeSsoCode } from '../services/auth';
 import { useBranding, BRANDING_ACCENTS } from '../services/branding';
 import { t, useLanguage, setLanguage, Language } from '../services/i18n';
 
@@ -27,10 +27,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   const [error, setError] = useState<string | null>(null);
   const [oidc, setOidc] = useState<{ configured: boolean; providerName: string | null }>({ configured: false, providerName: null });
   const [saml, setSaml] = useState<{ configured: boolean; providerName: string | null }>({ configured: false, providerName: null });
+  const [ldap, setLdap] = useState<{ configured: boolean; providerName: string | null }>({ configured: false, providerName: null });
+  const [ldapMode, setLdapMode] = useState(false);
 
   useEffect(() => {
     fetchOidcStatus().then(setOidc).catch(() => undefined);
     fetchSamlStatus().then(setSaml).catch(() => undefined);
+    fetchLdapStatus().then(setLdap).catch(() => undefined);
     const params = new URLSearchParams(window.location.search);
     const ssoError = params.get('sso_error');
     const ssoCode = params.get('sso_code');
@@ -89,7 +92,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         ? await acceptInvite(inviteToken.trim(), password, displayName.trim() || undefined)
         : isSignUp
           ? await register(operatorEmail, password, operatorName)
-          : await login(operatorEmail, password);
+          : ldapMode
+            ? await loginLdap(operatorEmail, password)
+            : await login(operatorEmail, password);
       onLoginSuccess({
         email: user.email,
         name: user.name || operatorName,
@@ -179,21 +184,21 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         <div className="flex bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
           <button
             type="button"
-            onClick={() => { setIsSignUp(false); setIsInvite(false); setError(null); }}
+            onClick={() => { setIsSignUp(false); setIsInvite(false); setLdapMode(false); setError(null); }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${!isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Operator Sign In')}
           </button>
           <button
             type="button"
-            onClick={() => { setIsSignUp(true); setIsInvite(false); setError(null); }}
+            onClick={() => { setIsSignUp(true); setIsInvite(false); setLdapMode(false); setError(null); }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Register Account')}
           </button>
           <button
             type="button"
-            onClick={() => { setIsInvite(true); setError(null); }}
+            onClick={() => { setIsInvite(true); setLdapMode(false); setError(null); }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${isInvite ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Accept Invite')}
@@ -244,13 +249,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           ) : (
           <div>
-            <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Email Address')}</label>
+            <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{ldapMode ? t('Directory Username or Email') : t('Email Address')}</label>
             <div className="relative">
               <Mail size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
               <input
                 id="login-email"
-                type="email"
-                autoComplete="email"
+                type={ldapMode ? 'text' : 'email'}
+                autoComplete={ldapMode ? 'username' : 'email'}
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -288,7 +293,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <Loader2 size={18} className="animate-spin" />
             ) : (
               <>
-                <span>{isInvite ? t('Accept Invite & Sign In') : isSignUp ? t('Create Operator Account') : t('Authenticate & Access Horus Console')}</span>
+                <span>{isInvite ? t('Accept Invite & Sign In') : isSignUp ? t('Create Operator Account') : ldapMode ? `${t('Sign in with')} ${ldap.providerName || 'LDAP'}` : t('Authenticate & Access Horus Console')}</span>
                 <ArrowRight size={16} className="ml-2" />
               </>
             )}
@@ -316,6 +321,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           >
             <Shield size={16} className="mr-2 text-indigo-500" />
             <span>{t('Sign in with')} {oidc.providerName || 'SSO'}</span>
+          </button>
+        )}
+
+        {ldap.configured && !isInvite && !isSignUp && (
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => { setLdapMode(!ldapMode); setError(null); }}
+            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 hover:border-indigo-500 text-slate-900 dark:text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center transition-all disabled:opacity-50 text-sm"
+          >
+            <Shield size={16} className="mr-2 text-indigo-500" />
+            <span>{ldapMode ? t('Use local account') : `${t('Sign in with')} ${ldap.providerName || 'LDAP'}`}</span>
           </button>
         )}
 
