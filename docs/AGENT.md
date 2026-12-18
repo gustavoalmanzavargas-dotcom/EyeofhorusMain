@@ -61,6 +61,7 @@ and **not live-tested on real Windows/Mac**; unsigned/un-notarized.
   `dns_status`, `fim_baseline` / `fim_check` / `fim_status`,
   `persistence_scan`, `foothold_quarantine`, `unblock_ip`,
   `prevention_scan`, `prevention_action`, `prevention_policy`,
+  `deep_scan`, `script_log_scan`, `removable_scan`, `realtime_status`,
   `uninstall` (console-initiated only).
   Console endpoints: `POST /api/agents/:id/scan|isolate|xdr-action`,
   `POST /api/live-query/execute`, `POST /api/agents/:id/commands`,
@@ -138,6 +139,60 @@ and **not live-tested on real Windows/Mac**; unsigned/un-notarized.
   Honest limit: userland polling, not a kernel driver/minifilter/ESF
   client — short-lived processes between polls can be missed and a
   local admin/root can tamper with the agent.
+
+- **NGAV depth (Phase 6A):** on top of behavioral polling the agent
+  runs a **real-time file monitor** (`fs.watch`: inotify on Linux —
+  live-tested; ReadDirectoryChangesW on Windows / FSEvents on macOS —
+  implemented, untested on real machines, unsigned) over policy
+  `realtimeDirs` (default: temp drop zones + canary/watch dirs),
+  reporting only suspicious shapes (executable drops in temp/download
+  locations, ransomware extensions, browser credential-store files
+  outside their profile, high-entropy bursts, deep-scan hits);
+  ordinary churn is counted locally, never shipped. **Deep scanning**
+  (`deep_scan` command, `POST /api/prevention/deep-scan`, CLI
+  `deep-scan <file>`) applies transparent string rules (EICAR,
+  credential-dumping, browser-stealer, LSASS-dump, reverse-shell,
+  download-exec, ransom-note, shadow-delete, AMSI-bypass, injection
+  APIs, persistence writes, encoded payloads) over ASCII + UTF-16LE
+  text plus YARA when the binary/rules are present; only rule ids,
+  labels and the SHA-256 ship, never file content. **Browser
+  credential-store access** (Chrome/Edge/Brave/Firefox/Safari profile
+  stores) is detected from command lines and, on Linux, open file
+  descriptors held by non-browser processes. **Script-log ingestion**
+  tails shell history/audit logs on Linux/macOS (first run baselines;
+  matched lines only, redacted/truncated) and reads PowerShell
+  ScriptBlock Event 4104 on Windows when the host has it enabled
+  (untested; no AMSI provider is registered). **Removable-media**
+  mount/remove events come from mount-table polling on Linux
+  (`/media`, `/run/media`, `/mnt`, or sysfs-removable devices; EFI/
+  system partitions excluded) with autorun/root-executable inspection
+  + deep scan; Windows (`Win32_LogicalDisk` DriveType=2) and macOS
+  (`/Volumes`) paths are implemented, untested. **Process-memory
+  anomalies** (Linux `/proc` maps: deleted executable image, memfd
+  executable mapping, temp-dir exe with RWX anonymous memory) and
+  **PID-reuse-safe verified kill-tree** (start-identity check before
+  acting, post-kill verification with survivor reporting) round out
+  detection/response. A **mutual watchdog** restarts the daemon if it
+  dies or hangs without console authorization (budget 5/hour,
+  tamper-reported) and the daemon respawns the watchdog; authorized
+  shutdown (console uninstall / unlock token / update restart) stops
+  both, and a single-instance lock prevents systemd + watchdog double
+  daemons. Policy rules `realtimeFile`, `deepScan`,
+  `browserCredential`, `scriptLogging`, `removableMedia` plus
+  `realtimeDirs`/`scriptLogPaths` are per-instance like the rest of
+  the prevention policy; console: Advanced Protection Additions →
+  Behavioral Prevention (deep-scan / script-log / removable /
+  realtime-status buttons, events-by-kind, deep-scan verdicts in the
+  event list). Agent CLI: `deep-scan`, `script-log-scan`,
+  `removable-scan`, `realtime-watch`, `prevention-action`.
+  Honest limits: still userland — no kernel driver/minifilter/ESF
+  client, no AMSI provider; file events can coalesce under burst
+  load and a file created+deleted between notification and inspection
+  is reported as vanished, not scanned; short-lived processes between
+  polls can be missed; history-disabled shells are invisible to
+  script-log tailing; a device mounted+removed between removable
+  polls is missed; root/admin can kill agent + watchdog (the watchdog
+  raises the bar and alarms, it is not kernel protection).
 
 ## AV scanner and signatures
 

@@ -1,4 +1,16 @@
-// Behavioral prevention depth (NGAV, Phase 4A).
+// Behavioral prevention depth (NGAV, Phase 4A + Phase 6A agent depth).
+//
+// Phase 6A adds agent-side real-time file monitoring (inotify via
+// fs.watch on Linux; ReadDirectoryChangesW/FSEvents code paths on
+// Windows/macOS, untested), deep string/YARA scanning, browser
+// credential-store access detection, script-log ingestion (shell
+// history/audit tail; PowerShell ScriptBlock 4104 on Windows,
+// untested), removable-media mount events, process-memory anomalies,
+// PID-reuse-safe verified kill-tree, and a mutual self-protection
+// watchdog. All of it is userland: no kernel driver/minifilter/ESF,
+// no AMSI provider; short-lived processes between polls and files
+// created+deleted between notification and inspection can be missed,
+// and root/admin can kill agent + watchdog.
 //
 // The endpoint agent polls the process table (Linux /proc, Windows CIM,
 // macOS ps), tracks parent-child lineage, and evaluates transparent
@@ -53,7 +65,18 @@ export interface PreventionPolicy {
     downloadPipeShell: boolean;
     credentialAccess: boolean;
     massRenameEntropy: boolean;
+    realtimeFile: boolean;
+    deepScan: boolean;
+    browserCredential: boolean;
+    scriptLogging: boolean;
+    removableMedia: boolean;
   };
+  /** Extra directories for the real-time file monitor (agent defaults
+   *  to temp drop zones + canary/watch dirs when empty). */
+  realtimeDirs: string[];
+  /** Explicit script-log files to tail (agent defaults to shell
+   *  history/audit logs; PowerShell 4104 on Windows). */
+  scriptLogPaths: string[];
   /** Process names / exe paths that never trigger or get acted on. */
   allowlist: string[];
   /** Extra directories watched for mass-rename/entropy (agent also
@@ -77,9 +100,16 @@ export const DEFAULT_POLICY: PreventionPolicy = {
     downloadPipeShell: true,
     credentialAccess: true,
     massRenameEntropy: true,
+    realtimeFile: true,
+    deepScan: true,
+    browserCredential: true,
+    scriptLogging: true,
+    removableMedia: true,
   },
   allowlist: [],
   watchDirs: [],
+  realtimeDirs: [],
+  scriptLogPaths: [],
   massThreshold: 20,
   updatedAt: null,
   updatedBy: '',
@@ -149,9 +179,16 @@ export function normalizePolicy(raw: any, prev?: PreventionPolicy): PreventionPo
       downloadPipeShell: bool(raw.rules?.downloadPipeShell, base.rules.downloadPipeShell),
       credentialAccess: bool(raw.rules?.credentialAccess, base.rules.credentialAccess),
       massRenameEntropy: bool(raw.rules?.massRenameEntropy, base.rules.massRenameEntropy),
+      realtimeFile: bool(raw.rules?.realtimeFile, base.rules.realtimeFile),
+      deepScan: bool(raw.rules?.deepScan, base.rules.deepScan),
+      browserCredential: bool(raw.rules?.browserCredential, base.rules.browserCredential),
+      scriptLogging: bool(raw.rules?.scriptLogging, base.rules.scriptLogging),
+      removableMedia: bool(raw.rules?.removableMedia, base.rules.removableMedia),
     },
     allowlist: raw.allowlist !== undefined ? cleanStrArray(raw.allowlist, 200, 300) : base.allowlist,
     watchDirs: raw.watchDirs !== undefined ? cleanStrArray(raw.watchDirs, 50, 500) : base.watchDirs,
+    realtimeDirs: raw.realtimeDirs !== undefined ? cleanStrArray(raw.realtimeDirs, 20, 500) : base.realtimeDirs,
+    scriptLogPaths: raw.scriptLogPaths !== undefined ? cleanStrArray(raw.scriptLogPaths, 20, 500) : base.scriptLogPaths,
     massThreshold: num(raw.massThreshold, base.massThreshold, 3, 1000),
     updatedAt: base.updatedAt,
     updatedBy: base.updatedBy,
@@ -179,6 +216,12 @@ const RULE_META: Record<string, { ruleId: string; rule: string; technique: strin
   'credential-access': { ruleId: '90530', rule: 'Behavioral: credential access attempt', technique: 'T1003 OS Credential Dumping', tactic: 'Credential Access' },
   'mass-rename-entropy': { ruleId: '90540', rule: 'Behavioral: mass rename / high-entropy file burst', technique: 'T1486 Data Encrypted for Impact', tactic: 'Impact' },
   'prevention-action': { ruleId: '90550', rule: 'Behavioral prevention action', technique: 'T1059 Command and Scripting Interpreter', tactic: 'Execution' },
+  'browser-credential-access': { ruleId: '90560', rule: 'NGAV: browser credential-store access', technique: 'T1555.003 Credentials from Web Browsers', tactic: 'Credential Access' },
+  'process-memory-anomaly': { ruleId: '90570', rule: 'NGAV: process-memory anomaly (deleted exe / memfd / RWX)', technique: 'T1055 Process Injection', tactic: 'Defense Evasion' },
+  'realtime-file': { ruleId: '90580', rule: 'NGAV: real-time file monitor suspicious file', technique: 'T1105 Ingress Tool Transfer', tactic: 'Command and Control' },
+  'deep-scan': { ruleId: '90590', rule: 'NGAV: deep string/YARA scan indicators', technique: 'T1204 User Execution', tactic: 'Execution' },
+  'script-log': { ruleId: '90600', rule: 'NGAV: script-log suspicious command', technique: 'T1059 Command and Scripting Interpreter', tactic: 'Execution' },
+  'removable-media': { ruleId: '90610', rule: 'NGAV: removable-media mount', technique: 'T1091 Replication Through Removable Media', tactic: 'Lateral Movement' },
 };
 
 function fingerprint(agentId: string, e: any): string {
@@ -212,6 +255,7 @@ export async function ingestPreventionEvents(agent: any, rawEvents: any[], postu
       lineage: Array.isArray(raw.lineage) ? sanitizeValue(raw.lineage.slice(0, 12), 0) : [],
       files: cleanStrArray(raw.files, 50, 500),
       action: raw.action ? sanitizeValue(raw.action, 0) : null,
+      deepScan: raw.deepScan ? sanitizeValue(raw.deepScan, 0) : null,
       at: cleanStr(raw.at, 40) || nowIso(),
       receivedAt: nowIso(),
     };
@@ -271,7 +315,9 @@ export function handlePreventionTelemetry(agent: any, body: any) {
   }
 }
 export function handlePreventionCommandResult(agent: any, cmd: any) {
-  if ((cmd.type === 'prevention_scan' || cmd.type === 'prevention_action') && cmd.result) {
+  if ((cmd.type === 'prevention_scan' || cmd.type === 'prevention_action' ||
+       cmd.type === 'deep_scan' || cmd.type === 'script_log_scan' ||
+       cmd.type === 'removable_scan') && cmd.result) {
     // The agent also POSTs events itself when enrolled; ingest here too
     // so console-triggered scans are never lost (fingerprint dedupe
     // keeps this to one record).
@@ -352,7 +398,8 @@ export function registerPreventionRoutes(app: any, context: PreventionContext) {
       actionsExecuted: events.filter((e) => e.action?.executed).length,
       actionsDryRun: events.filter((e) => e.action?.dryRun).length,
       postureAgents: Object.values(s.posture).filter((p: any) => inScope(req, p)).length,
-      limits: 'Userland process polling (Linux /proc live-tested; Windows CIM / macOS ps implemented, untested on real machines, unsigned). Not a kernel driver: short-lived processes between polls can be missed and local admin/root can tamper with the agent.',
+      byKind: events.reduce((acc: any, e: any) => { acc[e.kind] = (acc[e.kind] || 0) + 1; return acc; }, {}),
+      limits: 'Userland only (Linux live-tested; Windows/macOS implemented, untested on real machines, unsigned): process polling + fs.watch real-time file notifications (inotify on Linux), deep string/YARA scanning, browser credential-store and script-log detection, removable-media polling, mutual watchdog. Not a kernel driver/minifilter/ESF client and no AMSI provider: short-lived processes between polls can be missed, file events can coalesce under burst load, and local admin/root can kill agent + watchdog.',
     });
   });
 
@@ -394,6 +441,34 @@ export function registerPreventionRoutes(app: any, context: PreventionContext) {
       `${agent.name} pid=${pid} action=${action} ${live ? 'LIVE' : 'dry-run'}: ${cmd.status}`);
     return cmdReply(res, cmd, { live, dryRun: !live });
   });
+
+  // Console: NGAV depth commands (Phase 6A). Deep-scan one file,
+  // scan script logs now, scan removable media now, or read the
+  // real-time monitor + watchdog status from the agent.
+  const ngavCommand = (type: string, buildParams: (req: any) => any, auditAction: string) =>
+    async (req: any, res: any) => {
+      if (!requireOperator(req, res)) return;
+      const agent = findAgentScoped(req, String(req.body?.agentId || ''));
+      if (!agent) return res.status(404).json({ error: 'Agent not found' });
+      const params = buildParams(req);
+      if (params === null) return res.status(400).json({ error: 'path (absolute file path on the agent) is required' });
+      const cmd = await queueAndWait(agent, type, params,
+        req.body?.waitSec ?? 60, req.auth?.email || '');
+      if (cmd.status === 'completed')
+        await ingestPreventionEvents(agent, cmd.result?.events || []);
+      ctx().audit(req, auditAction, `${agent.name}: ${cmd.status}`);
+      return cmdReply(res, cmd);
+    };
+  app.post('/api/prevention/deep-scan', ngavCommand('deep_scan', (req) => {
+    const p = cleanStr(req.body?.path, 1000);
+    return p ? { path: p } : null;
+  }, 'prevention.deep-scan'));
+  app.post('/api/prevention/script-log-scan', ngavCommand('script_log_scan',
+    (req) => ({ includeExisting: !!req.body?.includeExisting }), 'prevention.script-log-scan'));
+  app.post('/api/prevention/removable-scan', ngavCommand('removable_scan',
+    (req) => ({ includeExisting: !!req.body?.includeExisting }), 'prevention.removable-scan'));
+  app.post('/api/prevention/realtime-status', ngavCommand('realtime_status',
+    () => ({}), 'prevention.realtime-status'));
 
   // Agent self-routes (per-agent key enforced by server.ts middleware).
   app.get('/api/agents/:id/prevention-policy', async (req: any, res: any) => {

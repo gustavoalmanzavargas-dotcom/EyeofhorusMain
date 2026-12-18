@@ -2504,6 +2504,16 @@ async function flushTamperQueue(cfg) {
 // verified console-issued unlock token (or the break-glass in docs/AGENT.md).
 async function performUninstall(cfg) {
   const notes = [];
+  // Stop the watchdog first so it cannot resurrect the daemon while
+  // files are being removed (authorized-shutdown is also written by
+  // the console/unlock paths before this runs).
+  try {
+    const wd = readJson(stateFile(cfg, 'watchdog.json'), null);
+    if (wd?.pid && wd.pid !== process.pid && pidIsAgent(wd.pid, 'watchdog') !== false) {
+      process.kill(wd.pid, 'SIGTERM');
+      notes.push(`watchdog stopped (pid ${wd.pid})`);
+    }
+  } catch { /* watchdog already gone */ }
   if (process.platform === 'linux' && which('systemctl')) {
     await run('systemctl', ['mask', '--runtime', 'eyeofhorus-agent.service'], { timeout: 15000 });
     const r = await run('systemctl', ['disable', '--now', 'eyeofhorus-agent.service'], { timeout: 30000 });
@@ -3414,7 +3424,9 @@ async function preventionScan(cfg, params = {}) {
   // per exe+mtime in-process) so the console gets content indicators,
   // not just behavior shape. System binaries are skipped.
   if (policy.rules.deepScan) {
+    let deepBudget = 3;
     for (const ev of events) {
+      if (deepBudget <= 0) break;
       const exe = ev.process?.exe;
       if (!exe || ev.severity < 7 || ev.deepScan || isSystemBinary(exe)) continue;
       try {
@@ -3424,6 +3436,7 @@ async function preventionScan(cfg, params = {}) {
         if (!preventionScan._deepCache) preventionScan._deepCache = new Map();
         let deep = preventionScan._deepCache.get(cacheKey);
         if (!deep) {
+          deepBudget--;
           deep = await deepScanFile(cfg, exe);
           preventionScan._deepCache.set(cacheKey, deep);
           if (preventionScan._deepCache.size > 100) preventionScan._deepCache.clear();
@@ -3544,7 +3557,7 @@ async function deepScanFile(cfg, file, opts = {}) {
   const abs = path.resolve(String(file || ''));
   const st = fs.statSync(abs); // throws honestly when missing
   if (!st.isFile()) throw new Error(`not a file: ${abs}`);
-  const cap = Math.min(Number(opts.maxBytes || 8 * 1024 * 1024), 64 * 1024 * 1024);
+  const cap = Math.min(Number(opts.maxBytes || 8 * 1024 * 1024), 16 * 1024 * 1024);
   const fd = fs.openSync(abs, 'r');
   let buf;
   try {
@@ -3573,7 +3586,7 @@ async function deepScanFile(cfg, file, opts = {}) {
       label: `high-entropy ${magic} (entropy ${entropy}; packed/encrypted sections possible)` });
   // YARA on the single file when the binary + rules exist.
   let yaraMatches = [];
-  const yaraBin = opts.yara === false ? '' : which('yara');
+  const yaraBin = opts.yara === false || st.size > 32 * 1024 * 1024 ? '' : which('yara');
   if (yaraBin) {
     const ruleFiles = [];
     const bundled = path.join(path.dirname(SELF), 'yara', 'eyeofhorus.yar');
@@ -3594,7 +3607,9 @@ async function deepScanFile(cfg, file, opts = {}) {
     : 0;
   return {
     path: abs, size: st.size, scannedBytes: buf.length, truncated: st.size > buf.length,
-    sha256: await hashFile(abs), magic, entropy, findings, yaraMatches,
+    sha256: st.size <= 64 * 1024 * 1024 ? await hashFile(abs) : '',
+    sha256Skipped: st.size > 64 * 1024 * 1024 ? 'file over 64MB; hash skipped to bound agent load' : null,
+    magic, entropy, findings, yaraMatches,
     yaraAvailable: !!yaraBin, score,
     verdict: score >= 8 ? 'malicious-indicators' : score >= 5 ? 'suspicious' : 'no-indicators',
     limits: 'String/heuristic scan of the first ' + cap + ' bytes plus YARA when installed; ' +
@@ -3612,10 +3627,11 @@ const BROWSER_STORE_PATH = [
 ];
 const BROWSER_OWNER_NAMES = new Set(['chrome', 'chrome.exe', 'chromium', 'chromium-browser',
   'brave', 'brave.exe', 'msedge', 'msedge.exe', 'firefox', 'firefox.exe', 'safari', 'opera',
-  'opera.exe', 'vivaldi', 'vivaldi.exe', 'arc', '1password', 'bitwarden', 'keepassxc',
+  'opera.exe', 'vivaldi', 'vivaldi.exe', 'arc', 'chrome_crashpad', 'chrome_crashpad_handler',
+  'firefox-bin', 'webkitwebprocess', '1password', 'bitwarden', 'keepassxc',
   'keepass', 'lastpass', 'dashlane', 'nordpass', 'eyeofhorus-agent']);
 const BROWSER_CMD = [
-  { re: /(Login Data|logins\.json|key4\.db|cookies\.sqlite|Cookies\.binarycookies)/i, sev: 8, label: 'browser credential-store path in command line' },
+  { re: /(google-chrome|chromium|brave|microsoft-edge|msedge|firefox|mozilla|safari|opera|vivaldi)[^\n]{0,160}(Login Data|logins\.json|key4\.db|cookies\.sqlite|Cookies\.binarycookies)|(Login Data|logins\.json|key4\.db)[^\n]{0,80}(copy|cp |sqlite|decrypt|steal|dump)/i, sev: 8, label: 'browser credential-store path in command line' },
   { re: /(lazagne|sharpchrome|firefox_decrypt|chrome.*(password|credential).*(steal|dump|extract)|steal.*(chrome|firefox).*(password|cookie))/i, sev: 9, label: 'browser credential-stealer tool pattern' },
   { re: /CryptUnprotectData|dpapi.*(decrypt|masterkey)/i, sev: 8, label: 'DPAPI decryption pattern (browser master-key theft)' },
 ];
@@ -3630,7 +3646,7 @@ function isBrowserStorePath(p) {
 function procMemoryAnomalies(proc) {
   if (process.platform !== 'linux' || !proc?.pid) return [];
   let maps = '';
-  try { maps = fs.readFileSync(`/proc/${proc.pid}/maps`, 'utf8').slice(0, 4 * 1024 * 1024); }
+  try { maps = fs.readFileSync(`/proc/${proc.pid}/maps`, 'utf8').slice(0, 1024 * 1024); }
   catch { return []; }
   const out = [];
   let rwxAnon = false, memfdExec = false, deletedExe = false;
@@ -3700,7 +3716,7 @@ function realtimeStatus(cfg) {
     eventsSeen: active ? realtime.eventsSeen : (persisted?.eventsSeen ?? 0),
     suspicious: active ? realtime.suspicious : (persisted?.suspicious ?? 0),
     lastEventAt: active ? realtime.lastEventAt : (persisted?.lastEventAt || null),
-    queued: realtime.queue.length,
+    queued: realtime.queue.length, dropped: realtime.dropped || 0,
     limits: 'Userland fs.watch notifications, not a kernel minifilter/ESF client: ' +
       'events can coalesce under burst load and a file created+deleted between ' +
       'notification and inspection is reported as vanished, not scanned.',
@@ -3732,7 +3748,14 @@ function queueRealtimeEvent(cfg, event) {
   if (realtime.queue.length > 200) realtime.queue.splice(0, realtime.queue.length - 200);
   preventionAudit(cfg, { type: 'realtime-file', kind: event.kind, severity: event.severity,
     detail: event.detail, by: 'realtime-monitor' });
-  if (event.severity >= 7) { flushRealtimeQueue(cfg).catch(() => {}); return; }
+  if (event.severity >= 7 && !realtime.flushTimer) {
+    realtime.flushTimer = setTimeout(() => {
+      realtime.flushTimer = null;
+      flushRealtimeQueue(cfg).catch(() => {});
+    }, 500);
+    realtime.flushTimer.unref?.();
+    return;
+  }
   if (!realtime.flushTimer) {
     realtime.flushTimer = setTimeout(() => {
       realtime.flushTimer = null;
@@ -3747,6 +3770,7 @@ async function evaluateRealtimeFile(cfg, policy, file) {
   try { st = fs.statSync(file); } catch { return null; } // vanished before inspection
   if (!st.isFile() || st.size === 0) return null;
   const abs = path.resolve(file);
+  if (/[\\/](node_modules|\.git)[\\/]/.test(abs)) return null;
   if (abs.startsWith(path.resolve(cfg.stateDir) + path.sep) ||
       abs.startsWith(path.resolve(cfg.installDir) + path.sep)) return null;
   const dedupeKey = `${abs}|${st.size}|${Math.round(st.mtimeMs)}`;
@@ -3769,17 +3793,21 @@ async function evaluateRealtimeFile(cfg, policy, file) {
   } catch { /* unreadable: shape checks only */ }
   const inTemp = /^\/(tmp|var\/tmp|dev\/shm)\//.test(abs) || /[\\/](Temp|AppData|Downloads)[\\/]/i.test(abs);
   if ((magic === 'ELF' || magic === 'PE') && inTemp) bump(7, `${magic} executable dropped in a temp/download location`);
-  else if (EXEC_DROP_EXT.test(abs) && inTemp) bump(5, 'executable/script file dropped in a temp/download location');
+  else if (EXEC_DROP_EXT.test(abs) && inTemp) bump(3, 'executable/script file dropped in a temp/download location');
   else if (EXEC_DROP_EXT.test(abs) && (policy.watchDirs || []).some((d) => abs.startsWith(path.resolve(d) + path.sep)))
-    bump(5, 'executable/script file appeared in a watched directory');
+    bump(4, 'executable/script file appeared in a watched directory');
   if (process.platform !== 'win32' && (st.mode & 0o111) && magic !== 'other' && inTemp)
     bump(6, 'executable bit set on a temp-dir binary/script');
   const archiveExt = /\.(zip|gz|xz|bz2|7z|rar|iso|img|mp4|mkv|jpg|png|pdf)$/i.test(abs);
   if (!archiveExt && st.size > 1024 && st.size <= 16 * 1024 * 1024 && fileEntropy(abs) > 7.5)
     bump(6, 'high-entropy file (possible encrypted/packed content)');
   let deep = null;
+  // Deep-scan suspicious shapes at any size up to 16MB, and every
+  // small file (<=1MB) regardless of extension -- an EICAR/malware
+  // string payload dropped as .txt must not slip past on extension.
   if (policy.rules.deepScan && st.size <= 16 * 1024 * 1024 &&
-      (severity > 0 || EXEC_DROP_EXT.test(abs) || magic !== 'other')) {
+      (severity > 0 || EXEC_DROP_EXT.test(abs) || magic !== 'other' ||
+       st.size <= 1024 * 1024)) {
     deep = await deepScanFile(cfg, abs).catch(() => null);
     if (deep?.score >= 5) {
       bump(deep.score, `deep scan ${deep.verdict} (score ${deep.score}/10): ` +
@@ -3828,7 +3856,12 @@ function ensureRealtimeMonitor(cfg, opts = {}) {
   }
   const dirs = (opts.dirs?.length ? opts.dirs : realtimeDirs(cfg, policy))
     .filter((d) => { try { return fs.statSync(d).isDirectory(); } catch { return false; } });
-  const key = dirs.join('|');
+  // Recursive watching of the default temp drop zones would burn
+  // inotify watches on every unrelated subdir; recurse only into
+  // directories an operator/policy explicitly named.
+  const recursive = !!(opts.dirs?.length || policy.realtimeDirs?.length ||
+    policy.watchDirs?.length || canaryState(cfg)?.dirs?.length);
+  const key = dirs.join('|') + (recursive ? '|r' : '');
   if (key === realtime.key && realtime.watchers.length) return realtimeStatus(cfg);
   stopRealtimeMonitor();
   realtime.mechanism = realtimeMechanism();
@@ -3841,15 +3874,20 @@ function ensureRealtimeMonitor(cfg, opts = {}) {
       const file = path.join(dir, String(filename));
       const prev = realtime.timers.get(file);
       if (prev) clearTimeout(prev);
+      if (realtime.timers.size > 500) return; // burst cap: counted, not queued unboundedly
       const timer = setTimeout(() => {
         realtime.timers.delete(file);
-        evaluateRealtimeFile(cfg, preventionPolicy(cfg), file).catch(() => {});
+        if ((realtime.inflight || 0) >= 4) { realtime.dropped = (realtime.dropped || 0) + 1; return; }
+        realtime.inflight = (realtime.inflight || 0) + 1;
+        evaluateRealtimeFile(cfg, preventionPolicy(cfg), file)
+          .catch(() => {})
+          .finally(() => { realtime.inflight--; });
       }, 250);
       timer.unref?.();
       realtime.timers.set(file, timer);
     };
     let watcher = null;
-    try { watcher = fs.watch(dir, { recursive: true }, onEvent); }
+    try { watcher = fs.watch(dir, { recursive }, onEvent); }
     catch {
       try { watcher = fs.watch(dir, { recursive: false }, onEvent); }
       catch (e) { log(`realtime watch failed for ${dir}: ${e.message}`); }
@@ -3886,8 +3924,12 @@ const SCRIPT_LOG_RULES = [
 ];
 function redactScriptLine(line) {
   return String(line || '')
+    // Bearer first: otherwise the key:value rule consumes the word
+    // "Bearer" as the value and leaves the actual token behind.
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
     .replace(/\b(password|passwd|pwd|token|secret|api[_-]?key|authorization)\b(\s*[:=]\s*|\s+)\S+/gi, '$1$2[redacted]')
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[redacted]@')
+    .replace(/(\s-p)(\S{4,})/g, '$1[redacted]')
     .slice(0, 240);
 }
 function scriptLogSources(cfg, policy) {
@@ -3939,6 +3981,7 @@ async function scriptLogScan(cfg, params = {}) {
   const sources = [];
   const seenHashes = new Set();
   const evaluate = (line, source) => {
+    if (events.length >= 50) return; // per-scan cap; remainder next poll
     const clean = line.replace(/^:\s*\d+:\d+;/, '').trim(); // zsh extended history
     if (!clean || clean.length < 4) return;
     for (const rule of SCRIPT_LOG_RULES) {
@@ -4017,13 +4060,16 @@ async function listRemovableMedia(cfg, params = {}) {
     const sysBlock = params.sysBlockPath || process.env.EOH_SYS_BLOCK_PATH || '/sys/block';
     const mounts = parseProcMounts(readText(mountsPath) || '');
     for (const m of mounts) {
+      if (/^\/(boot|efi|snap)(\/|$)/.test(m.mountpoint)) continue; // EFI/system partitions are not removable media
       const underMedia = /^\/(media|run\/media|mnt)\//.test(m.mountpoint);
       const removableFs = /^(vfat|exfat|ntfs|ntfs3|fuseblk|msdos)$/.test(m.fstype);
-      if (!underMedia && !(removableFs && m.device.startsWith('/dev/'))) continue;
       const base = path.basename(m.device).replace(/p?\d+$/, '');
       let removable = null;
       try { removable = readText(path.join(sysBlock, base, 'removable'))?.trim() === '1'; }
       catch { removable = null; }
+      // Outside the media mount roots, require positive sysfs evidence
+      // the device is removable (a vfat EFI partition must not alert).
+      if (!underMedia && !(removableFs && m.device.startsWith('/dev/') && removable === true)) continue;
       media.push({ key: `${m.device}|${m.mountpoint}`, device: m.device,
         mountpoint: m.mountpoint, fstype: m.fstype, removable });
     }
@@ -4142,10 +4188,26 @@ async function removableScan(cfg, params = {}) {
 function watchdogEnabled(cfg) {
   return cfg.watchdog !== false && process.env.EOH_WATCHDOG !== 'off';
 }
-function authorizedShutdownFresh(cfg) {
+function authorizedShutdownFresh(cfg, sinceMs = 0) {
   try {
     const a = readJson(stateFile(cfg, 'authorized-shutdown.json'), null);
-    return !!a && Date.now() - Date.parse(a.at) < 5 * 60 * 1000;
+    if (!a) return false;
+    const at = Date.parse(a.at);
+    // Only honor authorizations written after this watchdog/daemon
+    // generation started (10s grace): a stale file from an update
+    // restart must not disable the new watchdog or mask a later
+    // unauthorized death.
+    return Date.now() - at < 5 * 60 * 1000 && at >= sinceMs - 10000;
+  } catch { return false; }
+}
+function pidIsAgent(pid, mode) {
+  // Linux identity check against PID reuse; other platforms return
+  // null (unknown -- implemented, untested on real machines).
+  if (process.platform !== 'linux') return null;
+  try {
+    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+    return (cmd.includes(path.basename(SELF)) || cmd.includes('eyeofhorus-agent')) &&
+      (!mode || cmd.includes(` ${mode}`));
   } catch { return false; }
 }
 function writeWatchdogHeartbeat(cfg) {
@@ -4174,10 +4236,11 @@ function spawnWatchdog(cfg) {
     [SELF, 'watchdog', '--config', cfg.configPath, '--parent-pid', String(process.pid)],
     { stdio: 'ignore', windowsHide: true });
   cfg._watchdogChild = child;
+  cfg._watchdogSpawnedAt = Date.now();
   log(`watchdog started (pid ${child.pid})`);
   child.on('exit', (code) => {
     cfg._watchdogChild = null;
-    if (authorizedShutdownFresh(cfg)) return;
+    if (authorizedShutdownFresh(cfg, cfg._watchdogSpawnedAt)) return;
     log(`watchdog exited (code ${code}); respawning in 2s`);
     const t = setTimeout(() => spawnWatchdog(cfg), 2000);
     t.unref?.();
@@ -4189,8 +4252,16 @@ async function runWatchdog(cfg, args) {
   const parentPid = Number(args['parent-pid']);
   if (!Number.isInteger(parentPid) || parentPid <= 1)
     throw new Error('watchdog requires --parent-pid <daemon pid>');
+  const startedAt = Date.now();
+  try {
+    writeJson(stateFile(cfg, 'watchdog.json'),
+      { pid: process.pid, parentPid, at: new Date().toISOString() });
+  } catch { /* best effort */ }
   const parentAlive = () => {
-    try { process.kill(parentPid, 0); return true; } catch { return false; }
+    try { process.kill(parentPid, 0); } catch { return false; }
+    // PID-reuse guard: a live pid that is not the agent daemon means
+    // the daemon died and the pid was recycled -- never signal it.
+    return pidIsAgent(parentPid, 'run') !== false;
   };
   const heartbeatAgeSec = () => {
     const hb = readJson(stateFile(cfg, 'watchdog-heartbeat.json'), null);
@@ -4200,14 +4271,14 @@ async function runWatchdog(cfg, args) {
   if (args.once) {
     console.log(JSON.stringify({
       parentPid, parentAlive: parentAlive(), heartbeatAgeSec: heartbeatAgeSec(),
-      authorizedShutdown: authorizedShutdownFresh(cfg), action: 'none (--once)',
+      authorizedShutdown: authorizedShutdownFresh(cfg, startedAt), action: 'none (--once)',
     }, null, 2));
     return;
   }
   log(`watchdog monitoring daemon pid ${parentPid}`);
   for (;;) {
     await new Promise((r) => setTimeout(r, 2000));
-    if (authorizedShutdownFresh(cfg)) { log('watchdog: authorized shutdown; exiting'); return; }
+    if (authorizedShutdownFresh(cfg, startedAt)) { log('watchdog: authorized shutdown; exiting'); return; }
     const alive = parentAlive();
     const age = heartbeatAgeSec();
     const hung = alive && age !== null && age > 120;
@@ -4215,7 +4286,7 @@ async function runWatchdog(cfg, args) {
     // Grace period: a console uninstall writes the authorized-shutdown
     // file before the daemon exits; never fight it.
     await new Promise((r) => setTimeout(r, 3000));
-    if (authorizedShutdownFresh(cfg)) { log('watchdog: authorized shutdown; exiting'); return; }
+    if (authorizedShutdownFresh(cfg, startedAt)) { log('watchdog: authorized shutdown; exiting'); return; }
     if (parentAlive() && !hung) continue;
     const statePath = stateFile(cfg, 'watchdog-restarts.json');
     const restarts = (readJson(statePath, []) || []).filter((t) => Date.now() - t < 3600000);
@@ -4232,7 +4303,9 @@ async function runWatchdog(cfg, args) {
       log('watchdog: restart budget exhausted; exiting');
       return;
     }
-    if (hung) { try { process.kill(parentPid, 'SIGKILL'); } catch { /* raced */ } }
+    if (hung && pidIsAgent(parentPid, 'run') !== false) {
+      try { process.kill(parentPid, 'SIGKILL'); } catch { /* raced */ }
+    }
     restarts.push(Date.now());
     writeJson(statePath, restarts);
     await reportTamper(cfg, 'watchdog-restart',
@@ -4243,6 +4316,7 @@ async function runWatchdog(cfg, args) {
     } catch { /* fall back to ignore */ }
     const child = spawn(process.execPath, [SELF, 'run', '--config', cfg.configPath],
       { detached: true, stdio: ['ignore', out, out], windowsHide: true });
+    child.on('error', (e) => log(`watchdog restart spawn failed: ${e.message}`));
     child.unref();
     log(`watchdog restarted agent (new pid ${child.pid}); exiting`);
     return;
@@ -4611,9 +4685,31 @@ function startStatusServer(cfg) {
 // ---------------------------------------------------------------------------
 // Daemon + CLI
 // ---------------------------------------------------------------------------
+async function acquireDaemonLock(cfg) {
+  // Single-instance guard: systemd Restart=always and the watchdog can
+  // both try to resurrect the daemon; only one may run. An authorized
+  // update restart spawns the new daemon before the old exits, so wait
+  // briefly for the old pid to die in that case.
+  const lockPath = stateFile(cfg, 'daemon.lock');
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const prev = readJson(lockPath, null);
+    const prevPid = Number(prev?.pid);
+    if (!prevPid || prevPid === process.pid) break;
+    let alive = false;
+    try { process.kill(prevPid, 0); alive = pidIsAgent(prevPid, 'run') !== false; } catch { alive = false; }
+    if (!alive) break;
+    if (!authorizedShutdownFresh(cfg, Date.now() - 60000)) {
+      log(`another agent daemon is already running (pid ${prevPid}); exiting`);
+      process.exit(0);
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  try { writeJson(lockPath, { pid: process.pid, at: new Date().toISOString() }); } catch { /* best effort */ }
+}
 async function runDaemon(cfg) {
   cfg._daemon = true;
   fs.mkdirSync(cfg.stateDir, { recursive: true });
+  await acquireDaemonLock(cfg);
   if (!cfg.key) throw new Error('no registration key: enroll first (eyeofhorus-agent enroll --server URL --key KEY)');
   // Tamper lock: a local stop signal without console authorization is
   // refused and reported. (Root/admin can still SIGKILL -- honest limit;
@@ -4637,6 +4733,10 @@ async function runDaemon(cfg) {
   }
   startStatusServer(cfg);
   writeWatchdogHeartbeat(cfg);
+  // Independent heartbeat timer: a long scan/command must not look like
+  // a hung daemon to the watchdog; only a blocked event loop starves it.
+  const hbTimer = setInterval(() => writeWatchdogHeartbeat(cfg), 15000);
+  hbTimer.unref?.();
   spawnWatchdog(cfg);
   ensureRealtimeMonitor(cfg);
   await heartbeat(cfg).catch((e) => log(`heartbeat failed: ${e.message}`));
