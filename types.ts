@@ -175,7 +175,8 @@ export interface ScaCheck {
   policyId: string;
   title: string;
   cisControl: string;
-  result: 'PASSED' | 'FAILED';
+  result: 'PASSED' | 'FAILED' | 'NOT_ASSESSED';
+  evidence?: string;
   rationale: string;
   remediation: string;
   agentName: string;
@@ -188,7 +189,12 @@ export interface ScaPolicy {
   targetOS: string;
   passCount: number;
   failCount: number;
-  scoreRatio: number; // e.g. 92%
+  notAssessedCount?: number;
+  scoreRatio: number; // pass / assessed checks, NOT ASSESSED excluded
+  agentId?: string;
+  agentName?: string;
+  hostname?: string;
+  scannedAt?: string;
   checks: ScaCheck[];
 }
 
@@ -221,7 +227,10 @@ export interface DnsQueryLog {
   agentName: string;
   domain: string;
   category: string; // e.g. Phishing, Malware C2, Clean
-  action: 'ALLOWED' | 'BLOCKED BY WEBROOT SHIELD';
+  action: string; // ALLOWED | BLOCKED BY EYEOFHORUS DNS SHIELD | ...
+  source?: string;
+  detail?: string;
+  enforcement?: string;
   clientIp: string;
 }
 
@@ -549,7 +558,12 @@ export interface SecurityContentPack {
   rulesCount: number;
   dashboardsCount: number;
   playbooksCount: number;
+  complianceCount?: number;
   installed: boolean;
+  installedVersion?: string | null;
+  updateAvailable?: boolean;
+  integrityHash?: string;
+  integrityOk?: boolean;
   verifiedSigned: boolean;
 }
 

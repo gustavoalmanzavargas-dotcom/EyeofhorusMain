@@ -42,7 +42,8 @@ ships a `.desktop` launcher; Windows/macOS open the same loopback page.
   `quarantine_file` / `quarantine_restore` / `quarantine_delete` /
   `quarantine_list`, `kill_process`, `isolate` / `release_isolation`,
   `block_ip`, `flush_dns`, `live_query`, `collect_inventory`,
-  `update_signatures`, `uninstall` (console-initiated only).
+  `update_signatures`, `sca_scan`, `dns_block` / `dns_unblock` /
+  `dns_status`, `uninstall` (console-initiated only).
   Console endpoints: `POST /api/agents/:id/scan|isolate|xdr-action`,
   `POST /api/live-query/execute`, `POST /api/agents/:id/commands`,
   `GET /api/agents/:id/commands[/:commandId]`,
@@ -118,3 +119,36 @@ directories (`/opt/eyeofhorus-agent`, `/etc/eyeofhorus-agent`, or the
 per-OS equivalents). Expect a tamper alert if the console is still
 reachable, and a Disconnected agent in the console until its record is
 force-removed. This is deliberately a root-only, noisy path.
+
+## SCA/CIS hardening scans and DNS blocking
+
+- **SCA scan** (`sca_scan` command, `eyeofhorus-agent sca` CLI, or
+  scheduled every `scaIntervalHours`, default 24, console-configurable
+  via `PUT /api/wazuh/sca/schedule`): evidence-based CIS-style checks run
+  on the endpoint host itself — SSH configuration, password policy,
+  host firewall, automatic updates, auditd/persistent logging, time
+  sync, kernel sysctls (read from `/proc/sys`), critical file
+  permissions, account hygiene, `/tmp` mount options, MAC
+  (SELinux/AppArmor), file-integrity tooling and legacy clear-text
+  services on Linux; firewall/Guest/SMBv1/RDP subsets on Windows and
+  firewall/FileVault/SIP on macOS (implemented, pending real-machine
+  tests). Every check reports PASSED / FAILED / **NOT ASSESSED** with
+  the measured evidence; NOT ASSESSED means the check could not run on
+  that host and is excluded from the score. Results persist in the
+  console (`GET /api/wazuh/sca`, history at `/api/wazuh/sca/scans`).
+- **DNS blocking** (`dns_block` / `dns_unblock` / `dns_status`, console
+  `POST /api/webroot/dns-block|dns-unblock`): the agent maintains a
+  managed section in the OS hosts file sinkholing blocked domains
+  (exact host + `www`) to `0.0.0.0`/`::`, verifies resolution after
+  applying, and removes the entries on unblock (rollback; a one-time
+  backup of the original hosts file is kept in the agent state dir).
+  The console blocklist syncs to agents every minute, so blocks queued
+  while an agent was offline apply on reconnect and unblocks propagate.
+  **Enforcement limits, stated plainly:** hosts-file blocking covers
+  system-resolver lookups only — DNS-over-HTTPS, direct-IP traffic and
+  subdomains other than `www` bypass it. Writing the hosts file needs
+  root/Administrator; without it the command fails honestly and the
+  console shows the domain as not enforced on that host. DNS logs come
+  from agent verification lookups and, where a dnsmasq log exists, from
+  parsing it — a userland agent cannot observe other processes' DNS
+  queries without a resolver log, so none are invented.

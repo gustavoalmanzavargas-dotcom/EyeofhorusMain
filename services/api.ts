@@ -269,7 +269,9 @@ export const api = {
 
   async runScaScan(): Promise<{ success: boolean; scaPolicies: ScaPolicy[] }> {
     return handleResponse<{ success: boolean; scaPolicies: ScaPolicy[] }>(await authFetch(`${API_BASE}/wazuh/sca/scan`, {
-      method: 'POST'
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
     }));
   },
 
@@ -301,12 +303,24 @@ export const api = {
     return handleResponse<DnsQueryLog[]>(await authFetch(`${API_BASE}/webroot/dns-logs`));
   },
 
-  async blockDnsDomain(domain: string, category?: string): Promise<{ success: boolean; dnsLog: DnsQueryLog }> {
-    return handleResponse<{ success: boolean; dnsLog: DnsQueryLog }>(await authFetch(`${API_BASE}/webroot/dns-block`, {
+  async blockDnsDomain(domain: string, category?: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/webroot/dns-block`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ domain, category })
     }));
+  },
+
+  async unblockDnsDomain(domain: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/webroot/dns-unblock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain })
+    }));
+  },
+
+  async getDnsBlocklist(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/webroot/dns-blocklist`));
   },
 
   async getThreatIntelHashes(): Promise<ThreatIntelHash[]> {
@@ -720,6 +734,14 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ installed })
+    }));
+  },
+
+  async updateContentPack(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/content-packs/${id}/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
     }));
   },
 

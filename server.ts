@@ -75,6 +75,9 @@ import {
 } from './server/neural/engine';
 import { registerNeuralRoutes } from './server/neural/routes';
 import { registerMasterRoutes, verifyBindingTokenSync } from './server/masterLicensing';
+import {
+  registerScaDnsPackRoutes, persistScaResult, appendDnsLogs,
+} from './server/scaDnsPacks';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -283,8 +286,10 @@ let ipLists = {
   whitelist: [] as string[]
 };
 
-// Wazuh SCA CIS Compliance Data
+// SCA CIS compliance data: latest agent-reported policy per agent plus
+// scan history (server/scaDnsPacks.ts; agent runs the checks on-host).
 let scaPolicies: any[] = [];
+let scaScanHistory: any[] = [];
 
 // Huntress Persistent Footholds Data
 let persistentFootholds: any[] = [];
@@ -292,8 +297,10 @@ let persistentFootholds: any[] = [];
 // Huntress Ransomware Canary Honeypot Traps
 let ransomwareCanaries: any[] = [];
 
-// Webroot Web Threat Shield & DNS Filter Logs
+// Web Threat Shield & DNS filter logs + console blocklist enforced by
+// agents via a managed hosts-file sinkhole (server/scaDnsPacks.ts).
 let dnsQueryLogs: any[] = [];
+let dnsBlocklist: any[] = [];
 
 // Webroot / Eye of Horus Global Threat Intelligence Hash Database
 let threatIntelHashes: any[] = [];
@@ -416,6 +423,8 @@ function snapshotState(): StateSnapshot {
       decoders,
       cdbLists,
       scaPolicies,
+      scaScanHistory,
+      dnsBlocklist,
       persistentFootholds,
       ransomwareCanaries,
       dnsQueryLogs,
@@ -483,9 +492,12 @@ function applyState(snapshot: StateSnapshot) {
   // hscEvents/soarPlaybooks/entityProfiles/attackDiscoveryStories/
   // mlAnomalies/logSourceHealth/dataLifecycles/eventFilters now have real
   // ingestion/computation paths and must survive restarts.
-  for (const key of ['mitreItems', 'scaPolicies', 'persistentFootholds',
-    'ransomwareCanaries', 'dnsQueryLogs', 'threatIntelHashes',
-    'liveQueryPacks', 'securityContentPacks']) {
+  // scaPolicies/dnsQueryLogs/securityContentPacks now have real producers
+  // (agent SCA scans, agent DNS enforcement/logs, content-pack installs)
+  // and must survive restarts.
+  for (const key of ['mitreItems', 'persistentFootholds',
+    'ransomwareCanaries', 'threatIntelHashes',
+    'liveQueryPacks']) {
     if (Array.isArray(c[key])) c[key] = [];
   }
   if (Array.isArray(c.agents)) agents = c.agents;
@@ -502,6 +514,8 @@ function applyState(snapshot: StateSnapshot) {
   if (Array.isArray(c.decoders)) decoders = c.decoders;
   if (Array.isArray(c.cdbLists)) cdbLists = c.cdbLists;
   if (Array.isArray(c.scaPolicies)) scaPolicies = c.scaPolicies;
+  if (Array.isArray(c.scaScanHistory)) scaScanHistory = c.scaScanHistory;
+  if (Array.isArray(c.dnsBlocklist)) dnsBlocklist = c.dnsBlocklist;
   if (Array.isArray(c.persistentFootholds)) persistentFootholds = c.persistentFootholds;
   if (Array.isArray(c.ransomwareCanaries)) ransomwareCanaries = c.ransomwareCanaries;
   if (Array.isArray(c.dnsQueryLogs)) dnsQueryLogs = c.dnsQueryLogs;
@@ -951,13 +965,13 @@ async function startServer() {
       (req.method === 'POST' && req.path === '/agents/enroll') ||
       (req.method === 'POST' && /^\/agents\/[^/]+\/heartbeat$/.test(req.path)) ||
       (/^\/agents\/[^/]+\/inventory$/.test(req.path)) ||
-      (/^\/agents\/[^/]+\/(commands(\/[^/]+\/result)?|telemetry|tamper-event|canary-event|unlock\/verify|update-report)$/.test(req.path)) ||
+      (/^\/agents\/[^/]+\/(commands(\/[^/]+\/result)?|telemetry|tamper-event|canary-event|unlock\/verify|update-report|dns-blocklist)$/.test(req.path)) ||
       (req.method === 'GET' && (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1' ||
         req.path.startsWith('/agent-bundle/')));
 
     if (isAgentRoute) {
       const presented = agentKey || (req.path === '/agents/enroll' ? req.body?.key : '') || '';
-      const inventoryOrHeartbeatId = /^\/agents\/([^/]+)\/(?:heartbeat|inventory|commands|telemetry|tamper-event|canary-event|unlock)(?:\/|$)/.exec(req.path)?.[1];
+      const inventoryOrHeartbeatId = /^\/agents\/([^/]+)\/(?:heartbeat|inventory|commands|telemetry|tamper-event|canary-event|unlock|dns-blocklist)(?:\/|$)/.exec(req.path)?.[1];
       const matchesGlobal = !!AGENT_ENROLLMENT_KEY && timingSafeEqualStr(presented, AGENT_ENROLLMENT_KEY);
       const matchesAgent = inventoryOrHeartbeatId
         ? agents.some((a) => (a.id === inventoryOrHeartbeatId || a.name === inventoryOrHeartbeatId) && timingSafeEqualStr(presented, a.key))
@@ -1064,6 +1078,25 @@ async function startServer() {
   });
 
   // Agent daemon command channel + AV/tamper routes (server/agentChannel.ts).
+  const scaDnsPacksCtx = {
+    getAgents: () => agents,
+    getScaPolicies: () => scaPolicies,
+    setScaPolicies: (next: any[]) => { scaPolicies = next; },
+    getScaScanHistory: () => scaScanHistory,
+    setScaScanHistory: (next: any[]) => { scaScanHistory = next; },
+    getDnsQueryLogs: () => dnsQueryLogs,
+    setDnsQueryLogs: (next: any[]) => { dnsQueryLogs = next; },
+    getDnsBlocklist: () => dnsBlocklist,
+    setDnsBlocklist: (next: any[]) => { dnsBlocklist = next; },
+    getContentPackInstalls: () => securityContentPacks as any[],
+    getDetectionRules: () => detectionRules as any[],
+    getSoarPlaybooks: () => soarPlaybooks,
+    getSavedQueries: () => hqlSavedQueries as any[],
+    getAlerts: () => securityAlerts,
+    getSystemConfig: () => systemConfig,
+    setSystemConfig: (patch: any) => { systemConfig = { ...systemConfig, ...patch }; },
+    saveState, audit, scoped, inScope, recordInstance,
+  };
   const agentChannelCtx = {
     getAgents: () => agents,
     setAgents: (next) => { agents = next; },
@@ -1077,6 +1110,16 @@ async function startServer() {
     saveState,
     sanitizeAgent,
     generateSecret,
+    getScaIntervalHours: () => Number((systemConfig as any).scaIntervalHours ?? 24),
+    onAgentTelemetry: (agent: any, body: any) => {
+      if (body?.kind === 'sca' && body.sca) persistScaResult(scaDnsPacksCtx, agent, body.sca, 'scheduled');
+      if (body?.kind === 'dns' && Array.isArray(body.events)) appendDnsLogs(scaDnsPacksCtx, agent, body.events);
+    },
+    onCommandResult: (agent: any, cmd: any) => {
+      if (cmd.type === 'sca_scan') persistScaResult(scaDnsPacksCtx, agent, cmd.result, 'on-demand');
+      if ((cmd.type === 'dns_block' || cmd.type === 'dns_unblock') && cmd.result?.dnsEvent)
+        appendDnsLogs(scaDnsPacksCtx, agent, [cmd.result.dnsEvent]);
+    },
   };
   const agentChannel = registerAgentRoutes(app, agentChannelCtx);
 
@@ -1104,6 +1147,8 @@ async function startServer() {
     cdbLists = [];
     ipLists = { blacklist: [], whitelist: [] };
     scaPolicies = [];
+    scaScanHistory = [];
+    dnsBlocklist = [];
     persistentFootholds = [];
     ransomwareCanaries = [];
     dnsQueryLogs = [];
@@ -1546,19 +1591,10 @@ async function startServer() {
   // =========================================================================
   // WAZUH INTEROPERABILITY: SCA CIS BENCHMARKS, LOG INGESTION & XML RULES
   // =========================================================================
-  app.get('/api/wazuh/sca', (req, res) => {
-    res.json(scaPolicies);
-  });
-
-  app.post('/api/wazuh/sca/scan', (req, res) => {
-    return res.status(501).json({
-      success: false,
-      configured: false,
-      source: 'none',
-      scaPolicies,
-      error: 'SCA scanning is not implemented: no Wazuh manager is connected.'
-    });
-  });
+  // SCA/CIS scanning, DNS blocking and content packs live in
+  // server/scaDnsPacks.ts (registered below, after the legacy route
+  // slots it replaces: GET/POST /api/wazuh/sca*, /api/webroot/dns-*,
+  // /api/content-packs*).
 
   app.post('/api/wazuh/ingest', (req: any, res) => {
     const parsed = parseWazuh(req.body || {});
@@ -1604,13 +1640,6 @@ async function startServer() {
   // =========================================================================
   // WEBROOT INTEROPERABILITY: WEB THREAT SHIELD, DNS FILTERING & THREAT INTEL HASHES
   // =========================================================================
-  app.get('/api/webroot/dns-logs', (req, res) => {
-    res.json(dnsQueryLogs);
-  });
-
-  app.post('/api/webroot/dns-block', (req, res) => {
-    return notImplemented(res, 'Webroot DNS blocking');
-  });
 
   app.get('/api/webroot/threat-intel/hashes', (req, res) => {
     res.json(threatIntelHashes);
@@ -2523,14 +2552,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   // =========================================================================
   // 85 & 86. SECURITY CONTENT PACKS & MARKETPLACE
   // =========================================================================
-  app.get('/api/content-packs', (req, res) => res.json(securityContentPacks));
-
-  app.post('/api/content-packs/:id/toggle', (req, res) => {
-    const pack = securityContentPacks.find(p => p.id === req.params.id);
-    if (!pack) return res.status(404).json({ error: 'Content pack not found' });
-    pack.installed = req.body.installed !== false;
-    res.json({ success: true, pack });
-  });
+  registerScaDnsPackRoutes(app, scaDnsPacksCtx);
 
   // =========================================================================
   // 87. REAL-TIME THREAT & WORLD ATTACK MAP INTELLIGENCE STREAM

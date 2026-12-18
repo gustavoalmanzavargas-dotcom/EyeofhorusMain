@@ -9,7 +9,9 @@
 //   - polls the console command channel and executes commands for real:
 //     scan, quarantine/restore/delete, kill process, isolate/release host,
 //     live query, collect inventory, update signatures, block IP,
-//     flush DNS, uninstall (console-initiated only);
+//     flush DNS, SCA/CIS hardening scan, DNS domain block/unblock
+//     (managed hosts-file sinkhole with rollback), uninstall
+//     (console-initiated only);
 //   - AV scanning: ClamAV (clamscan/clamdscan + freshclam) when installed,
 //     SHA-256 hash IOCs (abuse.ch MalwareBazaar; needs a free Auth-Key
 //     since Oct 2026, see docs/AGENT.md), YARA when the yara binary is
@@ -42,6 +44,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn, spawnSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import dns from 'node:dns';
 
 export const AGENT_VERSION = '1.0.0';
 const IS_WIN = process.platform === 'win32';
@@ -85,6 +88,9 @@ function loadConfig(args) {
     heartbeatSec: Number(cfg.heartbeatSec || 20),
     inventorySec: Number(cfg.inventorySec || 900),
     scanIntervalHours: Number(cfg.scanIntervalHours ?? 24),
+    scaIntervalHours: Number(cfg.scaIntervalHours ?? 24),
+    dnsHostsPath: cfg.dnsHostsPath || process.env.EOH_DNS_HOSTS_PATH || '',
+    dnsmasqLogPath: cfg.dnsmasqLogPath || process.env.EOH_DNSMASQ_LOG || '',
     signatureIntervalHours: Number(cfg.signatureIntervalHours ?? 6),
     scanPaths: Array.isArray(cfg.scanPaths) && cfg.scanPaths.length ? cfg.scanPaths : defaultScanPaths(),
     statusPort: Number(cfg.statusPort ?? 8917),
@@ -324,6 +330,10 @@ function telemetry(cfg) {
     },
     lastScan: lastScan ? { finishedAt: lastScan.finishedAt, detections: lastScan.detections?.length ?? 0, filesScanned: lastScan.filesScanned } : null,
     quarantineCount: Array.isArray(vault) ? vault.length : 0,
+    sca: (() => { const r = readJson(stateFile(cfg, 'last-sca.json'), null);
+      return r ? { scannedAt: r.finishedAt, passCount: r.passCount, failCount: r.failCount,
+        notAssessedCount: r.notAssessedCount } : null; })(),
+    dnsBlocklist: dnsState(cfg).domains,
     update: (() => { const u = readJson(stateFile(cfg, 'update.json'), null);
       return { version: AGENT_VERSION, channel: cfg.updateChannel,
         updateServerConfigured: !!cfg.updateServerUrl,
@@ -1050,6 +1060,638 @@ async function liveQuery(query) {
 }
 
 // ---------------------------------------------------------------------------
+// SCA / CIS-style hardening assessment (evidence-based, honest NOT_ASSESSED)
+// Every check reads real host state (config files, /proc/sys, permissions,
+// service state). A check that cannot run on this host reports
+// NOT_ASSESSED with the reason -- never a fabricated pass.
+// ---------------------------------------------------------------------------
+function readText(file) { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } }
+function fileMode(file) {
+  try { return fs.statSync(file).mode & 0o7777; } catch { return null; }
+}
+function modeStr(mode) { return mode === null ? 'missing' : '0' + mode.toString(8); }
+function parseKeyValueConfig(text) {
+  const out = {};
+  for (const line of String(text || '').split('\n')) {
+    const m = /^\s*([A-Za-z][A-Za-z0-9_]*)\s*(?:=\s*|\s+)(\S.*?)\s*$/.exec(line.replace(/#.*$/, ''));
+    if (m && !(m[1] in out)) out[m[1]] = m[2];
+  }
+  return out;
+}
+async function scaScan(cfg) {
+  const startedAt = new Date().toISOString();
+  const checks = [];
+  const add = (id, cisControl, title, result, evidence, rationale, remediation, severity = 'medium') =>
+    checks.push({ id, cisControl, title, result, evidence: String(evidence || '').slice(0, 600), rationale, remediation, severity });
+  const pass = (id, c, t, ev, ra, rem, sev) => add(id, c, t, 'PASSED', ev, ra, rem, sev);
+  const fail = (id, c, t, ev, ra, rem, sev) => add(id, c, t, 'FAILED', ev, ra, rem, sev);
+  const na = (id, c, t, ev, ra, rem, sev) => add(id, c, t, 'NOT_ASSESSED', ev, ra, rem, sev);
+
+  if (process.platform === 'linux') {
+    // --- SSH server hardening ---
+    const sshdText = readText('/etc/ssh/sshd_config');
+    const sshdDir = (() => {
+      try {
+        return fs.readdirSync('/etc/ssh/sshd_config.d').filter((f) => f.endsWith('.conf'))
+          .map((f) => readText(path.join('/etc/ssh/sshd_config.d', f)) || '').join('\n');
+      } catch { return ''; }
+    })();
+    if (sshdText === null && !sshdDir) {
+      na('ssh-config', 'CIS 5.2', 'SSH server hardening', '/etc/ssh/sshd_config not found (SSH server not installed or not configured on this host)',
+        'SSH is the primary remote administration path; weak settings invite brute force.', 'Install/configure OpenSSH with hardened settings, or confirm SSH is intentionally absent.', 'high');
+    } else {
+      const conf = parseKeyValueConfig(`${sshdDir}\n${sshdText || ''}`);
+      const sshCheck = (id, control, title, key, okValues, remediation) => {
+        const v = conf[key];
+        if (v === undefined) fail(id, control, title, `${key} is not set in sshd_config (compiled-in default applies)`,
+          'Explicit hardened values are auditable; defaults vary by distribution.', remediation, 'high');
+        else if (okValues.map((x) => x.toLowerCase()).includes(String(v).toLowerCase()))
+          pass(id, control, title, `${key} ${v}`, 'Hardened SSH setting present.', remediation, 'high');
+        else fail(id, control, title, `${key} ${v}`, 'This setting weakens SSH authentication/access control.', remediation, 'high');
+      };
+      sshCheck('ssh-root-login', 'CIS 5.2.10', 'SSH PermitRootLogin disabled', 'PermitRootLogin',
+        ['no', 'prohibit-password', 'forced-commands-only'], 'Set "PermitRootLogin no" in /etc/ssh/sshd_config and restart sshd.');
+      sshCheck('ssh-password-auth', 'CIS 5.2.12', 'SSH password authentication disabled', 'PasswordAuthentication',
+        ['no'], 'Set "PasswordAuthentication no" (key-based auth) in /etc/ssh/sshd_config and restart sshd.');
+      sshCheck('ssh-empty-passwords', 'CIS 5.2.11', 'SSH PermitEmptyPasswords disabled', 'PermitEmptyPasswords',
+        ['no'], 'Set "PermitEmptyPasswords no" in /etc/ssh/sshd_config and restart sshd.');
+      sshCheck('ssh-x11', 'CIS 5.2.6', 'SSH X11Forwarding disabled', 'X11Forwarding',
+        ['no'], 'Set "X11Forwarding no" in /etc/ssh/sshd_config and restart sshd.');
+      const maxAuth = Number(conf.MaxAuthTries);
+      if (conf.MaxAuthTries === undefined) fail('ssh-max-auth-tries', 'CIS 5.2.7', 'SSH MaxAuthTries limited',
+        'MaxAuthTries is not set (default 6)', 'Limiting auth attempts slows credential guessing.',
+        'Set "MaxAuthTries 4" in /etc/ssh/sshd_config and restart sshd.');
+      else if (maxAuth <= 4) pass('ssh-max-auth-tries', 'CIS 5.2.7', 'SSH MaxAuthTries limited',
+        `MaxAuthTries ${maxAuth}`, 'Auth attempts are limited.', 'Keep MaxAuthTries at 4 or fewer.');
+      else fail('ssh-max-auth-tries', 'CIS 5.2.7', 'SSH MaxAuthTries limited',
+        `MaxAuthTries ${maxAuth}`, 'Too many auth attempts per connection aid credential guessing.',
+        'Set "MaxAuthTries 4" in /etc/ssh/sshd_config and restart sshd.');
+      const idle = Number(conf.ClientAliveInterval);
+      if (conf.ClientAliveInterval !== undefined && idle > 0 && idle <= 900)
+        pass('ssh-idle-timeout', 'CIS 5.2.16', 'SSH idle timeout configured', `ClientAliveInterval ${idle}`,
+          'Idle sessions are terminated.', 'Keep ClientAliveInterval at 900 or less.');
+      else fail('ssh-idle-timeout', 'CIS 5.2.16', 'SSH idle timeout configured',
+        conf.ClientAliveInterval === undefined ? 'ClientAliveInterval is not set' : `ClientAliveInterval ${idle}`,
+        'Unattended SSH sessions stay usable by anyone at the terminal.',
+        'Set "ClientAliveInterval 300" and "ClientAliveCountMax 3" in /etc/ssh/sshd_config.');
+      const sshdMode = fileMode('/etc/ssh/sshd_config');
+      if (sshdMode !== null && (sshdMode & 0o077) === 0)
+        pass('ssh-config-perms', 'CIS 5.2.1', 'sshd_config permissions restricted', `/etc/ssh/sshd_config mode ${modeStr(sshdMode)}`,
+          'Only root should read/modify SSH server configuration.', 'chmod 600 /etc/ssh/sshd_config; chown root:root /etc/ssh/sshd_config');
+      else if (sshdMode !== null)
+        fail('ssh-config-perms', 'CIS 5.2.1', 'sshd_config permissions restricted', `/etc/ssh/sshd_config mode ${modeStr(sshdMode)}`,
+          'Group/other access to SSH configuration risks tampering or disclosure.', 'chmod 600 /etc/ssh/sshd_config; chown root:root /etc/ssh/sshd_config');
+    }
+
+    // --- Password / account policy ---
+    const loginDefs = parseKeyValueConfig(readText('/etc/login.defs') || '');
+    const passMax = Number(loginDefs.PASS_MAX_DAYS);
+    if (loginDefs.PASS_MAX_DAYS === undefined) na('pw-max-days', 'CIS 5.5.1.1', 'Password maximum age set',
+      'PASS_MAX_DAYS not found in /etc/login.defs (may be managed by IdP/LDAP)', 'Stale passwords increase credential-compromise window.',
+      'Set PASS_MAX_DAYS to 365 or less in /etc/login.defs.');
+    else if (passMax > 0 && passMax <= 365) pass('pw-max-days', 'CIS 5.5.1.1', 'Password maximum age set',
+      `PASS_MAX_DAYS ${passMax}`, 'Passwords expire within a year.', 'Keep PASS_MAX_DAYS at 365 or less.');
+    else fail('pw-max-days', 'CIS 5.5.1.1', 'Password maximum age set', `PASS_MAX_DAYS ${passMax}`,
+      'Passwords effectively never expire.', 'Set PASS_MAX_DAYS to 365 or less in /etc/login.defs.');
+    const pwquality = parseKeyValueConfig(readText('/etc/security/pwquality.conf') || '');
+    const minlen = Number(pwquality.minlen);
+    if (readText('/etc/security/pwquality.conf') === null)
+      fail('pw-min-length', 'CIS 5.5.1.4', 'Password minimum length enforced',
+        '/etc/security/pwquality.conf not found (pam_pwquality policy not configured)',
+        'Short passwords are trivially guessed/cracked.', 'Install pam_pwquality and set "minlen = 14" in /etc/security/pwquality.conf.', 'high');
+    else if (minlen >= 14) pass('pw-min-length', 'CIS 5.5.1.4', 'Password minimum length enforced',
+      `pwquality minlen ${minlen}`, 'Minimum password length meets CIS guidance.', 'Keep minlen at 14 or more.');
+    else fail('pw-min-length', 'CIS 5.5.1.4', 'Password minimum length enforced',
+      pwquality.minlen === undefined ? 'minlen is not set in pwquality.conf' : `pwquality minlen ${minlen}`,
+      'Short passwords are trivially guessed/cracked.', 'Set "minlen = 14" in /etc/security/pwquality.conf.', 'high');
+    const umask = loginDefs.UMASK;
+    if (umask && ['027', '077', '0027', '0077'].includes(umask))
+      pass('default-umask', 'CIS 5.5.5', 'Default umask restrictive', `UMASK ${umask} in /etc/login.defs`,
+        'New files are not group/world readable by default.', 'Keep UMASK 027 or stricter.');
+    else fail('default-umask', 'CIS 5.5.5', 'Default umask restrictive',
+      umask ? `UMASK ${umask} in /etc/login.defs` : 'UMASK not set in /etc/login.defs',
+      'Permissive umask leaks new files to other local users.', 'Set "UMASK 027" in /etc/login.defs.');
+
+    // --- Accounts ---
+    const passwd = readText('/etc/passwd') || '';
+    const uid0 = passwd.split('\n').filter((l) => l.split(':')[2] === '0').map((l) => l.split(':')[0]);
+    if (uid0.length === 1 && uid0[0] === 'root')
+      pass('uid0-only-root', 'CIS 6.2.5', 'Only root has UID 0', `UID 0 accounts: ${uid0.join(', ')}`,
+        'Extra UID 0 accounts are silent full administrators.', 'Remove UID 0 from any non-root account.', 'critical');
+    else fail('uid0-only-root', 'CIS 6.2.5', 'Only root has UID 0', `UID 0 accounts: ${uid0.join(', ') || 'none found'}`,
+      'Extra UID 0 accounts are silent full administrators.', 'Remove UID 0 from any non-root account.', 'critical');
+    const shadow = readText('/etc/shadow');
+    if (shadow === null) na('empty-passwords', 'CIS 6.2.1', 'No empty-password accounts',
+      '/etc/shadow is not readable by the agent (needs root)', 'Empty passwords allow unauthenticated login.',
+      'Run the agent as root, or verify with "awk -F: \'($2==\"\"){print $1}\' /etc/shadow".', 'critical');
+    else {
+      const empty = shadow.split('\n').filter((l) => l && l.split(':')[1] === '').map((l) => l.split(':')[0]);
+      if (!empty.length) pass('empty-passwords', 'CIS 6.2.1', 'No empty-password accounts',
+        'No accounts with empty password field in /etc/shadow', 'Empty passwords allow unauthenticated login.',
+        'Lock any empty-password account with "passwd -l <user>".', 'critical');
+      else fail('empty-passwords', 'CIS 6.2.1', 'No empty-password accounts',
+        `Empty-password accounts: ${empty.join(', ')}`, 'Empty passwords allow unauthenticated login.',
+        'Lock these accounts with "passwd -l <user>" or set strong passwords.', 'critical');
+    }
+    const sudoers = `${readText('/etc/sudoers') || ''}\n${(() => {
+      try { return fs.readdirSync('/etc/sudoers.d').map((f) => readText(path.join('/etc/sudoers.d', f)) || '').join('\n'); }
+      catch { return ''; }
+    })()}`;
+    const nopasswd = sudoers.split('\n').filter((l) => /NOPASSWD/.test(l) && !/^\s*#/.test(l));
+    if (!nopasswd.length) pass('sudo-nopasswd', 'CIS 5.3', 'No passwordless sudo grants',
+      'No NOPASSWD entries in /etc/sudoers or /etc/sudoers.d', 'Passwordless sudo turns any account compromise into root.',
+      'Remove NOPASSWD from sudoers entries.', 'high');
+    else fail('sudo-nopasswd', 'CIS 5.3', 'No passwordless sudo grants',
+      `NOPASSWD entries: ${nopasswd.map((l) => l.trim().slice(0, 80)).join(' | ')}`,
+      'Passwordless sudo turns any account compromise into root.', 'Remove NOPASSWD from sudoers entries.', 'high');
+
+    // --- Firewall ---
+    let fwEvidence = ''; let fwOk = false; let fwAssessed = true;
+    if (which('ufw')) {
+      const r = await run('ufw', ['status'], { timeout: 15000 });
+      fwEvidence = `ufw: ${(r.stdout || r.stderr).trim().split('\n')[0] || `exit ${r.code}`}`;
+      fwOk = /Status:\s*active/i.test(r.stdout);
+      if (r.code !== 0 && !r.stdout) fwAssessed = false;
+    } else if (which('firewall-cmd')) {
+      const r = await run('firewall-cmd', ['--state'], { timeout: 15000 });
+      fwEvidence = `firewalld: ${(r.stdout || r.stderr).trim() || `exit ${r.code}`}`;
+      fwOk = /running/.test(r.stdout);
+    } else if (which('nft')) {
+      const r = await run('nft', ['list', 'ruleset'], { timeout: 15000 });
+      const rules = (r.stdout.match(/\b(drop|reject|accept)\b/g) || []).length;
+      fwEvidence = r.code === 0 ? `nftables ruleset present (${rules} verdict rule(s))` : `nft list failed: ${(r.stderr || r.error).trim().slice(0, 120)}`;
+      fwOk = r.code === 0 && rules > 0;
+      if (r.code !== 0) fwAssessed = false;
+    } else if (which('iptables')) {
+      const r = await run('iptables', ['-S'], { timeout: 15000 });
+      const rules = r.stdout.split('\n').filter((l) => l.startsWith('-A')).length;
+      fwEvidence = r.code === 0 ? `iptables: ${rules} rule(s)` : `iptables failed: ${(r.stderr || r.error).trim().slice(0, 120)}`;
+      fwOk = rules > 0;
+      if (r.code !== 0) fwAssessed = false;
+    } else {
+      fwEvidence = 'No ufw/firewalld/nft/iptables tooling found on this host';
+    }
+    if (!fwAssessed) na('host-firewall', 'CIS 3.5', 'Host firewall active', fwEvidence,
+      'A host firewall limits lateral movement and exposed services.',
+      'Enable ufw/firewalld/nftables with a default-deny inbound policy.', 'high');
+    else if (fwOk) pass('host-firewall', 'CIS 3.5', 'Host firewall active', fwEvidence,
+      'A host firewall limits lateral movement and exposed services.', 'Keep default-deny inbound; review rules regularly.', 'high');
+    else fail('host-firewall', 'CIS 3.5', 'Host firewall active', fwEvidence,
+      'Without a host firewall every listening service is network-reachable.',
+      'Enable ufw/firewalld/nftables with a default-deny inbound policy.', 'high');
+
+    // --- Updates ---
+    const unattended = readText('/etc/apt/apt.conf.d/20auto-upgrades') || '';
+    const dnfAuto = readText('/etc/dnf/automatic.conf') || '';
+    if (/Unattended-Upgrade\s+"1"/.test(unattended))
+      pass('auto-updates', 'CIS 1.9', 'Automatic security updates enabled',
+        '/etc/apt/apt.conf.d/20auto-upgrades enables Unattended-Upgrade', 'Unpatched hosts are the top breach vector.',
+        'Keep unattended security upgrades enabled and monitor failures.');
+    else if (/apply_updates\s*=\s*yes/.test(dnfAuto))
+      pass('auto-updates', 'CIS 1.9', 'Automatic security updates enabled',
+        'dnf-automatic apply_updates = yes', 'Unpatched hosts are the top breach vector.',
+        'Keep dnf-automatic enabled and monitor failures.');
+    else if (which('apt-get') || which('dnf') || which('yum'))
+      fail('auto-updates', 'CIS 1.9', 'Automatic security updates enabled',
+        'No unattended-upgrades / dnf-automatic configuration found',
+        'Unpatched hosts are the top breach vector.',
+        'Enable unattended-upgrades (Debian/Ubuntu) or dnf-automatic (RHEL family), or document a patch cadence.');
+    else na('auto-updates', 'CIS 1.9', 'Automatic security updates enabled',
+      'No apt/dnf/yum package manager found; update mechanism not assessed',
+      'Unpatched hosts are the top breach vector.', 'Document and automate the patch process for this platform.');
+
+    // --- auditd / logging / time sync (service state where measurable) ---
+    const serviceState = async (unit) => {
+      if (!which('systemctl')) return null;
+      const r = await run('systemctl', ['is-active', unit], { timeout: 10000 });
+      const out = (r.stdout || '').trim();
+      return out || null;
+    };
+    const auditdState = await serviceState('auditd');
+    if (auditdState === 'active') pass('auditd', 'CIS 4.1', 'auditd running', 'systemctl is-active auditd = active',
+      'Audit records are required for forensics and compliance.', 'Keep auditd enabled with CIS audit rules.');
+    else if (auditdState) fail('auditd', 'CIS 4.1', 'auditd running', `systemctl is-active auditd = ${auditdState}`,
+      'Without auditd, security-relevant host activity is not recorded.', 'Install and enable auditd: systemctl enable --now auditd');
+    else if (which('auditctl')) fail('auditd', 'CIS 4.1', 'auditd running',
+      'auditctl present but service state could not be confirmed (no systemd?)',
+      'Without auditd, security-relevant host activity is not recorded.', 'Enable auditd via your init system.');
+    else na('auditd', 'CIS 4.1', 'auditd running',
+      'auditd not installed and no systemd to query (container/minimal host?)',
+      'Without auditd, security-relevant host activity is not recorded.', 'Install auditd and enable it: systemctl enable --now auditd');
+    const journalPersistent = (() => { try { return fs.existsSync('/var/log/journal'); } catch { return false; } })();
+    const rsyslogState = await serviceState('rsyslog');
+    if (journalPersistent || rsyslogState === 'active')
+      pass('persistent-logging', 'CIS 4.2', 'Persistent system logging', journalPersistent ? '/var/log/journal exists (persistent journald)' : 'rsyslog active',
+        'Volatile logs vanish on reboot, destroying evidence.', 'Keep persistent journald or rsyslog forwarding enabled.');
+    else if (which('systemctl')) fail('persistent-logging', 'CIS 4.2', 'Persistent system logging',
+      'No /var/log/journal and rsyslog is not active', 'Volatile logs vanish on reboot, destroying evidence.',
+      'mkdir -p /var/log/journal and restart systemd-journald, or enable rsyslog with remote forwarding.');
+    else na('persistent-logging', 'CIS 4.2', 'Persistent system logging',
+      'No systemd/rsyslog state available to assess', 'Volatile logs vanish on reboot, destroying evidence.',
+      'Enable persistent journald or rsyslog forwarding.');
+    let timeEvidence = ''; let timeOk = false; let timeAssessed = true;
+    if (which('timedatectl')) {
+      const r = await run('timedatectl', ['show', '-p', 'NTPSynchronized', '-p', 'NTP'], { timeout: 10000 });
+      timeEvidence = (r.stdout || r.stderr).trim().replace(/\n/g, ' ') || `timedatectl exit ${r.code}`;
+      timeOk = /NTPSynchronized=yes/.test(r.stdout);
+      if (r.code !== 0 && !r.stdout) timeAssessed = false;
+    } else if (which('chronyc')) {
+      const r = await run('chronyc', ['tracking'], { timeout: 10000 });
+      timeEvidence = (r.stdout.split('\n').find((l) => /Leap status/.test(l)) || 'chronyc tracking ran').trim();
+      timeOk = r.code === 0 && /Leap status\s*:\s*Normal/.test(r.stdout);
+    } else { timeAssessed = false; timeEvidence = 'No timedatectl/chronyc available to assess time synchronization'; }
+    if (!timeAssessed) na('time-sync', 'CIS 2.1', 'Time synchronization active', timeEvidence,
+      'Skewed clocks break TLS, Kerberos and log correlation.', 'Enable systemd-timesyncd or chrony.');
+    else if (timeOk) pass('time-sync', 'CIS 2.1', 'Time synchronization active', timeEvidence,
+      'Accurate time is required for TLS and log correlation.', 'Keep NTP synchronization enabled.');
+    else fail('time-sync', 'CIS 2.1', 'Time synchronization active', timeEvidence,
+      'Skewed clocks break TLS, Kerberos and log correlation.', 'Enable systemd-timesyncd or chrony and verify synchronization.');
+
+    // --- Kernel / network sysctls (read from /proc/sys: measured, not config) ---
+    const sysctl = (name) => {
+      const v = readText(`/proc/sys/${name.replace(/\./g, '/')}`);
+      return v === null ? null : v.trim();
+    };
+    const sysctlCheck = (id, control, title, name, okValues, remediation) => {
+      const v = sysctl(name);
+      if (v === null) na(id, control, title, `${name} not readable under /proc/sys`, 'Kernel hardening reduces network/kernel attack surface.', remediation);
+      else if (okValues.includes(v)) pass(id, control, title, `${name} = ${v}`, 'Kernel hardening value is set.', remediation);
+      else fail(id, control, title, `${name} = ${v}`, 'This kernel setting weakens network/kernel hardening.', remediation);
+    };
+    sysctlCheck('sysctl-ip-forward', 'CIS 3.1.1', 'IP forwarding disabled', 'net.ipv4.ip_forward', ['0'],
+      'sysctl -w net.ipv4.ip_forward=0 and persist in /etc/sysctl.d/ (skip only on intentional routers).');
+    sysctlCheck('sysctl-accept-redirects', 'CIS 3.2.2', 'ICMP redirects not accepted', 'net.ipv4.conf.all.accept_redirects', ['0'],
+      'sysctl -w net.ipv4.conf.all.accept_redirects=0 and persist in /etc/sysctl.d/.');
+    sysctlCheck('sysctl-send-redirects', 'CIS 3.2.1', 'ICMP redirects not sent', 'net.ipv4.conf.all.send_redirects', ['0'],
+      'sysctl -w net.ipv4.conf.all.send_redirects=0 and persist in /etc/sysctl.d/.');
+    sysctlCheck('sysctl-syncookies', 'CIS 3.2.8', 'TCP SYN cookies enabled', 'net.ipv4.tcp_syncookies', ['1'],
+      'sysctl -w net.ipv4.tcp_syncookies=1 and persist in /etc/sysctl.d/.');
+    sysctlCheck('sysctl-rp-filter', 'CIS 3.2.7', 'Reverse path filtering enabled', 'net.ipv4.conf.all.rp_filter', ['1', '2'],
+      'sysctl -w net.ipv4.conf.all.rp_filter=1 and persist in /etc/sysctl.d/.');
+    sysctlCheck('sysctl-aslr', 'CIS 1.5.3', 'ASLR fully enabled', 'kernel.randomize_va_space', ['2'],
+      'sysctl -w kernel.randomize_va_space=2 and persist in /etc/sysctl.d/.');
+    sysctlCheck('sysctl-suid-dumpable', 'CIS 1.5.1', 'Core dumps from SUID programs restricted', 'fs.suid_dumpable', ['0'],
+      'sysctl -w fs.suid_dumpable=0 and persist in /etc/sysctl.d/.');
+
+    // --- Critical file permissions ---
+    const permCheck = (id, control, title, file, maxMode, remediation) => {
+      const mode = fileMode(file);
+      if (mode === null) na(id, control, title, `${file} not found`, 'Loose permissions on account databases enable tampering/disclosure.', remediation);
+      else if ((mode & ~maxMode) === 0) pass(id, control, title, `${file} mode ${modeStr(mode)}`,
+        'Permissions are restricted.', remediation);
+      else fail(id, control, title, `${file} mode ${modeStr(mode)} (expected ${modeStr(maxMode)} or stricter)`,
+        'Loose permissions on account databases enable tampering/disclosure.', remediation, 'high');
+    };
+    permCheck('perm-passwd', 'CIS 6.1.2', '/etc/passwd permissions', '/etc/passwd', 0o644, 'chmod 644 /etc/passwd; chown root:root /etc/passwd');
+    permCheck('perm-shadow', 'CIS 6.1.3', '/etc/shadow permissions', '/etc/shadow', 0o640, 'chmod 640 /etc/shadow (or 600); chown root:shadow /etc/shadow');
+    permCheck('perm-group', 'CIS 6.1.4', '/etc/group permissions', '/etc/group', 0o644, 'chmod 644 /etc/group; chown root:root /etc/group');
+    permCheck('perm-gshadow', 'CIS 6.1.5', '/etc/gshadow permissions', '/etc/gshadow', 0o640, 'chmod 640 /etc/gshadow (or 600)');
+    permCheck('perm-crontab', 'CIS 5.1.2', '/etc/crontab permissions', '/etc/crontab', 0o600, 'chmod 600 /etc/crontab; chown root:root /etc/crontab');
+    permCheck('perm-sudoers', 'CIS 5.3', '/etc/sudoers permissions', '/etc/sudoers', 0o440, 'chmod 440 /etc/sudoers; chown root:root /etc/sudoers');
+
+    // --- /tmp mount hardening, banner, MAC, integrity tooling ---
+    const mounts = readText('/proc/mounts') || '';
+    const tmpMount = mounts.split('\n').map((l) => l.split(' ')).find((p) => p[1] === '/tmp');
+    if (!tmpMount) na('tmp-mount', 'CIS 1.1.3', '/tmp mounted with nodev/nosuid/noexec',
+      '/tmp is not a separate mount (options inherited from parent filesystem)',
+      'Writable world-shared /tmp is a staging area for exploits.', 'Mount /tmp as its own filesystem/tmpfs with nodev,nosuid,noexec.');
+    else {
+      const opts = tmpMount[3].split(',');
+      const missing = ['nodev', 'nosuid', 'noexec'].filter((o) => !opts.includes(o));
+      if (!missing.length) pass('tmp-mount', 'CIS 1.1.3', '/tmp mounted with nodev/nosuid/noexec',
+        `/tmp options: ${tmpMount[3]}`, 'Hardened /tmp blocks device/SUID/exec abuse.', 'Keep nodev,nosuid,noexec on /tmp.');
+      else fail('tmp-mount', 'CIS 1.1.3', '/tmp mounted with nodev/nosuid/noexec',
+        `/tmp options: ${tmpMount[3]} (missing ${missing.join(', ')})`,
+        'Writable world-shared /tmp is a staging area for exploits.', 'Remount /tmp with nodev,nosuid,noexec.');
+    }
+    const banner = (readText('/etc/issue.net') || '').trim();
+    if (banner) pass('login-banner', 'CIS 1.7', 'Login warning banner present', `/etc/issue.net: "${banner.slice(0, 80)}"`,
+      'Banners support legal notice for unauthorized access.', 'Keep the banner accurate and approved by counsel.');
+    else fail('login-banner', 'CIS 1.7', 'Login warning banner present', '/etc/issue.net is empty or missing',
+      'Banners support legal notice for unauthorized access.', 'Write an approved warning banner to /etc/issue.net and set SSH Banner /etc/issue.net.');
+    let macEvidence = ''; let macOk = false; let macAssessed = true;
+    if (which('getenforce')) {
+      const r = await run('getenforce', [], { timeout: 10000 });
+      macEvidence = `SELinux: ${(r.stdout || r.stderr).trim()}`;
+      macOk = /Enforcing/.test(r.stdout);
+    } else if (which('aa-status')) {
+      const r = await run('aa-status', ['--enabled'], { timeout: 10000 });
+      macEvidence = `AppArmor aa-status --enabled exit ${r.code}`;
+      macOk = r.code === 0;
+    } else if (fs.existsSync('/sys/module/apparmor')) {
+      macEvidence = 'AppArmor kernel module present; enforcement state not queried (aa-status missing)';
+      macAssessed = false;
+    } else { macEvidence = 'Neither SELinux (getenforce) nor AppArmor (aa-status) found'; }
+    if (!macAssessed) na('mac-enforcing', 'CIS 1.6', 'Mandatory access control enforcing', macEvidence,
+      'MAC contains compromised services.', 'Enable SELinux enforcing or AppArmor with enforced profiles.');
+    else if (macOk) pass('mac-enforcing', 'CIS 1.6', 'Mandatory access control enforcing', macEvidence,
+      'MAC contains compromised services.', 'Keep MAC enforcing; review denials instead of disabling.');
+    else fail('mac-enforcing', 'CIS 1.6', 'Mandatory access control enforcing', macEvidence,
+      'Without MAC, a compromised service has full user-level access.', 'Enable SELinux enforcing or AppArmor with enforced profiles.');
+    if (which('aide')) pass('file-integrity-tool', 'CIS 1.3.1', 'File integrity monitoring installed',
+      `aide found at ${which('aide')}`, 'Integrity monitoring detects unauthorized system changes.',
+      'Initialize the AIDE database and schedule regular checks.');
+    else fail('file-integrity-tool', 'CIS 1.3.1', 'File integrity monitoring installed',
+      'aide not found in PATH', 'Integrity monitoring detects unauthorized system changes.',
+      'Install AIDE (or equivalent FIM) and schedule regular checks.');
+
+    // --- Insecure legacy services listening ---
+    const tcp = `${readText('/proc/net/tcp') || ''}\n${readText('/proc/net/tcp6') || ''}`;
+    const listening = new Set();
+    for (const line of tcp.split('\n').slice(1)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts[3] === '0A' && parts[1]) listening.add(parseInt(parts[1].split(':')[1], 16));
+    }
+    const legacy = [21, 23, 512, 513, 514].filter((p) => listening.has(p));
+    if (!tcp.trim()) na('legacy-services', 'CIS 2.2', 'No insecure legacy services listening',
+      '/proc/net/tcp not readable', 'Telnet/FTP/r-services transmit credentials in clear text.',
+      'Disable telnet/ftp/rsh/rlogin/rexec services.');
+    else if (!legacy.length) pass('legacy-services', 'CIS 2.2', 'No insecure legacy services listening',
+      `Listening TCP ports checked; none of 21/23/512/513/514 present (${listening.size} listener(s) total)`,
+      'Telnet/FTP/r-services transmit credentials in clear text.', 'Keep legacy clear-text services disabled.', 'high');
+    else fail('legacy-services', 'CIS 2.2', 'No insecure legacy services listening',
+      `Legacy service port(s) listening: ${legacy.join(', ')}`,
+      'Telnet/FTP/r-services transmit credentials in clear text.', 'Disable telnet/ftp/rsh/rlogin/rexec services.', 'critical');
+  } else if (IS_WIN) {
+    // Best-effort Windows checks; anything unmeasurable is NOT_ASSESSED.
+    // (Not live-tested on real Windows yet -- see docs/FEATURE_MATRIX.md.)
+    const ps = async (script) => run('powershell', ['-NoProfile', '-Command', script], { timeout: 30000 });
+    const fw = await ps('(Get-NetFirewallProfile | Select-Object -ExpandProperty Enabled) -join ","');
+    if (fw.code === 0 && fw.stdout.trim()) {
+      const states = fw.stdout.trim().split(',').map((s) => s.trim());
+      if (states.every((s) => /True/i.test(s))) pass('win-firewall', 'CIS Win 9.1', 'Windows Firewall enabled (all profiles)',
+        `Profile states: ${states.join(', ')}`, 'Host firewall limits lateral movement.', 'Enable all firewall profiles.', 'high');
+      else fail('win-firewall', 'CIS Win 9.1', 'Windows Firewall enabled (all profiles)',
+        `Profile states: ${states.join(', ')}`, 'Disabled profiles expose services.', 'Enable all firewall profiles.', 'high');
+    } else na('win-firewall', 'CIS Win 9.1', 'Windows Firewall enabled (all profiles)',
+      `Get-NetFirewallProfile failed: ${(fw.stderr || fw.error).trim().slice(0, 160)}`,
+      'Host firewall limits lateral movement.', 'Enable all firewall profiles.', 'high');
+    const guest = await ps('(Get-LocalUser -Name Guest).Enabled');
+    if (guest.code === 0 && /True|False/i.test(guest.stdout)) {
+      if (/False/i.test(guest.stdout)) pass('win-guest', 'CIS Win 2.3.1', 'Guest account disabled',
+        'Guest Enabled=False', 'Guest access bypasses accountability.', 'Disable the Guest account.');
+      else fail('win-guest', 'CIS Win 2.3.1', 'Guest account disabled', 'Guest Enabled=True',
+        'Guest access bypasses accountability.', 'Disable the Guest account.', 'high');
+    } else na('win-guest', 'CIS Win 2.3.1', 'Guest account disabled',
+      `Get-LocalUser failed: ${(guest.stderr || guest.error).trim().slice(0, 160)}`,
+      'Guest access bypasses accountability.', 'Disable the Guest account.');
+    const smb1 = await ps('(Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol).State');
+    if (smb1.code === 0 && smb1.stdout.trim()) {
+      if (/Disabled/i.test(smb1.stdout)) pass('win-smb1', 'CIS Win 18.3', 'SMBv1 disabled', `SMB1Protocol state: ${smb1.stdout.trim()}`,
+        'SMBv1 is exploited by ransomware worms (EternalBlue).', 'Keep SMBv1 disabled.', 'critical');
+      else fail('win-smb1', 'CIS Win 18.3', 'SMBv1 disabled', `SMB1Protocol state: ${smb1.stdout.trim()}`,
+        'SMBv1 is exploited by ransomware worms (EternalBlue).', 'Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol', 'critical');
+    } else na('win-smb1', 'CIS Win 18.3', 'SMBv1 disabled',
+      `Feature query failed (may need elevation): ${(smb1.stderr || smb1.error).trim().slice(0, 160)}`,
+      'SMBv1 is exploited by ransomware worms (EternalBlue).', 'Disable SMBv1.');
+    const rdp = await ps("(Get-ItemProperty 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server').fDenyTSConnections");
+    if (rdp.code === 0 && /[01]/.test(rdp.stdout)) {
+      if (rdp.stdout.trim() === '1') pass('win-rdp', 'CIS Win 18.9', 'Remote Desktop disabled or restricted',
+        'fDenyTSConnections=1', 'Exposed RDP is a top ransomware entry point.', 'Keep RDP disabled or behind VPN/MFA gateway.', 'high');
+      else fail('win-rdp', 'CIS Win 18.9', 'Remote Desktop disabled or restricted',
+        'fDenyTSConnections=0 (RDP enabled)', 'Exposed RDP is a top ransomware entry point.',
+        'Disable RDP or restrict it to a VPN/MFA gateway with NLA.', 'high');
+    } else na('win-rdp', 'CIS Win 18.9', 'Remote Desktop disabled or restricted',
+      `Registry query failed: ${(rdp.stderr || rdp.error).trim().slice(0, 160)}`,
+      'Exposed RDP is a top ransomware entry point.', 'Disable RDP or restrict it behind VPN/MFA.');
+  } else if (IS_MAC) {
+    // Best-effort macOS checks (not live-tested on a Mac yet).
+    const fw = await run('/usr/libexec/ApplicationFirewall/socketfilterfw', ['--getglobalstate'], { timeout: 15000 });
+    if (/enabled/i.test(fw.stdout)) pass('mac-firewall', 'CIS macOS 2.6', 'macOS application firewall enabled',
+      fw.stdout.trim().slice(0, 160), 'Host firewall limits exposed services.', 'Enable the macOS firewall.', 'high');
+    else if (fw.stdout.trim()) fail('mac-firewall', 'CIS macOS 2.6', 'macOS application firewall enabled',
+      fw.stdout.trim().slice(0, 160), 'Host firewall limits exposed services.',
+      'sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate on', 'high');
+    else na('mac-firewall', 'CIS macOS 2.6', 'macOS application firewall enabled',
+      `socketfilterfw failed: ${(fw.stderr || fw.error).trim().slice(0, 160)}`,
+      'Host firewall limits exposed services.', 'Enable the macOS firewall.', 'high');
+    const fv = await run('fdesetup', ['status'], { timeout: 15000 });
+    if (/FileVault is On/i.test(fv.stdout)) pass('mac-filevault', 'CIS macOS 2.5', 'FileVault disk encryption on',
+      fv.stdout.trim().slice(0, 160), 'Disk encryption protects data on lost/stolen devices.', 'Keep FileVault on.', 'high');
+    else if (fv.stdout.trim()) fail('mac-filevault', 'CIS macOS 2.5', 'FileVault disk encryption on',
+      fv.stdout.trim().slice(0, 160), 'Disk encryption protects data on lost/stolen devices.', 'Enable FileVault.', 'high');
+    else na('mac-filevault', 'CIS macOS 2.5', 'FileVault disk encryption on',
+      `fdesetup failed: ${(fv.stderr || fv.error).trim().slice(0, 160)}`,
+      'Disk encryption protects data on lost/stolen devices.', 'Enable FileVault.', 'high');
+    const sip = await run('csrutil', ['status'], { timeout: 15000 });
+    if (/enabled/i.test(sip.stdout)) pass('mac-sip', 'CIS macOS 1.3', 'System Integrity Protection enabled',
+      sip.stdout.trim().slice(0, 160), 'SIP protects system files from tampering.', 'Keep SIP enabled.');
+    else if (sip.stdout.trim()) fail('mac-sip', 'CIS macOS 1.3', 'System Integrity Protection enabled',
+      sip.stdout.trim().slice(0, 160), 'SIP protects system files from tampering.', 'Re-enable SIP from Recovery (csrutil enable).', 'high');
+    else na('mac-sip', 'CIS macOS 1.3', 'System Integrity Protection enabled',
+      `csrutil failed: ${(sip.stderr || sip.error).trim().slice(0, 160)}`,
+      'SIP protects system files from tampering.', 'Keep SIP enabled.');
+  } else {
+    na('platform', 'CIS', 'CIS-style assessment', `No SCA check set for platform ${process.platform}`,
+      'Configuration assessment needs platform-specific checks.', 'Use a supported agent platform (Linux/Windows/macOS).');
+  }
+
+  const finishedAt = new Date().toISOString();
+  const result = {
+    scanId: `sca-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    benchmark: 'CIS-style (Eyeofhorus agent checks)',
+    targetOS: osPretty(), platform: process.platform, hostname: os.hostname(),
+    startedAt, finishedAt, checks,
+    passCount: checks.filter((c) => c.result === 'PASSED').length,
+    failCount: checks.filter((c) => c.result === 'FAILED').length,
+    notAssessedCount: checks.filter((c) => c.result === 'NOT_ASSESSED').length,
+  };
+  writeJson(stateFile(cfg, 'last-sca.json'), result);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// DNS blocking: agent-managed hosts-file sinkhole with rollback.
+// Enforcement level (labelled everywhere): exact host + www via the system
+// resolver. DNS-over-HTTPS, direct-IP traffic and other subdomains bypass
+// a hosts file; this is endpoint DNS filtering, not network DNS control.
+// ---------------------------------------------------------------------------
+const DNS_SECTION_BEGIN = '# BEGIN EYEOFHORUS DNS BLOCKLIST - managed by eyeofhorus-agent, do not edit';
+const DNS_SECTION_END = '# END EYEOFHORUS DNS BLOCKLIST';
+function dnsHostsPath(cfg) {
+  if (cfg.dnsHostsPath) return cfg.dnsHostsPath;
+  if (IS_WIN) return path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
+  return '/etc/hosts';
+}
+function dnsState(cfg) {
+  return readJson(stateFile(cfg, 'dns-blocklist.json'), { domains: [], updatedAt: null });
+}
+function normalizeDnsDomain(raw) {
+  const d = String(raw || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0].split(':')[0].replace(/\.$/, '');
+  return /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(d) ? d : null;
+}
+function renderHostsWithBlocklist(original, domains) {
+  const lines = String(original || '').split('\n');
+  const kept = [];
+  let inSection = false;
+  for (const line of lines) {
+    if (line.trim() === DNS_SECTION_BEGIN) { inSection = true; continue; }
+    if (line.trim() === DNS_SECTION_END) { inSection = false; continue; }
+    if (!inSection) kept.push(line);
+  }
+  while (kept.length && kept[kept.length - 1].trim() === '') kept.pop();
+  if (domains.length) {
+    kept.push(DNS_SECTION_BEGIN);
+    for (const domain of domains) {
+      kept.push(`0.0.0.0 ${domain}`);
+      kept.push(`:: ${domain}`);
+      if (!domain.startsWith('www.')) {
+        kept.push(`0.0.0.0 www.${domain}`);
+        kept.push(`:: www.${domain}`);
+      }
+    }
+    kept.push(DNS_SECTION_END);
+  }
+  return kept.join('\n') + '\n';
+}
+async function verifyResolution(domain) {
+  try {
+    const addresses = await dns.promises.lookup(domain, { all: true });
+    const addrs = addresses.map((a) => a.address);
+    return { domain, addresses: addrs, sinkholed: addrs.length > 0 && addrs.every((a) => a === '0.0.0.0' || a === '::') };
+  } catch (e) {
+    return { domain, addresses: [], sinkholed: false, error: String(e.code || e.message || e) };
+  }
+}
+async function applyDnsBlocklist(cfg, domains, reason) {
+  const hostsPath = dnsHostsPath(cfg);
+  const sorted = [...new Set(domains.map(normalizeDnsDomain).filter(Boolean))].sort();
+  let original;
+  try { original = fs.readFileSync(hostsPath, 'utf8'); }
+  catch (e) { throw new Error(`cannot read hosts file ${hostsPath}: ${e.message} — domain NOT blocked on this host`); }
+  // One-time backup of the pre-Eyeofhorus hosts file for manual rollback.
+  const backupPath = stateFile(cfg, 'hosts.backup');
+  if (!fs.existsSync(backupPath)) {
+    try { writeJson(stateFile(cfg, 'hosts-backup-meta.json'), { hostsPath, backedUpAt: new Date().toISOString() }); fs.writeFileSync(backupPath, original); }
+    catch { /* backup is best-effort; managed section is itself removable */ }
+  }
+  const next = renderHostsWithBlocklist(original, sorted);
+  try {
+    fs.writeFileSync(hostsPath, next);
+  } catch (e) {
+    throw new Error(`cannot write hosts file ${hostsPath} (${e.code || e.message}); agent needs root/Administrator for DNS enforcement — domain NOT blocked on this host`);
+  }
+  writeJson(stateFile(cfg, 'dns-blocklist.json'), { domains: sorted, hostsPath, updatedAt: new Date().toISOString(), reason });
+  await flushDns().catch(() => null); // cache flush is best-effort
+  return { domains: sorted, hostsPath };
+}
+async function dnsBlock(cfg, domainRaw, category) {
+  const domain = normalizeDnsDomain(domainRaw);
+  if (!domain) throw new Error(`invalid domain: ${domainRaw}`);
+  const state = dnsState(cfg);
+  const applied = await applyDnsBlocklist(cfg, [...state.domains, domain], `block ${domain}`);
+  const verification = await verifyResolution(domain);
+  const dnsEvent = {
+    id: `dns-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(), domain, category: category || 'Blocked domain',
+    action: verification.sinkholed ? 'BLOCKED BY EYEOFHORUS DNS SHIELD' : 'BLOCK APPLIED - VERIFICATION INCONCLUSIVE',
+    source: 'agent-verification',
+    detail: `hosts-file sinkhole in ${applied.hostsPath}; lookup returned ${verification.addresses.join(', ') || verification.error || 'no addresses'}`,
+  };
+  queueDnsEvent(cfg, dnsEvent);
+  return {
+    blocked: domain, via: 'hosts-file sinkhole', hostsPath: applied.hostsPath,
+    domains: applied.domains, verification, dnsEvent,
+    detail: verification.sinkholed
+      ? `${domain} now resolves to ${verification.addresses.join(', ')} via the managed hosts section in ${applied.hostsPath}`
+      : `hosts section written to ${applied.hostsPath} but lookup returned ${verification.addresses.join(', ') || verification.error}; resolver may bypass hosts file (DoH/cache)`,
+    enforcement: 'exact host + www via system resolver; DoH/direct-IP/other subdomains bypass hosts-file blocking',
+  };
+}
+async function dnsUnblock(cfg, domainRaw, category) {
+  const domain = normalizeDnsDomain(domainRaw);
+  if (!domain) throw new Error(`invalid domain: ${domainRaw}`);
+  const state = dnsState(cfg);
+  const applied = await applyDnsBlocklist(cfg, state.domains.filter((d) => d !== domain), `unblock ${domain}`);
+  const verification = await verifyResolution(domain);
+  const dnsEvent = {
+    id: `dns-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(), domain, category: category || 'Unblocked domain',
+    action: 'ALLOWED', source: 'agent-verification',
+    detail: `hosts-file entries removed from ${applied.hostsPath} (rollback); lookup returned ${verification.addresses.join(', ') || verification.error || 'no addresses'}`,
+  };
+  queueDnsEvent(cfg, dnsEvent);
+  return {
+    unblocked: domain, via: 'hosts-file rollback', hostsPath: applied.hostsPath,
+    domains: applied.domains, verification, dnsEvent,
+    detail: `${domain} removed from the managed hosts section in ${applied.hostsPath}`,
+    enforcement: 'exact host + www via system resolver; DoH/direct-IP/other subdomains bypass hosts-file blocking',
+  };
+}
+async function dnsStatus(cfg) {
+  const state = dnsState(cfg);
+  const verifications = [];
+  for (const domain of state.domains) verifications.push(await verifyResolution(domain));
+  return {
+    domains: state.domains, hostsPath: dnsHostsPath(cfg), updatedAt: state.updatedAt,
+    verifications,
+    enforcement: 'exact host + www via system resolver; DoH/direct-IP/other subdomains bypass hosts-file blocking',
+  };
+}
+// Reconcile local enforcement with the console blocklist (blocks queued
+// while this agent was offline, unblocks issued to other agents, etc.).
+async function syncDnsBlocklist(cfg) {
+  if (!cfg.agentId) return null;
+  const res = await api(cfg, 'GET', `/api/agents/${encodeURIComponent(cfg.agentId)}/dns-blocklist`);
+  const wanted = (res.domains || []).map(normalizeDnsDomain).filter(Boolean).sort();
+  const current = [...dnsState(cfg).domains].sort();
+  if (JSON.stringify(wanted) === JSON.stringify(current)) return { synced: true, changed: false, domains: wanted };
+  const applied = await applyDnsBlocklist(cfg, wanted, 'console blocklist sync');
+  log(`DNS blocklist synced from console: [${applied.domains.join(', ')}] via ${applied.hostsPath}`);
+  return { synced: true, changed: true, domains: applied.domains };
+}
+// DNS query logging: verification lookups (above) plus best-effort parsing
+// of a local dnsmasq log when present. Without a resolver log there is no
+// honest way for a userland agent to observe other processes' DNS queries,
+// so nothing is invented.
+function queueDnsEvent(cfg, event) {
+  const queue = readJson(stateFile(cfg, 'dns-events-queue.json'), []);
+  queue.push(event);
+  writeJson(stateFile(cfg, 'dns-events-queue.json'), queue.slice(-200));
+}
+function collectResolverDnsLogs(cfg) {
+  const logPath = cfg.dnsmasqLogPath || '/var/log/dnsmasq.log';
+  let text;
+  try { text = fs.readFileSync(logPath, 'utf8'); } catch { return 0; }
+  const statePath = stateFile(cfg, 'dnsmasq-offset.json');
+  const prev = readJson(statePath, { offset: 0 });
+  const offset = prev.offset <= text.length ? prev.offset : 0;
+  const fresh = text.slice(offset);
+  writeJson(statePath, { offset: text.length });
+  let added = 0;
+  for (const line of fresh.split('\n')) {
+    const q = /query\[[A-Z]+\]\s+(\S+)\s+from\s+(\S+)/.exec(line);
+    const blocked = /config\s+(\S+)\s+is\s+(0\.0\.0\.0|::)/.exec(line);
+    if (q) {
+      const domain = normalizeDnsDomain(q[1]);
+      if (!domain) continue;
+      const isBlocked = dnsState(cfg).domains.some((d) => domain === d || domain === `www.${d}`);
+      queueDnsEvent(cfg, {
+        timestamp: new Date().toISOString(), domain, category: isBlocked ? 'Blocked domain' : 'DNS query',
+        action: isBlocked ? 'BLOCKED BY EYEOFHORUS DNS SHIELD' : 'ALLOWED',
+        clientIp: q[2], source: 'dnsmasq-log', detail: line.trim().slice(0, 240),
+      });
+      added++;
+    } else if (blocked) {
+      queueDnsEvent(cfg, {
+        timestamp: new Date().toISOString(), domain: blocked[1].toLowerCase(), category: 'Blocked domain',
+        action: 'BLOCKED BY EYEOFHORUS DNS SHIELD', source: 'dnsmasq-log', detail: line.trim().slice(0, 240),
+      });
+      added++;
+    }
+    if (added >= 100) break;
+  }
+  return added;
+}
+async function flushDnsEvents(cfg) {
+  collectResolverDnsLogs(cfg);
+  const queue = readJson(stateFile(cfg, 'dns-events-queue.json'), []);
+  if (!queue.length || !cfg.agentId) return;
+  await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`, { kind: 'dns', events: queue });
+  writeJson(stateFile(cfg, 'dns-events-queue.json'), []);
+}
+
+// ---------------------------------------------------------------------------
 // Tamper lock + uninstall
 // ---------------------------------------------------------------------------
 async function reportTamper(cfg, kind, detail) {
@@ -1376,6 +2018,10 @@ async function executeCommand(cfg, cmd) {
     case 'release_isolation': return isolateHost(cfg, false);
     case 'block_ip': return blockIp(cfg, p.ip || p.target);
     case 'flush_dns': return flushDns();
+    case 'sca_scan': return scaScan(cfg);
+    case 'dns_block': return dnsBlock(cfg, p.domain, p.category);
+    case 'dns_unblock': return dnsUnblock(cfg, p.domain, p.category);
+    case 'dns_status': return dnsStatus(cfg);
     case 'live_query': return liveQuery(p.query);
     case 'collect_inventory': {
       const inventory = await collectInventory();
@@ -1570,6 +2216,11 @@ async function heartbeat(cfg) {
   await flushTamperQueue(cfg).catch(() => {});
   const res = await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/heartbeat`, telemetry(cfg));
   applyUpdateDirective(cfg, res.updateDirective);
+  if (typeof res.scaIntervalHours === 'number' && res.scaIntervalHours !== cfg.scaIntervalHours) {
+    cfg.scaIntervalHours = res.scaIntervalHours;
+    saveConfig(cfg);
+    log(`SCA schedule updated from console: every ${cfg.scaIntervalHours}h (0 = disabled)`);
+  }
   return res;
 }
 
@@ -1660,7 +2311,12 @@ async function runDaemon(cfg) {
     .then((inventory) => api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/inventory`, { inventory }))
     .catch((e) => log(`inventory ship failed: ${e.message}`));
 
+  syncDnsBlocklist(cfg).catch((e) => log(`DNS blocklist sync failed: ${e.message}`));
+  flushDnsEvents(cfg).catch(() => {});
   let lastHeartbeat = Date.now(), lastInventory = Date.now(), lastCanaryCheck = 0, lastUpdateCheck = Date.now();
+  let lastDnsSync = Date.now();
+  const scaState = readJson(stateFile(cfg, 'last-sca.json'), null);
+  let lastSca = scaState?.finishedAt ? Date.parse(scaState.finishedAt) || Date.now() : 0;
   let lastSigUpdate = Date.now(), lastScan = Date.now();
   const scanState = readJson(stateFile(cfg, 'last-scan.json'), null);
   if (scanState?.finishedAt) lastScan = Date.parse(scanState.finishedAt) || lastScan;
@@ -1695,6 +2351,18 @@ async function runDaemon(cfg) {
       checkForUpdate(cfg, { apply: false })
         .then((r) => log(`update check: ${r.state} ${r.detail || ''}`))
         .catch((e) => log(`update check failed: ${e.message}`));
+    }
+    if (now - lastDnsSync >= 60000) {
+      lastDnsSync = now;
+      syncDnsBlocklist(cfg).catch((e) => log(`DNS blocklist sync failed: ${e.message}`));
+      flushDnsEvents(cfg).catch(() => {});
+    }
+    if (cfg.scaIntervalHours > 0 && now - lastSca >= cfg.scaIntervalHours * 3600 * 1000) {
+      lastSca = now;
+      log('scheduled SCA/CIS hardening scan starting');
+      scaScan(cfg)
+        .then((r) => api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`, { kind: 'sca', sca: r }))
+        .catch((e) => log(`scheduled SCA scan failed: ${e.message}`));
     }
     if (cfg.signatureIntervalHours > 0 && now - lastSigUpdate >= cfg.signatureIntervalHours * 3600 * 1000) {
       lastSigUpdate = now;
@@ -1733,6 +2401,25 @@ async function main() {
       if (cfg.agentId && cfg.key)
         await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`, { kind: 'scan', scan: result }).catch(() => {});
       process.exit(result.detections.length ? 1 : 0);
+      return;
+    }
+    case 'sca': {
+      const result = await scaScan(cfg);
+      console.log(JSON.stringify(result, null, 2));
+      if (cfg.agentId && cfg.key)
+        await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`, { kind: 'sca', sca: result }).catch(() => {});
+      return;
+    }
+    case 'dns-block': {
+      console.log(JSON.stringify(await dnsBlock(cfg, args._[1], 'Blocked domain (agent CLI)'), null, 2));
+      return;
+    }
+    case 'dns-unblock': {
+      console.log(JSON.stringify(await dnsUnblock(cfg, args._[1], 'Unblocked domain (agent CLI)'), null, 2));
+      return;
+    }
+    case 'dns-status': {
+      console.log(JSON.stringify(await dnsStatus(cfg), null, 2));
       return;
     }
     case 'update-signatures':
@@ -1783,7 +2470,7 @@ async function main() {
       return;
     }
     default:
-      console.error(`unknown command: ${command} (run|enroll|status|scan|update-signatures|check-update|rollback-update|uninstall|stop)`);
+      console.error(`unknown command: ${command} (run|enroll|status|scan|sca|dns-block|dns-unblock|dns-status|update-signatures|check-update|rollback-update|uninstall|stop)`);
       process.exit(2);
   }
 }

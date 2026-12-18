@@ -117,6 +117,7 @@ done < <(find "$STAGE/app/node_modules" -name '*.node' -print0)
 [ "$found_native" = "1" ] || { echo "ERROR: no native modules found (argon2 prebuild missing?)" >&2; exit 1; }
 cp -R dist "$STAGE/app/dist"
 cp -R agent "$STAGE/app/agent"
+cp -R content-packs "$STAGE/app/content-packs"
 rm -f "$STAGE/app/dist/server.cjs.map"
 
 echo "== Node.js $NODE_VERSION runtime (win-x64) =="

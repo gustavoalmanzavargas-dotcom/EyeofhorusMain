@@ -28,6 +28,12 @@ export interface AgentChannelContext {
   saveState: () => Promise<void> | void;
   sanitizeAgent: (agent: any) => any;
   generateSecret: (prefix: string, bytes?: number) => string;
+  // Phase-2 hooks (server/scaDnsPacks.ts): agent-scheduled SCA results and
+  // DNS events arrive via telemetry; command results for sca_scan/dns_*
+  // are persisted through the same callbacks.
+  onAgentTelemetry?: (agent: any, body: any) => void;
+  onCommandResult?: (agent: any, cmd: any) => void;
+  getScaIntervalHours?: () => number;
 }
 
 const OFFLINE_AFTER_MS = Math.max(15, Number(process.env.AGENT_OFFLINE_AFTER_SEC || 90)) * 1000;
@@ -38,6 +44,7 @@ export const COMMAND_TYPES = [
   'live_query', 'collect_inventory', 'update_signatures', 'uninstall',
   'canary_deploy', 'canary_check', 'snapshot_create', 'rollback_restore', 'patch_package',
   'check_update', 'apply_update', 'rollback_update',
+  'sca_scan', 'dns_block', 'dns_unblock', 'dns_status',
 ] as const;
 
 let commands: any[] = [];
@@ -159,6 +166,8 @@ function applyTelemetry(agent: any, t: any) {
   if (t.lastScan) agent.lastScan = t.lastScan;
   if (typeof t.quarantineCount === 'number') agent.quarantineCount = t.quarantineCount;
   if (t.update && typeof t.update === 'object') agent.updateStatus = { ...(agent.updateStatus || {}), ...t.update };
+  if (t.sca) agent.sca = t.sca;
+  if (Array.isArray(t.dnsBlocklist)) agent.dnsBlocklist = t.dnsBlocklist;
   agent.telemetry = {
     uptimeSec: t.uptimeSec ?? agent.telemetry?.uptimeSec ?? null,
     loadAvg: t.loadAvg ?? agent.telemetry?.loadAvg ?? null,
@@ -596,7 +605,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     agent.lastSeen = nowIso();
     agent.status = agent.isolated ? 'Isolated' : 'Active';
     ctx.saveState();
-    return res.json({ success: true, status: agent.status, lastSeen: agent.lastSeen, online: true, updateDirective: updateDirectiveFor(agent) });
+    return res.json({ success: true, status: agent.status, lastSeen: agent.lastSeen, online: true,
+      updateDirective: updateDirectiveFor(agent),
+      scaIntervalHours: ctx.getScaIntervalHours ? ctx.getScaIntervalHours() : undefined });
   };
 
   const createAgent = (req: any, res: any) => {
@@ -881,6 +892,10 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     cmd.completedAt = nowIso();
     agent.lastSeen = nowIso();
     // Side effects from real agent results.
+    if (cmd.status === 'completed' && ctx.onCommandResult &&
+        ['sca_scan', 'dns_block', 'dns_unblock'].includes(cmd.type)) {
+      try { ctx.onCommandResult(agent, cmd); } catch (e) { console.error('[Eyeofhorus] sca/dns result hook:', e); }
+    }
     if (cmd.status === 'completed') {
       if (cmd.type === 'scan') applyScanResult(ctx, agent, cmd.result);
       if (cmd.type === 'update_signatures' && cmd.result?.signatures) agent.signatures = cmd.result.signatures;
@@ -929,6 +944,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     if (!requireAgentSelf(req, res, agent)) return;
     let detectionsCreated = 0;
     if (req.body?.kind === 'scan' && req.body.scan) detectionsCreated = applyScanResult(ctx, agent, req.body.scan);
+    else if ((req.body?.kind === 'sca' || req.body?.kind === 'dns') && ctx.onAgentTelemetry) {
+      try { ctx.onAgentTelemetry(agent, req.body); } catch (e) { console.error('[Eyeofhorus] sca/dns telemetry hook:', e); }
+    }
     else applyTelemetry(agent, req.body || {});
     agent.lastSeen = nowIso();
     ctx.saveState();
