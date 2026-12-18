@@ -211,7 +211,65 @@ export const IDENTITY_RISK_POINTS: Record<string, number> = {
   'MFA Fatigue': 25, 'MFA Not Used': 20, 'Dormant Account Sign-in': 20,
   'Account Lockout': 15, 'New Country Sign-in': 10, 'New Device Sign-in': 10,
   'Off-Hours Sign-in': 8, 'New Identity Created': 5, 'Password Reset': 10,
+  // Phase 4C: session/token + posture depth.
+  'Session Token Reuse': 40, 'Concurrent Sessions': 20,
+  'Long-Lived Session': 15, 'Legacy Authentication': 20,
+  'Anonymized Sign-in': 25, 'New ASN Sign-in': 8, 'New User Agent Sign-in': 6,
+  'MFA Method Downgrade': 25, 'High-Risk OAuth Scope': 35,
+  'Unapproved Privileged Access': 35, 'Break-Glass Access': 30,
+  'Detection Velocity': 10, 'Privileged Dormant Account Sign-in': 30,
+  'Approved Privileged Access': 0,
 };
+// Explainable risk categories: every factor carries its category so the
+// console/API can show *why* a score is high, not just the number.
+export const IDENTITY_RISK_CATEGORIES: Record<string, string> = {
+  'Impossible Travel': 'session', 'Impossible Travel (country change)': 'session',
+  'Token Replay': 'session', 'Session Token Reuse': 'session',
+  'Concurrent Sessions': 'session', 'Long-Lived Session': 'session',
+  'Anonymized Sign-in': 'session', 'Suspicious Login': 'session',
+  'Privilege Escalation': 'privilege', 'Unapproved Privileged Access': 'privilege',
+  'Break-Glass Access': 'privilege', 'DCSync': 'privilege',
+  'Service Principal Credential Added': 'privilege',
+  'Privileged Dormant Account Sign-in': 'privilege',
+  'MFA Disabled': 'hygiene', 'MFA Not Used': 'hygiene',
+  'MFA Method Downgrade': 'hygiene', 'Legacy Authentication': 'hygiene',
+  'Dormant Account Sign-in': 'hygiene', 'New Identity Created': 'hygiene',
+  'Password Reset': 'hygiene',
+  'Identity Brute Force': 'credential-attack',
+  'Success After Brute Force': 'credential-attack',
+  'Password Spray': 'credential-attack', 'Account Lockout': 'credential-attack',
+  'MFA Fatigue': 'credential-attack', 'Kerberoasting': 'credential-attack',
+  'OAuth Consent Grant': 'consent', 'High-Risk OAuth Scope': 'consent',
+  'Mailbox Forwarding Rule': 'consent',
+  'New Country Sign-in': 'novelty', 'New Device Sign-in': 'novelty',
+  'New ASN Sign-in': 'novelty', 'New User Agent Sign-in': 'novelty',
+  'Off-Hours Sign-in': 'novelty', 'Detection Velocity': 'velocity',
+  'Approved Privileged Access': 'privilege',
+};
+export function decayedRisk(risk: any, atMs = Date.now()) {
+  const factors = (risk?.factors || []).map((f: any) => {
+    const ageDays = Math.max(0, (atMs - Date.parse(f.at)) / 86400000);
+    return { ...f, category: f.category || IDENTITY_RISK_CATEGORIES[f.rule] || 'other',
+      decayedPoints: Math.round((Number(f.points) || 0) * Math.pow(0.5, ageDays / 7) * 10) / 10 };
+  });
+  const updatedMs = risk?.updatedAt ? Date.parse(risk.updatedAt) : atMs;
+  const ageDays = Math.max(0, (atMs - updatedMs) / 86400000);
+  const score = Math.min(100, Math.round((Number(risk?.score) || 0) *
+    Math.pow(0.5, ageDays / 7) * 10) / 10);
+  const byCategory: Record<string, number> = {};
+  for (const f of factors) byCategory[f.category] =
+    Math.round(((byCategory[f.category] || 0) + f.decayedPoints) * 10) / 10;
+  // Trend: decayed factor mass now vs the same factors decayed to 7d ago
+  // (factors younger than 7d contribute 0 to the earlier point).
+  const weekAgo = factors.reduce((sum: number, f: any) => {
+    const age = (atMs - 7 * 86400000 - Date.parse(f.at)) / 86400000;
+    return age < 0 ? sum : sum + (Number(f.points) || 0) * Math.pow(0.5, age / 7);
+  }, 0);
+  return { score, level: identityRiskLevel(score), factors, byCategory,
+    trend7d: Math.round((score - Math.min(100, weekAgo)) * 10) / 10,
+    updatedAt: risk?.updatedAt || null,
+    model: 'points per detection, 7-day half-life decay, cap 100; privileged users x1.5 (see IDENTITY_RISK_POINTS)' };
+}
 export function identityRiskLevel(score: number): string {
   return score >= 75 ? 'critical' : score >= 50 ? 'high' : score >= 25 ? 'medium' : 'low';
 }
@@ -248,6 +306,23 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
     app: cleanStr(raw.app || raw.appDisplayName, 120),
     riskLevel: cleanStr(raw.riskLevel, 40),
     detail: cleanStr(raw.detail || raw.description || '', 500),
+    // Phase 4C session/token context. Raw session/token ids are never
+    // stored: only a truncated SHA-256 fingerprint, enough to correlate
+    // reuse across IPs/devices without keeping a usable credential.
+    sessionFingerprint: (raw.sessionId || raw.tokenId || raw.session_id)
+      ? sha256Hex(String(raw.sessionId || raw.tokenId || raw.session_id)).slice(0, 24) : '',
+    authMethod: cleanStr(raw.authMethod || raw.clientAppUsed || raw.authenticationProtocol || '', 80),
+    userAgent: cleanStr(raw.userAgent || raw.user_agent || '', 200),
+    asn: cleanStr(raw.asn || raw.autonomousSystemNumber || '', 40),
+    anonymizer: raw.anonymizer === true || raw.isAnonymousProxy === true ||
+      /tor|anonymous proxy|vpn/i.test(String(raw.ipRisk || raw.riskDetail || '')),
+    mfaMethod: cleanStr(raw.mfaMethod || '', 60).toLowerCase(),
+    privileged: raw.privileged === true || raw.isPrivileged === true,
+    role: cleanStr(raw.role || raw.roleName || raw.group || '', 120),
+    scopes: Array.isArray(raw.scopes) ? raw.scopes.map((x: any) => cleanStr(x, 120)).filter(Boolean).slice(0, 50)
+      : cleanStr(raw.scope || raw.scopes || '', 500).split(/[\s,]+/).filter(Boolean).slice(0, 50),
+    sessionIssuedAt: cleanStr(raw.sessionIssuedAt || raw.tokenIssuedAt || '', 60),
+    externalId: cleanStr(raw.externalId || '', 200),
     at: raw.at || raw.timestamp || raw.createdDateTime || nowIso(),
     receivedAt: nowIso(),
   };
@@ -265,6 +340,19 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
       ? s.identity.users[userKey] : { user: ev.user, instanceId };
     const atMs = Date.parse(ev.at) || Date.now();
     const isLogin = ev.type.includes('login') || ev.type.includes('sign');
+    if (ev.privileged) prev.privileged = true;
+    prev.eventCount = (prev.eventCount || 0) + 1;
+    prev.sources = [...new Set([...(prev.sources || []), source])].slice(-10);
+    // Just-in-time privileged access: an approved, unexpired request for
+    // this user (role match when both name a role) makes a privilege
+    // change expected; anything else is unapproved privileged access.
+    s.identity.privilegedRequests ||= [];
+    for (const r of s.identity.privilegedRequests)
+      if (r.status === 'approved' && r.expiresAt && Date.parse(r.expiresAt) <= atMs) r.status = 'expired';
+    const approvedGrant = s.identity.privilegedRequests.find((r: any) =>
+      recInstance(r) === instanceId && r.status === 'approved' &&
+      String(r.user).toLowerCase() === ev.user.toLowerCase() &&
+      (!ev.role || !r.role || String(r.role).toLowerCase() === ev.role.toLowerCase()));
     if (isLogin) {
       if (ev.success) {
         if ((prev.failedLogins || []).filter((t: number) => atMs - t < 1800000).length >= 5)
@@ -284,9 +372,14 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
             `"${ev.user}" signed in from ${ev.country} within 1h of a sign-in from ${prev.country} (no coordinates supplied, country-level check).`,
             'T1078 Valid Accounts');
         }
-        if (prev.lastLogin && atMs - Date.parse(prev.lastLogin) > 90 * 86400000)
+        if (prev.lastLogin && atMs - Date.parse(prev.lastLogin) > 90 * 86400000) {
           alert('Dormant Account Sign-in', 11,
             `"${ev.user}" signed in after ${Math.round((atMs - Date.parse(prev.lastLogin)) / 86400000)} days dormant.`);
+          if (prev.privileged)
+            alert('Privileged Dormant Account Sign-in', 13,
+              `Privileged account "${ev.user}" signed in after 90+ days dormant. Verify the account is still needed.`,
+              'T1078.002 Domain Accounts');
+        }
         if (prev.mfa === true && ev.mfa === false)
           alert('MFA Not Used', 12, `"${ev.user}" signed in without MFA after previously using MFA.`);
         if (ev.country && (prev.countries || []).length && !prev.countries.includes(ev.country))
@@ -302,6 +395,52 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
           alert('Suspicious Login', 12,
             `Directory reported high sign-in risk for "${ev.user}" (${ev.riskLevel}). ${ev.detail}`.trim(),
             'T1078 Valid Accounts');
+        // --- Session/token anomalies (phase 4C) ---
+        prev.sessions = (prev.sessions || [])
+          .filter((x: any) => atMs - Date.parse(x.lastSeenAt) < 7 * 86400000).slice(-20);
+        if (ev.sessionFingerprint) {
+          const known = prev.sessions.find((x: any) => x.fingerprint === ev.sessionFingerprint);
+          if (known && ((known.ip && ev.ip && known.ip !== ev.ip) ||
+              (known.deviceId && ev.deviceId && known.deviceId !== ev.deviceId)))
+            alert('Session Token Reuse', 14,
+              `Session for "${ev.user}" was reused from a different ${known.ip !== ev.ip ? `IP (${known.ip} -> ${ev.ip})` : `device (${known.deviceId} -> ${ev.deviceId})`}. Possible token theft/replay.`,
+              'T1550.001 Application Access Token');
+          if (known) { known.lastSeenAt = ev.at; known.ip = ev.ip || known.ip;
+            known.deviceId = ev.deviceId || known.deviceId; }
+          else prev.sessions.push({ fingerprint: ev.sessionFingerprint, ip: ev.ip,
+            deviceId: ev.deviceId, firstSeenAt: ev.at, lastSeenAt: ev.at });
+          const activeIps = new Set(prev.sessions
+            .filter((x: any) => atMs - Date.parse(x.lastSeenAt) < 3600000 && x.ip).map((x: any) => x.ip));
+          if (activeIps.size >= 3)
+            alert('Concurrent Sessions', 11,
+              `"${ev.user}" has active sessions from ${activeIps.size} distinct IPs within 1 hour (${[...activeIps].join(', ')}).`,
+              'T1078 Valid Accounts');
+        }
+        if (ev.sessionIssuedAt && atMs - Date.parse(ev.sessionIssuedAt) > 12 * 3600000)
+          alert('Long-Lived Session', 10,
+            `Session for "${ev.user}" is ${Math.round((atMs - Date.parse(ev.sessionIssuedAt)) / 3600000)}h old (policy window 12h). Require re-authentication.`);
+        if (/imap|pop3?|smtp.*basic|basic auth|legacy|exchange activesync/i.test(ev.authMethod) && ev.mfa !== true)
+          alert('Legacy Authentication', 11,
+            `"${ev.user}" signed in via legacy/basic authentication (${ev.authMethod}) without MFA. Legacy protocols bypass MFA.`,
+            'T1078 Valid Accounts');
+        if (ev.anonymizer)
+          alert('Anonymized Sign-in', 12,
+            `"${ev.user}" signed in via an anonymizer/Tor/VPN-flagged source (IP ${ev.ip || 'unknown'}).`,
+            'T1090 Proxy');
+        if (ev.asn && (prev.asns || []).length && !prev.asns.includes(ev.asn))
+          alert('New ASN Sign-in', 8,
+            `"${ev.user}" signed in from a new network ASN (${ev.asn}); previously seen: ${prev.asns.join(', ')}.`);
+        if (ev.userAgent && (prev.userAgents || []).length && !prev.userAgents.includes(ev.userAgent))
+          alert('New User Agent Sign-in', 7,
+            `"${ev.user}" signed in with a new user agent (${ev.userAgent.slice(0, 80)}).`);
+        if (ev.mfaMethod && /sms|voice|phone/.test(ev.mfaMethod) &&
+            (prev.mfaMethods || []).some((m: string) => /authenticator|fido|webauthn|passkey|hardware/.test(m)))
+          alert('MFA Method Downgrade', 12,
+            `"${ev.user}" used ${ev.mfaMethod} MFA after previously using a stronger method (${prev.mfaMethods.join(', ')}).`,
+            'T1621 Multi-Factor Authentication Request Generation');
+        if (ev.asn) prev.asns = [...new Set([...(prev.asns || []), ev.asn])].slice(-20);
+        if (ev.userAgent) prev.userAgents = [...new Set([...(prev.userAgents || []), ev.userAgent])].slice(-20);
+        if (ev.mfaMethod) prev.mfaMethods = [...new Set([...(prev.mfaMethods || []), ev.mfaMethod])].slice(-10);
         prev.lastLogin = ev.at; prev.ip = ev.ip; prev.country = ev.country;
         prev.lat = ev.lat; prev.lon = ev.lon; if (ev.mfa !== null) prev.mfa = ev.mfa;
         prev.failedLogins = [];
@@ -335,18 +474,39 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
           `${prev.mfaDenials.length} MFA pushes denied for "${ev.user}" in 10 minutes (possible MFA fatigue attack).`,
           'T1621 Multi-Factor Authentication Request Generation');
     }
-    if (PRIV_TYPES.some((t) => ev.type.includes(t)) || /added to.*(admin|domain admins)/i.test(ev.detail))
-      alert('Privilege Escalation', 13,
-        `Privilege change for "${ev.user}": ${ev.type} ${ev.detail}`.trim(), 'T1098 Account Manipulation');
+    if (PRIV_TYPES.some((t) => ev.type.includes(t)) || /added to.*(admin|domain admins)/i.test(ev.detail)) {
+      prev.privileged = true;
+      if (approvedGrant) {
+        // Expected just-in-time grant: recorded, zero risk points, no case.
+        detections.push('Approved Privileged Access');
+        approvedGrant.usedAt = ev.at;
+        pushAlert({ instanceId, tactic: 'Identity', technique: 'T1098 Account Manipulation',
+          description: `Approved privileged access for "${ev.user}" (${approvedGrant.role || 'role'}, request ${approvedGrant.id}, approved by ${approvedGrant.approvedBy || 'operator'}, expires ${approvedGrant.expiresAt}).`,
+          level: 5, ruleId: '90500', rule: 'Approved Privileged Access', agentName: ev.user });
+      } else {
+        alert('Privilege Escalation', 13,
+          `Privilege change for "${ev.user}": ${ev.type} ${ev.detail}`.trim(), 'T1098 Account Manipulation');
+        alert('Unapproved Privileged Access', 13,
+          `Privileged access for "${ev.user}"${ev.role ? ` (${ev.role})` : ''} has no approved just-in-time request on file. Approve it in the privileged-access workflow or revoke it in the directory.`,
+          'T1098 Account Manipulation');
+      }
+    }
     if (ev.type.includes('mfa_disabled') || ev.type.includes('mfa_removed') || /mfa.*(disabled|removed)/i.test(ev.detail))
       alert('MFA Disabled', 13, `MFA was disabled/removed for "${ev.user}". ${ev.detail}`.trim());
     if (ev.type.includes('account_created') || ev.type.includes('user_created'))
       alert('New Identity Created', 7, `New account "${ev.user}" created. ${ev.detail}`.trim());
     if (ev.type.includes('lockout') || /account.*locked out/i.test(ev.detail))
       alert('Account Lockout', 10, `Account "${ev.user}" was locked out. ${ev.detail}`.trim(), 'T1110 Brute Force');
-    if (ev.type.includes('consent') || /consent to application|oauth.*consent/i.test(ev.detail))
+    if (ev.type.includes('consent') || /consent to application|oauth.*consent/i.test(ev.detail)) {
       alert('OAuth Consent Grant', 12,
         `OAuth consent granted involving "${ev.user}". ${ev.detail}`.trim(), 'T1528 Steal Application Access Token');
+      const risky = ev.scopes.filter((x: string) =>
+        /mail\.(readwrite|send)|files\.readwrite\.all|directory\.readwrite|roleManagement|full_access|offline_access.*mail/i.test(x));
+      if (risky.length)
+        alert('High-Risk OAuth Scope', 13,
+          `OAuth consent for "${ev.user}" includes high-risk scope(s): ${risky.join(', ')}. Review the application before it keeps mailbox/file access.`,
+          'T1528 Steal Application Access Token');
+    }
     if (ev.type.includes('mailbox_forward') || /inboxrule.*forward|forwardingsmtpaddress/i.test(ev.detail))
       alert('Mailbox Forwarding Rule', 12,
         `Mailbox forwarding configured for "${ev.user}". ${ev.detail}`.trim(), 'T1114.003 Email Forwarding Rule');
@@ -373,19 +533,37 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
     let score = (Number(prevRisk.score) || 0) * Math.pow(0.5, ageDays / 7);
     const factors = [...(prevRisk.factors || [])]
       .filter((f: any) => atMs - Date.parse(f.at) < 30 * 86400000);
+    // Velocity: 3+ distinct detections in 24h is itself a signal (once/day).
+    const recentRules = new Set(factors
+      .filter((f: any) => atMs - Date.parse(f.at) < 86400000).map((f: any) => f.rule));
+    for (const r of detections) if (r !== 'Approved Privileged Access') recentRules.add(r);
+    if (recentRules.size >= 3 && !detections.includes('Detection Velocity') &&
+        !factors.some((f: any) => f.rule === 'Detection Velocity' &&
+          atMs - Date.parse(f.at) < 86400000)) {
+      detections.push('Detection Velocity');
+      pushAlert({ instanceId, tactic: 'Identity', technique: 'T1078 Valid Accounts',
+        description: `"${ev.user}" triggered ${recentRules.size} distinct identity detections in 24h (${[...recentRules].join(', ')}).`,
+        level: 11, ruleId: '90500', rule: 'Detection Velocity', agentName: ev.user });
+    }
+    const multiplier = prev.privileged ? 1.5 : 1;
     for (const rule of detections) {
-      const points = IDENTITY_RISK_POINTS[rule] || 5;
+      const points = Math.round((IDENTITY_RISK_POINTS[rule] ?? 5) * multiplier * 10) / 10;
       score += points;
-      factors.unshift({ rule, points, at: ev.at });
+      factors.unshift({ rule, points, at: ev.at,
+        category: IDENTITY_RISK_CATEGORIES[rule] || 'other',
+        ...(multiplier !== 1 && points ? { privilegedMultiplier: multiplier } : {}) });
     }
     if (isLogin && !ev.success) score += 2; // failed attempts nudge risk
     score = Math.min(100, Math.round(score * 10) / 10);
     prev.risk = {
       score, level: identityRiskLevel(score),
       factors: factors.slice(0, 50), updatedAt: ev.at,
-      model: 'points per detection, 7-day half-life decay, cap 100 (see IDENTITY_RISK_POINTS)',
+      model: 'points per detection, 7-day half-life decay, cap 100; privileged users x1.5 (see IDENTITY_RISK_POINTS)',
     };
-    riskOut = prev.risk;
+    riskOut = { ...decayedRisk(prev.risk, atMs),
+      privileged: !!prev.privileged,
+      confidence: (prev.eventCount || 0) >= 20 ? 'high' : (prev.eventCount || 0) >= 5 ? 'medium' : 'low',
+      confidenceBasis: `${prev.eventCount || 0} identity event(s) from ${(prev.sources || []).length} source(s)` };
     if (score >= 75 && (!prev.riskAlertAt || atMs - Date.parse(prev.riskAlertAt) > 86400000)) {
       prev.riskAlertAt = ev.at;
       detections.push('Identity Risk Critical');
@@ -414,13 +592,23 @@ function registerIdentity(app: any) {
       events: scopedAdd(req, s.identity.events).slice(0, 100),
       trackedUsers: Object.values(s.identity.users).filter((u: any) => inScopeAdd(req, u)).length,
       riskyUsers: Object.values(s.identity.users).filter((u: any) => inScopeAdd(req, u))
-        .map((u: any) => ({ user: u.user, risk: u.risk || { score: 0, level: 'low', factors: [] }, lastLogin: u.lastLogin || null, country: u.country || '' }))
+        .map((u: any) => ({ user: u.user, privileged: !!u.privileged,
+          risk: decayedRisk(u.risk || { score: 0, factors: [] }),
+          lastLogin: u.lastLogin || null, country: u.country || '' }))
         .sort((a: any, b: any) => (b.risk.score || 0) - (a.risk.score || 0)).slice(0, 50),
+      privilegedRequests: scopedAdd(req, s.identity.privilegedRequests || [])
+        .map((r: any) => ({ ...r,
+          status: r.status === 'approved' && r.expiresAt && Date.parse(r.expiresAt) <= Date.now()
+            ? 'expired' : r.status })).slice(0, 50),
       detections: ['impossible-travel', 'privilege-escalation', 'dormant-account (90d)', 'mfa-off/not-used',
         'brute-force (5 fails/10m)', 'password-spray (5 users/10m per source)', 'success-after-brute-force',
         'mfa-fatigue (3 denials/10m)', 'new-country/new-device/off-hours sign-in', 'account-lockout',
         'oauth-consent-grant', 'mailbox-forwarding', 'service-principal-credential', 'token-replay',
-        'kerberoasting (4769 RC4)', 'dcsync (4662 replication)', 'identity-risk-critical (>=75)'],
+        'kerberoasting (4769 RC4)', 'dcsync (4662 replication)', 'identity-risk-critical (>=75)',
+        'session-token-reuse (same session, new IP/device)', 'concurrent-sessions (3+ IPs/1h)',
+        'long-lived-session (>12h)', 'legacy-authentication', 'anonymized-sign-in',
+        'new-asn/new-user-agent', 'mfa-method-downgrade', 'high-risk-oauth-scope',
+        'unapproved-privileged-access (no JIT approval)', 'detection-velocity (3+ rules/24h)'],
       riskModel: { points: IDENTITY_RISK_POINTS, decay: '7-day half-life', cap: 100,
         levels: 'low <25, medium 25-49, high 50-74, critical >=75' },
       limits: 'Webhook/syslog ingestion is live. Polling is credential-gated: M365 needs tenantId/clientId/clientSecret (Graph AuditLog.Read.All), Google needs a service account + domain-wide delegation (serviceAccountEmail/privateKey/adminEmail), AD needs LDAPS bind (url/bindDn/bindPassword/baseDn). Without credentials a poll connector reports needs-credentials and makes no network call.',
@@ -465,10 +653,155 @@ function registerIdentity(app: any) {
       .map((u: any) => ({ user: u.user, instanceId: u.instanceId, lastLogin: u.lastLogin || null,
         lastEventAt: u.lastEventAt || null, country: u.country || '', countries: u.countries || [],
         devices: (u.devices || []).length, mfa: u.mfa ?? null, loginCount: u.loginCount || 0,
-        risk: u.risk || { score: 0, level: 'low', factors: [] } }))
+        privileged: !!u.privileged, eventCount: u.eventCount || 0,
+        activeSessions: (u.sessions || []).filter((x: any) =>
+          Date.now() - Date.parse(x.lastSeenAt) < 3600000).length,
+        risk: decayedRisk(u.risk || { score: 0, factors: [] }) }))
       .sort((a: any, b: any) => (b.risk.score || 0) - (a.risk.score || 0));
     res.json(users);
   });
+
+  // --- Phase 4C: per-user risk detail, detection coverage, JIT workflow ---
+  app.get('/api/additions/identity/users/detail', async (req: any, res: any) => {
+    const user = cleanStr(req.query.user, 200);
+    if (!user) return res.status(400).json({ error: 'user query parameter is required' });
+    const s = await store.load();
+    const u = Object.values(s.identity.users).find((x: any) =>
+      inScopeAdd(req, x) && String(x.user).toLowerCase() === user.toLowerCase());
+    if (!u) return res.status(404).json({ error: 'Identity not tracked yet (no events received for this user)' });
+    res.json({ user: u.user, instanceId: recInstance(u), privileged: !!u.privileged,
+      lastLogin: u.lastLogin || null, country: u.country || '', countries: u.countries || [],
+      devices: u.devices || [], asns: u.asns || [], mfa: u.mfa ?? null,
+      mfaMethods: u.mfaMethods || [], loginCount: u.loginCount || 0,
+      eventCount: u.eventCount || 0, sources: u.sources || [],
+      sessions: (u.sessions || []).map((x: any) => ({ ...x,
+        active: Date.now() - Date.parse(x.lastSeenAt) < 3600000 })),
+      risk: decayedRisk(u.risk || { score: 0, factors: [] }),
+      confidence: (u.eventCount || 0) >= 20 ? 'high' : (u.eventCount || 0) >= 5 ? 'medium' : 'low',
+      recentEvents: scopedAdd(req, s.identity.events)
+        .filter((e: any) => String(e.user).toLowerCase() === user.toLowerCase()).slice(0, 50),
+      privilegedRequests: scopedAdd(req, s.identity.privilegedRequests || [])
+        .filter((r: any) => String(r.user).toLowerCase() === user.toLowerCase()) });
+  });
+  app.get('/api/additions/identity/coverage', async (req: any, res: any) => {
+    const s = await store.load();
+    const events = scopedAdd(req, s.identity.events);
+    const observed: Record<string, number> = {};
+    for (const e of events) for (const d of e.detections || []) observed[d] = (observed[d] || 0) + 1;
+    const catalog: Array<[string, string, string]> = [
+      ['Impossible Travel', 'login with lat/lon', 'webhook/poll (M365 geo)'],
+      ['Session Token Reuse', 'login with sessionId/tokenId', 'webhook (IdP session id); pollers do not expose raw session ids'],
+      ['Concurrent Sessions', 'login with sessionId/tokenId + ip', 'webhook'],
+      ['Long-Lived Session', 'login with sessionIssuedAt', 'webhook'],
+      ['Legacy Authentication', 'login with authMethod/clientAppUsed', 'webhook/poll (M365 clientAppUsed)'],
+      ['Anonymized Sign-in', 'login with anonymizer/ipRisk flag', 'webhook (IdP risk fields)'],
+      ['MFA Method Downgrade', 'login with mfaMethod history', 'webhook'],
+      ['High-Risk OAuth Scope', 'consent event with scopes', 'webhook (Graph audit consent events)'],
+      ['Privilege Escalation', 'role/group grant event', 'webhook/syslog/poll (AD)'],
+      ['Unapproved Privileged Access', 'privilege event without JIT approval', 'built-in workflow'],
+      ['Identity Brute Force', 'failed logins', 'all sources'],
+      ['Password Spray', 'failed logins with ip', 'all sources'],
+      ['MFA Fatigue', 'mfa_push denial events', 'webhook'],
+      ['Kerberoasting', 'syslog 4769 RC4 detail', 'syslog'],
+      ['DCSync', 'syslog 4662 replication detail', 'syslog'],
+      ['Detection Velocity', '3+ distinct detections/24h', 'built-in'],
+    ];
+    const connectors = scopedAdd(req, s.identity.connectors);
+    res.json({
+      detections: catalog.map(([rule, requires, source]) => ({
+        rule, requires, source, enabled: true,
+        riskPoints: IDENTITY_RISK_POINTS[rule] ?? null,
+        category: IDENTITY_RISK_CATEGORIES[rule] || 'other',
+        observedInRetainedEvents: observed[rule] || 0 })),
+      sources: ['ad', 'm365', 'google', 'generic'].map((type) => {
+        const list = connectors.filter((c: any) => c.type === type);
+        return { type, connectors: list.length,
+          statuses: list.map((c: any) => connectorStatus(c)),
+          credentialGated: type !== 'generic',
+          note: list.length ? undefined
+            : type === 'generic' ? 'No generic webhook connector yet.'
+            : `No ${type} connector configured: needs-credentials, no directory data is being polled.` };
+      }),
+      retainedEvents: events.length,
+      limits: 'Coverage is only as deep as the fields each source sends: session/token ' +
+        'anomalies need sessionId/tokenId in webhook events (directory pollers expose ' +
+        'sign-in records, not raw session tokens). Real M365/Google/AD polling needs ' +
+        'Gustavo\'s tenant/domain credentials; without them poll connectors report ' +
+        'needs-credentials and make no network call.',
+    });
+  });
+  // Just-in-time privileged access: request -> approve/deny -> time-boxed
+  // grant window -> expire/revoke. This records and time-boxes the
+  // approval and matches directory privilege events against it; actually
+  // granting/removing the role in AD/M365/Google needs directory write
+  // credentials (needs-Gustavo) and is never claimed here.
+  app.get('/api/additions/identity/privileged-requests', async (req: any, res: any) => {
+    const s = await store.load();
+    res.json(scopedAdd(req, s.identity.privilegedRequests || []).map((r: any) => ({ ...r,
+      status: r.status === 'approved' && r.expiresAt && Date.parse(r.expiresAt) <= Date.now()
+        ? 'expired' : r.status })));
+  });
+  app.post('/api/additions/identity/privileged-requests', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const user = cleanStr(req.body?.user, 200);
+    const role = cleanStr(req.body?.role, 120);
+    const justification = cleanStr(req.body?.justification, 1000);
+    if (!user || !role || justification.length < 10)
+      return res.status(400).json({ error: 'user, role, and justification (>=10 chars) are required' });
+    const durationHours = Math.min(Math.max(Number(req.body?.durationHours) || 4, 1), 72);
+    const breakGlass = req.body?.breakGlass === true;
+    const request = { id: uid('privreq'), instanceId: createInstanceAdd(req, req.body?.instanceId),
+      user, role, justification, durationHours, breakGlass,
+      status: 'requested', requestedBy: req.auth?.email || '', requestedAt: nowIso(),
+      approvedBy: '', decidedAt: null, expiresAt: null, usedAt: null,
+      directoryGrant: 'not_performed (needs directory write credentials; approval is recorded and matched against privilege events)' };
+    await store.mutate((s) => { s.identity.privilegedRequests ||= [];
+      s.identity.privilegedRequests.unshift(request);
+      s.identity.privilegedRequests = s.identity.privilegedRequests.slice(0, 500); });
+    if (breakGlass) {
+      pushAlert({ instanceId: request.instanceId, tactic: 'Identity',
+        technique: 'T1078.002 Domain Accounts', level: 13, ruleId: '90520',
+        rule: 'Break-Glass Access', agentName: user,
+        description: `Break-glass privileged access requested for "${user}" (${role}) by ${request.requestedBy}: ${justification}` });
+      pushCase(`Break-glass access: ${user} (${role})`, justification, null, 'Critical', request.instanceId);
+      getCtx().saveState();
+    }
+    getCtx().audit(req, 'identity.privileged-request', `${user} ${role} ${durationHours}h${breakGlass ? ' break-glass' : ''}`);
+    res.status(201).json(request);
+  });
+  app.post('/api/additions/identity/privileged-requests/:id/:action', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const action = req.params.action;
+    if (!['approve', 'deny', 'revoke'].includes(action))
+      return res.status(400).json({ error: 'action must be approve, deny, or revoke' });
+    if (!isAdmin(req))
+      return res.status(403).json({ error: 'Privileged-access decisions require an admin' });
+    const result = await store.mutate((s) => {
+      s.identity.privilegedRequests ||= [];
+      const r = s.identity.privilegedRequests.find((x: any) =>
+        x.id === req.params.id && inScopeAdd(req, x));
+      if (!r) return { code: 404, error: 'Privileged-access request not found' };
+      if (action === 'approve' || action === 'deny') {
+        if (r.status !== 'requested')
+          return { code: 409, error: `Request is ${r.status}; only requested can be decided` };
+        if (r.requestedBy && req.auth?.email && r.requestedBy === req.auth.email && !r.breakGlass)
+          return { code: 403, error: 'Self-approval is not allowed (break-glass requests are alerted and cased instead)' };
+        r.status = action === 'approve' ? 'approved' : 'denied';
+        r.approvedBy = req.auth?.email || ''; r.decidedAt = nowIso();
+        if (action === 'approve')
+          r.expiresAt = new Date(Date.now() + r.durationHours * 3600000).toISOString();
+      } else {
+        if (r.status !== 'approved' && r.status !== 'requested')
+          return { code: 409, error: `Request is ${r.status}; only requested/approved can be revoked` };
+        r.status = 'revoked'; r.decidedAt = nowIso(); r.approvedBy = req.auth?.email || r.approvedBy;
+      }
+      return { code: 200, request: r };
+    });
+    if (result.code !== 200) return res.status(result.code).json({ error: result.error });
+    getCtx().audit(req, `identity.privileged-${action}`, `${result.request.user} ${result.request.role}`);
+    res.json(result.request);
+  });
+
   // Credential-gated directory poll (M365 Graph / Google Reports / AD LDAPS).
   app.post('/api/additions/identity/connectors/:id/poll', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
@@ -487,9 +820,17 @@ function registerIdentity(app: any) {
         return res.status(409).json({ success: false, configured: false, missing: result.missing,
           error: `Connector is not configured: missing ${(result.missing || []).join(', ')}. No network call was made.` });
       }
+      // Dedupe by provider externalId so re-polling an overlapping window
+      // does not re-alert / double-count risk for the same sign-in.
+      const seen = new Set((await store.load()).identity.events
+        .filter((e: any) => recInstance(e) === recInstance(c) && e.externalId)
+        .map((e: any) => e.externalId));
       const ingested: any[] = [];
+      let duplicatesSkipped = 0;
       for (const item of result.events.slice(0, 500)) {
-        try { ingested.push(await ingestIdentityEvent(item, `${c.type}-poll:${c.name}`, recInstance(c))); }
+        if (item.externalId && seen.has(item.externalId)) { duplicatesSkipped++; continue; }
+        try { ingested.push(await ingestIdentityEvent(item, `${c.type}-poll:${c.name}`, recInstance(c)));
+          if (item.externalId) seen.add(item.externalId); }
         catch (e: any) { ingested.push({ error: e.message }); }
       }
       await store.mutate((st) => {
@@ -502,7 +843,7 @@ function registerIdentity(app: any) {
       });
       getCtx().audit(req, 'identity.poll', `${c.type} ${c.name}: ${ingested.length} events`);
       res.json({ success: true, configured: true, summary: result.summary,
-        eventsIngested: ingested.filter((r: any) => !r.error).length,
+        eventsIngested: ingested.filter((r: any) => !r.error).length, duplicatesSkipped,
         detections: ingested.flatMap((r: any) => r.detections || []) });
     } catch (e: any) {
       await store.mutate((st) => {

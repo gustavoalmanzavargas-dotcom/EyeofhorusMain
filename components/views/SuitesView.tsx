@@ -147,6 +147,13 @@ export const SuitesView: React.FC = () => {
             {t('Pending commands:')} <b>{mdm.pendingCommands}</b>
           </div>
           <div className="text-xs text-slate-500">{mdm.limits}</div>
+          <div className="text-sm">
+            {t('Managed apps:')} <b>{mdm.managedApps ?? 0}</b> · {t('Devices in compliance grace:')}{' '}
+            <b>{mdm.devicesInGrace ?? 0}</b> · {t('Compliance actions taken:')} <b>{mdm.devicesActioned ?? 0}</b>
+          </div>
+          <div className="text-xs text-slate-500">
+            {t('Apple/Google MDM programs:')} iOS {mdm.platformPrograms?.ios?.status} · Android {mdm.platformPrograms?.android?.status}
+          </div>
           <button className={btnCls} onClick={() => act(async () => {
             const t = await call('/api/mdm/enrollment-tokens', { method: 'POST', body: '{}' });
             return `Enrollment code (shown once): ${t.enrollmentCode}\nQR payload: ${t.qrPayload}`;

@@ -35,6 +35,24 @@ allow/block lists, OS floor), server-side compliance evaluation, and a
 command queue (lock / wipe with confirmation / locate / retire / message)
 delivered on device check-in with acknowledgements.
 
+Phase 4C depth: policy fields for passcode age/length, screen-lock
+timeout, camera/Bluetooth, Wi-Fi SSID allow list, VPN required, security
+patch age, unknown sources / USB debugging / developer mode / screen
+capture blocks, backup required, required apps — all evaluated server-side
+from self-reported inventory. Compliance state machine
+(compliant -> grace window -> actioned): policy `complianceActions`
+(notify / lock / wipe / retire / conditional_access_block) queue real
+commands after `complianceGraceHours`; auto-wipe additionally requires
+`allowAutoWipe:true` or it is skipped and audited. Managed-app records
+(`/api/mdm/apps`, required/available/blocked, min version, group/device
+assignment) deploy install/remove/update commands whose device
+acknowledgements become the install record and reconcile inventory.
+Wipe/lock lifecycle: scope (full/managed_data), newer pending wipe/lock
+supersedes the older, full per-command history. `GET /api/mdm/status`
+carries a per-platform capability matrix and the exact missing
+Apple/Google program credentials; `GET /api/mdm/compliance` summarizes
+grace/actioned devices.
+
 Honest limits: forced lock/wipe/locate on stock iOS/Android requires Apple
 Business Manager + APNs MDM certificates (iOS) or Android Enterprise
 (Android). Those programs are **not configured** (needs Cyverax/Gustavo

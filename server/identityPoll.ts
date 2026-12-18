@@ -74,6 +74,12 @@ export async function pollM365(config: any, sinceIso?: string): Promise<PollResu
       || (s.authenticationDetails || []).some((d: any) => d.succeeded && /mfa|authenticator|sms|phone/i.test(String(d.authenticationMethod || '')))
       ? true : null,
     deviceId: s.deviceDetail?.deviceId || '', app: s.appDisplayName || '',
+    authMethod: s.clientAppUsed || s.authenticationProtocol || '',
+    userAgent: s.deviceDetail?.browser || '',
+    anonymizer: /anonymizedIPAddress|maliciousIPAddress/i.test(String(s.riskEventTypesV2 || s.riskDetail || '')),
+    mfaMethod: (s.authenticationDetails || [])
+      .map((d: any) => String(d.authenticationMethod || '')).filter(Boolean).join(',').toLowerCase(),
+    conditionalAccessStatus: s.conditionalAccessStatus || '',
     riskLevel: s.riskLevelDuringSignIn || s.riskState || '',
     detail: `Entra sign-in ${s.appDisplayName || ''} ${s.status?.failureReason || ''}`.trim(),
     at: s.createdDateTime || new Date().toISOString(),
@@ -129,6 +135,8 @@ export async function pollGoogle(config: any, sinceIso?: string): Promise<PollRe
         success: !/fail/i.test(name),
         ip: item.ipAddress || '',
         mfa: params.is_second_factor === true ? true : null,
+        authMethod: String(params.login_type || ''),
+        anonymizer: params.is_suspicious === true || /suspicious|hijack/i.test(name),
         detail: `Google Workspace ${name}${params.login_type ? ` (${params.login_type})` : ''}`,
         at: item.id?.time || new Date().toISOString(),
         externalId: item.id?.uniqueQualifier ? String(item.id.uniqueQualifier) : '',
@@ -279,6 +287,7 @@ export async function pollAd(config: any, sinceIso?: string): Promise<PollResult
   };
   const events: any[] = [];
   let privileged = 0, passwordNeverExpires = 0, disabled = 0, locked = 0;
+  let privilegedPasswordNeverExpires = 0, privilegedDormant = 0, stalePasswords = 0;
   for (const e of entries) {
     const user = e.sAMAccountName?.[0] || e.userPrincipalName?.[0] || '';
     if (!user) continue;
@@ -287,6 +296,11 @@ export async function pollAd(config: any, sinceIso?: string): Promise<PollResult
       || (e.memberOf || []).some((g) => /domain admins|enterprise admins|schema admins|administrators/i.test(g));
     if (isPriv) privileged++;
     if (uac & 0x10000) passwordNeverExpires++;
+    if (isPriv && (uac & 0x10000)) privilegedPasswordNeverExpires++;
+    const lastLogonMs = fileTimeToMs(e.lastLogonTimestamp?.[0]);
+    if (isPriv && lastLogonMs > 0 && Date.now() - lastLogonMs > 90 * 86400000) privilegedDormant++;
+    const pwdSetMs = fileTimeToMs(e.pwdLastSet?.[0]);
+    if (pwdSetMs > 0 && Date.now() - pwdSetMs > 365 * 86400000) stalePasswords++;
     if (uac & 0x2) disabled++;
     const lockMs = fileTimeToMs(e.lockoutTime?.[0]);
     if (lockMs > 0) locked++;
@@ -311,6 +325,8 @@ export async function pollAd(config: any, sinceIso?: string): Promise<PollResult
     summary: {
       usersScanned: entries.length, privilegedAccounts: privileged,
       passwordNeverExpires, disabledAccounts: disabled, lockedAccounts: locked,
+      privilegedPasswordNeverExpires, privilegedDormant90d: privilegedDormant,
+      stalePasswords365d: stalePasswords,
       truncated: entries.length >= 1000,
       note: sinceIso ? 'Events are accounts created / lockouts since last poll.'
         : 'First poll establishes the baseline (no historical events emitted); summary counts are current directory facts.',
