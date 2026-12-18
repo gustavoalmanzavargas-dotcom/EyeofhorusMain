@@ -17,7 +17,7 @@ Windows/macOS rows stay PARTIAL until tested on real machines.
 |---|---|---|
 | Console & auth | Local operator accounts (argon2 + JWT), registration gating, dark/light/auto theme, EN/ES core navigation | **WORKING** |
 | Databases | PostgreSQL primary; MySQL/MariaDB, SQLite and SQL Server 2022 live-tested (2026-12-17: migrations/admin/login/enroll/ingest/restart) | **WORKING** |
-| Installers | Linux one-click (bundled PostgreSQL), live-tested; Windows one-click built/inspected, needs a real-Windows test; unsigned | **PARTIAL** |
+| Installers | Linux one-click (bundled PostgreSQL + Node), live-tested; Windows one-click built/inspected, needs a real-Windows test; macOS one-click arm64 tarball (bundled PostgreSQL + Node, launchd) built/inspected on Linux; Intel x64 bundle + .pkg build on a Mac (argon2 has no darwin-x64 prebuild), needs a real-Mac test; Windows/macOS unsigned/un-notarized | **PARTIAL** |
 | Offline styling | Tailwind bundled at build time; console fully styled with no CDN/network | **WORKING** |
 | Branding | Server-persisted org name/subtitle/logo/accent applied to login + sidebar | **WORKING** |
 | HORUS COMMAND | Dashboard counts/charts from stored alerts; threat-feed map (abuse.ch/SANS IOCs, observed only — no perimeter enforcement) | **PARTIAL** |
@@ -30,7 +30,7 @@ Windows/macOS rows stay PARTIAL until tested on real machines.
 | HORUS ORACLE | Gemini assistant when `GEMINI_API_KEY` is set; honest not-configured reply otherwise | **PARTIAL** |
 | HORUS EXPOSURE | Vulnerability records; "Mark Patched" updates the record only (no endpoint patching) | **PARTIAL** |
 | HORUS ASSETS | Agent inventory records (reported at enroll + manual records) | **PARTIAL** |
-| Agents | Pre-register + one-command deploy (download or script, instance/license-bound); persistent daemon, heartbeat/offline tracking, inventory/telemetry, command channel, tamper-locked uninstall (console-only / unlock token) | **WORKING** on Linux (live-tested); Windows agent installer built/inspected, needs real-Windows test; macOS pkg needs a Mac + notarization; agent requires Node >= 18 on endpoint |
+| Agents | Pre-register + one-command deploy (download or script, instance/license-bound); persistent daemon, heartbeat/offline tracking, inventory/telemetry, command channel, tamper-locked uninstall (console-only / unlock token) | **WORKING** on Linux (live-tested); Windows agent installer built/inspected, needs real-Windows test; macOS agent tarball arm64/x64 built/inspected (.pkg on a Mac, notarization pending); agent packages bundle their own pinned Node runtime — no Node required on endpoint |
 | AV scanner | ClamAV/freshclam signatures, YARA/hash IOCs, on-demand/scheduled scans, quarantine vault, EICAR proof, signature freshness in console | **WORKING** where ClamAV/YARA are installed on the endpoint (honest not-configured otherwise); abuse.ch hash-IOC feed needs an Auth-Key for full coverage |
 | XDR response | Block IP (server blacklist record); isolate/release, kill process, quarantine, DNS-flush via agent command channel; auto-isolate policy | **WORKING** via Linux agent (isolate needs a firewall-permitted host to prove end to end); Windows/macOS pending real-machine tests |
 | Footholds & canaries | Ransomware canaries via agent (deploy/check/trigger, snapshot rollback); persistent-foothold list | Canaries **WORKING** (detect, not prevent); foothold quarantine **IN PROGRESS** (honest 501) |

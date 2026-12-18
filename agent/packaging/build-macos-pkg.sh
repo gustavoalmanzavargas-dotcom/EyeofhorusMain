@@ -1,36 +1,127 @@
 #!/usr/bin/env bash
-# Builds a macOS .pkg (daemon + launchd plist). Must run on macOS with
-# pkgbuild; on Linux this script only stages/inspects the payload and
-# says so honestly. Unsigned/un-notarized until Gustavo provides an
-# Apple Developer ID.
+# Builds self-contained macOS agent packages per arch (ARCHES="arm64 x64"):
+#   eyeofhorus-agent-<version>-macos-<arch>.tar.gz  (always; install.sh
+#     inside enrolls + installs the launchd daemon, bundled Node runtime,
+#     no Node needed on the Mac)
+#   eyeofhorus-agent-<version>-macos-<arch>.pkg     (only on macOS with
+#     pkgbuild; payload = daemon + bundled Node + launchd plist,
+#     postinstall enrolls when a config is pre-seeded)
+# On Linux the tarballs are built and inspected (Mach-O arch + plist);
+# no .pkg can be produced without Apple's pkgbuild, and that is stated.
+# Unsigned/un-notarized until an Apple Developer ID is available
+# (DEVELOPER_ID_INSTALLER env signs the .pkg on a Mac; notarization via
+# xcrun notarytool + stapler still required for Gatekeeper).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# shellcheck disable=SC1091
+. agent/packaging/node-runtime.sh
 VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.3.0)"
-OUT="${1:-dist-agent}"; mkdir -p "$OUT"
-STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
-mkdir -p "$STAGE/payload/opt/eyeofhorus-agent/yara" "$STAGE/payload/Library/LaunchDaemons"
-cp agent/eyeofhorus-agent.mjs "$STAGE/payload/opt/eyeofhorus-agent/"
-cp agent/yara/eyeofhorus.yar "$STAGE/payload/opt/eyeofhorus-agent/yara/"
-cat > "$STAGE/payload/Library/LaunchDaemons/com.eyeofhorus.agent.plist" <<'EOF'
+OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
+ARCHES="${ARCHES:-arm64 x64}"
+
+for ARCH in $ARCHES; do
+  case "$ARCH" in arm64|x64) ;; *) echo "Unknown arch: $ARCH" >&2; exit 2 ;; esac
+  STAGE="$(mktemp -d "$OUT/.stage.XXXXXX")"
+  # Tarball layout mirrors the Linux agent tarball.
+  mkdir -p "$STAGE/tar/eyeofhorus-agent/yara"
+  cp agent/eyeofhorus-agent.mjs agent/README.md "$STAGE/tar/eyeofhorus-agent/"
+  cp agent/yara/eyeofhorus.yar "$STAGE/tar/eyeofhorus-agent/yara/"
+  cp agent/packaging/install-macos.sh "$STAGE/tar/eyeofhorus-agent/install.sh"
+  chmod +x "$STAGE/tar/eyeofhorus-agent/install.sh" \
+           "$STAGE/tar/eyeofhorus-agent/eyeofhorus-agent.mjs"
+  stage_node_runtime "darwin-$ARCH" "$STAGE/tar/eyeofhorus-agent"
+  cat > "$STAGE/tar/eyeofhorus-agent/VERSION" <<EOF
+eyeofhorus-agent $VERSION (macos-$ARCH, self-contained: bundled Node $EOH_NODE_VERSION, unsigned/un-notarized)
+EOF
+  # Inspect: bundled Node must be Mach-O for the target arch.
+  desc="$(file -b "$STAGE/tar/eyeofhorus-agent/runtime/node/bin/node")"
+  echo "[$ARCH] bundled node: $desc"
+  case "$ARCH:$desc" in
+    arm64:*Mach-O*arm64*) ;;
+    x64:*Mach-O*x86_64*) ;;
+    *) echo "ERROR: bundled Node is not macos-$ARCH Mach-O" >&2; exit 1 ;;
+  esac
+  NAME="eyeofhorus-agent-$VERSION-macos-$ARCH.tar.gz"
+  tar -czf "$OUT/$NAME" -C "$STAGE/tar" eyeofhorus-agent
+  (cd "$OUT" && sha256sum "$NAME" > "$NAME.sha256")
+  echo "Built $OUT/$NAME"
+
+  # .pkg payload (final system layout) + scripts.
+  PAYLOAD="$STAGE/payload"
+  mkdir -p "$PAYLOAD/opt/eyeofhorus-agent/yara" "$PAYLOAD/Library/LaunchDaemons" \
+           "$STAGE/scripts"
+  cp agent/eyeofhorus-agent.mjs "$PAYLOAD/opt/eyeofhorus-agent/"
+  cp agent/yara/eyeofhorus.yar "$PAYLOAD/opt/eyeofhorus-agent/yara/"
+  cp "$STAGE/tar/eyeofhorus-agent/VERSION" "$PAYLOAD/opt/eyeofhorus-agent/"
+  cp -R "$STAGE/tar/eyeofhorus-agent/runtime" "$PAYLOAD/opt/eyeofhorus-agent/runtime"
+  cat > "$PAYLOAD/Library/LaunchDaemons/com.eyeofhorus.agent.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.eyeofhorus.agent</string>
   <key>ProgramArguments</key><array>
-    <string>/usr/local/bin/node</string>
+    <string>/opt/eyeofhorus-agent/runtime/node/bin/node</string>
     <string>/opt/eyeofhorus-agent/eyeofhorus-agent.mjs</string>
     <string>run</string><string>--config</string>
     <string>/Library/Application Support/EyeOfHorusAgent/config.json</string>
   </array>
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/var/log/eyeofhorus-agent.log</string>
+  <key>StandardErrorPath</key><string>/var/log/eyeofhorus-agent.log</string>
 </dict></plist>
 EOF
-if [ "$(uname -s)" = "Darwin" ] && command -v pkgbuild >/dev/null; then
-  pkgbuild --root "$STAGE/payload" --identifier com.eyeofhorus.agent \
-    --version "$VERSION" "$OUT/eyeofhorus-agent-$VERSION.pkg"
-  echo "Built $OUT/eyeofhorus-agent-$VERSION.pkg (unsigned; notarization needs Apple Developer ID)"
+  python3 - "$PAYLOAD/Library/LaunchDaemons/com.eyeofhorus.agent.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as fh:
+    d = plistlib.load(fh)
+assert d["Label"] == "com.eyeofhorus.agent"
+assert d["ProgramArguments"][0].endswith("runtime/node/bin/node")
+print("   plist ok: com.eyeofhorus.agent (bundled Node)")
+PY
+  cat > "$STAGE/scripts/postinstall" <<'EOF'
+#!/bin/bash
+# Eyeofhorus agent .pkg postinstall. If a config was pre-seeded at
+# /Library/Application Support/EyeOfHorusAgent/config.json (server+key),
+# enroll and load the launchd daemon. Otherwise leave the daemon
+# unloaded and tell the operator to run the console Deploy Agent command
+# (which writes the config bound to their instance/license).
+set -u
+CONFIG="/Library/Application Support/EyeOfHorusAgent/config.json"
+NODE="/opt/eyeofhorus-agent/runtime/node/bin/node"
+xattr -dr com.apple.quarantine /opt/eyeofhorus-agent >/dev/null 2>&1 || true
+if [ -f "$CONFIG" ]; then
+  mkdir -p "/Library/Application Support/EyeOfHorusAgent/state"
+  chmod 600 "$CONFIG" || true
+  "$NODE" /opt/eyeofhorus-agent/eyeofhorus-agent.mjs enroll --config "$CONFIG" || exit 1
+  launchctl bootout system/com.eyeofhorus.agent >/dev/null 2>&1 || true
+  launchctl bootstrap system /Library/LaunchDaemons/com.eyeofhorus.agent.plist
+  echo "Eyeofhorus agent enrolled; launchd daemon com.eyeofhorus.agent loaded."
 else
-  echo "Not on macOS/pkgbuild unavailable: staged payload only, no .pkg built."
-  find "$STAGE/payload" -type f
-  exit 3
+  echo "Eyeofhorus agent installed but NOT enrolled (no config found)."
+  echo "Run the console Deploy Agent command, or write $CONFIG"
+  echo "with {\"server\":...,\"key\":...} and re-run this installer."
 fi
+exit 0
+EOF
+  chmod 755 "$STAGE/scripts/postinstall"
+
+  if [ "$(uname -s)" = "Darwin" ] && command -v pkgbuild >/dev/null 2>&1; then
+    PKG_NAME="eyeofhorus-agent-$VERSION-macos-$ARCH.pkg"
+    if [ -n "${DEVELOPER_ID_INSTALLER:-}" ]; then
+      pkgbuild --root "$PAYLOAD" --scripts "$STAGE/scripts" \
+        --identifier com.eyeofhorus.agent --version "$VERSION" \
+        --install-location / --sign "$DEVELOPER_ID_INSTALLER" "$OUT/$PKG_NAME"
+      echo "Built signed $OUT/$PKG_NAME (notarization still required)"
+    else
+      pkgbuild --root "$PAYLOAD" --scripts "$STAGE/scripts" \
+        --identifier com.eyeofhorus.agent --version "$VERSION" \
+        --install-location / "$OUT/$PKG_NAME"
+      echo "Built UNSIGNED $OUT/$PKG_NAME (Gatekeeper will warn; sign + notarize)"
+    fi
+    (cd "$OUT" && sha256sum "$PKG_NAME" > "$PKG_NAME.sha256")
+  else
+    echo "[$ARCH] Not on macOS/pkgbuild unavailable: tarball built, no .pkg."
+    echo "       On a Mac: agent/packaging/build-macos-pkg.sh builds the .pkg too."
+  fi
+  rm -rf "$STAGE"
+done

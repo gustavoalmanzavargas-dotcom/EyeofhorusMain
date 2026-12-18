@@ -1,0 +1,8 @@
+# Build artifacts: never commit binaries or download caches.
+.cache/
+*.tar.gz
+*.deb
+*.exe
+*.pkg
+*.sha256
+dist-agent/
