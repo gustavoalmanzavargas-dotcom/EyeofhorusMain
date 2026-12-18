@@ -1,8 +1,8 @@
 // Agent update-framework connection (Workstream A).
 //
 // The update server itself is a SEPARATE system/server (Gustavo,
-// 2026-12-17) and is not built here. This module is the console side of
-// the connection, ready for it:
+// 2026-12-17), built as the standalone deployable in update-server/.
+// This module is the console side of the connection:
 //   - config: separate update-server URL, channel, staged-rollout %,
 //     target/rollback version, pinned Ed25519 signing public key;
 //   - agents receive a directive on heartbeat (URL + public key + whether
@@ -76,10 +76,12 @@ export function inRolloutBucket(agentId: string, version: string, percent: numbe
 /** Canonical bytes the update server signs (Ed25519). Keep in sync with
  *  agent/eyeofhorus-agent.mjs and scripts/update-test-server.mjs. */
 export function canonicalManifest(m: any): string {
-  return JSON.stringify({
+  const o: any = {
     version: m.version, channel: m.channel, url: m.url,
     sha256: m.sha256, releasedAt: m.releasedAt,
-  });
+  };
+  if (m.rollback) o.rollback = true; // signed rollback (update-server/)
+  return JSON.stringify(o);
 }
 export function verifyManifestSignature(manifest: any, publicKeyPem: string): boolean {
   try {

@@ -1,0 +1,19 @@
+services:
+  update-server:
+    build: .
+    ports:
+      - "8919:8919"
+    environment:
+      # Required for the admin API / publishing. Generate: openssl rand -hex 32
+      UPDATE_ADMIN_TOKEN: "${UPDATE_ADMIN_TOKEN:?set UPDATE_ADMIN_TOKEN}"
+      # Optional shared token agents must present (x-update-token).
+      UPDATE_AGENT_TOKEN: "${UPDATE_AGENT_TOKEN:-}"
+      # Offline-signing mode (recommended): public key only on the server.
+      # Paste the PEM from `cli.mjs keygen` (or leave unset on first boot to
+      # auto-generate a server-held keypair into the data volume).
+      UPDATE_SIGNING_PUBLIC_KEY_PEM: "${UPDATE_SIGNING_PUBLIC_KEY_PEM:-}"
+    volumes:
+      - update-data:/data
+    restart: unless-stopped
+volumes:
+  update-data:

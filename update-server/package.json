@@ -1,0 +1,13 @@
+{
+  "name": "eyeofhorus-update-server",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Separate Eyeofhorus agent update-framework server: Ed25519-signed manifests, staged rollout rings, health-gated halt, signed rollback. Zero dependencies.",
+  "scripts": {
+    "start": "node server.mjs",
+    "cli": "node cli.mjs",
+    "test": "node test/e2e.mjs"
+  },
+  "engines": { "node": ">=18" }
+}
