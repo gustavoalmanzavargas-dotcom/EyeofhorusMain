@@ -1,4 +1,5 @@
 import { safeRegExp } from '../security';
+import { matchSecurityException, recordExceptionSuppression } from '../securityExceptions';
 // SIEM pipeline engine: parsing, HSC normalization, decoders, CDB lookups,
 // suppression/exceptions, MITRE inference, rule matching and SOC analytics.
 // Pure functions over plain records so server.ts stays a thin wiring layer
@@ -279,13 +280,17 @@ export function suppressionReason(event: any, suppressionRules: any[], exception
       return `suppression:${s.name || s.id}`;
     }
   }
+  // Security exceptions: only Active, in-window, approved records apply,
+  // and every stated condition must match (see server/securityExceptions.ts).
+  // Rule-scoped exceptions whose rule the event itself does not carry are
+  // decided per-alert in the rule engine, not here.
   for (const e of exceptions || []) {
-    if (/revoked|expired/i.test(e.status || '')) continue;
-    if (e.expiration && Date.parse(e.expiration) < Date.now()) { e.status = 'Expired'; continue; }
-    const value = e.targetValue || e.value;
-    if (!value) continue;
-    const field = e.field || ({ Endpoint: 'host', 'Detection Rule': 'rule', 'Trusted Hash': 'hash', 'Network Excluded': 'srcip', 'Trusted App': 'process' } as any)[e.scope] || 'message';
-    if (fieldValueMatches(event, field, value)) return `exception:${e.title || e.id}`;
+    if (matchSecurityException(event, e)) {
+      recordExceptionSuppression(e, event);
+      event.exceptionId = e.id;
+      event.exceptionTitle = e.title || '';
+      return `exception:${e.title || e.id}`;
+    }
   }
   return null;
 }

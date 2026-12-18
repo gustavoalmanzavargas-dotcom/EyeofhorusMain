@@ -796,6 +796,44 @@ export const api = {
     }));
   },
 
+  async updateSecurityException(id: string, exc: any): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/exceptions/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(exc)
+    }));
+  },
+
+  async approveSecurityException(id: string, note = ''): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/exceptions/${id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note })
+    }));
+  },
+
+  async rejectSecurityException(id: string, note = ''): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/exceptions/${id}/reject`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note })
+    }));
+  },
+
+  async revokeSecurityException(id: string, note = ''): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/exceptions/${id}/revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note })
+    }));
+  },
+
+  async deleteSecurityException(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/exceptions/${id}`, {
+      method: 'DELETE'
+    }));
+  },
+
   async getEventFilters(): Promise<any[]> {
     return handleResponse<any[]>(await authFetch(`${API_BASE}/event-filters`));
   },

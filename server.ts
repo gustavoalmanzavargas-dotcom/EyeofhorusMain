@@ -64,6 +64,10 @@ import {
   slaFields, parseDurationMs, getField,
 } from './server/siem/engine';
 import { dispatchAlert, testChannel, sendWebhook } from './server/siem/alerting';
+import {
+  validateExceptionInput, expireSecurityExceptions, matchSecurityException,
+  recordExceptionSuppression, parseExceptionTime,
+} from './server/securityExceptions';
 import { registerOidc } from './server/oidc';
 import { registerSaml } from './server/saml';
 import { registerLdap } from './server/ldap';
@@ -726,6 +730,74 @@ function audit(req: any, action: string, detail = '') {
   try { forwardAuditEntry(auditLog[0]); } catch { /* forwarding never breaks auditing */ }
 }
 
+// --- Security exceptions (Phase 7D-A): lifecycle, expiry, audit ---------
+// Only Active, in-window exceptions suppress (server/securityExceptions.ts).
+// Suppression audit entries are throttled to one per exception per minute
+// (with the count since the last entry) so a noisy excepted source cannot
+// evict the whole audit log; every suppressed event itself is stored in
+// HSC with exceptionId/suppressionReason, and the record counter is exact.
+function auditExceptionSuppression(exc: any, event: any, ruleInfo?: any) {
+  exc.suppressedSinceAudit = (Number(exc.suppressedSinceAudit) || 0) + 1;
+  const last = Date.parse(exc.lastSuppressionAuditAt || '');
+  if (Number.isFinite(last) && Date.now() - last < 60000) return;
+  const count = exc.suppressedSinceAudit;
+  exc.suppressedSinceAudit = 0;
+  exc.lastSuppressionAuditAt = new Date().toISOString();
+  audit({ auth: { email: 'system' }, instanceId: recordInstance(exc), method: '', path: '' },
+    'exception.suppressed',
+    `${exc.title || exc.id}: suppressed ${count} event(s)${ruleInfo?.rule ? ` for rule ${ruleInfo.rule}` : ''} (latest event ${event?.id || ''} on ${event?.host?.name || event?.agentName || 'unknown host'}; total ${exc.suppressedCount || 0})`);
+}
+/** Per-alert exception check: returns the matching exception or null, and
+ *  records counter/audit/event annotation on a match. */
+function exceptionSuppressingAlert(event: any, instanceId: string, ruleInfo: any): any | null {
+  for (const exc of securityExceptions as any[]) {
+    if (recordInstance(exc) !== instanceId) continue;
+    if (!matchSecurityException(event, exc, ruleInfo)) continue;
+    recordExceptionSuppression(exc, event);
+    (event.suppressedAlerts ||= []).push({
+      ruleId: String(ruleInfo?.ruleId || ''), rule: ruleInfo?.rule || '',
+      exceptionId: exc.id, exceptionTitle: exc.title || '',
+      at: new Date().toISOString(),
+    });
+    auditExceptionSuppression(exc, event, ruleInfo);
+    return exc;
+  }
+  return null;
+}
+/** Expiry sweep: Active/Pending past expiration -> Expired. Records that
+ *  were Active (actually suppressing) raise one expiry alert + audit;
+ *  pending requests expiring unapproved are audited only. Idempotent. */
+function sweepExpiredExceptions(): { expired: any[]; alertsCreated: any[] } {
+  const expired = expireSecurityExceptions(securityExceptions as any[]);
+  const alertsCreated: any[] = [];
+  for (const exc of expired) {
+    (exc.auditTrail ||= []).push({
+      timestamp: exc.expiredAt, actor: 'system', action: 'expired',
+      detail: `was ${exc.expiredFromStatus}, expiration ${exc.expiration}`,
+    });
+    audit({ auth: { email: 'system' }, instanceId: recordInstance(exc), method: '', path: '' },
+      'exception.expire',
+      `${exc.title || exc.id}: ${exc.expiredFromStatus} -> Expired (expiration ${exc.expiration}, suppressed ${exc.suppressedCount || 0} event(s) while active)`);
+    if (!/^active$/i.test(exc.expiredFromStatus || '')) continue;
+    const event: any = {
+      id: `hsc-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
+      instanceId: recordInstance(exc), ingestionSource: 'security-exceptions',
+      message: `Security exception "${exc.title || exc.id}" expired at ${exc.expiration} and no longer suppresses matching events (suppressed ${exc.suppressedCount || 0} event(s) while active; owner ${exc.owner || exc.requestedBy || 'unknown'}). Renewal requires a new approved request.`,
+      level: 8, agentName: exc.owner || 'security-exceptions',
+      host: { name: exc.owner || 'security-exceptions' },
+      user: undefined, source_ip: '',
+      threat: { indicator: exc.id, technique: 'T1562', tactic: 'Defense Evasion' },
+    };
+    const { alert, deduped } = createAlertFromEvent(event, {
+      level: 8, ruleId: '90630', rule: 'Security Exception Expired',
+      technique: 'T1562', tactic: 'Defense Evasion',
+    });
+    if (!deduped) alertsCreated.push(alert);
+  }
+  if (expired.length) saveState();
+  return { expired, alertsCreated };
+}
+
 // Retention/archival job (phase 4D). Previously pruneRetention() ran a
 // full O(stored-events) scan with Date.parse on EVERY ingested event --
 // the dominant ingest cost at volume. Now: ingest-path calls are
@@ -1013,6 +1085,10 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
   if (reason) {
     event.suppressed = true; event.suppressionReason = reason;
     ingestionCounters.suppressed += 1;
+    if (event.exceptionId) {
+      const exc = (securityExceptions as any[]).find((e) => e.id === event.exceptionId);
+      if (exc) auditExceptionSuppression(exc, event);
+    }
     return { event, alerts: [], filtered: false, suppressed: true, suppressionReason: reason };
   }
 
@@ -1033,7 +1109,14 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
   }
 
   const alerts: any[] = [];
-  if (iocHits.length) {
+  // Alerts an approved exception suppressed for this event: if every
+  // would-be alert was excepted, the generic threshold fallback below
+  // must not resurrect one.
+  let exceptedAlerts = 0;
+  if (iocHits.length && exceptionSuppressingAlert(event, instanceId,
+      { ruleId: '90600', rule: 'Threat Intel IOC Match' })) {
+    exceptedAlerts += 1;
+  } else if (iocHits.length) {
     const hit = iocHits[0];
     alerts.push(createAlertFromEvent(event, {
       level: event.level, ruleId: '90600', rule: 'Threat Intel IOC Match',
@@ -1074,19 +1157,30 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
         (() => { try { return ruleMatches(rule, e); } catch { return false; } })());
       if (recent.length < threshold.count) continue;
     }
+    // Per-alert exception enforcement: an exception scoped to this rule
+    // (and any host/user/IP conditions) silences this alert only; other
+    // rules matching the same event still alert.
+    if (exceptionSuppressingAlert(event, instanceId, rule)) { exceptedAlerts += 1; continue; }
     alerts.push(createAlertFromEvent(event, rule).alert);
   }
   // No rule matched: an explicitly-posted alert, a blacklisted source, or
   // an event at/above the configured alert threshold still becomes an alert.
-  if (!alerts.length && (opts.explicitAlert || blacklisted ||
+  // An event whose alerts were all excepted stays silent (but stored).
+  if (!alerts.length && !exceptedAlerts && (opts.explicitAlert || blacklisted ||
       event.level >= Number(systemConfig.alertThresholdLevel ?? 7))) {
-    alerts.push(createAlertFromEvent(event, {
+    const fallbackRule = {
       level: event.level, ruleId: event.ruleId, rule: event.rule || `${opts.source} event`,
       technique: event.threat?.technique, tactic: event.threat?.tactic,
-    }).alert);
+    };
+    if (exceptionSuppressingAlert(event, instanceId, fallbackRule)) exceptedAlerts += 1;
+    else alerts.push(createAlertFromEvent(event, fallbackRule).alert);
   }
   pruneRetention();
-  return { event, alerts, filtered: false, suppressed: false };
+  return { event, alerts, filtered: false,
+    suppressed: exceptedAlerts > 0 && !alerts.length,
+    suppressionReason: exceptedAlerts > 0 && !alerts.length
+      ? `exception:${event.suppressedAlerts?.[0]?.exceptionTitle || event.suppressedAlerts?.[0]?.exceptionId || ''}`
+      : undefined };
 }
 
 
@@ -1224,7 +1318,7 @@ async function executePlaybook(pb: any, context: {
 }
 
 /** Run one scheduled detection rule over its lookback window. */
-function runDetectionRule(rule: any): { matched: number; alertsCreated: number } {
+function runDetectionRule(rule: any): { matched: number; alertsCreated: number; suppressedByException: number } {
   const instanceId = recordInstance(rule);
   const lookbackMs = parseDurationMs(rule.lookback, 3600e3);
   const windowEvents = hscEvents.filter((e: any) => recordInstance(e) === instanceId &&
@@ -1240,21 +1334,24 @@ function runDetectionRule(rule: any): { matched: number; alertsCreated: number }
   }
   const seen = new Set(rule.lastAlertedEventIds || []);
   const fresh = matchedEvents.filter((e: any) => !seen.has(e.id));
-  let alertsCreated = 0;
+  let alertsCreated = 0, suppressedByException = 0;
   const thresholdCount = rule.threshold?.count || 1;
   if (fresh.length && matchedEvents.length >= thresholdCount) {
     for (const e of fresh.slice(0, 20)) {
-      createAlertFromEvent(e, {
+      const ruleInfo = {
         level: rule.level ?? severityToLevel(rule.severity), ruleId: rule.ruleId || rule.id,
         rule: rule.name || rule.rule, technique: rule.mitre?.technique, tactic: rule.mitre?.tactic,
-      });
+      };
+      // Scheduled evaluation honors the same approved exceptions as ingest.
+      if (exceptionSuppressingAlert(e, instanceId, ruleInfo)) { suppressedByException += 1; continue; }
+      createAlertFromEvent(e, ruleInfo);
       alertsCreated += 1;
     }
   }
   rule.lastRunAt = new Date().toISOString();
   rule.lastMatchedCount = matchedEvents.length;
   rule.lastAlertedEventIds = [...seen, ...fresh.map((e: any) => e.id)].slice(-500);
-  return { matched: matchedEvents.length, alertsCreated };
+  return { matched: matchedEvents.length, alertsCreated, suppressedByException };
 }
 
 let syslogSaveTimer: any = null;
@@ -1303,7 +1400,12 @@ function startSiemBackgroundJobs() {
         .catch((e) => console.warn('[Eyeofhorus] Retention/cold-archive failed:', e?.message || e));
     }
     const deadCheck = checkDeadLogSources();
-    if (changed || deadCheck.alertsCreated.length) saveState();
+    // Security-exception expiry: status flip + one expiry alert per
+    // previously-active exception, even with no ingest/list traffic.
+    let excSweep: any = { expired: [], alertsCreated: [] };
+    try { excSweep = sweepExpiredExceptions(); }
+    catch (e) { console.warn('[Eyeofhorus] Exception expiry sweep failed:', e); }
+    if (changed || deadCheck.alertsCreated.length || excSweep.expired.length) saveState();
   }, Math.max(5000, intervalMs));
   timer.unref?.();
 }
@@ -1572,6 +1674,10 @@ async function startServer() {
           path === '/threat-feed/refresh' || path === '/threat-feed/config' ||
           path === '/siem/library/install' || path === '/soar/library/install' ||
           /^\/soar\/playbooks\/[^/]+\/executions\/[^/]+\/approve$/.test(path) ||
+          // Security-exception approval workflow: operators may request,
+          // only administrators approve/reject/revoke or force expiry.
+          /^\/exceptions\/[^/]+\/(approve|reject|revoke)$/.test(path) ||
+          path === '/exceptions/expire-check' ||
           path === '/wazuh/rules/export' ||
           // Agent credential issuance + destructive/global agent actions.
           (method === 'POST' && path === '/agents') ||
@@ -3484,34 +3590,160 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     res.json({ success: true });
   });
 
+  // Security exceptions (Phase 7D-A): request -> admin approve/reject ->
+  // Active enforcement in the SIEM pipeline -> expiry sweep/alert, or
+  // admin revoke. A request never suppresses anything until approved;
+  // status/approval fields in request bodies are ignored, so nobody can
+  // self-activate. Editing an Active/Expired/Rejected record returns it
+  // to Pending Approval (renewal needs fresh approval).
+  const exceptionTrail = (exc: any, req: any, action: string, detail = '') => {
+    (exc.auditTrail ||= []).push({
+      timestamp: new Date().toISOString(),
+      actor: req?.auth?.email || 'system', action, detail,
+    });
+  };
+  const findException = (req: any) =>
+    (securityExceptions as any[]).find((r) => r.id === req.params.id && inScope(req, r));
+
   app.get('/api/exceptions', (req: any, res) => {
-    for (const e of securityExceptions as any[])
-      if (e.expiration && Date.parse(e.expiration) < Date.now() && !/revoked/i.test(e.status || '')) e.status = 'Expired';
-    res.json(scoped(req, securityExceptions));
+    sweepExpiredExceptions();
+    let list = scoped(req, securityExceptions);
+    if (req.query?.status)
+      list = list.filter((e: any) =>
+        String(e.status || '').toLowerCase() === String(req.query.status).toLowerCase());
+    res.json(list);
   });
   app.post('/api/exceptions', (req: any, res) => {
-    const newExc = {
-      id: `exc-${crypto.randomUUID()}`, title: req.body.title || '',
-      scope: req.body.scope || '', targetValue: req.body.targetValue || '',
-      field: req.body.field || '',
-      owner: req.body.owner || (req as any).auth?.email || '',
-      reason: req.body.reason || '', createdTime: new Date().toISOString().split('T')[0],
-      expiration: req.body.expiration || '',
-      status: ((req.body.status || 'Active') as 'Active' | 'Revoked' | 'Expired'),
-      instanceId: createInstanceId(req, req.body.instanceId),
+    const validated = validateExceptionInput(req.body || {});
+    if ('error' in validated) return res.status(400).json({ error: validated.error });
+    const v = validated.value;
+    const now = new Date().toISOString();
+    const newExc: any = {
+      id: `exc-${crypto.randomUUID()}`, title: v.title, scope: v.scope,
+      targetValue: v.targetValue, field: v.field, conditions: v.conditions,
+      owner: v.owner || req.auth?.email || '', reason: v.reason,
+      createdTime: now.split('T')[0], createdAt: now,
+      validFrom: v.validFrom, expiration: v.expiration,
+      status: 'Pending Approval',
+      requestedBy: req.auth?.email || '', requestedAt: now,
+      approvedBy: '', approvedAt: null, approvalNote: '',
+      rejectedBy: '', rejectedAt: null, rejectionNote: '',
+      revokedBy: '', revokedAt: null, revokeNote: '',
+      expiredAt: null, suppressedCount: 0,
+      lastSuppressedAt: null, lastSuppressedEventId: null,
+      auditTrail: [],
+      instanceId: createInstanceId(req, req.body?.instanceId),
     };
+    exceptionTrail(newExc, req, 'requested',
+      `${v.scope || 'conditions'} ${v.targetValue} until ${v.expiration}`);
     securityExceptions.unshift(newExc as any);
+    audit(req, 'exception.request',
+      `${newExc.title}: ${v.scope || 'conditions'} ${v.targetValue} until ${v.expiration} (pending approval, not enforced)`);
     res.status(201).json(newExc);
   });
+  // Force the expiry sweep now (admin-only via RBAC middleware); the same
+  // sweep also runs on the background timer and on list reads.
+  app.post('/api/exceptions/expire-check', (req: any, res) => {
+    const { expired, alertsCreated } = sweepExpiredExceptions();
+    const visible = expired.filter((e) => inScope(req, e));
+    audit(req, 'exception.expire-check',
+      `${visible.length} expired, ${alertsCreated.length} expiry alert(s)`);
+    res.json({
+      expired: visible.map((e) => ({ id: e.id, title: e.title, was: e.expiredFromStatus })),
+      alertsCreated: alertsCreated.map((a) => a.id),
+    });
+  });
+  app.post('/api/exceptions/:id/approve', (req: any, res) => {
+    if (req.auth?.role !== 'admin')
+      return res.status(403).json({ error: 'Forbidden: administrator role required to approve a security exception' });
+    sweepExpiredExceptions();
+    const exc = findException(req);
+    if (!exc) return res.status(404).json({ error: 'Exception not found' });
+    if (!/^pending approval$/i.test(exc.status || ''))
+      return res.status(409).json({ error: `Exception is ${exc.status}; only Pending Approval requests can be approved.` });
+    const until = parseExceptionTime(exc.expiration, 'expiration');
+    if (!Number.isFinite(until) || until <= Date.now())
+      return res.status(400).json({ error: 'Expiration has passed; edit the request with a future expiration before approval.' });
+    exc.status = 'Active';
+    exc.approvedBy = req.auth?.email || '';
+    exc.approvedAt = new Date().toISOString();
+    exc.approvalNote = String(req.body?.note || '').slice(0, 1000);
+    exceptionTrail(exc, req, 'approved', exc.approvalNote);
+    audit(req, 'exception.approve',
+      `${exc.title}: approved until ${exc.expiration} (requested by ${exc.requestedBy || 'unknown'})`);
+    res.json(exc);
+  });
+  app.post('/api/exceptions/:id/reject', (req: any, res) => {
+    if (req.auth?.role !== 'admin')
+      return res.status(403).json({ error: 'Forbidden: administrator role required to reject a security exception' });
+    const exc = findException(req);
+    if (!exc) return res.status(404).json({ error: 'Exception not found' });
+    if (!/^pending approval$/i.test(exc.status || ''))
+      return res.status(409).json({ error: `Exception is ${exc.status}; only Pending Approval requests can be rejected (revoke an Active one).` });
+    exc.status = 'Rejected';
+    exc.rejectedBy = req.auth?.email || '';
+    exc.rejectedAt = new Date().toISOString();
+    exc.rejectionNote = String(req.body?.note || '').slice(0, 1000);
+    exceptionTrail(exc, req, 'rejected', exc.rejectionNote);
+    audit(req, 'exception.reject', `${exc.title}: rejected${exc.rejectionNote ? ` (${exc.rejectionNote})` : ''}`);
+    res.json(exc);
+  });
+  app.post('/api/exceptions/:id/revoke', (req: any, res) => {
+    if (req.auth?.role !== 'admin')
+      return res.status(403).json({ error: 'Forbidden: administrator role required to revoke a security exception' });
+    const exc = findException(req);
+    if (!exc) return res.status(404).json({ error: 'Exception not found' });
+    if (!/^(active|pending approval)$/i.test(exc.status || ''))
+      return res.status(409).json({ error: `Exception is ${exc.status}; only Active or Pending Approval records can be revoked.` });
+    exc.status = 'Revoked';
+    exc.revokedBy = req.auth?.email || '';
+    exc.revokedAt = new Date().toISOString();
+    exc.revokeNote = String(req.body?.note || '').slice(0, 1000);
+    exceptionTrail(exc, req, 'revoked', exc.revokeNote);
+    audit(req, 'exception.revoke',
+      `${exc.title}: revoked after suppressing ${exc.suppressedCount || 0} event(s)`);
+    res.json(exc);
+  });
   app.put('/api/exceptions/:id', (req: any, res) => {
-    const idx = securityExceptions.findIndex(r => r.id === req.params.id && inScope(req, r));
-    if (idx === -1) return res.status(404).json({ error: 'Exception not found' });
-    securityExceptions[idx] = { ...securityExceptions[idx], ...stripProtected(req.body), id: securityExceptions[idx].id, instanceId: recordInstance(securityExceptions[idx]) };
-    res.json(securityExceptions[idx]);
+    const exc = findException(req);
+    if (!exc) return res.status(404).json({ error: 'Exception not found' });
+    if (/^revoked$/i.test(exc.status || ''))
+      return res.status(409).json({ error: 'Revoked exceptions cannot be edited; submit a new request.' });
+    // Merge editable fields only; lifecycle fields are never client-set.
+    const merged = {
+      title: req.body?.title ?? exc.title, scope: req.body?.scope ?? exc.scope,
+      targetValue: req.body?.targetValue ?? req.body?.value ?? exc.targetValue,
+      field: req.body?.field ?? exc.field,
+      conditions: req.body?.conditions ?? exc.conditions,
+      owner: req.body?.owner ?? exc.owner, reason: req.body?.reason ?? exc.reason,
+      validFrom: req.body?.validFrom ?? req.body?.startsAt ?? exc.validFrom,
+      expiration: req.body?.expiration ?? exc.expiration,
+    };
+    const validated = validateExceptionInput(merged);
+    if ('error' in validated) return res.status(400).json({ error: validated.error });
+    const was = exc.status;
+    Object.assign(exc, validated.value, {
+      owner: validated.value.owner || exc.owner,
+      status: 'Pending Approval',
+      requestedBy: req.auth?.email || exc.requestedBy || '',
+      requestedAt: new Date().toISOString(),
+      approvedBy: '', approvedAt: null, approvalNote: '',
+      expiredAt: null, expiredFromStatus: undefined,
+    });
+    exceptionTrail(exc, req, 'edited',
+      `${was} -> Pending Approval (re-approval required before enforcement)`);
+    audit(req, 'exception.update',
+      `${exc.title}: edited (${was} -> Pending Approval, not enforced until re-approved)`);
+    res.json(exc);
   });
   app.delete('/api/exceptions/:id', (req: any, res) => {
+    const exc = findException(req);
+    if (!exc) return res.status(404).json({ error: 'Exception not found' });
     for (let i = securityExceptions.length - 1; i >= 0; i--)
-      if (securityExceptions[i].id === req.params.id && inScope(req, securityExceptions[i])) securityExceptions.splice(i, 1);
+      if (securityExceptions[i].id === req.params.id && inScope(req, securityExceptions[i]))
+        securityExceptions.splice(i, 1);
+    audit(req, 'exception.delete',
+      `${exc.title}: deleted (was ${exc.status}, suppressed ${exc.suppressedCount || 0} event(s))`);
     res.json({ success: true });
   });
 

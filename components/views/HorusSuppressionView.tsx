@@ -18,7 +18,9 @@ export const HorusSuppressionView: React.FC = () => {
   // Modal states
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [newSup, setNewSup] = useState({ name: '', field: 'process', value: '' });
-  const [newExc, setNewExc] = useState({ title: '', scope: 'Trusted Hash', targetValue: '', reason: '', expiration: '2026-12-31' });
+  const defaultExpiration = () => new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 16);
+  const [newExc, setNewExc] = useState({ title: '', scope: 'Trusted Hash', targetValue: '', reason: '', expiration: defaultExpiration(), validFrom: '', host: '', user: '', sourceIp: '', ruleId: '' });
+  const [excError, setExcError] = useState<string | null>(null);
   const [newFilter, setNewFilter] = useState({ name: '', dataSource: 'all', field: 'process.name', operator: '==', value: '', status: 'Simulating' });
   const [filterPreview, setFilterPreview] = useState<any>(null);
   const [filterError, setFilterError] = useState<string | null>(null);
@@ -57,19 +59,50 @@ export const HorusSuppressionView: React.FC = () => {
   };
 
   const handleAddException = async () => {
-    if (!newExc.title || !newExc.targetValue) return;
+    if (!newExc.title || !newExc.targetValue || !newExc.reason || !newExc.expiration) {
+      setExcError(t('Title, target, business justification and expiration are required.'));
+      return;
+    }
+    setExcError(null);
     try {
+      const conditions: Record<string, string> = {};
+      if (newExc.host.trim()) conditions.host = newExc.host.trim();
+      if (newExc.user.trim()) conditions.user = newExc.user.trim();
+      if (newExc.sourceIp.trim()) conditions.sourceIp = newExc.sourceIp.trim();
+      if (newExc.ruleId.trim()) conditions.ruleId = newExc.ruleId.trim();
       await api.createSecurityException({
-        ...newExc,
+        title: newExc.title, scope: newExc.scope, targetValue: newExc.targetValue,
+        reason: newExc.reason, conditions,
+        validFrom: newExc.validFrom ? new Date(newExc.validFrom).toISOString() : '',
+        expiration: new Date(newExc.expiration).toISOString(),
         owner: ''
       });
       setIsAddModalOpen(false);
-      setNewExc({ title: '', scope: 'Trusted Hash', targetValue: '', reason: '', expiration: '2026-12-31' });
-      setNotification('Security exception saved with its expiration date. The ingestion pipeline applies it to matching events.');
+      setNewExc({ title: '', scope: 'Trusted Hash', targetValue: '', reason: '', expiration: defaultExpiration(), validFrom: '', host: '', user: '', sourceIp: '', ruleId: '' });
+      setNotification(t('Exception requested. It suppresses nothing until an administrator approves it; approved exceptions apply in the ingestion pipeline until expiration.'));
       loadAll();
-      setTimeout(() => setNotification(null), 3000);
-    } catch (e) {
-      console.error(e);
+      setTimeout(() => setNotification(null), 5000);
+    } catch (e: any) {
+      setExcError(e?.message || t('Failed to request exception.'));
+    }
+  };
+
+  const handleExceptionAction = async (exc: SecurityException, action: 'approve' | 'reject' | 'revoke' | 'delete') => {
+    setExcError(null);
+    try {
+      if (action === 'approve') await api.approveSecurityException(exc.id);
+      else if (action === 'reject') await api.rejectSecurityException(exc.id);
+      else if (action === 'revoke') await api.revokeSecurityException(exc.id);
+      else await api.deleteSecurityException(exc.id);
+      setNotification(action === 'approve'
+        ? t('Exception approved and now enforced in the ingestion pipeline until expiration.')
+        : action === 'reject' ? t('Exception request rejected. It was never enforced.')
+        : action === 'revoke' ? t('Exception revoked. Matching events alert again.')
+        : t('Exception deleted.'));
+      loadAll();
+      setTimeout(() => setNotification(null), 4000);
+    } catch (e: any) {
+      setExcError(e?.message || t('Failed to update exception.'));
     }
   };
 
@@ -187,6 +220,9 @@ export const HorusSuppressionView: React.FC = () => {
         </div>
       ) : activeTab === 'exceptions' ? (
         <div className="space-y-4">
+          {excError && (
+            <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-2xl text-xs font-semibold text-red-800 dark:text-red-200">{excError}</div>
+          )}
           <div className="bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl overflow-hidden shadow-xl">
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-[11px] uppercase tracking-wider font-mono font-bold text-slate-600 dark:text-gray-400">
@@ -195,8 +231,11 @@ export const HorusSuppressionView: React.FC = () => {
                   <th className="py-3 px-4">{t('Scope')}</th>
                   <th className="py-3 px-4">{t('Target Fingerprint / Hash')}</th>
                   <th className="py-3 px-4">{t('Approved Owner')}</th>
+                  <th className="py-3 px-4">{t('Requested / Approved By')}</th>
+                  <th className="py-3 px-4">{t('Suppressed')}</th>
                   <th className="py-3 px-4">{t('Expiration')}</th>
-                  <th className="py-3 px-4 text-right">{t('Status')}</th>
+                  <th className="py-3 px-4">{t('Status')}</th>
+                  <th className="py-3 px-4 text-right">{t('Actions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-gray-800 font-medium">
@@ -206,14 +245,53 @@ export const HorusSuppressionView: React.FC = () => {
                       <div className="font-bold text-slate-900 dark:text-white">{exc.title}</div>
                       <div className="text-[11px] text-slate-400">{exc.reason}</div>
                     </td>
-                    <td className="py-3 px-4 font-mono text-[11px] text-indigo-500 font-bold">{exc.scope}</td>
-                    <td className="py-3 px-4 font-mono text-[11px] text-slate-600 dark:text-gray-300 max-w-xs truncate">{exc.targetValue}</td>
+                    <td className="py-3 px-4 font-mono text-[11px] text-indigo-500 font-bold">{exc.scope ? t(exc.scope) : t('Conditions')}</td>
+                    <td className="py-3 px-4 font-mono text-[11px] text-slate-600 dark:text-gray-300 max-w-xs">
+                      <div className="truncate">{exc.targetValue}</div>
+                      {exc.conditions && Object.keys(exc.conditions).length > 0 && (
+                        <div className="truncate text-slate-400">
+                          {Object.entries(exc.conditions).map(([k, v]) => `${k}=${v}`).join(' · ')}
+                        </div>
+                      )}
+                    </td>
                     <td className="py-3 px-4 text-slate-700 dark:text-gray-300">{exc.owner}</td>
-                    <td className="py-3 px-4 font-mono text-[11px] text-amber-500">{exc.expiration}</td>
-                    <td className="py-3 px-4 text-right">
-                      <span className="px-2.5 py-1 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 font-bold text-[10px]">
-                        {exc.status}
+                    <td className="py-3 px-4 text-[11px] text-slate-500">
+                      <div>{exc.requestedBy || '—'}</div>
+                      <div>{exc.approvedBy ? `${t('Approved by')} ${exc.approvedBy}` : exc.rejectedBy ? `${t('Rejected by')} ${exc.rejectedBy}` : exc.revokedBy ? `${t('Revoked by')} ${exc.revokedBy}` : ''}</div>
+                    </td>
+                    <td className="py-3 px-4 font-mono text-[11px] text-slate-600 dark:text-gray-300">
+                      {(exc.suppressedCount || 0).toLocaleString()}
+                      {exc.lastSuppressedAt && <div className="text-slate-400">{new Date(exc.lastSuppressedAt).toLocaleString()}</div>}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-[11px] text-amber-500">
+                      {exc.validFrom && <div>{t('from')} {new Date(exc.validFrom).toLocaleString()}</div>}
+                      {exc.expiration ? new Date(exc.expiration).toLocaleString() : exc.expiration}
+                    </td>
+                    <td className="py-3 px-4">
+                      <span className={`px-2.5 py-1 rounded-full font-bold text-[10px] ${
+                        exc.status === 'Active' ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400'
+                        : exc.status === 'Pending Approval' ? 'bg-amber-100 dark:bg-amber-950 text-amber-600 dark:text-amber-400'
+                        : 'bg-slate-100 dark:bg-gray-800 text-slate-500'}`}>
+                        {t(exc.status)}
                       </span>
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <div className="flex flex-wrap gap-1.5 justify-end">
+                        {exc.status === 'Pending Approval' && (<>
+                          <button className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold"
+                            onClick={() => handleExceptionAction(exc, 'approve')}>{t('Approve')}</button>
+                          <button className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold"
+                            onClick={() => handleExceptionAction(exc, 'reject')}>{t('Reject')}</button>
+                        </>)}
+                        {exc.status === 'Active' && (
+                          <button className="px-2.5 py-1 bg-slate-200 dark:bg-gray-800 text-slate-700 dark:text-gray-200 rounded-lg text-[11px] font-bold"
+                            onClick={() => handleExceptionAction(exc, 'revoke')}>{t('Revoke')}</button>
+                        )}
+                        <button className="p-1.5 hover:bg-red-950/40 text-red-400 rounded transition-colors"
+                          title={t('Delete exception')} onClick={() => handleExceptionAction(exc, 'delete')}>
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -301,7 +379,7 @@ export const HorusSuppressionView: React.FC = () => {
       {isAddModalOpen && (
         <Modal
           isOpen={isAddModalOpen}
-          title={activeTab === 'suppression' ? 'Create Alert Suppression Rule' : activeTab === 'filters' ? 'Create Event Filter' : 'Authorize Security Exception'} 
+          title={activeTab === 'suppression' ? 'Create Alert Suppression Rule' : activeTab === 'filters' ? 'Create Event Filter' : 'Request Security Exception'} 
           onClose={() => setIsAddModalOpen(false)}
         >
           {activeTab === 'suppression' ? (
@@ -438,8 +516,12 @@ export const HorusSuppressionView: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-4 text-xs">
+              {excError && <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-xl font-semibold text-red-800 dark:text-red-200">{excError}</div>}
+              <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl font-semibold text-amber-800 dark:text-amber-200">
+                {t('Requests suppress nothing until an administrator approves them. Approved exceptions are enforced in the ingestion pipeline until expiration, then expire automatically with an alert.')}
+              </div>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">Exception Title *</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Exception Title')} *</label>
                 <input
                   type="text"
                   value={newExc.title}
@@ -459,12 +541,16 @@ export const HorusSuppressionView: React.FC = () => {
                     <option value="Trusted Hash">{t('Trusted Hash (SHA256)')}</option>
                     <option value="Network Excluded">{t('Network Excluded (Subnet/IP)')}</option>
                     <option value="Path Excluded">{t('Path Excluded')}</option>
+                    <option value="Endpoint">{t('Endpoint (host)')}</option>
+                    <option value="Detection Rule">{t('Detection Rule')}</option>
+                    <option value="Trusted App">{t('Trusted App (process)')}</option>
+                    <option value="User">{t('User')}</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Expiration Date')}</label>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Expiration')} *</label>
                   <input
-                    type="date"
+                    type="datetime-local"
                     value={newExc.expiration}
                     onChange={(e) => setNewExc({ ...newExc, expiration: e.target.value })}
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-mono"
@@ -481,8 +567,42 @@ export const HorusSuppressionView: React.FC = () => {
                   className="w-full px-3.5 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-mono"
                 />
               </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Valid from (optional)')}</label>
+                  <input type="datetime-local" value={newExc.validFrom}
+                    onChange={(e) => setNewExc({ ...newExc, validFrom: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-mono" />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Only rule ID (optional)')}</label>
+                  <input type="text" value={newExc.ruleId}
+                    onChange={(e) => setNewExc({ ...newExc, ruleId: e.target.value })}
+                    placeholder="e.g., 90600"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-mono" />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Only host (optional)')}</label>
+                  <input type="text" value={newExc.host}
+                    onChange={(e) => setNewExc({ ...newExc, host: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-mono" />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Only user (optional)')}</label>
+                  <input type="text" value={newExc.user}
+                    onChange={(e) => setNewExc({ ...newExc, user: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-mono" />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Only source IP/CIDR (optional)')}</label>
+                  <input type="text" value={newExc.sourceIp}
+                    onChange={(e) => setNewExc({ ...newExc, sourceIp: e.target.value })}
+                    placeholder="e.g., 10.0.100.0/24"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none font-mono" />
+                </div>
+              </div>
               <div>
-                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Business Justification')}</label>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Business Justification')} *</label>
                 <textarea
                   value={newExc.reason}
                   onChange={(e) => setNewExc({ ...newExc, reason: e.target.value })}
@@ -496,13 +616,13 @@ export const HorusSuppressionView: React.FC = () => {
                   onClick={() => setIsAddModalOpen(false)}
                   className="px-4 py-2 bg-slate-200 dark:bg-gray-800 text-slate-700 dark:text-gray-300 font-bold rounded-xl text-xs"
                 >
-                  Cancel
+                  {t('Cancel')}
                 </button>
                 <button
                   onClick={handleAddException}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs shadow-md"
                 >
-                  Authorize Exception
+                  {t('Request Exception')}
                 </button>
               </div>
             </div>
