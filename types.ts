@@ -457,13 +457,36 @@ export interface SuppressionRule {
 export interface SecurityException {
   id: string;
   title: string;
-  scope: 'Endpoint' | 'Detection Rule' | 'Trusted App' | 'Trusted Hash' | 'Network Excluded';
+  scope: 'Endpoint' | 'Detection Rule' | 'Trusted App' | 'Trusted Hash' | 'Network Excluded' | 'Path Excluded' | 'User' | '';
   targetValue: string;
+  field?: string;
+  /** Extra AND conditions narrowing the exception (rule/host/user/IP/...). */
+  conditions?: Partial<Record<'ruleId' | 'rule' | 'host' | 'user' | 'sourceIp' |
+    'destinationIp' | 'process' | 'hash' | 'path' | 'domain' | 'technique', string>>;
   owner: string;
   reason: string;
   createdTime: string;
+  createdAt?: string;
+  validFrom?: string;
   expiration: string;
-  status: 'Active' | 'Expired' | 'Revoked';
+  status: 'Pending Approval' | 'Active' | 'Rejected' | 'Expired' | 'Revoked';
+  requestedBy?: string;
+  requestedAt?: string;
+  approvedBy?: string;
+  approvedAt?: string | null;
+  approvalNote?: string;
+  rejectedBy?: string;
+  rejectedAt?: string | null;
+  rejectionNote?: string;
+  revokedBy?: string;
+  revokedAt?: string | null;
+  revokeNote?: string;
+  expiredAt?: string | null;
+  suppressedCount?: number;
+  lastSuppressedAt?: string | null;
+  lastSuppressedEventId?: string | null;
+  auditTrail?: Array<{ timestamp: string; actor: string; action: string; detail?: string }>;
+  instanceId?: string;
 }
 
 export interface EventFilterPolicy {
