@@ -336,9 +336,10 @@ function makeCommand(device: MdmDevice, type: CommandType, body: any,
   };
 }
 
-export async function mdmDeviceCount(): Promise<number> {
+export async function mdmDeviceCount(instanceIds?: string[] | null): Promise<number> {
   const state = await loadState();
-  return state.devices.filter((d) => !d.retired).length;
+  return state.devices.filter((d) => !d.retired &&
+    (!instanceIds || instanceIds.includes(recInstance(d)))).length;
 }
 
 function publicDevice(state: MdmState, d: MdmDevice, includeHistory = false) {

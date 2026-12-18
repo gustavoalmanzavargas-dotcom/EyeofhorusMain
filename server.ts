@@ -69,6 +69,7 @@ import {
   clearComplianceState, getPasswordMinLength,
 } from './server/compliance';
 import { registerSuitesModules } from './server/suitesRegister';
+import { registerClientSocRoutes } from './server/clientSoc';
 import { registerCyveraxNovaIntegrations } from './server/integrations';
 import {
   registerAdditionsRoutes, canaryListHandler, canaryTriggerTestHandler,
@@ -1180,6 +1181,8 @@ async function startServer() {
   app.use('/api', async (req: any, res: any, next: any) => {
     if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready' || req.path === '/branding')) return next();
     if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
+    // Client invite accept: the hash-stored invite token is the credential.
+    if (req.method === 'POST' && req.path === '/client/invites/accept') return next();
     // MDM device endpoints and the email-archive journaling webhook carry
     // their own token/secret authentication inside their modules.
     if (req.path.startsWith('/mdm/device/') || req.path === '/archive/ingest/webhook') return next();
@@ -1323,7 +1326,7 @@ async function startServer() {
         return res.status(403).json({ error: 'Forbidden: viewer role is read-only' });
       if (role === 'viewer' && (
         path.startsWith('/archive/messages') || path === '/compliance/export.csv' ||
-        path.startsWith('/compliance/docs/') || /^\/additions\/reports\/[^/]+\.(html|md|json|csv)$/.test(path) ||
+        path.startsWith('/compliance/docs/') ||
         path === '/suites/billing-export' || path.startsWith('/master/licenses')))
         return res.status(403).json({ error: 'Forbidden: viewer role cannot export sensitive records' });
       if (role !== 'admin') {
@@ -3240,6 +3243,25 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     saveState,
     queueCommand: (agent, type, params, createdBy) =>
       queueCommand(agentChannelCtx, agent, type, params, createdBy),
+  });
+
+  // Client self-service portal + SOC operations depth (server/clientSoc.ts):
+  // tenant-scoped portal summary, client invites/roles, handover notes,
+  // case templates + evidence, SLA escalation automation, workload
+  // metrics, MITRE coverage from the actual rule library.
+  registerClientSocRoutes(app, {
+    getAgents: () => agents,
+    getAlerts: () => securityAlerts,
+    getCases: () => cases,
+    getVulns: () => vulnerabilities,
+    getInstances: () => instances,
+    getRules: () => rules,
+    getDetectionRules: () => detectionRules as any[],
+    saveState, audit,
+    getSystemConfig: () => systemConfig,
+    getIntegrationsConfig: () => integrationsConfig,
+    addDirectoryUser: (account, role) => ensureDirectoryUser(account, roleToRoleId(role)),
+    allowedUserEmails: ALLOWED_USER_EMAILS,
   });
 
   // Unknown API routes get a JSON 404, not the SPA shell.

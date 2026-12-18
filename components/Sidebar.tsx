@@ -117,6 +117,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
         <NavGroup title="HORUS SUITE" icon={<Shield size={16} className="text-amber-400" />} moduleKey="commandSuite">
             <NavItem icon={<Network size={15} className="text-indigo-400" />} text="HORUS INCIDENT GRAPH" viewId="incidentGraph" />
             <NavItem icon={<Shield size={15} className="text-red-400" />} text="HORUS SOC" viewId="socQueue" />
+            <NavItem icon={<Users size={15} className="text-teal-400" />} text="Client Portal & SOC Ops" viewId="clientSoc" />
             <NavItem icon={<Search size={15} className="text-cyan-400" />} text="HORUS HUNT" viewId="hunt" />
             <NavItem icon={<Play size={15} className="text-emerald-400" />} text="HORUS AUTOMATE (SOAR)" viewId="automate" />
             <NavItem icon={<Bug size={15} className="text-amber-400" />} text="HORUS EXPOSURE" viewId="vulnerabilities" />
