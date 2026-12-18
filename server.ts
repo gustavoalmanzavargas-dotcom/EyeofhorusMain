@@ -1383,7 +1383,7 @@ async function startServer() {
         return res.status(403).json({ error: 'Forbidden: account is not an authorized operator' });
       }
       const role = normalizeRole(account.role);
-      req.auth = { uid: account.id, email: account.email, role, instanceIds: account.instanceIds || [] };
+      req.auth = { uid: account.id, email: account.email, role, instanceIds: account.instanceIds || [], session: { issuedAt: payload.iat, expiresAt: payload.exp } };
       // Access policies: directory role -> permission resources. Admins
       // always pass (admin:system implied) so policy edits cannot lock
       // out the last administrator; policies narrow operator/viewer.
@@ -1411,7 +1411,7 @@ async function startServer() {
       }
       // RBAC enforcement per route.
       const method = req.method, path = req.path;
-      const selfService = ['/auth/logout', '/auth/change-password'].includes(path) ||
+      const selfService = ['/auth/logout', '/auth/change-password', '/auth/profile'].includes(path) ||
         path.startsWith('/auth/mfa/');
       if (role === 'viewer' && method !== 'GET' && !selfService)
         return res.status(403).json({ error: 'Forbidden: viewer role is read-only' });
@@ -1699,6 +1699,56 @@ async function startServer() {
     res.json({ role: req.auth?.role, roleId: req.auth?.roleId,
       permissions: req.auth?.permissions || [],
       enforcedResources: [...ENFORCED_RESOURCES] });
+  });
+
+  // My Account depth: everything shown is the signed-in operator's own
+  // real record -- profile, role/permissions, assigned instances, MFA
+  // state, session window, scoped agent counts, own recent audit trail.
+  app.get('/api/auth/account', async (req: any, res) => {
+    const account = await findAuthUserById(req.auth?.uid || '');
+    if (!account) return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
+    const assigned = account.instanceIds?.length ? account.instanceIds : ['default'];
+    const scopedAgents = agents.filter((a) => inScope(req, a));
+    res.json({
+      user: { email: account.email, name: account.name, uid: account.id,
+        role: normalizeRole(account.role), roleId: req.auth?.roleId,
+        roleName: roles.find((r) => r.id === req.auth?.roleId)?.name || null,
+        permissions: req.auth?.permissions || [],
+        mfaEnabled: !!account.mfaEnabled, createdAt: account.createdAt,
+        disabled: !!account.disabled },
+      instances: assigned.map((id) => ({
+        id, name: instances.find((i) => i.id === id)?.name || id,
+        current: (req.instanceId || 'default') === id,
+      })),
+      currentInstance: req.instanceId || 'default',
+      session: req.auth?.session ? {
+        issuedAt: new Date(req.auth.session.issuedAt * 1000).toISOString(),
+        expiresAt: new Date(req.auth.session.expiresAt * 1000).toISOString(),
+      } : null,
+      agents: {
+        total: scopedAgents.length,
+        online: scopedAgents.filter((a) => /active|online/i.test(a.status || '')).length,
+      },
+      sso: {
+        oidcConfigured: !!(process.env.OIDC_ISSUER && process.env.OIDC_CLIENT_ID),
+        samlConfigured: !!(process.env.SAML_ENTRY_POINT && process.env.SAML_IDP_ENTITY_ID),
+      },
+      recentActivity: auditLog
+        .filter((a) => String(a.actor || '').toLowerCase() === account.email.toLowerCase())
+        .slice(0, 10)
+        .map((a) => ({ timestamp: a.timestamp, action: a.action, detail: a.detail || '' })),
+    });
+  });
+
+  app.put('/api/auth/profile', async (req: any, res) => {
+    const name = String(req.body?.name || '').trim().slice(0, 120);
+    if (!name) return res.status(400).json({ error: 'Display name is required.' });
+    const updated = await updateAuthUser(req.auth.uid, { name });
+    const dir = users.find((u) => u.id === req.auth.uid ||
+      String(u.email || '').toLowerCase() === req.auth.email.toLowerCase());
+    if (dir) dir.name = name;
+    audit(req, 'auth.profile.update', name);
+    res.json({ success: true, user: { email: updated?.email, name: updated?.name, uid: updated?.id } });
   });
 
   app.post('/api/auth/change-password', async (req: any, res) => {

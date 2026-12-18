@@ -367,6 +367,45 @@ export const api = {
     }));
   },
 
+  async getAccount(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/auth/account`));
+  },
+
+  async updateProfile(name: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/auth/profile`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify({ name })
+    }));
+  },
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/auth/change-password`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify({ currentPassword, newPassword })
+    }));
+  },
+
+  async mfaEnroll(password: string, code?: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/auth/mfa/enroll`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify({ password, code })
+    }));
+  },
+
+  async mfaConfirm(code: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/auth/mfa/confirm`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify({ code })
+    }));
+  },
+
+  async mfaDisable(password: string, code?: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/auth/mfa/disable`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify({ password, code })
+    }));
+  },
+
   async getRoles(): Promise<Role[]> {
     return handleResponse<Role[]>(await authFetch(`${API_BASE}/roles`));
   },

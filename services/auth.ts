@@ -23,6 +23,12 @@ export function clearSession() {
   localStorage.removeItem(USER_KEY);
 }
 
+/** Replace the stored session token after password/MFA changes revoke
+ *  every other session (the server returns a fresh token). */
+export function applySessionToken(token: string) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+}
+
 function storeSession(token: string, user: OperatorUser) {
   localStorage.setItem(TOKEN_KEY, token);
   localStorage.setItem(USER_KEY, JSON.stringify(user));
