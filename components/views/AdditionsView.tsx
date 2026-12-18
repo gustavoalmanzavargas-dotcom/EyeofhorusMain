@@ -218,6 +218,12 @@ export const AdditionsView: React.FC = () => {
             {rows(data.identity?.riskyUsers, (u) => `${u.user}${u.privileged ? ' (privileged)' : ''}: risk ${u.risk.score}/100 ${u.risk.level}, trend 7d ${u.risk.trend7d >= 0 ? '+' : ''}${u.risk.trend7d}, ${Object.entries(u.risk.byCategory || {}).map(([k, v]) => `${k} ${v}`).join(', ')}`, 'No tracked identities yet.')}
             <h4 className="font-bold text-sm">{t('Privileged-access requests (just-in-time)')}</h4>
             {rows(data.identity?.privilegedRequests, (r) => `${r.user} ${r.role}: ${r.status}${r.expiresAt ? ` until ${r.expiresAt}` : ''}${r.breakGlass ? ' BREAK-GLASS' : ''}`, 'No privileged-access requests yet.')}
+            <h4 className="font-bold text-sm">{t('Privileged attack paths (group graph)')}</h4>
+            {rows(data.identity?.attackPaths?.paths, (p) => `${p.user}: ${p.path.join(' -> ')} (${p.hops} hop(s))`, 'No privileged attack paths from ingested group memberships.')}
+            <h4 className="font-bold text-sm">{t('Session revocations')}</h4>
+            {rows(data.identity?.revocations, (r) => `${r.requestedAt} ${r.user} via ${r.provider}: ${r.status} — ${r.detail}`, 'No session revocations yet.')}
+            <h4 className="font-bold text-sm">{t('Audit-log decoders')}</h4>
+            {rows(data.identity?.decoders, (d) => d, 'No decoders reported.')}
             <h4 className="font-bold text-sm">{t('Recent identity events')}</h4>
             {rows(data.identity?.events, (e) => `${e.at} ${e.user} ${e.type} ${e.success ? 'ok' : 'FAILED'} ${e.country || e.ip || ''} ${(e.detections || []).join(', ')}`, 'No identity events received yet.')}
           </div>

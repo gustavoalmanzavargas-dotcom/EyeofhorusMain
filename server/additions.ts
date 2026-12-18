@@ -14,7 +14,10 @@ import {
 } from './additionsShared';
 import { registerAdditionsMore } from './additionsMore';
 import { safeFetch, readBodyCapped, assertOutboundUrl, safeMapKey, sanitizeValue } from './security';
-import { pollIdentityConnector, pollMissingFields } from './identityPoll';
+import { pollIdentityConnector, pollMissingFields, revokeIdentitySessions } from './identityPoll';
+import {
+  decodeIdentityPayload, decodeSyslogLine, buildAttackPaths, isPrivilegedGroup,
+} from './identityItdr';
 
 async function queueAndWait(agent: any, type: string, params: any, waitSec: any, createdBy = '') {
   const cmd = queueCommand(getCtx(), agent, type, params, createdBy);
@@ -219,6 +222,17 @@ export const IDENTITY_RISK_POINTS: Record<string, number> = {
   'Unapproved Privileged Access': 35, 'Break-Glass Access': 30,
   'Detection Velocity': 10, 'Privileged Dormant Account Sign-in': 30,
   'Approved Privileged Access': 0,
+  // Phase 6B ITDR depth.
+  'External Mailbox Forwarding': 40, 'Inbox Rule Created': 20,
+  'Suspicious Inbox Rule': 35, 'Transport Rule Forwarding': 35,
+  'MFA Fatigue Success': 45, 'MFA Push Volume': 20,
+  'Golden Ticket Heuristic': 50, 'Possible Pass-the-Hash': 40,
+  'Overpass-the-Hash Heuristic': 40, 'Kerberoasting Burst': 40,
+  'Kerberos Pre-Auth Failures': 20, 'Audit Log Cleared': 40,
+  'Audit Policy Changed': 30, 'Explicit Credentials to Privileged Account': 25,
+  'Revoked Session Reuse': 50, 'Token Use After Password Reset': 40,
+  'Cross-User Session Reuse': 45, 'New Privileged Attack Path': 35,
+  'Directory Object Modified': 20, 'Special Privileges Assigned': 10,
 };
 // Explainable risk categories: every factor carries its category so the
 // console/API can show *why* a score is high, not just the number.
@@ -245,6 +259,21 @@ export const IDENTITY_RISK_CATEGORIES: Record<string, string> = {
   'New ASN Sign-in': 'novelty', 'New User Agent Sign-in': 'novelty',
   'Off-Hours Sign-in': 'novelty', 'Detection Velocity': 'velocity',
   'Approved Privileged Access': 'privilege',
+  'External Mailbox Forwarding': 'consent', 'Inbox Rule Created': 'consent',
+  'Suspicious Inbox Rule': 'consent', 'Transport Rule Forwarding': 'consent',
+  'MFA Fatigue Success': 'credential-attack', 'MFA Push Volume': 'credential-attack',
+  'Golden Ticket Heuristic': 'credential-attack',
+  'Possible Pass-the-Hash': 'credential-attack',
+  'Overpass-the-Hash Heuristic': 'credential-attack',
+  'Kerberoasting Burst': 'credential-attack',
+  'Kerberos Pre-Auth Failures': 'credential-attack',
+  'Audit Log Cleared': 'privilege', 'Audit Policy Changed': 'privilege',
+  'Explicit Credentials to Privileged Account': 'privilege',
+  'New Privileged Attack Path': 'privilege',
+  'Directory Object Modified': 'privilege',
+  'Special Privileges Assigned': 'privilege',
+  'Revoked Session Reuse': 'session', 'Token Use After Password Reset': 'session',
+  'Cross-User Session Reuse': 'session',
 };
 export function decayedRisk(risk: any, atMs = Date.now()) {
   const factors = (risk?.factors || []).map((f: any) => {
@@ -323,6 +352,22 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
       : cleanStr(raw.scope || raw.scopes || '', 500).split(/[\s,]+/).filter(Boolean).slice(0, 50),
     sessionIssuedAt: cleanStr(raw.sessionIssuedAt || raw.tokenIssuedAt || '', 60),
     externalId: cleanStr(raw.externalId || '', 200),
+    // Phase 6B decoder fields (M365/Google audit + Windows events).
+    decoder: cleanStr(raw.decoder || '', 60),
+    eventId: cleanStr(raw.eventId || '', 20),
+    logonType: cleanStr(raw.logonType ?? '', 20),
+    authPackage: cleanStr(raw.authPackage || '', 60),
+    ticketEncryption: cleanStr(raw.ticketEncryption || '', 60),
+    ticketLifetimeMinutes: typeof raw.ticketLifetimeMinutes === 'number'
+      ? raw.ticketLifetimeMinutes : null,
+    serviceName: cleanStr(raw.serviceName || '', 160),
+    targetUser: cleanStr(raw.targetUser || '', 200),
+    group: cleanStr(raw.group || '', 160),
+    workstation: cleanStr(raw.workstation || '', 120),
+    forwardingAddress: cleanStr(raw.forwardingAddress || '', 200),
+    groups: Array.isArray(raw.groups)
+      ? raw.groups.map((g: any) => cleanStr(g, 160)).filter(Boolean).slice(0, 200) : [],
+    principalType: cleanStr(raw.principalType || '', 20),
     at: raw.at || raw.timestamp || raw.createdDateTime || nowIso(),
     receivedAt: nowIso(),
   };
@@ -359,17 +404,41 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
           alert('Success After Brute Force', 14,
             `"${ev.user}" signed in successfully after >=5 failed sign-ins in 30 minutes (IP ${ev.ip || 'unknown'}). Possible credential compromise.`,
             'T1110 Brute Force');
-        if (prev.lastLogin && prev.lat != null && ev.lat != null) {
-          const km = haversineKm({ lat: prev.lat, lon: prev.lon }, { lat: ev.lat, lon: ev.lon });
-          const hours = Math.max((atMs - Date.parse(prev.lastLogin)) / 3600000, 0.001);
-          if (km > 100 && km / hours > 900)
+        // Impossible travel, refined (phase 6B): compare against every
+        // sign-in point in the prior 12h, not just the latest -- a user
+        // with two devices (or a VPN exit that flaps) is reachable from
+        // *some* recent point and must not alert. Alert only when the new
+        // point is unreachable (>900 km/h) from ALL recent points, and
+        // report the nearest one. Out-of-order events (at < lastLogin)
+        // are evaluated against points before them and never move the
+        // last-known location backwards (see state update below).
+        const priorPoints = (prev.loginPoints || [])
+          .filter((pt: any) => Date.parse(pt.at) < atMs &&
+            atMs - Date.parse(pt.at) < 12 * 3600000);
+        if (ev.lat != null && priorPoints.some((pt: any) => pt.lat != null)) {
+          let nearest: any = null;
+          let reachable = false;
+          for (const pt of priorPoints) {
+            if (pt.lat == null) continue;
+            if (ev.ip && pt.ip && ev.ip === pt.ip) { reachable = true; break; }
+            const km = haversineKm({ lat: pt.lat, lon: pt.lon },
+              { lat: ev.lat, lon: ev.lon });
+            const hours = Math.max((atMs - Date.parse(pt.at)) / 3600000, 0.001);
+            if (km <= 100 || km / hours <= 900) { reachable = true; break; }
+            if (!nearest || km < nearest.km)
+              nearest = { km, hours, country: pt.country, ip: pt.ip };
+          }
+          if (!reachable && nearest)
             alert('Impossible Travel', 13,
-              `"${ev.user}" signed in from ${ev.country || ev.ip} ${Math.round(km)} km from previous sign-in (${prev.country || prev.ip}) after ${hours.toFixed(2)}h (${Math.round(km / hours)} km/h).`,
+              `"${ev.user}" signed in from ${ev.country || ev.ip} ${Math.round(nearest.km)} km from the nearest of ${priorPoints.length} sign-in(s) in the prior 12h (${nearest.country || nearest.ip}) after ${nearest.hours.toFixed(2)}h (${Math.round(nearest.km / nearest.hours)} km/h, unreachable from every recent point${ev.anonymizer ? '; source is anonymizer-flagged, which lowers location confidence' : ''}).`,
               'T1078 Valid Accounts');
-        } else if (prev.country && ev.country && prev.country !== ev.country && prev.lastLogin &&
-          atMs - Date.parse(prev.lastLogin) < 3600000) {
+        } else if (ev.country && priorPoints.length &&
+            !priorPoints.some((pt: any) => pt.country === ev.country ||
+              (ev.ip && pt.ip === ev.ip)) &&
+            priorPoints.some((pt: any) => pt.country &&
+              atMs - Date.parse(pt.at) < 3600000)) {
           alert('Impossible Travel (country change)', 12,
-            `"${ev.user}" signed in from ${ev.country} within 1h of a sign-in from ${prev.country} (no coordinates supplied, country-level check).`,
+            `"${ev.user}" signed in from ${ev.country} within 1h of sign-in(s) from ${[...new Set(priorPoints.map((pt: any) => pt.country).filter(Boolean))].join(', ')} and no recent point in ${ev.country} (no coordinates supplied, country-level check).`,
             'T1078 Valid Accounts');
         }
         if (prev.lastLogin && atMs - Date.parse(prev.lastLogin) > 90 * 86400000) {
@@ -399,6 +468,26 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
         prev.sessions = (prev.sessions || [])
           .filter((x: any) => atMs - Date.parse(x.lastSeenAt) < 7 * 86400000).slice(-20);
         if (ev.sessionFingerprint) {
+          // Revoked-session reuse: a fingerprint an operator revoked
+          // (locally recorded even when the provider call was
+          // needs-credentials) showing up again is token replay until
+          // proven otherwise.
+          if ((prev.revokedFingerprints || []).includes(ev.sessionFingerprint))
+            alert('Revoked Session Reuse', 14,
+              `A revoked session for "${ev.user}" was presented again from IP ${ev.ip || 'unknown'}. The session was revoked in Eyeofhorus; treat as token replay and force re-authentication.`,
+              'T1550.001 Application Access Token');
+          // Cross-user reuse: same session fingerprint under another
+          // tracked identity in this tenant.
+          for (const other of Object.values(s.identity.users) as any[]) {
+            if (other === prev || recInstance(other) !== instanceId) continue;
+            if ((other.sessions || []).some((x: any) =>
+                x.fingerprint === ev.sessionFingerprint)) {
+              alert('Cross-User Session Reuse', 14,
+                `Session fingerprint for "${ev.user}" was previously seen under "${other.user}". One session serving two identities indicates token theft or session fixation.`,
+                'T1550.001 Application Access Token');
+              break;
+            }
+          }
           const known = prev.sessions.find((x: any) => x.fingerprint === ev.sessionFingerprint);
           if (known && ((known.ip && ev.ip && known.ip !== ev.ip) ||
               (known.deviceId && ev.deviceId && known.deviceId !== ev.deviceId)))
@@ -419,6 +508,21 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
         if (ev.sessionIssuedAt && atMs - Date.parse(ev.sessionIssuedAt) > 12 * 3600000)
           alert('Long-Lived Session', 10,
             `Session for "${ev.user}" is ${Math.round((atMs - Date.parse(ev.sessionIssuedAt)) / 3600000)}h old (policy window 12h). Require re-authentication.`);
+        // Token issued before the last password reset still in use after
+        // it: the reset did not kill the session (or it was replayed).
+        if (ev.sessionIssuedAt && prev.passwordResetAt &&
+            Date.parse(ev.sessionIssuedAt) < Date.parse(prev.passwordResetAt) &&
+            atMs > Date.parse(prev.passwordResetAt))
+          alert('Token Use After Password Reset', 13,
+            `Session for "${ev.user}" was issued ${ev.sessionIssuedAt}, before the password reset at ${prev.passwordResetAt}, and is still in use. Revoke sessions for this user.`,
+            'T1550.001 Application Access Token');
+        // MFA fatigue that worked: success shortly after repeated denials.
+        const recentDenials = (prev.mfaDenials || [])
+          .filter((t: number) => atMs - t < 1800000 && t <= atMs);
+        if (recentDenials.length >= 3)
+          alert('MFA Fatigue Success', 14,
+            `"${ev.user}" signed in successfully after ${recentDenials.length} denied MFA pushes in 30 minutes. Possible MFA fatigue approval -- verify with the user and revoke sessions if unrecognized.`,
+            'T1621 Multi-Factor Authentication Request Generation');
         if (/imap|pop3?|smtp.*basic|basic auth|legacy|exchange activesync/i.test(ev.authMethod) && ev.mfa !== true)
           alert('Legacy Authentication', 11,
             `"${ev.user}" signed in via legacy/basic authentication (${ev.authMethod}) without MFA. Legacy protocols bypass MFA.`,
@@ -441,8 +545,17 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
         if (ev.asn) prev.asns = [...new Set([...(prev.asns || []), ev.asn])].slice(-20);
         if (ev.userAgent) prev.userAgents = [...new Set([...(prev.userAgents || []), ev.userAgent])].slice(-20);
         if (ev.mfaMethod) prev.mfaMethods = [...new Set([...(prev.mfaMethods || []), ev.mfaMethod])].slice(-10);
-        prev.lastLogin = ev.at; prev.ip = ev.ip; prev.country = ev.country;
-        prev.lat = ev.lat; prev.lon = ev.lon; if (ev.mfa !== null) prev.mfa = ev.mfa;
+        // Out-of-order guard: an older event must not move last-known
+        // location/login backwards; it still joins the point history.
+        if (!prev.lastLogin || atMs >= Date.parse(prev.lastLogin)) {
+          prev.lastLogin = ev.at; prev.ip = ev.ip; prev.country = ev.country;
+          prev.lat = ev.lat; prev.lon = ev.lon;
+        }
+        if (ev.mfa !== null) prev.mfa = ev.mfa;
+        prev.loginPoints = [...(prev.loginPoints || []),
+          { at: ev.at, ip: ev.ip, country: ev.country, lat: ev.lat, lon: ev.lon }]
+          .filter((pt: any) => atMs - Date.parse(pt.at) < 7 * 86400000)
+          .sort((a: any, b: any) => Date.parse(a.at) - Date.parse(b.at)).slice(-30);
         prev.failedLogins = [];
         prev.loginCount = (prev.loginCount || 0) + 1;
         if (ev.country) prev.countries = [...new Set([...(prev.countries || []), ev.country])].slice(-20);
@@ -467,12 +580,21 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
         }
       }
     }
-    if (ev.type.includes('mfa_push') || /mfa push (denied|rejected)|authenticator.*denied/i.test(ev.detail)) {
-      prev.mfaDenials = [...(prev.mfaDenials || []).filter((t: number) => atMs - t < 600000), atMs];
-      if (prev.mfaDenials.length >= 3)
-        alert('MFA Fatigue', 13,
-          `${prev.mfaDenials.length} MFA pushes denied for "${ev.user}" in 10 minutes (possible MFA fatigue attack).`,
+    if (ev.type.includes('mfa_push') || /mfa push (denied|rejected|sent)|authenticator.*denied/i.test(ev.detail)) {
+      const denied = /denied|rejected/i.test(ev.type) ||
+        /mfa push (denied|rejected)|authenticator.*denied/i.test(ev.detail);
+      prev.mfaPushes = [...(prev.mfaPushes || []).filter((t: number) => atMs - t < 600000), atMs];
+      if (prev.mfaPushes.length >= 5)
+        alert('MFA Push Volume', 12,
+          `${prev.mfaPushes.length} MFA pushes sent to "${ev.user}" in 10 minutes. Push volume alone is a fatigue-attack signal even before denials.`,
           'T1621 Multi-Factor Authentication Request Generation');
+      if (denied) {
+        prev.mfaDenials = [...(prev.mfaDenials || []).filter((t: number) => atMs - t < 600000), atMs];
+        if (prev.mfaDenials.length >= 3)
+          alert('MFA Fatigue', 13,
+            `${prev.mfaDenials.length} MFA pushes denied for "${ev.user}" in 10 minutes (possible MFA fatigue attack).`,
+            'T1621 Multi-Factor Authentication Request Generation');
+      }
     }
     if (PRIV_TYPES.some((t) => ev.type.includes(t)) || /added to.*(admin|domain admins)/i.test(ev.detail)) {
       prev.privileged = true;
@@ -501,15 +623,44 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
       alert('OAuth Consent Grant', 12,
         `OAuth consent granted involving "${ev.user}". ${ev.detail}`.trim(), 'T1528 Steal Application Access Token');
       const risky = ev.scopes.filter((x: string) =>
-        /mail\.(readwrite|send)|files\.readwrite\.all|directory\.readwrite|roleManagement|full_access|offline_access.*mail/i.test(x));
+        /mail\.(read|readwrite|send)|files\.readwrite|directory\.readwrite|rolemanagement|full_access|user\.readwrite\.all|application\.readwrite|group\.readwrite|sites\.fullcontrol|https:\/\/mail\.google\.com|gmail\.modify|drive$/i.test(x));
       if (risky.length)
         alert('High-Risk OAuth Scope', 13,
           `OAuth consent for "${ev.user}" includes high-risk scope(s): ${risky.join(', ')}. Review the application before it keeps mailbox/file access.`,
           'T1528 Steal Application Access Token');
     }
-    if (ev.type.includes('mailbox_forward') || /inboxrule.*forward|forwardingsmtpaddress/i.test(ev.detail))
+    // --- Phase 6B: mailbox / inbox-rule / transport-rule depth ---
+    // External = forwarding domain differs from the user's own domain
+    // (when both are known); unknown-domain forwarding still alerts at
+    // the base level, never silently passes.
+    const userDomain = /@([a-z0-9.-]+)$/i.exec(ev.user)?.[1]?.toLowerCase() || '';
+    const fwdDomain = /@([a-z0-9.-]+)$/i.exec(ev.forwardingAddress)?.[1]?.toLowerCase() || '';
+    const externalFwd = !!fwdDomain && !!userDomain && fwdDomain !== userDomain;
+    if (ev.type.includes('mailbox_forward') || /inboxrule.*forward|forwardingsmtpaddress/i.test(ev.detail)) {
       alert('Mailbox Forwarding Rule', 12,
-        `Mailbox forwarding configured for "${ev.user}". ${ev.detail}`.trim(), 'T1114.003 Email Forwarding Rule');
+        `Mailbox forwarding configured for "${ev.user}"${ev.forwardingAddress ? ` to ${ev.forwardingAddress}` : ''}. ${ev.detail}`.trim(), 'T1114.003 Email Forwarding Rule');
+      if (externalFwd)
+        alert('External Mailbox Forwarding', 14,
+          `Mailbox for "${ev.user}" forwards to an external domain (${ev.forwardingAddress}). Classic BEC/exfiltration persistence -- verify with the user and remove if unrecognized.`,
+          'T1114.003 Email Forwarding Rule');
+    }
+    if (ev.type.includes('inbox_rule')) {
+      alert('Inbox Rule Created', 11,
+        `Inbox rule ${ev.type.includes('modified') ? 'modified' : 'created'} for "${ev.user}"${ev.forwardingAddress ? ` forwarding/redirecting to ${ev.forwardingAddress}` : ''}. ${ev.detail}`.trim(),
+        'T1114.003 Email Forwarding Rule');
+      if (externalFwd || /delete|markasread|move to.*(rss|archive|deleted)/i.test(ev.detail))
+        alert('Suspicious Inbox Rule', 13,
+          `Inbox rule for "${ev.user}" ${externalFwd ? `forwards externally to ${ev.forwardingAddress}` : 'deletes/hides mail'} -- a known BEC concealment pattern. ${ev.detail}`.trim(),
+          'T1114.003 Email Forwarding Rule');
+      if (externalFwd)
+        alert('External Mailbox Forwarding', 14,
+          `Inbox rule forwards "${ev.user}" mail to an external domain (${ev.forwardingAddress}). Verify with the user and remove if unrecognized.`,
+          'T1114.003 Email Forwarding Rule');
+    }
+    if (ev.type.includes('transport_rule'))
+      alert('Transport Rule Forwarding', 13,
+        `Exchange transport rule created/modified by "${ev.user}"${ev.forwardingAddress ? ` redirecting/copying mail to ${ev.forwardingAddress}` : ''}. Org-wide mail-flow rules are high-impact persistence. ${ev.detail}`.trim(),
+        'T1114.003 Email Forwarding Rule');
     if (ev.type.includes('service_principal_credential') || /add.*(password|certificate).*service principal/i.test(ev.detail))
       alert('Service Principal Credential Added', 13,
         `Credential added to a service principal by/for "${ev.user}". ${ev.detail}`.trim(), 'T1098.001 Additional Cloud Credentials');
@@ -518,14 +669,121 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
         'T1550.001 Application Access Token');
     if (ev.type.includes('suspicious'))
       alert('Suspicious Login', 12, `Suspicious sign-in for "${ev.user}". ${ev.detail}`.trim(), 'T1078 Valid Accounts');
-    if (/eventid[=:\s]+4769\b/i.test(ev.detail) && /(0x17|rc4)/i.test(ev.detail))
-      alert('Kerberoasting', 12, `Kerberos RC4 service ticket (4769) involving "${ev.user}". ${ev.detail}`.trim(),
+    if ((ev.eventId === '4769' || /eventid[=:\s]+4769\b/i.test(ev.detail)) &&
+        /(0x17|rc4)/i.test(`${ev.ticketEncryption} ${ev.detail}`))
+      alert('Kerberoasting', 12, `Kerberos RC4 service ticket (4769) involving "${ev.user}"${ev.serviceName ? ` for service ${ev.serviceName}` : ''}. ${ev.detail}`.trim(),
         'T1558.003 Kerberoasting');
-    if (/eventid[=:\s]+4662\b/i.test(ev.detail) && /replicat|1131f6aa/i.test(ev.detail))
-      alert('DCSync', 14, `Directory replication access (4662) by "${ev.user}" — possible DCSync. ${ev.detail}`.trim(),
-        'T1003.006 DCSync');
-    if (ev.type.includes('password_reset') || ev.type.includes('password_changed'))
+    if (ev.eventId === '4662' || /eventid[=:\s]+4662\b/i.test(ev.detail)) {
+      if (/replicat|1131f6aa|19195a5b|89e95b76/i.test(ev.detail))
+        alert('DCSync', 14, `Directory replication access (4662) by "${ev.user}" — possible DCSync. ${ev.detail}`.trim(),
+          'T1003.006 DCSync');
+    }
+    if (ev.type.includes('password_reset') || ev.type.includes('password_changed')) {
       alert('Password Reset', 8, `Password reset/change for "${ev.user}". ${ev.detail}`.trim());
+      prev.passwordResetAt = ev.at;
+    }
+    // --- Phase 6B: AD / Kerberos heuristics (event-ID based, labeled
+    // as heuristics -- these are signals to investigate, not proof) ---
+    const krbtgtInvolved = /krbtgt/i.test(`${ev.user} ${ev.serviceName} ${ev.targetUser}`);
+    if ((ev.eventId === '4768' || ev.eventId === '4769' || ev.type.includes('kerberos')) &&
+        ((ev.ticketLifetimeMinutes ?? 0) > 600 || krbtgtInvolved &&
+          ev.eventId === '4769' && !/krbtgt/i.test(ev.user)))
+      alert('Golden Ticket Heuristic', 14,
+        `Kerberos ticket for "${ev.user}"${ev.serviceName ? ` (service ${ev.serviceName})` : ''} ${(ev.ticketLifetimeMinutes ?? 0) > 600 ? `has a ${ev.ticketLifetimeMinutes}-minute lifetime, beyond the default 10h domain maximum` : 'targets the krbtgt service via a service-ticket request'} -- golden-ticket indicator. Reset krbtgt twice and investigate. ${ev.detail}`.trim(),
+        'T1558.001 Golden Ticket');
+    if (ev.eventId === '4624' && /ntlm/i.test(ev.authPackage) &&
+        (ev.logonType === '3' || ev.logonType === '9') &&
+        (prev.privileged || !ev.workstation || ev.workstation === '-'))
+      alert('Possible Pass-the-Hash', 13,
+        `NTLM network logon (4624 type ${ev.logonType}) for "${ev.user}" from ${ev.ip || 'unknown IP'}${ev.workstation ? ` workstation ${ev.workstation}` : ' with no workstation name'}${prev.privileged ? ' on a privileged account' : ''}. NTLM network logons without a workstation are a pass-the-hash pattern; verify the source host. ${ev.detail}`.trim(),
+        'T1550.002 Pass the Hash');
+    if (ev.eventId === '4768' && /(0x17|rc4|des)/i.test(ev.ticketEncryption) &&
+        prev.privileged)
+      alert('Overpass-the-Hash Heuristic', 13,
+        `Privileged account "${ev.user}" requested a TGT (4768) with weak encryption (${ev.ticketEncryption}). RC4/DES TGT requests for privileged accounts fit overpass-the-hash (NTLM hash -> Kerberos ticket); verify the source ${ev.ip || 'host'}. ${ev.detail}`.trim(),
+        'T1550.002 Pass the Hash');
+    if (ev.eventId === '4769' && ev.serviceName) {
+      prev.ticketServices = [...(prev.ticketServices || [])
+        .filter((x: any) => atMs - x.at < 600000),
+        { service: ev.serviceName.toLowerCase(), at: atMs }];
+      const distinct = new Set(prev.ticketServices.map((x: any) => x.service));
+      if (distinct.size >= 5)
+        alert('Kerberoasting Burst', 13,
+          `"${ev.user}" requested service tickets for ${distinct.size} distinct services in 10 minutes (${[...distinct].slice(0, 8).join(', ')}). Ticket-harvesting burst consistent with kerberoasting.`,
+          'T1558.003 Kerberoasting');
+    }
+    if (ev.eventId === '4771' || ev.type.includes('kerberos_preauth_failed')) {
+      prev.preauthFailures = [...(prev.preauthFailures || [])
+        .filter((t: number) => atMs - t < 600000), atMs];
+      if (prev.preauthFailures.length >= 5)
+        alert('Kerberos Pre-Auth Failures', 12,
+          `${prev.preauthFailures.length} Kerberos pre-authentication failures (4771) for "${ev.user}" in 10 minutes from ${ev.ip || 'unknown IP'}. Password guessing against the KDC.`,
+          'T1110 Brute Force');
+    }
+    if (ev.eventId === '1102' || ev.type.includes('audit_log_cleared'))
+      alert('Audit Log Cleared', 14,
+        `Security audit log was cleared by "${ev.user}" (1102). Evidence destruction -- investigate immediately. ${ev.detail}`.trim(),
+        'T1070.001 Clear Windows Event Logs');
+    if (ev.eventId === '4719' || ev.type.includes('audit_policy_changed'))
+      alert('Audit Policy Changed', 12,
+        `Audit policy changed by "${ev.user}" (4719). Attackers weaken auditing before acting. ${ev.detail}`.trim(),
+        'T1562.002 Disable Windows Event Logging');
+    if (ev.eventId === '4648' || ev.type.includes('explicit_credentials')) {
+      const targetPriv = /admin|krbtgt|domain/i.test(ev.targetUser) ||
+        Object.values(s.identity.users).some((u: any) =>
+          recInstance(u) === instanceId && u.privileged &&
+          String(u.user).toLowerCase() === ev.targetUser.toLowerCase());
+      if (targetPriv)
+        alert('Explicit Credentials to Privileged Account', 12,
+          `"${ev.user}" used explicit credentials (4648) to log on as privileged account "${ev.targetUser}" from ${ev.ip || 'unknown IP'}. Verify this was authorized administration. ${ev.detail}`.trim(),
+          'T1078.002 Domain Accounts');
+    }
+    if (ev.eventId === '4672' || ev.type.includes('special_privileges')) {
+      prev.privileged = true;
+      alert('Special Privileges Assigned', 9,
+        `Special privileges assigned to new logon for "${ev.user}" (4672) from ${ev.ip || 'unknown IP'}. Privileged logon recorded for correlation. ${ev.detail}`.trim(),
+        'T1078.002 Domain Accounts');
+    }
+    if (ev.eventId === '5136' || ev.type.includes('directory_object_modified'))
+      alert('Directory Object Modified', 11,
+        `Directory object modified by "${ev.user}" (5136). Watch for AdminSDHolder/GPO/ACL tampering. ${ev.detail}`.trim(),
+        'T1098 Account Manipulation');
+    // Group-membership snapshot carried on the event feeds the
+    // attack-path graph; a NEW path to a privileged group alerts.
+    if (ev.groups.length || ev.type.includes('group_membership')) {
+      const principal = ev.user;
+      const before = buildAttackPaths((s.identity.memberships || [])
+        .filter((m: any) => recInstance(m) === instanceId));
+      const hadPath = before.paths.some((p) =>
+        p.user.toLowerCase() === principal.toLowerCase());
+      s.identity.memberships = (s.identity.memberships || []).filter((m: any) =>
+        !(recInstance(m) === instanceId &&
+          String(m.principal).toLowerCase() === principal.toLowerCase()));
+      s.identity.memberships.unshift({ principal,
+        principalType: ev.principalType === 'group' ? 'group' : 'user',
+        groups: ev.groups, instanceId, source, updatedAt: ev.at });
+      s.identity.memberships = s.identity.memberships.slice(0, 5000);
+      const after = buildAttackPaths(s.identity.memberships
+        .filter((m: any) => recInstance(m) === instanceId));
+      const newPath = after.paths.find((p) =>
+        p.user.toLowerCase() === principal.toLowerCase());
+      if (newPath && !hadPath)
+        alert('New Privileged Attack Path', 13,
+          `"${principal}" now has a group-membership path to a privileged group: ${newPath.path.join(' -> ')} (${newPath.hops} hop(s)). Review whether this nesting is intended.`,
+          'T1098 Account Manipulation');
+      if (newPath) prev.privileged = true;
+    }
+    if ((ev.type.includes('group_add')) && ev.group) {
+      // Single group-add also updates the graph (union with known groups).
+      const existing = (s.identity.memberships || []).find((m: any) =>
+        recInstance(m) === instanceId &&
+        String(m.principal).toLowerCase() === ev.user.toLowerCase());
+      const groups = [...new Set([...(existing?.groups || []), ev.group])];
+      s.identity.memberships = (s.identity.memberships || []).filter((m: any) => m !== existing);
+      s.identity.memberships.unshift({ principal: ev.user,
+        principalType: existing?.principalType || 'user', groups,
+        instanceId, source, updatedAt: ev.at });
+    }
 
     // --- Risk scoring (decaying, explainable) ---
     const prevRisk = prev.risk || { score: 0, factors: [], updatedAt: null };
@@ -608,7 +866,27 @@ function registerIdentity(app: any) {
         'session-token-reuse (same session, new IP/device)', 'concurrent-sessions (3+ IPs/1h)',
         'long-lived-session (>12h)', 'legacy-authentication', 'anonymized-sign-in',
         'new-asn/new-user-agent', 'mfa-method-downgrade', 'high-risk-oauth-scope',
-        'unapproved-privileged-access (no JIT approval)', 'detection-velocity (3+ rules/24h)'],
+        'unapproved-privileged-access (no JIT approval)', 'detection-velocity (3+ rules/24h)',
+        'external-mailbox-forwarding', 'inbox-rule-created/suspicious-inbox-rule',
+        'transport-rule-forwarding', 'mfa-fatigue-success', 'mfa-push-volume (5 pushes/10m)',
+        'golden-ticket-heuristic (4768/4769 lifetime>10h or krbtgt service ticket)',
+        'possible-pass-the-hash (NTLM 4624 type 3/9)', 'overpass-the-hash-heuristic (RC4 TGT, privileged)',
+        'kerberoasting-burst (5 services/10m)', 'kerberos-pre-auth-failures (4771 x5/10m)',
+        'audit-log-cleared (1102)', 'audit-policy-changed (4719)',
+        'explicit-credentials-to-privileged (4648)', 'revoked-session-reuse',
+        'token-use-after-password-reset', 'cross-user-session-reuse',
+        'new-privileged-attack-path (group graph)'],
+      decoders: ['m365-unified-audit (Operation/UserId/Parameters)',
+        'm365-graph-directory-audit (activityDisplayName/targetResources)',
+        'google-workspace-audit (actor/events/parameters)',
+        'windows-security-event (EventID/EventData)', 'windows-syslog (KV/label lines)',
+        'generic normalized JSON'],
+      attackPaths: (() => { const g = buildAttackPaths(
+          scopedAdd(req, s.identity.memberships || []));
+        return { usersWithPrivilegedPath: g.usersWithPrivilegedPath,
+          privilegedGroups: g.privilegedGroups, paths: g.paths.slice(0, 50),
+          membershipRecords: scopedAdd(req, s.identity.memberships || []).length }; })(),
+      revocations: scopedAdd(req, s.identity.revocations || []).slice(0, 50),
       riskModel: { points: IDENTITY_RISK_POINTS, decay: '7-day half-life', cap: 100,
         levels: 'low <25, medium 25-49, high 50-74, critical >=75' },
       limits: 'Webhook/syslog ingestion is live. Polling is credential-gated: M365 needs tenantId/clientId/clientSecret (Graph AuditLog.Read.All), Google needs a service account + domain-wide delegation (serviceAccountEmail/privateKey/adminEmail), AD needs LDAPS bind (url/bindDn/bindPassword/baseDn). Without credentials a poll connector reports needs-credentials and makes no network call.',
@@ -705,6 +983,16 @@ function registerIdentity(app: any) {
       ['Kerberoasting', 'syslog 4769 RC4 detail', 'syslog'],
       ['DCSync', 'syslog 4662 replication detail', 'syslog'],
       ['Detection Velocity', '3+ distinct detections/24h', 'built-in'],
+      ['External Mailbox Forwarding', 'forwarding rule with external address', 'webhook decoder (M365 unified audit Set-Mailbox/New-InboxRule, Google gmail forwarding)'],
+      ['Suspicious Inbox Rule', 'inbox rule forwarding externally or deleting/hiding mail', 'webhook decoder (M365 unified audit)'],
+      ['MFA Fatigue Success', 'mfa_push denials then successful login', 'webhook'],
+      ['Golden Ticket Heuristic', '4768/4769 with ticket lifetime or krbtgt service', 'syslog/webhook decoder (Windows events)'],
+      ['Possible Pass-the-Hash', '4624 NTLM logon type 3/9 + workstation/privilege context', 'syslog/webhook decoder (Windows events)'],
+      ['Overpass-the-Hash Heuristic', '4768 RC4/DES TGT for privileged account', 'syslog/webhook decoder (Windows events)'],
+      ['Kerberoasting Burst', '4769 for 5+ distinct services/10m', 'syslog/webhook decoder (Windows events)'],
+      ['Audit Log Cleared', '1102', 'syslog/webhook decoder (Windows events)'],
+      ['Revoked Session Reuse', 'sessionId/tokenId matching a revoked fingerprint', 'webhook + built-in revocation records'],
+      ['New Privileged Attack Path', 'group memberships (nested) reaching a privileged group', 'AD poll memberOf, membership import, group events'],
     ];
     const connectors = scopedAdd(req, s.identity.connectors);
     res.json({
@@ -802,6 +1090,148 @@ function registerIdentity(app: any) {
     res.json(result.request);
   });
 
+  // --- Phase 6B: identity attack-path graph + session revocation ---
+  app.get('/api/additions/identity/attack-paths', async (req: any, res: any) => {
+    const s = await store.load();
+    const memberships = scopedAdd(req, s.identity.memberships || []);
+    const graph = buildAttackPaths(memberships);
+    const userFilter = cleanStr(req.query.user, 200).toLowerCase();
+    res.json({
+      ...graph,
+      paths: userFilter
+        ? graph.paths.filter((p) => p.user.toLowerCase() === userFilter)
+        : graph.paths,
+      membershipRecords: memberships.length,
+      limits: 'Graph is built only from ingested memberships (AD poll memberOf, ' +
+        'membership import, group-add/snapshot events). Nested groups resolve ' +
+        'when group principals are ingested; a user with no path here may ' +
+        'still reach privilege through memberships never sent to Eyeofhorus.',
+    });
+  });
+  // Operator import of directory memberships (e.g. an AD/Graph export):
+  // [{principal, principalType?: user|group, groups: []}]. Replaces the
+  // record for each named principal in this tenant; new privileged
+  // paths are detected by diffing the graph before/after.
+  app.post('/api/additions/identity/memberships', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const list = Array.isArray(req.body?.memberships) ? req.body.memberships.slice(0, 1000) : [];
+    if (!list.length)
+      return res.status(400).json({ error: 'memberships[] is required: [{principal, principalType?, groups[]}]' });
+    const instanceId = createInstanceAdd(req, req.body?.instanceId);
+    const cleaned = list.map((m: any) => ({
+      principal: cleanStr(m?.principal || m?.user, 200),
+      principalType: m?.principalType === 'group' ? 'group' : 'user',
+      groups: (Array.isArray(m?.groups) ? m.groups : [])
+        .map((g: any) => cleanStr(g, 160)).filter(Boolean).slice(0, 200),
+      instanceId, source: 'operator-import', updatedAt: nowIso(),
+    })).filter((m: any) => m.principal);
+    if (!cleaned.length) return res.status(400).json({ error: 'No valid membership records (principal required)' });
+    const outcome = await store.mutate((st) => {
+      st.identity.memberships ||= [];
+      const scoped = st.identity.memberships.filter((m: any) => recInstance(m) === instanceId);
+      const beforePaths = new Set(buildAttackPaths(scoped).paths
+        .map((p) => p.user.toLowerCase()));
+      const names = new Set(cleaned.map((m: any) => m.principal.toLowerCase()));
+      st.identity.memberships = st.identity.memberships.filter((m: any) =>
+        !(recInstance(m) === instanceId &&
+          names.has(String(m.principal).toLowerCase())));
+      st.identity.memberships.unshift(...cleaned);
+      st.identity.memberships = st.identity.memberships.slice(0, 5000);
+      const graph = buildAttackPaths(st.identity.memberships
+        .filter((m: any) => recInstance(m) === instanceId));
+      const newPaths = graph.paths.filter((p) => !beforePaths.has(p.user.toLowerCase()));
+      return { graph, newPaths };
+    });
+    for (const p of outcome.newPaths) {
+      pushAlert({ instanceId, tactic: 'Identity',
+        technique: 'T1098 Account Manipulation', level: 13, ruleId: '90500',
+        rule: 'New Privileged Attack Path', agentName: p.user,
+        description: `"${p.user}" now has a group-membership path to a privileged group: ${p.path.join(' -> ')} (${p.hops} hop(s)). Review whether this nesting is intended.` });
+      pushCase(`Identity: New Privileged Attack Path (${p.user})`,
+        `Path: ${p.path.join(' -> ')}`, null, 'Critical', instanceId);
+    }
+    if (outcome.newPaths.length) getCtx().saveState();
+    getCtx().audit(req, 'identity.memberships-import',
+      `${cleaned.length} record(s), ${outcome.newPaths.length} new privileged path(s)`);
+    res.status(201).json({ success: true, imported: cleaned.length,
+      newPrivilegedPaths: outcome.newPaths,
+      usersWithPrivilegedPath: outcome.graph.usersWithPrivilegedPath,
+      paths: outcome.graph.paths.slice(0, 100) });
+  });
+  // Session revocation: admin-only. Picks the named connector or the
+  // first configured m365/google connector in scope; the provider call
+  // is credential-gated (needs-credentials = recorded not_performed,
+  // HTTP 409, never claimed). Locally, known session fingerprints are
+  // marked revoked either way, so reuse alerts even if the provider
+  // call could not be made.
+  app.post('/api/additions/identity/users/revoke-sessions', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    if (!isAdmin(req))
+      return res.status(403).json({ error: 'Session revocation requires an admin' });
+    const user = cleanStr(req.body?.user, 200);
+    const reason = cleanStr(req.body?.reason, 500);
+    if (!user) return res.status(400).json({ error: 'user is required' });
+    const s = await store.load();
+    const connectors = scopedAdd(req, s.identity.connectors);
+    const connector = req.body?.connectorId
+      ? connectors.find((c: any) => c.id === req.body.connectorId)
+      : connectors.find((c: any) => ['m365', 'google'].includes(c.type) &&
+          !pollMissingFields(c).length) ||
+        connectors.find((c: any) => ['m365', 'google', 'ad'].includes(c.type));
+    const instanceId = connector ? recInstance(connector)
+      : createInstanceAdd(req, req.body?.instanceId);
+    const record: any = { id: uid('revoke'), instanceId, user, reason,
+      connectorId: connector?.id || '', provider: connector?.type || 'none',
+      requestedBy: req.auth?.email || '', requestedAt: nowIso(),
+      status: 'not_performed', detail: '' };
+    if (!connector) {
+      record.detail = 'No Microsoft 365 or Google Workspace connector exists in this ' +
+        'tenant; session revocation needs directory credentials. Nothing was performed ' +
+        'at the provider (local fingerprints still marked revoked below).';
+    } else {
+      try {
+        const result = await revokeIdentitySessions(connector, user);
+        record.status = result.performed ? 'performed' : 'not_performed';
+        record.provider = result.provider;
+        record.detail = result.detail;
+        if (result.missing) record.missing = result.missing;
+      } catch (e: any) {
+        record.status = 'failed';
+        record.detail = `Provider revocation failed: ${e.message}`;
+      }
+    }
+    await store.mutate((st) => {
+      st.identity.revocations ||= [];
+      st.identity.revocations.unshift(record);
+      st.identity.revocations = st.identity.revocations.slice(0, 500);
+      const key = safeMapKey(instanceId, user);
+      const tracked = st.identity.users[key] ||
+        Object.values(st.identity.users).find((u: any) =>
+          recInstance(u) === instanceId &&
+          String(u.user).toLowerCase() === user.toLowerCase());
+      if (tracked) {
+        tracked.revokedFingerprints = [...new Set([
+          ...(tracked.revokedFingerprints || []),
+          ...(tracked.sessions || []).map((x: any) => x.fingerprint)])].slice(-50);
+        tracked.sessions = [];
+        tracked.sessionsRevokedAt = record.requestedAt;
+      }
+    });
+    pushAlert({ instanceId, tactic: 'Identity',
+      technique: 'T1550.001 Application Access Token',
+      level: record.status === 'performed' ? 10 : 12, ruleId: '90530',
+      rule: record.status === 'performed'
+        ? 'Sessions Revoked' : 'Session Revocation Not Performed',
+      agentName: user,
+      description: `Session revocation for "${user}" by ${record.requestedBy}: ${record.status}. ${record.detail}${reason ? ` Reason: ${reason}` : ''}` });
+    getCtx().saveState();
+    getCtx().audit(req, 'identity.revoke-sessions',
+      `${user} via ${record.provider}: ${record.status}`);
+    res.status(record.status === 'performed' ? 200
+      : record.status === 'failed' ? 502 : 409)
+      .json({ success: record.status === 'performed', revocation: record });
+  });
+
   // Credential-gated directory poll (M365 Graph / Google Reports / AD LDAPS).
   app.post('/api/additions/identity/connectors/:id/poll', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
@@ -833,16 +1263,33 @@ function registerIdentity(app: any) {
           if (item.externalId) seen.add(item.externalId); }
         catch (e: any) { ingested.push({ error: e.message }); }
       }
+      // AD poll memberships refresh the attack-path graph for this tenant.
+      if (Array.isArray(result.summary?.memberships) && result.summary.memberships.length) {
+        await store.mutate((st) => {
+          st.identity.memberships = (st.identity.memberships || []).filter((m: any) =>
+            !(recInstance(m) === recInstance(c) && m.source === `poll:${c.id}`));
+          for (const m of result.summary.memberships.slice(0, 1000))
+            st.identity.memberships.unshift({ principal: cleanStr(m.principal, 200),
+              principalType: 'user',
+              groups: (m.groups || []).map((g: any) => cleanStr(g, 160)).filter(Boolean),
+              instanceId: recInstance(c), source: `poll:${c.id}`, updatedAt: nowIso() });
+          st.identity.memberships = st.identity.memberships.slice(0, 5000);
+        });
+      }
       await store.mutate((st) => {
         const cc = st.identity.connectors.find((x) => x.id === c.id);
         if (cc) {
           cc.lastPollAt = nowIso(); cc.lastPollError = null; cc.lastEventAt = nowIso();
           cc.eventsReceived = (cc.eventsReceived || 0) + ingested.filter((r: any) => !r.error).length;
-          cc.lastPollSummary = result.summary || null;
+          cc.lastPollSummary = result.summary
+            ? { ...result.summary, memberships: undefined,
+                membershipCount: result.summary.memberships?.length || 0 } : null;
         }
       });
       getCtx().audit(req, 'identity.poll', `${c.type} ${c.name}: ${ingested.length} events`);
-      res.json({ success: true, configured: true, summary: result.summary,
+      res.json({ success: true, configured: true,
+        summary: result.summary ? { ...result.summary, memberships: undefined,
+          membershipCount: result.summary.memberships?.length || 0 } : result.summary,
         eventsIngested: ingested.filter((r: any) => !r.error).length, duplicatesSkipped,
         detections: ingested.flatMap((r: any) => r.detections || []) });
     } catch (e: any) {
@@ -863,8 +1310,15 @@ function registerIdentity(app: any) {
     const items = Array.isArray(req.body) ? req.body : [req.body];
     const results = [];
     for (const item of items.slice(0, 100)) {
-      try { results.push(await ingestIdentityEvent(item, `${c.type}:${c.name}`, recInstance(c))); }
-      catch (e: any) { results.push({ error: e.message }); }
+      // Phase 6B decoders: provider audit shapes (M365 unified audit,
+      // Graph directoryAudits, Google Workspace activity, Windows
+      // Security events) expand to normalized events; anything else is
+      // ingested as the generic normalized shape.
+      const decoded = decodeIdentityPayload(item);
+      for (const ev of decoded || [item]) {
+        try { results.push(await ingestIdentityEvent(ev, `${c.type}:${c.name}`, recInstance(c))); }
+        catch (e: any) { results.push({ error: e.message }); }
+      }
     }
     await store.mutate((st) => {
       const cc = st.identity.connectors.find((x) => x.id === c.id);
@@ -876,34 +1330,49 @@ function registerIdentity(app: any) {
   app.post('/api/additions/identity/events', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     try {
+      const decoded = decodeIdentityPayload(req.body || {});
+      if (decoded) {
+        const results = [];
+        for (const ev of decoded)
+          results.push(await ingestIdentityEvent(ev, 'operator-api',
+            createInstanceAdd(req, req.body?.instanceId)));
+        return res.status(201).json({ success: true, decoded: decoded.length,
+          results, detections: results.flatMap((r: any) => r.detections || []) });
+      }
       const r = await ingestIdentityEvent(req.body || {}, 'operator-api', createInstanceAdd(req, req.body?.instanceId));
       res.status(201).json({ success: true, ...r });
     } catch (e: any) { res.status(400).json({ error: e.message }); }
   });
   app.post('/api/additions/identity/syslog', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    const line = cleanStr(req.body?.line, 4000);
-    if (!line) return res.status(400).json({ error: 'line is required' });
-    // AD Windows Event / generic syslog field extraction (real parsing of
-    // the supplied line; unparseable lines are rejected, not invented).
-    const user = /Account Name:\s*([A-Za-z0-9._@\\-]+)/i.exec(line)?.[1] ||
-      /(?:sAMAccountName|user|account)[=:\s]+([A-Za-z0-9._@\\-]+)/i.exec(line)?.[1] || '';
-    const eventId = /EventID[=:\s]+(\d+)/i.exec(line)?.[1] || '';
-    const ip = /(?:src|source|IP Address|ip)[=:\s]+(\d{1,3}(?:\.\d{1,3}){3})/i.exec(line)?.[1] || '';
-    const typeById: Record<string, string> = {
-      '4624': 'login', '4625': 'login_failed', '4720': 'account_created',
-      '4728': 'group_add_admin', '4732': 'group_add_admin', '4756': 'group_add_admin',
-      '4672': 'privilege_escalation', '4740': 'account_lockout',
-      '4769': 'kerberos_ticket', '4662': 'directory_replication',
-      '4722': 'account_enabled', '4725': 'account_disabled',
-      '4738': 'account_changed', '1102': 'audit_log_cleared',
-    };
-    if (!user) return res.status(422).json({ error: 'Could not extract a user from the syslog line; nothing ingested.', line: line.slice(0, 200) });
-    const r = await ingestIdentityEvent({
-      user, ip, type: typeById[eventId] || 'login',
-      success: eventId !== '4625', detail: line.slice(0, 500),
-    }, 'syslog', createInstanceAdd(req, req.body?.instanceId));
-    res.status(201).json({ success: true, parsed: { user, eventId, ip }, ...r });
+    const lines = Array.isArray(req.body?.lines)
+      ? req.body.lines.map((l: any) => cleanStr(l, 4000)).filter(Boolean).slice(0, 100)
+      : [cleanStr(req.body?.line, 4000)].filter(Boolean);
+    if (!lines.length) return res.status(400).json({ error: 'line (or lines[]) is required' });
+    // Phase 6B decoder: Windows Security event lines (EventID + KV/label
+    // fields: logon type, auth package, ticket encryption/lifetime,
+    // service, member/group, workstation) and JSON audit lines. Lines
+    // with no extractable user are rejected, never invented.
+    const results = [];
+    for (const line of lines) {
+      const decoded = decodeSyslogLine(line);
+      if (!decoded) {
+        results.push({ error: 'Could not extract a user from the syslog line; nothing ingested.',
+          line: line.slice(0, 200) });
+        continue;
+      }
+      for (const ev of decoded) {
+        const r = await ingestIdentityEvent(ev, 'syslog',
+          createInstanceAdd(req, req.body?.instanceId));
+        results.push({ parsed: { user: ev.user, eventId: ev.eventId || '',
+          ip: ev.ip || '', type: ev.type, decoder: ev.decoder }, ...r });
+      }
+    }
+    if (results.every((r: any) => r.error))
+      return res.status(422).json({ error: results[0].error, results });
+    res.status(201).json({ success: true, results,
+      parsed: results.find((r: any) => r.parsed)?.parsed,
+      detections: results.flatMap((r: any) => r.detections || []) });
   });
 }
 

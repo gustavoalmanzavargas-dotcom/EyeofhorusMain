@@ -25,6 +25,8 @@ export interface AdditionsState {
     events: any[];        // normalized identity events (capped)
     users: Record<string, any>; // last-seen state per user for detections
     privilegedRequests?: any[]; // just-in-time privileged-access workflow records
+    memberships?: any[];    // group-membership records for attack-path graph
+    revocations?: any[];    // session-revocation actions (performed or not)
   };
   vulnScans: any[];
   patchJobs: any[];
@@ -46,7 +48,8 @@ export interface AdditionsState {
 
 export const store = new KvStore<AdditionsState>('additions_v1', () => ({
   canaries: [], canaryEvents: [], snapshots: [],
-  identity: { connectors: [], events: [], users: {}, privilegedRequests: [] },
+  identity: { connectors: [], events: [], users: {}, privilegedRequests: [],
+    memberships: [], revocations: [] },
   vulnScans: [], patchJobs: [],
   darkweb: { config: { apiKey: '', baseUrl: 'https://haveibeenpwned.com/api/v3', userAgent: 'Eyeofhorus' }, domains: [], checks: [] },
   phishing: { templates: [], campaigns: [], training: [], completions: [] },

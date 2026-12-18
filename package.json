@@ -17,6 +17,7 @@
     "agent-sim": "node scripts/agent-simulation.mjs",
     "test:client-soc": "node scripts/client-soc-test.mjs",
     "test:identity-mdm": "node scripts/identity-mdm-e2e.mjs",
+    "test:identity-itdr": "node scripts/identity-itdr-e2e.mjs",
     "test:oidc": "node scripts/oidc-e2e.mjs",
     "test:saml": "node scripts/saml-e2e.mjs",
     "test:access-policies": "node scripts/access-policies-e2e.mjs",
