@@ -897,6 +897,8 @@ const ES: Record<string, string> = {
   'As returned by the server': 'Según lo devuelto por el servidor',
   'Ask Horus Oracle...': 'Pregunte al Oráculo Horus...',
   'Ask Oracle to write an HQL search...': 'Pida al Oráculo que escriba una búsqueda HQL...',
+  'Daily SOC briefing': 'Informe diario del SOC',
+  'Shift handover summary': 'Resumen de entrega de turno',
   'Assigned Lead Analyst': 'Analista principal asignado',
   'Authentication & Identity': 'Autenticación e identidad',
   'Average Parsing Latency': 'Latencia media de análisis',

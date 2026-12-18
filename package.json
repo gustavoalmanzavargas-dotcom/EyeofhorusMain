@@ -30,6 +30,7 @@
     "test:exposure": "node scripts/exposure-e2e.mjs",
     "test:blocklist-feed": "node scripts/blocklist-feed-e2e.mjs",
     "test:ldap": "node scripts/ldap-e2e.mjs",
+    "test:oracle": "node scripts/oracle-summaries-e2e.mjs",
     "test:exceptions": "node scripts/security-exceptions-e2e.mjs",
     "test:correlation": "node scripts/correlation-e2e.mjs"
   },

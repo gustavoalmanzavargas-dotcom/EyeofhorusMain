@@ -69,4 +69,4 @@ Every database record, event stream message, and API request contains a immutabl
 2. **Ingestion & Parsing Pipeline**: High-throughput event parsing engine normalizing Syslog, Windows Event Logs, CloudTrail, and EDR streams.
 3. **Correlation Engine**: Graph-based event stitching mapping multi-vector alerts into unified **Horus Incident Graphs**.
 4. **Active Response Orchestrator**: Fast host isolation, process killing, file quarantining, and firewall rule dispatch.
-5. **Horus Oracle AI Assistant**: Deterministic LLM-backed security copilot explaining root cause, MITRE TTPs, and recommending remediation scripts.
+5. **Horus Oracle**: Deterministic extractive summarization over stored records (case/incident, shift handover, daily briefing, entity risk; record-ID citations, EN/ES — see `docs/ORACLE.md`); optional Gemini for free-form chat grounded on the same facts. It does not determine root cause.

@@ -574,6 +574,23 @@ export const HorusOracleView: React.FC = () => {
     setQuery(promptText);
   };
 
+  // Structured extractive summaries (shift handover / daily briefing):
+  // same chat surface and chip styling, grounded text with record-ID
+  // citations appended as an Oracle message.
+  const handleSummary = async (kind: 'shift-handover' | 'daily-briefing', label: string) => {
+    if (loading) return;
+    setChatLog(prev => [...prev, { sender: 'user', text: label }]);
+    setLoading(true);
+    try {
+      const res = await api.getOracleSummary(kind);
+      setChatLog(prev => [...prev, { sender: 'oracle', text: res.text || res.reply || '' }]);
+    } catch (err) {
+      setChatLog(prev => [...prev, { sender: 'oracle', text: 'The Oracle request failed. Please try again, or configure the AI integration on the server.' }]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="p-8 space-y-6">
       <PageHeader title="HORUS ORACLE — AI Security Assistant & Root Cause Summarizer" />
@@ -596,6 +613,19 @@ export const HorusOracleView: React.FC = () => {
               className="text-[11px] font-medium bg-slate-100 dark:bg-gray-800 hover:bg-indigo-50 dark:hover:bg-indigo-950 text-slate-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-300 px-3 py-1 rounded-xl border border-slate-200 dark:border-gray-700/80 transition-colors shrink-0"
             >
               {prompt}
+            </button>
+          ))}
+          {([
+            ['shift-handover', t('Shift handover summary')],
+            ['daily-briefing', t('Daily SOC briefing')],
+          ] as const).map(([kind, label]) => (
+            <button
+              key={kind}
+              type="button"
+              onClick={() => handleSummary(kind, label)}
+              className="text-[11px] font-medium bg-slate-100 dark:bg-gray-800 hover:bg-indigo-50 dark:hover:bg-indigo-950 text-slate-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-300 px-3 py-1 rounded-xl border border-slate-200 dark:border-gray-700/80 transition-colors shrink-0"
+            >
+              {label}
             </button>
           ))}
         </div>
