@@ -34,6 +34,24 @@ not-configured / NOT ASSESSED / failed state.
 - **Limits:** direct AD/Graph polling needs tenant/domain credentials
   and directory network access; a `poll` connector without credentials
   reports `needs-credentials` and ingests nothing.
+- Phase 4C depth: session/token anomalies (same session fingerprint from a
+  new IP/device, 3+ concurrent IPs/hour, >12h sessions; raw session ids are
+  never stored, only a truncated SHA-256 fingerprint), legacy/basic auth,
+  anonymized sign-in, new ASN/user-agent, MFA method downgrade, high-risk
+  OAuth scopes, detection velocity (3+ rules/24h). Risk is explainable by
+  category with 7-day trend + confidence basis; privileged users score
+  x1.5. `GET /api/additions/identity/coverage` maps each detection to the
+  fields/source it needs and which sources are needs-credentials.
+  Just-in-time privileged access (`/api/additions/identity/privileged-requests`):
+  request with justification -> second-admin approve/deny (self-approval
+  refused; break-glass alerts+cases) -> time-boxed grant window matched
+  against directory privilege events (approved = recorded, unapproved =
+  alerted) -> expire/revoke. Granting/removing the role in the directory
+  itself needs directory write credentials and is not claimed. Polling
+  dedupes by provider externalId; AD summary adds privileged
+  password-never-expires / dormant-90d / stale-password-365d counts.
+  Verified against local mock M365/Google/AD servers
+  (`scripts/identity-mdm-e2e.mjs`, 44/44) — not a real tenant/domain.
 
 ## 3. Vulnerability + patch management
 - `POST /api/additions/vuln/scan {agentId, ecosystem?, refreshInventory}`

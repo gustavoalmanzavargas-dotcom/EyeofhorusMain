@@ -14,7 +14,8 @@
     "load-test": "node scripts/load-harness.mjs",
     "backup-drill": "node scripts/backup-drill.mjs",
     "i18n-check": "node scripts/i18n-check.mjs",
-    "test:client-soc": "node scripts/client-soc-test.mjs"
+    "test:client-soc": "node scripts/client-soc-test.mjs",
+    "test:identity-mdm": "node scripts/identity-mdm-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

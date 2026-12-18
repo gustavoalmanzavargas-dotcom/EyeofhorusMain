@@ -24,6 +24,7 @@ export interface AdditionsState {
     connectors: any[];    // AD / M365 / generic webhook+syslog connectors
     events: any[];        // normalized identity events (capped)
     users: Record<string, any>; // last-seen state per user for detections
+    privilegedRequests?: any[]; // just-in-time privileged-access workflow records
   };
   vulnScans: any[];
   patchJobs: any[];
@@ -45,7 +46,7 @@ export interface AdditionsState {
 
 export const store = new KvStore<AdditionsState>('additions_v1', () => ({
   canaries: [], canaryEvents: [], snapshots: [],
-  identity: { connectors: [], events: [], users: {} },
+  identity: { connectors: [], events: [], users: {}, privilegedRequests: [] },
   vulnScans: [], patchJobs: [],
   darkweb: { config: { apiKey: '', baseUrl: 'https://haveibeenpwned.com/api/v3', userAgent: 'Eyeofhorus' }, domains: [], checks: [] },
   phishing: { templates: [], campaigns: [], training: [], completions: [] },

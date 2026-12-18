@@ -214,6 +214,10 @@ export const AdditionsView: React.FC = () => {
                 return r;
               })}>{t('Create webhook connector')}</button>
             </div>
+            <h4 className="font-bold text-sm">{t('Riskiest identities')}</h4>
+            {rows(data.identity?.riskyUsers, (u) => `${u.user}${u.privileged ? ' (privileged)' : ''}: risk ${u.risk.score}/100 ${u.risk.level}, trend 7d ${u.risk.trend7d >= 0 ? '+' : ''}${u.risk.trend7d}, ${Object.entries(u.risk.byCategory || {}).map(([k, v]) => `${k} ${v}`).join(', ')}`, 'No tracked identities yet.')}
+            <h4 className="font-bold text-sm">{t('Privileged-access requests (just-in-time)')}</h4>
+            {rows(data.identity?.privilegedRequests, (r) => `${r.user} ${r.role}: ${r.status}${r.expiresAt ? ` until ${r.expiresAt}` : ''}${r.breakGlass ? ' BREAK-GLASS' : ''}`, 'No privileged-access requests yet.')}
             <h4 className="font-bold text-sm">{t('Recent identity events')}</h4>
             {rows(data.identity?.events, (e) => `${e.at} ${e.user} ${e.type} ${e.success ? 'ok' : 'FAILED'} ${e.country || e.ip || ''} ${(e.detections || []).join(', ')}`, 'No identity events received yet.')}
           </div>
