@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Eyeofhorus macOS installer distribution (productbuild).
+     __VERSION__/__ARCH__ are substituted by installer/macos/build.sh.
+     Unsigned until built with DEVELOPER_ID_INSTALLER + notarized. -->
+<installer-gui-script minSpecVersion="2">
+    <title>Eyeofhorus __VERSION__</title>
+    <organization>com.eyeofhorus</organization>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <options customize="never" require-scripts="true" rootVolumeOnly="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="11.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="default"/>
+    </choices-outline>
+    <choice id="default" title="Eyeofhorus console (bundled PostgreSQL + Node.js)">
+        <pkg-ref id="com.eyeofhorus.console"/>
+    </choice>
+    <pkg-ref id="com.eyeofhorus.console" version="__VERSION__" onConclusion="none">eyeofhorus-component-__ARCH__.pkg</pkg-ref>
+</installer-gui-script>

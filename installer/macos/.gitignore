@@ -1,0 +1,8 @@
+# Build artifacts: never commit binaries, tarballs or packages.
+.cache/
+*.tar.gz
+*.tar.gz.sha256
+*.pkg
+*.pkg.sha256
+*.jar
+dist-installer/

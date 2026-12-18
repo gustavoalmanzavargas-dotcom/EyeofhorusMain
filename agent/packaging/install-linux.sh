@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
-# Offline/local install from the agent tarball: EOH_SERVER=... EOH_KEY=... sudo ./install.sh
+# Offline/local install from the agent tarball:
+#   EOH_SERVER=https://console EOH_KEY=eoh_reg_... sudo ./install.sh
 # (The console Deploy Agent one-liner does the same over HTTP.)
+# Self-contained: uses the Node.js runtime bundled in the tarball
+# (runtime/node/bin/node); a system Node >= 18 is only a fallback.
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${EOH_SERVER:?set EOH_SERVER to the console URL}"
 : "${EOH_KEY:?set EOH_KEY to the registration key from the console}"
-NODE_BIN="${EOH_NODE:-$(command -v node || true)}"
-[ -n "$NODE_BIN" ] || { echo "Node.js >=18 required" >&2; exit 2; }
+if [ -x "./runtime/node/bin/node" ]; then
+  NODE_BIN="$(pwd)/runtime/node/bin/node"
+else
+  NODE_BIN="${EOH_NODE:-$(command -v node || true)}"
+  [ -n "$NODE_BIN" ] || { echo "No bundled Node runtime and no system Node.js >=18 found" >&2; exit 2; }
+fi
 if [ "$(id -u)" = "0" ]; then INSTALL_DIR=/opt/eyeofhorus-agent; CONFIG_DIR=/etc/eyeofhorus-agent;
 else INSTALL_DIR="$HOME/.local/share/eyeofhorus-agent"; CONFIG_DIR="$HOME/.config/eyeofhorus-agent"; fi
 mkdir -p "$INSTALL_DIR/yara" "$CONFIG_DIR/state"
 cp eyeofhorus-agent.mjs "$INSTALL_DIR/"; cp yara/eyeofhorus.yar "$INSTALL_DIR/yara/"
+# Install the bundled runtime next to the daemon (service uses it directly).
+if [ -d "./runtime" ]; then
+  rm -rf "$INSTALL_DIR/runtime"
+  cp -R ./runtime "$INSTALL_DIR/runtime"
+  chmod 755 "$INSTALL_DIR/runtime/node/bin/node" 2>/dev/null || true
+  NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
+fi
 cat > "$CONFIG_DIR/config.json" <<EOF
 { "server": "$EOH_SERVER", "key": "$EOH_KEY", "installDir": "$INSTALL_DIR", "stateDir": "$CONFIG_DIR/state" }
 EOF

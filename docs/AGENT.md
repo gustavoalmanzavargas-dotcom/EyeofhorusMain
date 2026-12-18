@@ -19,14 +19,22 @@ Agents with its real hostname/OS/IP/version and starts heartbeating
   **not live-tested on a real Mac**; unsigned/un-notarized).
 - Windows: `EyeOfHorusAgent` service via the PowerShell installer
   (built/inspected; **not live-tested on real Windows**; unsigned).
-- Node.js ≥ 18 must exist on the host (Windows flow tries winget; Linux/
-  macOS flows stop with instructions). This is the honest current limit —
-  bundling a Node runtime per-OS is future packaging work.
+- **No pre-installed Node is required.** Offline packages bundle a pinned
+  Node.js 24.22.1 runtime (official nodejs.org artifact, SHA-256 verified
+  at build time) and the service/launchd/systemd unit runs it directly.
+  The console Deploy Agent one-liner uses a system Node >= 18 when present,
+  otherwise downloads the same pinned runtime from nodejs.org, verifies
+  its SHA-256 against the value pinned in the installer, and installs it
+  under the agent install dir (`runtime/node/`) before enrolling.
 
-Offline packages: `agent/packaging/build-linux-tarball.sh`,
-`build-linux-deb.sh` (Linux, live-tested), `eyeofhorus-agent.nsi`
-(Windows NSIS, inspected only), `build-macos-pkg.sh` (needs macOS +
-Developer ID to sign/notarize).
+Offline packages (all self-contained, bundled Node):
+`agent/packaging/build-linux-tarball.sh` (linux-x64/arm64) and
+`build-linux-deb.sh` (amd64/arm64; Linux live-tested),
+`build-windows-exe.sh` (Windows NSIS setup, inspected only, unsigned;
+`/S /SERVER=... /KEY=...` enrolls + creates the service),
+`build-macos-pkg.sh` (macos-arm64/x64 tarballs built/inspected anywhere;
+`.pkg` built on a Mac, unsigned/un-notarized until an Apple Developer ID
+is available).
 
 Local status UI (tray/desktop presence): `http://127.0.0.1:8917` —
 protection state, signature freshness, last scan, **Scan now**. Linux

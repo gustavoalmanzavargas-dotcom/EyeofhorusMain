@@ -1,0 +1,68 @@
+#!/bin/bash
+# Offline/local install from the macOS agent tarball:
+#   EOH_SERVER=https://console EOH_KEY=eoh_reg_... sudo ./install.sh
+# (The console Deploy Agent one-liner does the same over HTTP.)
+# Self-contained: uses the Node.js runtime bundled in the tarball
+# (runtime/node/bin/node); no Node installation needed on the Mac.
+# HONEST STATUS: built/inspected on Linux, not yet run on a real Mac;
+# unsigned/un-notarized (needs Apple Developer ID + notarization).
+set -eu
+cd "$(dirname "$0")"
+: "${EOH_SERVER:?set EOH_SERVER to the console URL}"
+: "${EOH_KEY:?set EOH_KEY to the registration key from the console}"
+if [ -x "./runtime/node/bin/node" ]; then
+  NODE_BIN="$(pwd)/runtime/node/bin/node"
+else
+  NODE_BIN="${EOH_NODE:-$(command -v node || true)}"
+  [ -n "$NODE_BIN" ] || { echo "No bundled Node runtime and no system Node.js >=18 found" >&2; exit 2; }
+fi
+if [ "$(id -u)" = "0" ]; then
+  INSTALL_DIR=/opt/eyeofhorus-agent
+  CONFIG_DIR="/Library/Application Support/EyeOfHorusAgent"
+else
+  INSTALL_DIR="$HOME/.local/share/eyeofhorus-agent"
+  CONFIG_DIR="$HOME/.config/eyeofhorus-agent"
+  echo "[!] Not root: user-prefix install; launchd/tamper protection is weaker. Re-run with sudo for a system daemon."
+fi
+mkdir -p "$INSTALL_DIR/yara" "$CONFIG_DIR/state"
+cp eyeofhorus-agent.mjs "$INSTALL_DIR/"; cp yara/eyeofhorus.yar "$INSTALL_DIR/yara/"
+if [ -d "./runtime" ]; then
+  rm -rf "$INSTALL_DIR/runtime"
+  cp -R ./runtime "$INSTALL_DIR/runtime"
+  chmod 755 "$INSTALL_DIR/runtime/node/bin/node" 2>/dev/null || true
+  NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
+fi
+if command -v xattr >/dev/null 2>&1; then
+  xattr -dr com.apple.quarantine "$INSTALL_DIR" >/dev/null 2>&1 || true
+fi
+cat > "$CONFIG_DIR/config.json" <<EOF
+{ "server": "$EOH_SERVER", "key": "$EOH_KEY", "installDir": "$INSTALL_DIR", "stateDir": "$CONFIG_DIR/state" }
+EOF
+chmod 600 "$CONFIG_DIR/config.json"
+"$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" enroll --config "$CONFIG_DIR/config.json"
+if [ "$(id -u)" = "0" ]; then
+  cat > /Library/LaunchDaemons/com.eyeofhorus.agent.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.eyeofhorus.agent</string>
+  <key>ProgramArguments</key><array>
+    <string>$NODE_BIN</string>
+    <string>$INSTALL_DIR/eyeofhorus-agent.mjs</string>
+    <string>run</string><string>--config</string><string>$CONFIG_DIR/config.json</string>
+  </array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/var/log/eyeofhorus-agent.log</string>
+  <key>StandardErrorPath</key><string>/var/log/eyeofhorus-agent.log</string>
+</dict></plist>
+EOF
+  chmod 644 /Library/LaunchDaemons/com.eyeofhorus.agent.plist
+  chown root:wheel /Library/LaunchDaemons/com.eyeofhorus.agent.plist
+  launchctl bootout system/com.eyeofhorus.agent 2>/dev/null || true
+  launchctl bootstrap system /Library/LaunchDaemons/com.eyeofhorus.agent.plist
+  echo "launchd daemon com.eyeofhorus.agent loaded"
+else
+  nohup "$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" run --config "$CONFIG_DIR/config.json" >>"$CONFIG_DIR/agent.log" 2>&1 &
+  echo "agent started in background (pid $!)"
+fi
+echo "Status UI: http://127.0.0.1:8917 — uninstall only from the web console (tamper lock)"

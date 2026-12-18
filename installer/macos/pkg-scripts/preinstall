@@ -1,0 +1,10 @@
+#!/bin/bash
+# Eyeofhorus .pkg preinstall: stop a previous install before the payload
+# replaces program files. Data/config are never touched here.
+set -u
+if [ -x /Library/Eyeofhorus/bin/eyeofhorusctl ] && [ -f /Library/Eyeofhorus/.install.conf ]; then
+  /Library/Eyeofhorus/bin/eyeofhorusctl stop >/dev/null 2>&1 || true
+fi
+launchctl bootout system/com.eyeofhorus.console >/dev/null 2>&1 || true
+launchctl bootout system/com.eyeofhorus.postgres >/dev/null 2>&1 || true
+exit 0

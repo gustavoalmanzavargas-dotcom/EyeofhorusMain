@@ -1,0 +1,10 @@
+#!/bin/bash
+# Eyeofhorus .pkg postinstall: program files are already in
+# /Library/Eyeofhorus (payload). Set up the service user, bundled
+# PostgreSQL cluster, generated secrets, first admin account and launchd
+# daemons, then start everything. There is no terminal in a .pkg install,
+# so the generated first-admin password is written (mode 600) to
+# /Library/Application Support/Eyeofhorus/etc/FIRST-RUN-ADMIN.txt --
+# sign in at http://localhost:3000 and delete that file.
+set -eu
+exec /bin/bash /Library/Eyeofhorus/install.sh --already-installed --from-pkg

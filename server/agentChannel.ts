@@ -315,14 +315,6 @@ SERVER_URL="\${EOH_SERVER:-http://localhost:3000}"
 REG_KEY="\${EOH_KEY:-}"
 SERVER_URL="\${SERVER_URL%/}"
 if [ -z "$REG_KEY" ]; then echo "[!] EOH_KEY (registration key) is required" >&2; exit 2; fi
-NODE_BIN="\${EOH_NODE:-$(command -v node || true)}"
-if [ -z "$NODE_BIN" ]; then
-  echo "[!] Node.js >= 18 is required and was not found." >&2
-  echo "    Install it (e.g. https://nodejs.org) or set EOH_NODE=/path/to/node, then re-run." >&2
-  exit 2
-fi
-NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
-if [ "$NODE_MAJOR" -lt 18 ]; then echo "[!] Node.js >= 18 required (found $("$NODE_BIN" --version))" >&2; exit 2; fi
 
 OS_NAME="$(uname -s)"
 if [ "$(id -u)" = "0" ]; then
@@ -334,6 +326,54 @@ else
   echo "[!] Not root: installing to user prefix. Service/tamper protection is weaker; re-run with sudo for a system service."
 fi
 mkdir -p "$INSTALL_DIR/yara" "$CONFIG_DIR/state"
+
+# Self-contained runtime: prefer EOH_NODE, then a previously bundled
+# runtime, then a system Node >= 18; otherwise download the pinned
+# Node.js runtime from nodejs.org, verify its SHA-256 against the
+# official SHASUMS256.txt value pinned here, and install it under
+# $INSTALL_DIR/runtime so the endpoint needs no pre-installed Node.
+NODE_BIN="\${EOH_NODE:-}"
+if [ -z "$NODE_BIN" ] && [ -x "$INSTALL_DIR/runtime/node/bin/node" ]; then
+  NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
+fi
+if [ -z "$NODE_BIN" ]; then
+  SYS_NODE="$(command -v node || true)"
+  if [ -n "$SYS_NODE" ] && [ "$("$SYS_NODE" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 18 ]; then
+    NODE_BIN="$SYS_NODE"
+  fi
+fi
+if [ -z "$NODE_BIN" ]; then
+  NODE_VERSION="24.22.1"
+  case "$OS_NAME/$(uname -m)" in
+    Linux/x86_64)  NODE_PLAT="linux-x64";    NODE_SHA="eb6728e77c576a35162c122c45ccadf224d89ff00abc8dae46cc2897c6002d7c" ;;
+    Linux/aarch64|Linux/arm64) NODE_PLAT="linux-arm64"; NODE_SHA="33c37be234ba8bee041961047b19160f4d7d0f164e8e246f78bdd10feff148b3" ;;
+    Darwin/arm64)  NODE_PLAT="darwin-arm64"; NODE_SHA="89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7" ;;
+    Darwin/x86_64) NODE_PLAT="darwin-x64";   NODE_SHA="d132557e7ee2b85af08b0c8c34338e65c6430f2238d01f727728ef42dc83b035" ;;
+    *) echo "[!] No bundled Node runtime for $OS_NAME/$(uname -m); install Node.js >= 18 or set EOH_NODE=/path/to/node" >&2; exit 2 ;;
+  esac
+  echo "[+] No Node.js >= 18 found; downloading pinned Node $NODE_VERSION ($NODE_PLAT) runtime"
+  NODE_TMP="$(mktemp -d)"
+  curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-$NODE_PLAT.tar.gz" -o "$NODE_TMP/node.tar.gz"
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "$NODE_SHA  $NODE_TMP/node.tar.gz" | sha256sum -c - >/dev/null
+  elif command -v shasum >/dev/null 2>&1; then
+    echo "$NODE_SHA  $NODE_TMP/node.tar.gz" | shasum -a 256 -c - >/dev/null
+  else
+    echo "[!] Neither sha256sum nor shasum found; cannot verify Node runtime. Install Node.js >= 18 manually." >&2; exit 2
+  fi
+  mkdir -p "$INSTALL_DIR/runtime/node/bin" "$NODE_TMP/extract"
+  # Extract only the runtime binary + licence (full tarball is ~400MB).
+  tar -xzf "$NODE_TMP/node.tar.gz" -C "$NODE_TMP/extract" --strip-components=1 \
+    "node-v$NODE_VERSION-$NODE_PLAT/bin/node" "node-v$NODE_VERSION-$NODE_PLAT/LICENSE"
+  cp "$NODE_TMP/extract/bin/node" "$INSTALL_DIR/runtime/node/bin/node"
+  cp "$NODE_TMP/extract/LICENSE" "$INSTALL_DIR/runtime/node/LICENSE" || true
+  chmod 755 "$INSTALL_DIR/runtime/node/bin/node"
+  rm -rf "$NODE_TMP"
+  NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
+  echo "[+] Bundled Node runtime installed: $("$NODE_BIN" --version) at $NODE_BIN"
+fi
+NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
+if [ "$NODE_MAJOR" -lt 18 ]; then echo "[!] Node.js >= 18 required (found $("$NODE_BIN" --version))" >&2; exit 2; fi
 echo "[+] Downloading agent daemon from $SERVER_URL"
 curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/eyeofhorus-agent.mjs" -o "$INSTALL_DIR/eyeofhorus-agent.mjs"
 curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/yara/eyeofhorus.yar" -o "$INSTALL_DIR/yara/eyeofhorus.yar" || true
@@ -441,16 +481,36 @@ $Server = $Server.TrimEnd('/')
 if (-not $RegistrationKey) { throw "RegistrationKey is required" }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Warning "Not elevated: service install will fail. Re-run PowerShell as Administrator." }
-$node = (Get-Command node -ErrorAction SilentlyContinue).Source
-if (-not $node) {
-    Write-Host "[+] Node.js not found; attempting winget install of Node.js LTS"
-    winget install --id OpenJS.NodeJS.LTS --silent --accept-package-agreements --accept-source-agreements
-    $node = "$env:ProgramFiles\\nodejs\\node.exe"
-}
-if (-not (Test-Path $node)) { throw "Node.js >= 18 is required; install from https://nodejs.org and re-run" }
 $installDir = "$env:ProgramFiles\\EyeOfHorusAgent"
 $configDir = "$env:ProgramData\\EyeOfHorusAgent"
 New-Item -ItemType Directory -Force -Path "$installDir\\yara", "$configDir\\state" | Out-Null
+# Self-contained runtime: prefer a previously bundled runtime, then a
+# system Node >= 18; otherwise download the pinned Node.js runtime from
+# nodejs.org, verify its SHA-256 (official SHASUMS256.txt value pinned
+# here), and install it under $installDir\\runtime.
+$node = "$installDir\\runtime\\node\\node.exe"
+if (-not (Test-Path $node)) {
+    $sysNode = (Get-Command node -ErrorAction SilentlyContinue).Source
+    if ($sysNode -and [int](& $sysNode -p "process.versions.node.split('.')[0]") -ge 18) {
+        $node = $sysNode
+    } else {
+        $nodeVersion = "24.22.1"
+        $nodeSha = "d2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5"
+        Write-Host "[+] No Node.js >= 18 found; downloading pinned Node $nodeVersion (win-x64) runtime"
+        $nodeZip = Join-Path $env:TEMP "node-v$nodeVersion-win-x64.zip"
+        Invoke-WebRequest -Uri "https://nodejs.org/dist/v$nodeVersion/node-v$nodeVersion-win-x64.zip" -OutFile $nodeZip
+        $actual = (Get-FileHash -Algorithm SHA256 $nodeZip).Hash.ToLower()
+        if ($actual -ne $nodeSha) { throw "Node runtime checksum mismatch (expected $nodeSha, got $actual); refusing to install" }
+        $nodeExtract = Join-Path $env:TEMP "eyeofhorus-node-extract"
+        Expand-Archive -Force -Path $nodeZip -DestinationPath $nodeExtract
+        New-Item -ItemType Directory -Force -Path "$installDir\\runtime\\node" | Out-Null
+        Copy-Item "$nodeExtract\\node-v$nodeVersion-win-x64\\node.exe" "$installDir\\runtime\\node\\node.exe" -Force
+        Copy-Item "$nodeExtract\\node-v$nodeVersion-win-x64\\LICENSE" "$installDir\\runtime\\node\\LICENSE" -Force
+        $node = "$installDir\\runtime\\node\\node.exe"
+        Write-Host "[+] Bundled Node runtime installed: $(& $node --version) at $node"
+    }
+}
+if (-not (Test-Path $node)) { throw "Node.js runtime unavailable; install Node.js >= 18 from https://nodejs.org and re-run" }
 Write-Host "[+] Downloading agent daemon from $Server"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/eyeofhorus-agent.mjs" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-agent.mjs"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/yara/eyeofhorus.yar" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\yara\\eyeofhorus.yar"
