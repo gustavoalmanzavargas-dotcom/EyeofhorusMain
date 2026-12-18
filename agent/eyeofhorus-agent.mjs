@@ -123,6 +123,7 @@ function loadConfig(args) {
     updateServerUrl: (args['update-server'] || cfg.updateServerUrl || process.env.EOH_UPDATE_SERVER || '').replace(/\/+$/, ''),
     updateChannel: cfg.updateChannel || 'stable',
     updatePublicKeyPem: cfg.updatePublicKeyPem || process.env.EOH_UPDATE_PUBLIC_KEY_PEM || '',
+    updateToken: cfg.updateToken || process.env.EOH_UPDATE_TOKEN || '',
     updateCheckHours: Number(cfg.updateCheckHours ?? 6),
     configPath: cfg.configPath || configPath,
   };
@@ -3469,10 +3470,18 @@ function compareVersions(a, b) {
   }
   return 0;
 }
-// Canonical signed bytes; keep in sync with server/agentUpdates.ts.
+// Canonical signed bytes; keep in sync with server/agentUpdates.ts and
+// update-server/server.mjs. A signed rollback manifest adds rollback:true
+// to the signed bytes, so an unsigned/old manifest can never force a
+// downgrade (older agents fail verification on it — fail-closed).
 function canonicalManifest(m) {
-  return JSON.stringify({ version: m.version, channel: m.channel, url: m.url,
-    sha256: m.sha256, releasedAt: m.releasedAt });
+  const o = { version: m.version, channel: m.channel, url: m.url,
+    sha256: m.sha256, releasedAt: m.releasedAt };
+  if (m.rollback) o.rollback = true;
+  return JSON.stringify(o);
+}
+function updateHeaders(cfg) {
+  return cfg.updateToken ? { 'x-update-token': cfg.updateToken } : {};
 }
 function verifyManifest(manifest, publicKeyPem) {
   try {
@@ -3493,6 +3502,15 @@ async function reportUpdate(cfg, report) {
   if (cfg.agentId && cfg.key && !String(cfg.key).startsWith('eoh_bind_')) {
     await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/update-report`,
       { fromVersion: AGENT_VERSION, channel: cfg.updateChannel, ...report }).catch(() => {});
+  }
+  // Also report to the separate update server: its health gate auto-halts
+  // a rollout whose failure rate crosses the release threshold.
+  if (cfg.updateServerUrl) {
+    await fetch(`${cfg.updateServerUrl}/report`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...updateHeaders(cfg) },
+      body: JSON.stringify({ agentId: cfg.agentId || '', instanceId: cfg.instanceId || '',
+        fromVersion: AGENT_VERSION, channel: cfg.updateChannel, ...report }),
+      signal: AbortSignal.timeout(15000) }).catch(() => {});
   }
   return report;
 }
@@ -3530,7 +3548,7 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
   const qs = new URLSearchParams({ channel: cfg.updateChannel, currentVersion: AGENT_VERSION,
     agentId: cfg.agentId || '', instanceId: cfg.instanceId || '' });
   const res = await fetch(`${cfg.updateServerUrl}/manifest?${qs}`,
-    { signal: AbortSignal.timeout(30000) });
+    { headers: updateHeaders(cfg), signal: AbortSignal.timeout(30000) });
   if (res.status === 204 || res.status === 404)
     return reportUpdate(cfg, { state: 'up-to-date', detail: `No manifest on channel ${cfg.updateChannel}.` });
   if (!res.ok) throw new Error(`update server manifest HTTP ${res.status}`);
@@ -3540,7 +3558,11 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
     return reportUpdate(cfg, { state: 'refused', signatureValid: false,
       toVersion: manifest.version || null,
       detail: 'Manifest Ed25519 signature INVALID; update refused, nothing downloaded or applied.' });
-  const isRollbackTarget = forceVersion && manifest.version === forceVersion;
+  const isRollbackTarget = (forceVersion && manifest.version === forceVersion) ||
+    (manifest.rollback === true && compareVersions(manifest.version, AGENT_VERSION) < 0);
+  if (manifest.rollback === true && manifest.version === AGENT_VERSION)
+    return reportUpdate(cfg, { state: 'up-to-date', signatureValid: true,
+      toVersion: manifest.version, detail: `Already on rollback target ${manifest.version}.` });
   if (!isRollbackTarget && compareVersions(manifest.version, AGENT_VERSION) <= 0)
     return reportUpdate(cfg, { state: 'up-to-date', signatureValid: true,
       toVersion: manifest.version, detail: `Manifest ${manifest.version} is not newer than ${AGENT_VERSION}.` });
@@ -3549,7 +3571,8 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
       toVersion: manifest.version, detail: `Signed update ${manifest.version} available on ${manifest.channel}.` });
   // Download + hash-verify + syntax-check the staged build before touching SELF.
   const artifactUrl = new URL(manifest.url, `${cfg.updateServerUrl}/`).toString();
-  const dl = await fetch(artifactUrl, { signal: AbortSignal.timeout(120000) });
+  const dl = await fetch(artifactUrl,
+    { headers: updateHeaders(cfg), signal: AbortSignal.timeout(120000) });
   if (!dl.ok) throw new Error(`artifact download HTTP ${dl.status}`);
   const bytes = Buffer.from(await dl.arrayBuffer());
   const sha = crypto.createHash('sha256').update(bytes).digest('hex');
@@ -3571,9 +3594,10 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
   writeJson(path.join(backupDir, 'backup.json'),
     { version: AGENT_VERSION, backedUpAt: new Date().toISOString() });
   fs.copyFileSync(staged, SELF);
-  const report = await reportUpdate(cfg, { state: 'applied', signatureValid: true,
-    toVersion: manifest.version,
-    detail: `Updated ${AGENT_VERSION} -> ${manifest.version} (signed manifest + SHA-256 verified); previous build backed up for rollback.` });
+  const report = await reportUpdate(cfg, {
+    state: isRollbackTarget && manifest.rollback ? 'rolled-back' : 'applied',
+    signatureValid: true, toVersion: manifest.version,
+    detail: `${isRollbackTarget && manifest.rollback ? 'Rolled back' : 'Updated'} ${AGENT_VERSION} -> ${manifest.version} (signed manifest + SHA-256 verified); previous build backed up for rollback.` });
   scheduleRestart(cfg, `update to ${manifest.version}`);
   return report;
 }
