@@ -519,7 +519,20 @@ export interface AttackDiscoveryStory {
     endpoints: string[];
     servers: string[];
     ips: string[];
+    domains?: string[];
+    hashes?: string[];
+    indicators?: string[];
   };
+  alertIds?: string[];
+  tacticProgression?: string[];
+  correlation?: {
+    windowHours: number; edgeCount: number; averageLinkScore: number;
+    sharedEntityTypes: number;
+    edges: { fromAlertId: string; toAlertId: string; score: number;
+      shared: { key: string; type: string; label: string }[];
+      reasons: string[]; timeDeltaMinutes: number | null }[];
+  };
+  method?: string;
   stages: {
     stageNumber: number;
     tactic: string;

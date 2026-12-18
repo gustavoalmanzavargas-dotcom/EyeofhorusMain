@@ -894,6 +894,11 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
     agentId: event.agentId || '', agentName: event.agentName || event.host?.name || '',
     agent: event.agentName || event.host?.name || '',
     user: event.user?.name || '', srcip: event.source_ip || '',
+    // Correlation entities carried from the normalized event (real reported
+    // values only) so incident-graph/attack-story linking can use them.
+    dstip: event.destination?.ip || '', domain: event.destination?.domain || '',
+    hash: event.file?.hash || '', processName: event.process?.name || '',
+    filePath: event.file?.path || '', eventTimestamp: event.timestamp || createdAt,
     indicator: event.threat?.indicator || '',
     technique: mitre.technique, tactic: mitre.tactic, Mitre: mitre.technique,
     description: event.message || ruleInfo.description || '',
@@ -3683,12 +3688,30 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   // =========================================================================
   // 66. ATTACK DISCOVERY & 67. ML SECURITY ANALYTICS
   // =========================================================================
+  // Correlation window/limit are operator-tunable within hard bounds;
+  // invalid values are a 400, never silently reinterpreted.
+  const correlationOpts = (req: any, res: any) => {
+    const opts: any = {};
+    for (const [param, key, lo, hi] of [['windowHours', 'windowHours', 1, 720],
+      ['limit', 'limit', 1, 1000], ['minLevel', 'minLevel', 0, 15]] as any[]) {
+      if (req.query[param] === undefined) continue;
+      const n = Number(req.query[param]);
+      if (!Number.isFinite(n) || n < lo || n > hi) {
+        res.status(400).json({ error: `${param} must be a number between ${lo} and ${hi}` });
+        return null;
+      }
+      opts[key] = n;
+    }
+    return opts;
+  };
   app.get('/api/attack-discovery', (req: any, res) => {
-    const stories = attackStories(scoped(req, securityAlerts), attackDiscoveryStories);
+    const opts = correlationOpts(req, res); if (!opts) return;
+    const stories = attackStories(scoped(req, securityAlerts), attackDiscoveryStories, opts);
     res.json(stories);
   });
   app.get('/api/incident-graph', (req: any, res) => {
-    res.json(incidentGraph(scoped(req, securityAlerts)));
+    const opts = correlationOpts(req, res); if (!opts) return;
+    res.json(incidentGraph(scoped(req, securityAlerts), opts));
   });
 
   app.post('/api/attack-discovery/:id/contain', (req: any, res) => {
@@ -3711,7 +3734,17 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       alert.status = 'Acknowledged'; alert.acknowledgedBy = req.auth?.email || '';
       alert.acknowledgedAt = createdAt; alert.caseId = c.id;
     }
-    story.status = 'Investigating';
+    story.status = 'Contained';
+    // Persist the contained story (status + alert membership) so it
+    // survives restarts and cluster growth; attackStories() matches a
+    // stored story by id or overlapping alerts and keeps its status.
+    const storedIdx = (attackDiscoveryStories as any[]).findIndex((s) =>
+      s && (s.id === story.id ||
+        (Array.isArray(s.alertIds) && s.alertIds.some((x: string) => story.alertIds.includes(x)))));
+    const stored = { ...story, containedAt: createdAt, containedBy: req.auth?.email || '',
+      caseId: c.id, instanceId: c.instanceId };
+    if (storedIdx >= 0) (attackDiscoveryStories as any[])[storedIdx] = stored;
+    else (attackDiscoveryStories as any[]).unshift(stored);
     audit(req, 'attack-discovery.contain', story.id);
     res.json({ success: true, story, case: c, endpointIsolation: {
       performed: false, configured: false,
