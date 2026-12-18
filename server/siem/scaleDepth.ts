@@ -80,19 +80,54 @@ const EXPORT_NOTE =
   'Load this file with the firewall\'s own alias/URL-table scheduler or apply the script on the host; ' +
   'enforcement happens there, not in Eyeofhorus.';
 
+// Address ranges behind classifyNonPublicIp(), for overlap tests: a
+// CIDR whose network address is public can still cover private space
+// (e.g. 45.0.0.0/1 covers 10.0.0.0/8), and a CIDR can cover a
+// whitelisted host without equalling it. Both must be excluded whole --
+// an IP firewall set cannot carve holes out of a prefix.
+const NON_PUBLIC_RANGES: Array<[string, number, string]> = [
+  ['10.0.0.0', 8, 'private'], ['172.16.0.0', 12, 'private'],
+  ['192.168.0.0', 16, 'private'], ['127.0.0.0', 8, 'loopback'],
+  ['169.254.0.0', 16, 'link-local'], ['100.64.0.0', 10, 'cgnat'],
+  ['192.0.2.0', 24, 'documentation'], ['198.51.100.0', 24, 'documentation'],
+  ['203.0.113.0', 24, 'documentation'], ['198.18.0.0', 15, 'benchmark'],
+  ['224.0.0.0', 4, 'multicast'], ['240.0.0.0', 4, 'reserved'],
+  ['0.0.0.0', 8, 'reserved'],
+];
+function ipRange(value: string): { start: number; end: number } | null {
+  const cidr = parseCidr(value);
+  if (cidr) {
+    const size = 2 ** (32 - cidr.bits);
+    const start = Math.floor((ipv4ToInt(cidr.network) || 0) / size) * size;
+    return { start, end: start + size - 1 };
+  }
+  const n = ipv4ToInt(value);
+  return n === null ? null : { start: n, end: n };
+}
+const rangesOverlap = (a: { start: number; end: number }, b: { start: number; end: number }) =>
+  a.start <= b.end && b.start <= a.end;
+
 /**
  * Render IP/CIDR indicators as a firewall blocklist. Non-IP indicators
  * (domain/url/hash/cve) cannot be enforced by an IP firewall and are
  * reported in `skipped`, never silently dropped. Whitelisted and (by
  * default) non-public addresses are excluded so an export cannot lock
- * out the LAN or the operator's own jump host.
+ * out the LAN or the operator's own jump host. Exclusion is by range
+ * overlap, not string equality: a CIDR covering a whitelisted host or
+ * any non-public range is skipped whole.
  */
 export function buildFirewallBlocklist(
   entries: BlocklistEntry[], format: FirewallFormat,
   opts: { whitelist?: string[]; excludeNonPublic?: boolean; generatedAt?: string; instanceId?: string } = {},
 ): BlocklistExport {
   const generatedAt = opts.generatedAt || new Date().toISOString();
-  const whitelist = new Set((opts.whitelist || []).map((v) => String(v).trim()));
+  const whitelistRanges = (opts.whitelist || [])
+    .map((v) => String(v).trim()).filter(Boolean)
+    .map((v) => ({ value: v, range: ipRange(v) }))
+    .filter((w): w is { value: string; range: { start: number; end: number } } => !!w.range);
+  const nonPublicRanges = NON_PUBLIC_RANGES.map(([net, bits, scope]) => ({
+    scope, range: ipRange(`${net}/${bits}`)!,
+  }));
   const excludeNonPublic = opts.excludeNonPublic !== false;
   const skipped: BlocklistExport['skipped'] = [];
   const seen = new Set<string>();
@@ -106,11 +141,21 @@ export function buildFirewallBlocklist(
     const cidr = e.type === 'cidr' ? parseCidr(value) : null;
     if (e.type === 'ip' && !isValidIpv4(value)) { skipped.push({ value, type: e.type, reason: 'invalid IPv4 address' }); continue; }
     if (e.type === 'cidr' && !cidr) { skipped.push({ value, type: e.type, reason: 'invalid CIDR' }); continue; }
-    if (whitelist.has(value)) { skipped.push({ value, type: e.type, reason: 'on the instance whitelist' }); continue; }
-    const probeIp = cidr ? cidr.network : value;
-    if (excludeNonPublic && classifyNonPublicIp(probeIp)) {
-      skipped.push({ value, type: e.type, reason: `non-public range (${classifyNonPublicIp(probeIp)!.scope}) excluded by default` });
+    const range = ipRange(value)!;
+    const whitelisted = whitelistRanges.find((w) => rangesOverlap(range, w.range));
+    if (whitelisted) {
+      skipped.push({ value, type: e.type,
+        reason: whitelisted.value === value ? 'on the instance whitelist'
+          : `covers whitelisted ${whitelisted.value} (prefix cannot carve it out)` });
       continue;
+    }
+    if (excludeNonPublic) {
+      const nonPublic = nonPublicRanges.find((r) => rangesOverlap(range, r.range));
+      if (nonPublic) {
+        skipped.push({ value, type: e.type,
+          reason: `overlaps non-public range (${nonPublic.scope}) excluded by default` });
+        continue;
+      }
     }
     if (seen.has(value)) continue;
     seen.add(value);

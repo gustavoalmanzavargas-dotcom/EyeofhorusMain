@@ -118,6 +118,10 @@ import {
   agentKeyMatches, hashAgentKeyInPlace, stripProtected, sanitizeValue,
   createInstanceId, xmlEscape, regexSafetyError, MAX_BATCH,
 } from './server/security';
+import {
+  registerBlocklistFeedRoutes, getBlocklistFeedState, setBlocklistFeedState,
+  clearBlocklistFeedTokens,
+} from './server/blocklistFeed';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -516,6 +520,7 @@ function snapshotState(): StateSnapshot {
       ingestionCounters,
       agentChannel: serializeAgentChannel(),
       neural: getNeuralState(),
+      blocklistFeed: getBlocklistFeedState(),
     },
   };
 }
@@ -645,6 +650,7 @@ function applyState(snapshot: StateSnapshot) {
   }
   if (kv.agentChannel) restoreAgentChannel(kv.agentChannel);
   if (kv.neural) setNeuralState(kv.neural);
+  if (kv.blocklistFeed) setBlocklistFeedState(kv.blocklistFeed);
 }
 
 /** Write the current in-memory state through to the database. */
@@ -710,7 +716,7 @@ const scoped = (req: any, list: any[]) => list.filter((r) => inScope(req, r));
 function audit(req: any, action: string, detail = '') {
   auditLog.unshift({
     id: `audit-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
-    actor: req?.auth?.email || (req?.auth?.apiKey ? `api-key:${req.auth.apiKeyName || ''}` : req?.auth?.agent ? 'agent' : 'system'),
+    actor: req?.auth?.email || (req?.auth?.feedToken ? `blocklist-feed:${req.auth.feedTokenName || req.auth.feedTokenId || ''}` : req?.auth?.apiKey ? `api-key:${req.auth.apiKeyName || ''}` : req?.auth?.agent ? 'agent' : 'system'),
     role: req?.auth?.role || '', action, detail,
     method: req?.method || '', path: req?.path || '', instanceId: req?.instanceId || 'default',
   });
@@ -1390,6 +1396,11 @@ async function startServer() {
     // (HMAC-signed master request) authenticate inside server/platform.ts.
     if (req.method === 'POST' && req.path === '/billing/stripe/webhook') return next();
     if (req.method === 'GET' && req.path === '/federation/summary') return next();
+    // Signed blocklist feed: the per-instance feed token is the
+    // credential (verified inside server/blocklistFeed.ts). Management
+    // routes under /perimeter/blocklist/feeds stay operator+admin only.
+    if (req.method === 'GET' && (req.path === '/perimeter/blocklist/feed' ||
+        req.path.startsWith('/perimeter/blocklist/feed/'))) return next();
 
     // --- Strict credential separation (Workstream E) ---
     // Binding tokens + the shared enrollment key are ENROLLMENT/INSTALLER
@@ -1531,7 +1542,8 @@ async function startServer() {
         path.startsWith('/archive/messages') || path === '/compliance/export.csv' ||
         path === '/compliance/evidence.zip' ||
         path.startsWith('/compliance/docs/') ||
-        path === '/perimeter/blocklist/export' ||
+        path === '/perimeter/blocklist/export' || path.startsWith('/perimeter/blocklist/feeds') ||
+        path.startsWith('/perimeter/blocklist/signing-key') ||
         path === '/suites/billing-export' || path.startsWith('/master/licenses') ||
         path.startsWith('/billing/') || path.startsWith('/federation/') ||
         path.startsWith('/audit-log/')))
@@ -1547,7 +1559,8 @@ async function startServer() {
           (path.startsWith('/billing/') && method !== 'GET') ||
           ((path.startsWith('/users') || path.startsWith('/roles') || path.startsWith('/policies')) &&
             !(method === 'GET' && req.auth.permissions?.includes('read:users'))) ||
-          path.startsWith('/api-keys') ||
+          path.startsWith('/api-keys') || path.startsWith('/perimeter/blocklist/feeds') ||
+          path === '/perimeter/blocklist/signing-key/rotate' ||
           (path.startsWith('/instances') && method !== 'GET') ||
           path === '/config' || path === '/integrations' ||
           (path === '/branding' && method !== 'GET') ||
@@ -1715,6 +1728,7 @@ async function startServer() {
     inventories = {};
     clearComplianceState();
     resetAgentChannel();
+    clearBlocklistFeedTokens();
     clearNeuralState();
     for (const collection of [hscEvents, hqlSavedQueries, timelineItems, entityProfiles,
       detectionRules, suppressionRules, securityExceptions, eventFilters, liveQueryPacks,
@@ -2306,9 +2320,14 @@ async function startServer() {
       blacklistEntries: lists.blacklist.length,
       whitelistEntries: lists.whitelist.length,
       exportUrl: '/api/perimeter/blocklist/export?format=pfsense&source=both',
+      feedUrl: '/api/perimeter/blocklist/feed/pfsense',
+      feedNote: 'Auto-pollable signed feed: issue a per-instance feed token ' +
+        '(POST /api/perimeter/blocklist/feeds, admin) and point the firewall alias/URL-table ' +
+        'scheduler at the feed URL. Responses carry ETag/Last-Modified for conditional GET ' +
+        'and an Ed25519 signature header; see docs/BLOCKLIST_FEED.md.',
       note: 'Export-only: no live pfSense/OPNsense/iptables/nftables push exists. ' +
-        'Point the firewall alias/URL-table scheduler at the export (with an operator session) ' +
-        'or download and apply it; enforcement happens on the firewall/host.',
+        'Point the firewall alias/URL-table scheduler at the signed feed (feed token) ' +
+        'or download the export and apply it; enforcement happens on the firewall/host.',
     });
   });
   app.get('/api/perimeter/blocklist/export', async (req: any, res) => {
@@ -2345,6 +2364,11 @@ async function startServer() {
     res.setHeader('X-Blocklist-Included', String(out.included));
     res.setHeader('X-Blocklist-Skipped', String(out.skipped.length));
     res.send(out.content);
+  });
+  // Signed auto-pollable feed + token management (server/blocklistFeed.ts).
+  registerBlocklistFeedRoutes(app, {
+    audit, scheduleSaveState, ipListsFor,
+    instanceExists: (id: string) => instances.some((i) => i.id === id),
   });
 
   // GeoIP: operator-triggered keyless lookup (ip-api.com) + local
