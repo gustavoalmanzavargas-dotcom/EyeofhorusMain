@@ -132,3 +132,21 @@ export async function exchangeSsoCode(code: string): Promise<OperatorUser> {
     return data.user;
   }
 }
+
+/** LDAP/LDAPS directory sign-in: whether configured, and its label. */
+export async function fetchLdapStatus(): Promise<{ configured: boolean; providerName: string | null }> {
+  try {
+    const res = await fetch('/api/auth/ldap/status');
+    if (!res.ok) return { configured: false, providerName: null };
+    return await res.json();
+  } catch {
+    return { configured: false, providerName: null };
+  }
+}
+
+/** Sign in with directory (LDAP/LDAPS/AD) credentials. */
+export async function loginLdap(username: string, password: string): Promise<OperatorUser> {
+  const data = await authRequest('/api/auth/ldap/login', { username, password });
+  storeSession(data.token, data.user);
+  return data.user;
+}

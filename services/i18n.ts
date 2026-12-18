@@ -148,6 +148,8 @@ const ES: Record<string, string> = {
   'Security operations console': 'Consola de operaciones de seguridad',
   'Operator Sign In': 'Iniciar sesión',
   'Sign in with': 'Iniciar sesión con',
+  'Directory Username or Email': 'Usuario del directorio o correo electrónico',
+  'Use local account': 'Usar cuenta local',
   'Search IP, malware, country, org…': 'Buscar IP, malware, país, organización…',
   'Feed source contains…': 'La fuente contiene…',
   'Min confidence': 'Confianza mínima',
