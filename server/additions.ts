@@ -14,6 +14,7 @@ import {
 } from './additionsShared';
 import { registerAdditionsMore } from './additionsMore';
 import { safeFetch, readBodyCapped, assertOutboundUrl, safeMapKey, sanitizeValue } from './security';
+import { pollIdentityConnector, pollMissingFields } from './identityPoll';
 
 async function queueAndWait(agent: any, type: string, params: any, waitSec: any, createdBy = '') {
   const cmd = queueCommand(getCtx(), agent, type, params, createdBy);
@@ -197,24 +198,43 @@ function registerCanary(app: any) {
 // Identity monitoring (AD / Microsoft 365 / generic)
 // ---------------------------------------------------------------------------
 const PRIV_TYPES = ['role_grant', 'group_add_admin', 'privilege_escalation', 'admin_granted', 'add_member_admin'];
+// Identity risk scoring: each detection adds points to the user's decaying
+// risk score (7-day half-life, cap 100). Points are explainable -- every
+// factor is recorded with rule + timestamp on the user record.
+export const IDENTITY_RISK_POINTS: Record<string, number> = {
+  'Impossible Travel': 40, 'Impossible Travel (country change)': 35,
+  'Privilege Escalation': 35, 'MFA Disabled': 35, 'DCSync': 45,
+  'Success After Brute Force': 40, 'Identity Brute Force': 25,
+  'Password Spray': 30, 'Kerberoasting': 30, 'Token Replay': 40,
+  'OAuth Consent Grant': 30, 'Mailbox Forwarding Rule': 30,
+  'Service Principal Credential Added': 35, 'Suspicious Login': 30,
+  'MFA Fatigue': 25, 'MFA Not Used': 20, 'Dormant Account Sign-in': 20,
+  'Account Lockout': 15, 'New Country Sign-in': 10, 'New Device Sign-in': 10,
+  'Off-Hours Sign-in': 8, 'New Identity Created': 5, 'Password Reset': 10,
+};
+export function identityRiskLevel(score: number): string {
+  return score >= 75 ? 'critical' : score >= 50 ? 'high' : score >= 25 ? 'medium' : 'low';
+}
 function connectorStatus(c: any): string {
   if (c.mode === 'poll') {
-    const cfg = c.config || {};
-    const missing = ['tenantId', 'clientId', 'clientSecret'].filter((k) => !cfg[k]);
-    return missing.length ? `needs-credentials (missing ${missing.join(', ')})` : 'configured (poll credentials present; ingestion via webhook/syslog until Graph/AD polling is wired with these credentials)';
+    const missing = pollMissingFields(c);
+    if (missing.length) return `needs-credentials (missing ${missing.join(', ')})`;
+    if (c.lastPollError) return `poll error: ${c.lastPollError}`;
+    return c.lastPollAt ? `polling (last poll ${c.lastPollAt})` : 'configured (poll credentials present; not polled yet)';
   }
   return c.lastEventAt ? 'receiving events' : 'configured (waiting for first event)';
 }
 function publicConnector(c: any) {
   const { secretHash, config, ...rest } = c;
   const safeConfig = { ...(config || {}) };
-  if (safeConfig.clientSecret) safeConfig.clientSecret = '••••••••';
+  for (const k of ['clientSecret', 'privateKey', 'bindPassword'])
+    if (safeConfig[k]) safeConfig[k] = '••••••••';
   return { ...rest, config: safeConfig, status: connectorStatus(c) };
 }
 
-/** Normalize + run identity detections. Returns alerts created. */
-export async function ingestIdentityEvent(raw: any, source: string, instanceId = 'default'): Promise<{ event: any; detections: string[] }> {
-  const ev = {
+/** Normalize + run identity detections + risk scoring. Returns detections. */
+export async function ingestIdentityEvent(raw: any, source: string, instanceId = 'default'): Promise<{ event: any; detections: string[]; risk: any }> {
+  const ev: any = {
     id: uid('idev'), instanceId, source,
     user: cleanStr(raw.user || raw.userPrincipalName || raw.account || raw.sAMAccountName, 200),
     type: cleanStr(raw.type || raw.eventType || raw.operation || 'login', 80).toLowerCase(),
@@ -224,6 +244,9 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
     lat: typeof raw.lat === 'number' ? raw.lat : (typeof raw.location?.lat === 'number' ? raw.location.lat : null),
     lon: typeof raw.lon === 'number' ? raw.lon : (typeof raw.location?.lon === 'number' ? raw.location.lon : null),
     mfa: typeof raw.mfa === 'boolean' ? raw.mfa : null,
+    deviceId: cleanStr(raw.deviceId || raw.device?.id, 120),
+    app: cleanStr(raw.app || raw.appDisplayName, 120),
+    riskLevel: cleanStr(raw.riskLevel, 40),
     detail: cleanStr(raw.detail || raw.description || '', 500),
     at: raw.at || raw.timestamp || raw.createdDateTime || nowIso(),
     receivedAt: nowIso(),
@@ -235,16 +258,19 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
     pushAlert({ instanceId, tactic: 'Identity', technique, description, level, ruleId: '90500', rule, agentName: ev.user });
     if (level >= 12) pushCase(`Identity: ${rule} (${ev.user})`, description, null, 'Critical', instanceId);
   };
+  let riskOut: any = null;
   await store.mutate((s) => {
-    // Prototype-pollution safe key: a username of '__proto__' must never
-    // resolve to (or assign) Object.prototype.
     const userKey = safeMapKey(instanceId, ev.user);
     const prev = Object.prototype.hasOwnProperty.call(s.identity.users, userKey)
       ? s.identity.users[userKey] : { user: ev.user, instanceId };
     const atMs = Date.parse(ev.at) || Date.now();
-    if (ev.type.includes('login') || ev.type.includes('sign')) {
+    const isLogin = ev.type.includes('login') || ev.type.includes('sign');
+    if (isLogin) {
       if (ev.success) {
-        // Impossible travel: distance / elapsed time > 900 km/h.
+        if ((prev.failedLogins || []).filter((t: number) => atMs - t < 1800000).length >= 5)
+          alert('Success After Brute Force', 14,
+            `"${ev.user}" signed in successfully after >=5 failed sign-ins in 30 minutes (IP ${ev.ip || 'unknown'}). Possible credential compromise.`,
+            'T1110 Brute Force');
         if (prev.lastLogin && prev.lat != null && ev.lat != null) {
           const km = haversineKm({ lat: prev.lat, lon: prev.lon }, { lat: ev.lat, lon: ev.lon });
           const hours = Math.max((atMs - Date.parse(prev.lastLogin)) / 3600000, 0.001);
@@ -263,16 +289,51 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
             `"${ev.user}" signed in after ${Math.round((atMs - Date.parse(prev.lastLogin)) / 86400000)} days dormant.`);
         if (prev.mfa === true && ev.mfa === false)
           alert('MFA Not Used', 12, `"${ev.user}" signed in without MFA after previously using MFA.`);
+        if (ev.country && (prev.countries || []).length && !prev.countries.includes(ev.country))
+          alert('New Country Sign-in', 9,
+            `"${ev.user}" signed in from a new country (${ev.country}); previously seen: ${prev.countries.join(', ')}.`);
+        if (ev.deviceId && (prev.devices || []).length && !prev.devices.includes(ev.deviceId))
+          alert('New Device Sign-in', 9, `"${ev.user}" signed in from a new device (${ev.deviceId}).`);
+        const hourUtc = new Date(atMs).getUTCHours();
+        if ((prev.loginCount || 0) >= 5 && hourUtc < 5)
+          alert('Off-Hours Sign-in', 8,
+            `"${ev.user}" signed in at ${String(hourUtc).padStart(2, '0')}:00 UTC (off-hours window 00-04 UTC; tune per tenant timezone).`);
+        if (/high/i.test(ev.riskLevel))
+          alert('Suspicious Login', 12,
+            `Directory reported high sign-in risk for "${ev.user}" (${ev.riskLevel}). ${ev.detail}`.trim(),
+            'T1078 Valid Accounts');
         prev.lastLogin = ev.at; prev.ip = ev.ip; prev.country = ev.country;
         prev.lat = ev.lat; prev.lon = ev.lon; if (ev.mfa !== null) prev.mfa = ev.mfa;
         prev.failedLogins = [];
+        prev.loginCount = (prev.loginCount || 0) + 1;
+        if (ev.country) prev.countries = [...new Set([...(prev.countries || []), ev.country])].slice(-20);
+        if (ev.deviceId) prev.devices = [...new Set([...(prev.devices || []), ev.deviceId])].slice(-20);
       } else {
         prev.failedLogins = [...(prev.failedLogins || []).filter((t: number) => atMs - t < 600000), atMs];
         if (prev.failedLogins.length >= 5)
           alert('Identity Brute Force', 12,
             `${prev.failedLogins.length} failed sign-ins for "${ev.user}" in 10 minutes (latest IP ${ev.ip || 'unknown'}).`,
             'T1110 Brute Force');
+        // Password spray: one source failing against many distinct users.
+        if (ev.ip) {
+          const sprayUsers = new Set<string>([ev.user]);
+          for (const e of s.identity.events) {
+            if (e.instanceId === instanceId && e.ip === ev.ip && e.success === false &&
+              atMs - Date.parse(e.at) < 600000) sprayUsers.add(e.user);
+          }
+          if (sprayUsers.size >= 5)
+            alert('Password Spray', 13,
+              `Source ${ev.ip} failed sign-ins against ${sprayUsers.size} distinct users in 10 minutes (latest "${ev.user}").`,
+              'T1110.003 Password Spraying');
+        }
       }
+    }
+    if (ev.type.includes('mfa_push') || /mfa push (denied|rejected)|authenticator.*denied/i.test(ev.detail)) {
+      prev.mfaDenials = [...(prev.mfaDenials || []).filter((t: number) => atMs - t < 600000), atMs];
+      if (prev.mfaDenials.length >= 3)
+        alert('MFA Fatigue', 13,
+          `${prev.mfaDenials.length} MFA pushes denied for "${ev.user}" in 10 minutes (possible MFA fatigue attack).`,
+          'T1621 Multi-Factor Authentication Request Generation');
     }
     if (PRIV_TYPES.some((t) => ev.type.includes(t)) || /added to.*(admin|domain admins)/i.test(ev.detail))
       alert('Privilege Escalation', 13,
@@ -281,14 +342,68 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
       alert('MFA Disabled', 13, `MFA was disabled/removed for "${ev.user}". ${ev.detail}`.trim());
     if (ev.type.includes('account_created') || ev.type.includes('user_created'))
       alert('New Identity Created', 7, `New account "${ev.user}" created. ${ev.detail}`.trim());
+    if (ev.type.includes('lockout') || /account.*locked out/i.test(ev.detail))
+      alert('Account Lockout', 10, `Account "${ev.user}" was locked out. ${ev.detail}`.trim(), 'T1110 Brute Force');
+    if (ev.type.includes('consent') || /consent to application|oauth.*consent/i.test(ev.detail))
+      alert('OAuth Consent Grant', 12,
+        `OAuth consent granted involving "${ev.user}". ${ev.detail}`.trim(), 'T1528 Steal Application Access Token');
+    if (ev.type.includes('mailbox_forward') || /inboxrule.*forward|forwardingsmtpaddress/i.test(ev.detail))
+      alert('Mailbox Forwarding Rule', 12,
+        `Mailbox forwarding configured for "${ev.user}". ${ev.detail}`.trim(), 'T1114.003 Email Forwarding Rule');
+    if (ev.type.includes('service_principal_credential') || /add.*(password|certificate).*service principal/i.test(ev.detail))
+      alert('Service Principal Credential Added', 13,
+        `Credential added to a service principal by/for "${ev.user}". ${ev.detail}`.trim(), 'T1098.001 Additional Cloud Credentials');
+    if (ev.type.includes('token_replay') || ev.type.includes('session_reuse') || /token replay|session.*reuse/i.test(ev.detail))
+      alert('Token Replay', 14, `Possible session/token replay for "${ev.user}". ${ev.detail}`.trim(),
+        'T1550.001 Application Access Token');
+    if (ev.type.includes('suspicious'))
+      alert('Suspicious Login', 12, `Suspicious sign-in for "${ev.user}". ${ev.detail}`.trim(), 'T1078 Valid Accounts');
+    if (/eventid[=:\s]+4769\b/i.test(ev.detail) && /(0x17|rc4)/i.test(ev.detail))
+      alert('Kerberoasting', 12, `Kerberos RC4 service ticket (4769) involving "${ev.user}". ${ev.detail}`.trim(),
+        'T1558.003 Kerberoasting');
+    if (/eventid[=:\s]+4662\b/i.test(ev.detail) && /replicat|1131f6aa/i.test(ev.detail))
+      alert('DCSync', 14, `Directory replication access (4662) by "${ev.user}" — possible DCSync. ${ev.detail}`.trim(),
+        'T1003.006 DCSync');
+    if (ev.type.includes('password_reset') || ev.type.includes('password_changed'))
+      alert('Password Reset', 8, `Password reset/change for "${ev.user}". ${ev.detail}`.trim());
+
+    // --- Risk scoring (decaying, explainable) ---
+    const prevRisk = prev.risk || { score: 0, factors: [], updatedAt: null };
+    const ageDays = prevRisk.updatedAt ? Math.max(0, (atMs - Date.parse(prevRisk.updatedAt)) / 86400000) : 0;
+    let score = (Number(prevRisk.score) || 0) * Math.pow(0.5, ageDays / 7);
+    const factors = [...(prevRisk.factors || [])]
+      .filter((f: any) => atMs - Date.parse(f.at) < 30 * 86400000);
+    for (const rule of detections) {
+      const points = IDENTITY_RISK_POINTS[rule] || 5;
+      score += points;
+      factors.unshift({ rule, points, at: ev.at });
+    }
+    if (isLogin && !ev.success) score += 2; // failed attempts nudge risk
+    score = Math.min(100, Math.round(score * 10) / 10);
+    prev.risk = {
+      score, level: identityRiskLevel(score),
+      factors: factors.slice(0, 50), updatedAt: ev.at,
+      model: 'points per detection, 7-day half-life decay, cap 100 (see IDENTITY_RISK_POINTS)',
+    };
+    riskOut = prev.risk;
+    if (score >= 75 && (!prev.riskAlertAt || atMs - Date.parse(prev.riskAlertAt) > 86400000)) {
+      prev.riskAlertAt = ev.at;
+      detections.push('Identity Risk Critical');
+      pushAlert({ instanceId, tactic: 'Identity', technique: 'T1078 Valid Accounts',
+        description: `Identity risk for "${ev.user}" reached ${score}/100 (critical). Top factors: ${factors.slice(0, 3).map((f: any) => `${f.rule} +${f.points}`).join(', ')}.`,
+        level: 13, ruleId: '90510', rule: 'Identity Risk Critical', agentName: ev.user });
+      pushCase(`Identity risk critical: ${ev.user}`,
+        `Risk score ${score}/100. Factors: ${factors.map((f: any) => `${f.rule} (+${f.points}, ${f.at})`).join('; ')}`,
+        null, 'Critical', instanceId);
+    }
     prev.lastEventAt = ev.at;
     prev.user = ev.user; prev.instanceId = instanceId;
     s.identity.users[userKey] = prev;
-    s.identity.events.unshift({ ...ev, detections });
+    s.identity.events.unshift({ ...ev, detections, riskScore: score });
     s.identity.events = s.identity.events.slice(0, 1000);
   });
   if (detections.length) getCtx().saveState();
-  return { event: ev, detections };
+  return { event: ev, detections, risk: riskOut };
 }
 
 function registerIdentity(app: any) {
@@ -298,14 +413,23 @@ function registerIdentity(app: any) {
       connectors: scopedAdd(req, s.identity.connectors).map(publicConnector),
       events: scopedAdd(req, s.identity.events).slice(0, 100),
       trackedUsers: Object.values(s.identity.users).filter((u: any) => inScopeAdd(req, u)).length,
-      detections: ['impossible-travel', 'privilege-escalation', 'dormant-account (90d)', 'mfa-off/not-used', 'brute-force (5 fails/10m)'],
-      limits: 'Webhook/syslog ingestion is live. Direct AD (LDAP/event-log) and Microsoft Graph polling require tenant/domain credentials and network access to the directory; a poll connector without credentials reports needs-credentials and ingests nothing.',
+      riskyUsers: Object.values(s.identity.users).filter((u: any) => inScopeAdd(req, u))
+        .map((u: any) => ({ user: u.user, risk: u.risk || { score: 0, level: 'low', factors: [] }, lastLogin: u.lastLogin || null, country: u.country || '' }))
+        .sort((a: any, b: any) => (b.risk.score || 0) - (a.risk.score || 0)).slice(0, 50),
+      detections: ['impossible-travel', 'privilege-escalation', 'dormant-account (90d)', 'mfa-off/not-used',
+        'brute-force (5 fails/10m)', 'password-spray (5 users/10m per source)', 'success-after-brute-force',
+        'mfa-fatigue (3 denials/10m)', 'new-country/new-device/off-hours sign-in', 'account-lockout',
+        'oauth-consent-grant', 'mailbox-forwarding', 'service-principal-credential', 'token-replay',
+        'kerberoasting (4769 RC4)', 'dcsync (4662 replication)', 'identity-risk-critical (>=75)'],
+      riskModel: { points: IDENTITY_RISK_POINTS, decay: '7-day half-life', cap: 100,
+        levels: 'low <25, medium 25-49, high 50-74, critical >=75' },
+      limits: 'Webhook/syslog ingestion is live. Polling is credential-gated: M365 needs tenantId/clientId/clientSecret (Graph AuditLog.Read.All), Google needs a service account + domain-wide delegation (serviceAccountEmail/privateKey/adminEmail), AD needs LDAPS bind (url/bindDn/bindPassword/baseDn). Without credentials a poll connector reports needs-credentials and makes no network call.',
     });
   });
   app.post('/api/additions/identity/connectors', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const type = cleanStr(req.body?.type, 30) || 'generic';
-    if (!['ad', 'm365', 'generic'].includes(type)) return res.status(400).json({ error: 'type must be ad, m365, or generic' });
+    if (!['ad', 'm365', 'google', 'generic'].includes(type)) return res.status(400).json({ error: 'type must be ad, m365, google, or generic' });
     const mode = cleanStr(req.body?.mode, 20) || 'webhook';
     if (!['webhook', 'syslog', 'poll'].includes(mode)) return res.status(400).json({ error: 'mode must be webhook, syslog, or poll' });
     const secret = `eoh_idw_${crypto.randomBytes(18).toString('base64url')}`;
@@ -334,6 +458,59 @@ function registerIdentity(app: any) {
     });
     if (!n) return res.status(404).json({ error: 'Connector not found' });
     res.json({ success: true });
+  });
+  app.get('/api/additions/identity/users', async (req: any, res: any) => {
+    const s = await store.load();
+    const users = Object.values(s.identity.users).filter((u: any) => inScopeAdd(req, u))
+      .map((u: any) => ({ user: u.user, instanceId: u.instanceId, lastLogin: u.lastLogin || null,
+        lastEventAt: u.lastEventAt || null, country: u.country || '', countries: u.countries || [],
+        devices: (u.devices || []).length, mfa: u.mfa ?? null, loginCount: u.loginCount || 0,
+        risk: u.risk || { score: 0, level: 'low', factors: [] } }))
+      .sort((a: any, b: any) => (b.risk.score || 0) - (a.risk.score || 0));
+    res.json(users);
+  });
+  // Credential-gated directory poll (M365 Graph / Google Reports / AD LDAPS).
+  app.post('/api/additions/identity/connectors/:id/poll', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const s = await store.load();
+    const c = s.identity.connectors.find((x) => x.id === req.params.id && inScopeAdd(req, x));
+    if (!c) return res.status(404).json({ error: 'Connector not found' });
+    if (c.mode !== 'poll')
+      return res.status(400).json({ error: `Connector mode is "${c.mode}"; polling requires mode "poll" with directory credentials.` });
+    try {
+      const result = await pollIdentityConnector(c);
+      if (!result.configured) {
+        await store.mutate((st) => {
+          const cc = st.identity.connectors.find((x) => x.id === c.id);
+          if (cc) cc.lastPollError = `needs-credentials (missing ${(result.missing || []).join(', ')})`;
+        });
+        return res.status(409).json({ success: false, configured: false, missing: result.missing,
+          error: `Connector is not configured: missing ${(result.missing || []).join(', ')}. No network call was made.` });
+      }
+      const ingested: any[] = [];
+      for (const item of result.events.slice(0, 500)) {
+        try { ingested.push(await ingestIdentityEvent(item, `${c.type}-poll:${c.name}`, recInstance(c))); }
+        catch (e: any) { ingested.push({ error: e.message }); }
+      }
+      await store.mutate((st) => {
+        const cc = st.identity.connectors.find((x) => x.id === c.id);
+        if (cc) {
+          cc.lastPollAt = nowIso(); cc.lastPollError = null; cc.lastEventAt = nowIso();
+          cc.eventsReceived = (cc.eventsReceived || 0) + ingested.filter((r: any) => !r.error).length;
+          cc.lastPollSummary = result.summary || null;
+        }
+      });
+      getCtx().audit(req, 'identity.poll', `${c.type} ${c.name}: ${ingested.length} events`);
+      res.json({ success: true, configured: true, summary: result.summary,
+        eventsIngested: ingested.filter((r: any) => !r.error).length,
+        detections: ingested.flatMap((r: any) => r.detections || []) });
+    } catch (e: any) {
+      await store.mutate((st) => {
+        const cc = st.identity.connectors.find((x) => x.id === c.id);
+        if (cc) cc.lastPollError = String(e?.message || e).slice(0, 500);
+      });
+      res.status(502).json({ success: false, configured: true, error: `Directory poll failed: ${e.message}` });
+    }
   });
   // Public webhook (secret-authenticated; exempted in server.ts middleware).
   app.post('/api/additions/identity/webhook/:id', async (req: any, res: any) => {
@@ -375,7 +552,10 @@ function registerIdentity(app: any) {
     const typeById: Record<string, string> = {
       '4624': 'login', '4625': 'login_failed', '4720': 'account_created',
       '4728': 'group_add_admin', '4732': 'group_add_admin', '4756': 'group_add_admin',
-      '4672': 'privilege_escalation',
+      '4672': 'privilege_escalation', '4740': 'account_lockout',
+      '4769': 'kerberos_ticket', '4662': 'directory_replication',
+      '4722': 'account_enabled', '4725': 'account_disabled',
+      '4738': 'account_changed', '1102': 'audit_log_cleared',
     };
     if (!user) return res.status(422).json({ error: 'Could not extract a user from the syslog line; nothing ingested.', line: line.slice(0, 200) });
     const r = await ingestIdentityEvent({
