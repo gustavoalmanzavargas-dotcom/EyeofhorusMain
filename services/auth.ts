@@ -57,6 +57,13 @@ export async function register(email: string, password: string, name?: string): 
   return data.user;
 }
 
+/** Accept a client invite: creates the invited login and signs in. */
+export async function acceptInvite(token: string, password: string, name?: string): Promise<OperatorUser> {
+  const data = await authRequest('/api/client/invites/accept', { token, password, name });
+  storeSession(data.token, data.user);
+  return data.user;
+}
+
 /** Validate the stored session against the server; null when signed out. */
 export async function fetchCurrentUser(): Promise<OperatorUser | null> {
   if (!getAuthToken()) return null;

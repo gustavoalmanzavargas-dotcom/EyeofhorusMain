@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
-import { login, register } from '../services/auth';
+import { login, register, acceptInvite } from '../services/auth';
 import { useBranding, BRANDING_ACCENTS } from '../services/branding';
 import { t, useLanguage, setLanguage, Language } from '../services/i18n';
 
@@ -17,6 +17,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   const accent = BRANDING_ACCENTS[branding.primaryColor] || BRANDING_ACCENTS.indigo;
   const orgName = branding.orgName.trim();
   const [isSignUp, setIsSignUp] = useState(false);
+  const [inviteToken, setInviteToken] = useState(() =>
+    new URLSearchParams(window.location.search).get('invite') || '');
+  const [isInvite, setIsInvite] = useState(() => !!inviteToken);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -40,7 +43,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
     setError(null);
 
     const operatorEmail = email.trim();
-    if (!operatorEmail) {
+    if (isInvite && !inviteToken.trim()) {
+      setError(t('Paste your invite token.'));
+      return;
+    }
+    if (!isInvite && !operatorEmail) {
       setError(t('Please enter your email address.'));
       return;
     }
@@ -54,9 +61,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
     try {
       // Sign-up only happens in Register mode; sign-in never creates an
       // account. Registration is gated server-side (off by default).
-      const user = isSignUp
-        ? await register(operatorEmail, password, operatorName)
-        : await login(operatorEmail, password);
+      const user = isInvite
+        ? await acceptInvite(inviteToken.trim(), password, displayName.trim() || undefined)
+        : isSignUp
+          ? await register(operatorEmail, password, operatorName)
+          : await login(operatorEmail, password);
       onLoginSuccess({
         email: user.email,
         name: user.name || operatorName,
@@ -146,17 +155,24 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         <div className="flex bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
           <button
             type="button"
-            onClick={() => { setIsSignUp(false); setError(null); }}
+            onClick={() => { setIsSignUp(false); setIsInvite(false); setError(null); }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${!isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Operator Sign In')}
           </button>
           <button
             type="button"
-            onClick={() => { setIsSignUp(true); setError(null); }}
+            onClick={() => { setIsSignUp(true); setIsInvite(false); setError(null); }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Register Account')}
+          </button>
+          <button
+            type="button"
+            onClick={() => { setIsInvite(true); setError(null); }}
+            className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${isInvite ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
+          >
+            {t('Accept Invite')}
           </button>
         </div>
 
@@ -170,7 +186,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
 
         {/* Auth Form */}
         <form onSubmit={handleSubmit} className="space-y-4">
-          {isSignUp && (
+          {(isSignUp || isInvite) && (
             <div>
               <label htmlFor="login-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Full Name / Operator ID')}</label>
               <div className="relative">
@@ -189,6 +205,20 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           )}
 
+          {isInvite ? (
+            <div>
+              <label htmlFor="login-invite-token" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Invite Token')}</label>
+              <input
+                id="login-invite-token"
+                type="text"
+                required
+                value={inviteToken}
+                onChange={(e) => setInviteToken(e.target.value)}
+                placeholder="eoh_inv_…"
+                className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+          ) : (
           <div>
             <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Email Address')}</label>
             <div className="relative">
@@ -206,6 +236,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           </div>
 
+          )}
           <div>
             <label htmlFor="login-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Password')}</label>
             <div className="relative">
@@ -213,7 +244,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <input
                 id="login-password"
                 type="password"
-                autoComplete={isSignUp ? 'new-password' : 'current-password'}
+                autoComplete={(isSignUp || isInvite) ? 'new-password' : 'current-password'}
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -233,7 +264,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <Loader2 size={18} className="animate-spin" />
             ) : (
               <>
-                <span>{isSignUp ? t('Create Operator Account') : t('Authenticate & Access Horus Console')}</span>
+                <span>{isInvite ? t('Accept Invite & Sign In') : isSignUp ? t('Create Operator Account') : t('Authenticate & Access Horus Console')}</span>
                 <ArrowRight size={16} className="ml-2" />
               </>
             )}

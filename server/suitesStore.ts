@@ -17,7 +17,8 @@ export interface SuitesContext {
   /** Real enrolled/pre-registered endpoint agents from server.ts. */
   getAgents: () => any[];
   /** Count of enrolled MDM devices (wired by suitesRegister). */
-  getMdmDeviceCount: () => Promise<number>;
+  /** Count enrolled MDM devices; pass instance ids to scope to a tenant (null = all). */
+  getMdmDeviceCount: (instanceIds?: string[] | null) => Promise<number>;
 }
 
 export function uid(prefix: string): string {

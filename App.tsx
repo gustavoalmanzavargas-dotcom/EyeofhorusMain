@@ -24,6 +24,7 @@ import MyAccountView from './components/views/MyAccountView';
 import BrandingView from './components/views/BrandingView';
 import SuitesView from './components/views/SuitesView';
 import AdditionsView from './components/views/AdditionsView';
+import ClientSocView from './components/views/ClientSocView';
 
 // Elastic-Class Horus Search & Analytics Suite
 import { HorusSearchView } from './components/views/HorusSearchView';
@@ -319,6 +320,8 @@ export default function App() {
         return <SuitesView />;
       case 'additions':
         return <AdditionsView />;
+      case 'clientSoc':
+        return <ClientSocView />;
       case 'branding':
         return <BrandingView />;
       case 'configuration':
