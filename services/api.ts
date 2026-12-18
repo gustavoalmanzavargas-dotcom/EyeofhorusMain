@@ -4,7 +4,7 @@ import {
 } from '../types';
 import { getAuthToken } from './auth';
 import { notify } from './toast';
-import { t } from './i18n';
+import { t, getLanguage } from './i18n';
 
 const API_BASE = '/api';
 
@@ -655,13 +655,24 @@ export const api = {
     }));
   },
 
-  // Oracle AI Assistant
+  // Oracle AI Assistant. Chat + structured extractive summaries
+  // (case/alert/shift-handover/daily-briefing/entity-risk), EN/ES via
+  // the console language; summaries cite stored record IDs.
   async askOracle(query: string): Promise<{ reply: string }> {
     return handleResponse<{ reply: string }>(await authFetch(`${API_BASE}/oracle/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query })
+      body: JSON.stringify({ query, lang: getLanguage() })
     }));
+  },
+
+  async getOracleSummary(kind: 'shift-handover' | 'daily-briefing' |
+      'case' | 'alert' | 'entity', params: Record<string, string> = {}): Promise<any> {
+    const q = new URLSearchParams({ lang: getLanguage(), ...params });
+    const path = kind === 'case' || kind === 'alert'
+      ? `${API_BASE}/oracle/summaries/${kind}/${encodeURIComponent(params.id || '')}?${q}`
+      : `${API_BASE}/oracle/summaries/${kind}?${q}`;
+    return handleResponse<any>(await authFetch(path));
   },
 
   // =========================================================================

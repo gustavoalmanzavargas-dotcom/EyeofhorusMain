@@ -106,7 +106,10 @@ import {
   neuralEnabled, anomalyScan,
 } from './server/neural/engine';
 import { registerNeuralRoutes } from './server/neural/routes';
-import { localOracleAnswer } from './server/oracle';
+import {
+  localOracleAnswer, oracleLang, summarizeCase, summarizeAlert,
+  shiftHandover, dailyBriefing, summarizeEntity,
+} from './server/oracle';
 import { neuralStatus } from './server/neural/engine';
 import { registerMasterRoutes, verifyBindingTokenSync } from './server/masterLicensing';
 import {
@@ -3163,20 +3166,103 @@ async function startServer() {
   // extractive summary of stored alerts/agents/cases/compliance/neural
   // data answers instead, labelled as such. It never invents analysis,
   // hosts, scores, or actions taken.
+  // Scope-filtered Oracle input: every record Oracle can cite is in the
+  // caller's instance scope (compliance scans included -- previously the
+  // unfiltered compliance state was passed, so a tenant could see another
+  // tenant's latest scan summary). Neural model/drift status is
+  // deployment-global system state, not tenant records.
+  const oracleData = (req: any) => ({
+    alerts: scoped(req, securityAlerts), agents: scoped(req, agents),
+    cases: scoped(req, cases), events: scoped(req, hscEvents),
+    compliance: { scans: scoped(req, getComplianceState()?.scans || []) },
+    neural: (() => { try { return neuralStatus(); } catch { return null; } })(),
+  });
+  const oracleGemini = () => {
+    const configured = !!process.env.GEMINI_API_KEY;
+    return { configured, used: false,
+      note: configured
+        ? 'GEMINI_API_KEY is set; structured summaries stay extractive by design (evidence record with record-ID citations). Free-form chat may use Gemini, grounded on the same facts.'
+        : 'GEMINI_API_KEY is not set (not configured); this is an extractive summary of stored data, not LLM analysis. No Gemini call was made.' };
+  };
+  const sendSummary = (req: any, res: any, summary: any, notFound: string) => {
+    if (!summary) return res.status(404).json({ error: notFound,
+      source: 'local-extractive', grounded: true, empty: true,
+      gemini: oracleGemini() });
+    audit(req, 'oracle.summary', `${summary.kind} ${summary.title.slice(0, 120)}`);
+    return res.json({ ...summary, gemini: oracleGemini() });
+  };
+
+  // Structured extractive summaries (Phase 7D-B). GET so viewer role can
+  // read them; tenant isolation via oracleData()/scoped() -- a case,
+  // alert, or entity outside the caller's scope is a plain 404.
+  app.get('/api/oracle/status', (req: any, res) => {
+    const lang = oracleLang(req.query.lang);
+    res.json({ source: 'local-extractive', grounded: true, lang,
+      gemini: oracleGemini(),
+      severityPolicy: lang === 'es'
+        ? 'Severidad 1-6: la IA maneja autónomamente. 7+: se escala a Gustavo para decisión humana.'
+        : 'Severity 1-6: AI handles autonomously. 7+: escalates to Gustavo for human decision.',
+      capabilities: ['case-summary', 'alert-summary', 'shift-handover',
+        'daily-briefing', 'entity-risk', 'chat'],
+      endpoints: {
+        case: 'GET /api/oracle/summaries/case/:id?lang=en|es',
+        alert: 'GET /api/oracle/summaries/alert/:id?lang=en|es',
+        shiftHandover: 'GET /api/oracle/summaries/shift-handover?hours=12&lang=en|es',
+        dailyBriefing: 'GET /api/oracle/summaries/daily-briefing?date=YYYY-MM-DD&lang=en|es',
+        entity: 'GET /api/oracle/summaries/entity?entity=<host|user|ip>&type=host|user|ip&lang=en|es',
+        chat: 'POST /api/oracle/chat {query, lang}',
+      } });
+  });
+  app.get('/api/oracle/summaries/case/:id', (req: any, res) =>
+    sendSummary(req, res,
+      summarizeCase(oracleData(req), req.params.id, oracleLang(req.query.lang)),
+      'Case not found in this scope'));
+  app.get('/api/oracle/summaries/alert/:id', (req: any, res) =>
+    sendSummary(req, res,
+      summarizeAlert(oracleData(req), req.params.id, oracleLang(req.query.lang)),
+      'Alert not found in this scope'));
+  app.get('/api/oracle/summaries/shift-handover', (req: any, res) =>
+    sendSummary(req, res,
+      shiftHandover(oracleData(req), Number(req.query.hours) || 12,
+        oracleLang(req.query.lang)),
+      'No stored records in scope'));
+  app.get('/api/oracle/summaries/daily-briefing', (req: any, res) => {
+    const date = String(req.query.date || '');
+    if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date))
+      return res.status(400).json({ error: 'date must be YYYY-MM-DD (UTC day)' });
+    return sendSummary(req, res,
+      dailyBriefing(oracleData(req), date || undefined, oracleLang(req.query.lang)),
+      'No stored records in scope');
+  });
+  app.get('/api/oracle/summaries/entity', (req: any, res) => {
+    const entity = String(req.query.entity || req.query.name || '').slice(0, 200);
+    if (!entity) return res.status(400).json({
+      error: 'entity query parameter is required (host, user, or source IP)' });
+    return sendSummary(req, res,
+      summarizeEntity(oracleData(req), entity, String(req.query.type || ''),
+        oracleLang(req.query.lang)),
+      'Entity not found in this scope');
+  });
+
   app.post('/api/oracle/chat', async (req: any, res) => {
     const query = String(req.body?.query || '').slice(0, 4000);
     if (!query) return res.status(400).json({ error: 'Query is required' });
-    const local = localOracleAnswer(query, {
-      alerts: scoped(req, securityAlerts), agents: scoped(req, agents),
-      cases: scoped(req, cases), events: scoped(req, hscEvents),
-      compliance: getComplianceState(),
-      neural: (() => { try { return neuralStatus(); } catch { return null; } })(),
-    });
+    const lang = oracleLang(req.body?.lang || req.query?.lang);
+    const local = localOracleAnswer(query, oracleData(req), lang);
     const ai = getAiClient();
     if (!ai) {
       return res.json({ reply: local.reply, configured: false,
         source: 'local-extractive', intent: local.intent, facts: local.facts,
+        ...(local.summary ? { summary: local.summary } : {}),
         note: 'GEMINI_API_KEY is not set; this is an extractive summary of stored data, not LLM analysis.' });
+    }
+    // Structured-summary intents stay extractive even with a Gemini key:
+    // they are the cited evidence record, not free-form analysis.
+    if (local.summary) {
+      return res.json({ reply: local.reply, configured: true,
+        source: 'local-extractive', intent: local.intent, facts: local.facts,
+        summary: local.summary,
+        note: 'Structured summary generated extractively from stored records with citations; Gemini was not used for this evidence record.' });
     }
     try {
       const systemPrompt = `You are Horus Oracle, an AI security assistant for the Eye of Horus platform.
