@@ -14,7 +14,8 @@ import { NeuralEnginePanel } from './NeuralEnginePanel';
 // 1. HORUS INCIDENT GRAPH (CROSS-DOMAIN CORRELATED ATTACK GRAPH)
 // =========================================================================
 export const HorusIncidentGraphView: React.FC = () => {
-  const [alerts, setAlerts] = useState<any[]>([]);
+  const [graph, setGraph] = useState<any>(null);
+  const [alertsById, setAlertsById] = useState<Record<string, any>>({});
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [isExecutingAction, setIsExecutingAction] = useState(false);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
@@ -23,14 +24,14 @@ export const HorusIncidentGraphView: React.FC = () => {
   const fetchAlerts = async () => {
     try {
       setLoading(true);
-      const res = await api.getDashboard();
-      const list = res.securityAlerts || [];
-      setAlerts(Array.isArray(list) ? list : []);
-      if (list.length > 0) {
-        setSelectedNode(list[0].rule || list[0].description);
-      } else {
-        setSelectedNode(null);
-      }
+      const [g, dash] = await Promise.all([api.getIncidentGraph(), api.getDashboard()]);
+      setGraph(g);
+      const list = dash.securityAlerts || [];
+      const map: Record<string, any> = {};
+      for (const a of list) map[a.id] = a;
+      setAlertsById(map);
+      const firstCluster = g?.clusters?.[0];
+      setSelectedNode(firstCluster?.alertIds?.[0] || list[0]?.id || null);
     } catch (e) {
       console.error(e);
     } finally {
@@ -42,16 +43,37 @@ export const HorusIncidentGraphView: React.FC = () => {
     fetchAlerts();
   }, []);
 
-  const nodes = alerts.slice(0, 6).map((a, idx) => ({
-    id: a.id || String(idx + 1),
-    title: a.rule || a.description || `Security Event #${idx + 1}`,
-    type: a.tactic || 'No data yet',
-    status: a.level >= 12 ? 'Critical Threat' : a.level >= 8 ? 'High Threat' : 'Medium Event',
-    detail: `${a.description} (Agent: ${a.agentName || a.agent || 'No data yet'} • Rule ID: ${a.ruleId} • Technique: ${a.technique || 'No data yet'})`,
-    agentName: a.agentName || a.agent || ''
-  }));
-
-  const selectedAlert = alerts.find(a => (a.rule || a.description) === selectedNode) || alerts[0];
+  // Correlated chain: alerts of the largest cluster in time order, each
+  // with the scored link (shared entities + reasons) to the next alert.
+  // With no cluster, recent alerts are shown and labeled uncorrelated.
+  const alertNodes = (graph?.nodes || []).filter((n: any) => n.type === 'alert');
+  const corrEdges = (graph?.edges || []).filter((e: any) => e.relation === 'correlated');
+  const clusterIds: string[] = graph?.clusters?.[0]?.alertIds || [];
+  const chainIds = clusterIds.length >= 2 ? clusterIds
+    : [...alertNodes].sort((a: any, b: any) => String(b.timestamp).localeCompare(String(a.timestamp)))
+        .slice(0, 12).map((n: any) => n.alertId);
+  const linkToNext = (alertId: string, nextId?: string) => corrEdges.find((e: any) =>
+    nextId && ((e.fromAlertId === alertId && e.toAlertId === nextId) ||
+               (e.fromAlertId === nextId && e.toAlertId === alertId)));
+  const nodes = chainIds.map((id, idx) => {
+    const a = alertsById[id] || {};
+    const node = alertNodes.find((n: any) => n.alertId === id) || {};
+    const link = linkToNext(id, chainIds[idx + 1]);
+    return {
+      id,
+      title: a.rule || a.description || node.label || `Security Event #${idx + 1}`,
+      type: a.tactic || node.tactic || 'No data yet',
+      status: (a.level ?? node.level) >= 12 ? 'Critical Threat' : (a.level ?? node.level) >= 8 ? 'High Threat' : 'Medium Event',
+      detail: `${a.description || ''} (Agent: ${a.agentName || a.agent || 'No data yet'} • Rule ID: ${a.ruleId || ''} • Technique: ${a.technique || node.technique || 'No data yet'})`,
+      agentName: a.agentName || a.agent || '',
+      correlated: !!node.correlated,
+      linkReasons: link?.reasons || [],
+      linkScore: link?.score,
+    };
+  });
+  const alerts = Object.values(alertsById);
+  const selectedAlert = (selectedNode && alertsById[selectedNode]) || alertsById[chainIds[0]];
+  const selectedGraphNode = nodes.find((n) => n.id === selectedAlert?.id);
 
   const handleIsolateHost = async () => {
     if (!selectedAlert) return;
@@ -74,7 +96,7 @@ export const HorusIncidentGraphView: React.FC = () => {
       <PageHeader title="HORUS INCIDENT GRAPH — Cross-Domain Correlated Attack Graph">
         {alerts.length > 0 ? (
           <span className="text-xs font-mono font-bold text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950 px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-800/80">
-            Active Threat Events: {alerts.length}
+            Active Threat Events: {graph?.totalAlerts ?? alerts.length} • {t('Correlated clusters')}: {graph?.clusters?.length ?? 0}
           </span>
         ) : (
           <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950 px-3 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/80 flex items-center">
@@ -104,7 +126,7 @@ export const HorusIncidentGraphView: React.FC = () => {
           </div>
           <h3 className="text-xl font-bold text-slate-900 dark:text-white">{t('No Active Attack Killchains')}</h3>
           <p className="text-sm text-slate-500 dark:text-gray-400 max-w-md mx-auto leading-relaxed">
-            No alerts have been returned by the server yet. Connect an agent; when alerts are ingested they will list here. Correlation is not implemented yet, so alerts are shown in arrival order, not as a reconstructed killchain.
+            {t('No alerts have been returned by the server yet. Connect an agent; when alerts share a host, user, IP, domain, hash or IOC within the correlation window they will appear here as a correlated chain with the evidence for each link.')}
           </p>
         </Card>
       ) : (
@@ -113,19 +135,19 @@ export const HorusIncidentGraphView: React.FC = () => {
           <div className="lg:col-span-2 bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 p-6 shadow-xl space-y-6">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-800 pb-4">
               <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
-                <Network size={18} className="mr-2 text-indigo-500" /> Recent Alerts (correlation not implemented yet)
+                <Network size={18} className="mr-2 text-indigo-500" /> {clusterIds.length >= 2 ? t('Correlated Attack Chain') : t('Recent Alerts (no correlation found)')}
               </h3>
-              <span className="text-[11px] font-mono text-slate-500 dark:text-gray-400">{nodes.length} Recent Alerts</span>
+              <span className="text-[11px] font-mono text-slate-500 dark:text-gray-400">{nodes.length} {t('alerts')} • {graph?.windowHours ?? 24}h {t('window')}</span>
             </div>
 
             <div className="relative p-6 bg-slate-50 dark:bg-gray-950 rounded-2xl border border-slate-200 dark:border-gray-800/80 space-y-4">
               {nodes.map((node, index) => (
                 <div key={node.id} className="relative">
-                  <div 
-                    onClick={() => setSelectedNode(node.title)}
+                  <div
+                    onClick={() => setSelectedNode(node.id)}
                     className={`p-4 rounded-xl border transition-all cursor-pointer flex items-center justify-between ${
-                      selectedNode === node.title 
-                        ? 'bg-indigo-600 text-white border-indigo-500 shadow-lg shadow-indigo-600/30 scale-[1.01]' 
+                      selectedAlert?.id === node.id
+                        ? 'bg-indigo-600 text-white border-indigo-500 shadow-lg shadow-indigo-600/30 scale-[1.01]'
                         : 'bg-white dark:bg-gray-900 text-slate-900 dark:text-gray-100 border-slate-200 dark:border-gray-800 hover:border-indigo-400'
                     }`}
                   >
@@ -136,22 +158,33 @@ export const HorusIncidentGraphView: React.FC = () => {
                       <div>
                         <span className="text-[10px] font-mono uppercase tracking-wider block opacity-80">{node.type}</span>
                         <h4 className="font-bold text-sm">{node.title}</h4>
+                        <span className="text-[10px] font-mono opacity-70">{node.agentName}</span>
                       </div>
                     </div>
                     <span className={`text-xs px-2.5 py-1 rounded-full font-bold shrink-0 ${
-                      selectedNode === node.title ? 'bg-white/20 text-white' : 'bg-red-100 dark:bg-red-950/80 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/50'
+                      selectedAlert?.id === node.id ? 'bg-white/20 text-white' : 'bg-red-100 dark:bg-red-950/80 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/50'
                     }`}>
                       {node.status}
                     </span>
                   </div>
 
                   {index < nodes.length - 1 && (
-                    <div className="my-2 flex justify-center">
+                    <div className="my-2 flex flex-col items-center">
                       <ArrowRight size={18} className="rotate-90 text-indigo-500 animate-pulse" />
+                      {node.linkReasons.length > 0 && (
+                        <span className="text-[10px] font-mono text-slate-500 dark:text-gray-400 text-center">
+                          {t('Link score')} {node.linkScore}: {node.linkReasons.join(' • ')}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
               ))}
+              {graph?.truncated && (
+                <p className="text-[11px] font-mono text-slate-500 dark:text-gray-400">
+                  {t('Showing correlation over the most recent')} {graph.consideredAlerts} {t('of')} {graph.totalAlerts} {t('alerts')}.
+                </p>
+              )}
             </div>
           </div>
 
@@ -161,7 +194,7 @@ export const HorusIncidentGraphView: React.FC = () => {
               <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
                 <Eye size={16} className="mr-2 text-indigo-500" /> Attack Vector Evidence
               </h3>
-              
+
               {selectedAlert ? (
                 <div className="space-y-4 text-xs">
                   <div className="p-4 bg-slate-50 dark:bg-gray-950 rounded-xl border border-slate-200 dark:border-gray-800 space-y-2">
@@ -169,6 +202,12 @@ export const HorusIncidentGraphView: React.FC = () => {
                     <h4 className="font-black text-base text-slate-900 dark:text-white">{selectedAlert.rule || selectedAlert.description}</h4>
                     <p className="text-slate-600 dark:text-gray-300 leading-relaxed font-mono pt-1">
                       {selectedAlert.description}
+                    </p>
+                    <p className="font-mono text-[11px] text-slate-500 dark:text-gray-400">
+                      {selectedGraphNode?.correlated ? t('Part of a correlated cluster') : t('Not correlated with any other alert in the window')}
+                      {selectedAlert.technique ? ` • ${selectedAlert.technique}` : ''}
+                      {selectedAlert.user ? ` • ${selectedAlert.user}` : ''}
+                      {selectedAlert.srcip ? ` • ${selectedAlert.srcip}` : ''}
                     </p>
                   </div>
 
