@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Server, CheckCircle } from 'lucide-react';
 import { PageHeader, Card } from '../UI';
+import { t } from '../../services/i18n';
 import { api } from '../../services/api';
 
 interface MyAccountViewProps {
@@ -8,8 +9,8 @@ interface MyAccountViewProps {
 }
 
 export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => {
-  const name = currentUser?.name || (currentUser?.email ? currentUser.email.split('@')[0] : 'No data yet');
-  const email = currentUser?.email || 'No data yet';
+  const name = currentUser?.name || (currentUser?.email ? currentUser.email.split('@')[0] : t('No data yet'));
+  const email = currentUser?.email || t('No data yet');
   const [agentCount, setAgentCount] = useState<number | null>(null);
 
   useEffect(() => {
@@ -37,8 +38,8 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
 
           <div className="flex items-center space-x-3">
             <div className="bg-slate-100 dark:bg-gray-800/80 p-3 rounded-2xl border border-slate-200 dark:border-gray-700 text-center min-w-[120px]">
-              <div className="text-[10px] uppercase font-mono font-bold text-slate-400 dark:text-gray-400">Membership Tier</div>
-              <div className="text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">No plan configured</div>
+              <div className="text-[10px] uppercase font-mono font-bold text-slate-400 dark:text-gray-400">{t('Membership Tier')}</div>
+              <div className="text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">{t('No plan configured')}</div>
             </div>
           </div>
         </div>
@@ -46,18 +47,18 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
         {/* Account Details Grid */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
           <div className="p-4 bg-slate-50 dark:bg-gray-900/60 rounded-2xl border border-slate-200 dark:border-gray-800">
-            <div className="text-slate-400 dark:text-gray-500 font-mono font-bold uppercase text-[10px] mb-1">Organization</div>
-            <div className="font-bold text-slate-900 dark:text-white text-sm">No data yet</div>
+            <div className="text-slate-400 dark:text-gray-500 font-mono font-bold uppercase text-[10px] mb-1">{t('Organization')}</div>
+            <div className="font-bold text-slate-900 dark:text-white text-sm">{t('No data yet')}</div>
           </div>
           <div className="p-4 bg-slate-50 dark:bg-gray-900/60 rounded-2xl border border-slate-200 dark:border-gray-800">
-            <div className="text-slate-400 dark:text-gray-500 font-mono font-bold uppercase text-[10px] mb-1">Authentication</div>
+            <div className="text-slate-400 dark:text-gray-500 font-mono font-bold uppercase text-[10px] mb-1">{t('Authentication')}</div>
             <div className="font-bold text-slate-900 dark:text-white text-sm flex items-center gap-1.5">
-              <CheckCircle size={14} className="text-emerald-500" /> Local account
+              <CheckCircle size={14} className="text-emerald-500" /> {t('Local account')}
             </div>
           </div>
           <div className="p-4 bg-slate-50 dark:bg-gray-900/60 rounded-2xl border border-slate-200 dark:border-gray-800">
-            <div className="text-slate-400 dark:text-gray-500 font-mono font-bold uppercase text-[10px] mb-1">Primary Region</div>
-            <div className="font-bold text-slate-900 dark:text-white text-sm">No data yet</div>
+            <div className="text-slate-400 dark:text-gray-500 font-mono font-bold uppercase text-[10px] mb-1">{t('Primary Region')}</div>
+            <div className="font-bold text-slate-900 dark:text-white text-sm">{t('No data yet')}</div>
           </div>
         </div>
       </Card>
@@ -65,9 +66,9 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
       {/* Membership & Subscription Details Banner */}
       <Card className="border border-slate-200 dark:border-gray-800 p-6 space-y-6 shadow-xl relative overflow-hidden">
         <div>
-          <div className="font-black text-lg text-slate-900 dark:text-white">Membership</div>
+          <div className="font-black text-lg text-slate-900 dark:text-white">{t('Membership')}</div>
           <p className="text-xs text-slate-600 dark:text-gray-300 font-medium mt-1">
-            No subscription or membership plan is configured for this account.
+            {t('No subscription or membership plan is configured for this account.')}
           </p>
         </div>
 
@@ -75,14 +76,14 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
           <div className="flex justify-between text-xs font-bold">
             <span className="text-slate-700 dark:text-gray-300 flex items-center gap-1.5">
               <Server size={14} className="text-indigo-500" />
-              Registered Agents
+              {t('Registered Agents')}
             </span>
             <span className="text-indigo-600 dark:text-indigo-400 font-mono">
-              {agentCount === null ? 'No data yet' : `${agentCount} agent${agentCount === 1 ? '' : 's'}`}
+              {agentCount === null ? t('No data yet') : `${agentCount} ${t(agentCount === 1 ? 'agent' : 'agents')}`}
             </span>
           </div>
           <div className="text-[11px] text-slate-500 dark:text-gray-400">
-            {agentCount === 0 ? 'Connect an agent to start collecting telemetry.' : 'As returned by the server.'}
+            {agentCount === 0 ? t('Connect an agent to start collecting telemetry.') : t('As returned by the server.')}
           </div>
         </div>
       </Card>

@@ -35,7 +35,7 @@ The current builds are for authorized development and testing. Production, comme
 > per-feature truth table — nothing there is labeled production
 > unless it is verified working.
 
-- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (PostgreSQL/MySQL/SQLite/SQL Server live-tested), one-click Linux/Windows/macOS installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES core navigation.
+- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (PostgreSQL/MySQL/SQLite/SQL Server live-tested), one-click Linux/Windows/macOS installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES console (core navigation plus dashboard, agents, account, suites, compliance, and advanced-protection views; remaining deep copy falls back to English). Operations runbooks: [`docs/runbooks/`](docs/runbooks/README.md) (OVH/NovaCloud deployment, client onboarding, suite delivery, severity escalation).
 - **Threat-feed map & dashboard**: Dashboard counts from stored alerts; global map of abuse.ch Feodo/URLhaus + SANS DShield IOCs (observed indicators only — no perimeter enforcement is claimed).
 - **SIEM + SOC**: REST/syslog ingestion with normalization, CDB lists, suppression/exception enforcement, rule engine and scheduled detection evaluation, correlation, alert acknowledge/notes, cases, and webhook/email/Slack/Teams/PagerDuty/Jira alerting when configured.
 - **Horus Search (HQL)**: Query parser and Discover explorer over the HSC dataset populated by ingestion, with saved queries.

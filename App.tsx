@@ -38,10 +38,12 @@ import { HorusDataPlatformView } from './components/views/HorusDataPlatformView'
 import { HorusContentPacksView } from './components/views/HorusContentPacksView';
 
 import { api } from './services/api';
+import { useLanguage } from './services/i18n';
 import { fetchCurrentUser, logout } from './services/auth';
 import { DashboardData } from './types';
 
 export default function App() {
+  useLanguage(); // re-render console when EN/ES toggles
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     const saved = localStorage.getItem('eoh_sidebar_open');
     return saved !== null ? saved === 'true' : true;

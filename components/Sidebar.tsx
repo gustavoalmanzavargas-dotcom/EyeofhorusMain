@@ -79,7 +79,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
       {/* Floating Tooltip when Sidebar is Collapsed */}
       {!isOpen && (
         <div className="absolute left-full ml-3.5 px-3 py-1.5 bg-slate-900 dark:bg-slate-800 text-white text-xs font-medium rounded-lg whitespace-nowrap opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto transition-opacity duration-150 z-50 shadow-2xl border border-slate-700/80">
-          {text}
+          {t(text)}
         </div>
       )}
     </div>

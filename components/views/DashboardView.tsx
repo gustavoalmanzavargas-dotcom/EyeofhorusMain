@@ -6,6 +6,7 @@ import {
 } from 'recharts';
 import { RefreshCw, Radio } from 'lucide-react';
 import { Card, PageHeader } from '../UI';
+import { t } from '../../services/i18n';
 import { Table } from '../Table';
 import { WorldAttackMap } from '../WorldAttackMap';
 import { getAlertLevelColor, MITRE_COLORS, AGENT_COLORS } from '../../constants';
@@ -36,8 +37,8 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
 
     const StatCard = ({ title, value, color }: { title: string, value?: number, color: string }) => (
         <div className="text-center py-2">
-          <p className="text-xs text-slate-500 dark:text-gray-400 uppercase tracking-wider mb-1 font-bold">{title}</p>
-          <p className={`text-3xl font-extrabold ${color}`}>{value === undefined || value === null ? 'No data yet' : value.toLocaleString()}</p>
+          <p className="text-xs text-slate-500 dark:text-gray-400 uppercase tracking-wider mb-1 font-bold">{t(title)}</p>
+          <p className={`text-3xl font-extrabold ${color}`}>{value === undefined || value === null ? t('No data yet') : value.toLocaleString()}</p>
         </div>
     );
     
@@ -49,7 +50,7 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                         onClick={onRefresh}
                         className="bg-white dark:bg-gray-800 hover:bg-slate-100 dark:hover:bg-gray-700 text-slate-700 dark:text-gray-200 border border-slate-300 dark:border-gray-700 font-bold py-2 px-4 rounded-xl flex items-center text-xs shadow-xs transition-all"
                     >
-                        <RefreshCw size={14} className="mr-2" /> Refresh Dashboard Data
+                        <RefreshCw size={14} className="mr-2" /> {t('Refresh Dashboard Data')}
                     </button>
                 )}
             </PageHeader>
@@ -65,10 +66,10 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                 <Card className="min-h-[400px]">
-                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">Alerts Level Evolution</h3>
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">{t('Alerts Level Evolution')}</h3>
                     {(!data?.alertsEvolution || data.alertsEvolution.length === 0) ? (
 
-                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent to start collecting alerts.</div>
+                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">{t('No data yet — connect an agent to start collecting alerts.')}</div>
 
                     ) : (                    <ResponsiveContainer width="100%" height={300}>
                         <LineChart data={data?.alertsEvolution}>
@@ -92,10 +93,10 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                     )}
                 </Card>
                 <Card className="min-h-[400px]">
-                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">MITRE ATT&CK Framework</h3>
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">{t('MITRE ATT&CK Framework')}</h3>
                     {(!data?.mitreAttck || data.mitreAttck.length === 0) ? (
 
-                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent to start collecting alerts.</div>
+                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">{t('No data yet — connect an agent to start collecting alerts.')}</div>
 
                     ) : (                    <ResponsiveContainer width="100%" height={300}>
                         <RadialBarChart 
@@ -130,10 +131,10 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
             
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                 <Card className="min-h-[400px]">
-                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">Top 5 Agents by Volume</h3>
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">{t('Top 5 Agents by Volume')}</h3>
                     {(!data?.topAgents || data.topAgents.length === 0) ? (
 
-                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent to start collecting alerts.</div>
+                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">{t('No data yet — connect an agent to start collecting alerts.')}</div>
 
                     ) : (                     <ResponsiveContainer width="100%" height={300}>
                         <PieChart>
@@ -166,10 +167,10 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                     )}
                 </Card>
                 <Card className="min-h-[400px]">
-                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">Agents Activity Evolution</h3>
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">{t('Agents Activity Evolution')}</h3>
                     {(!data?.topAgentsEvolution || data.topAgentsEvolution.length === 0) ? (
 
-                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent to start collecting alerts.</div>
+                        <div className="h-[300px] flex items-center justify-center text-xs text-slate-400 dark:text-gray-500 italic">{t('No data yet — connect an agent to start collecting alerts.')}</div>
 
                     ) : (                    <ResponsiveContainer width="100%" height={300}>
                         <BarChart data={data?.topAgentsEvolution}>
@@ -196,7 +197,7 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
 
             <Card>
                 <div className="flex items-center justify-between mb-4">
-                     <h3 className="text-lg font-bold text-slate-900 dark:text-white">Latest Security Alerts</h3>
+                     <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t('Latest Security Alerts')}</h3>
                 </div>
                 <Table<Alert> 
                     headers={['Time', 'Agent', 'Agent name', 'Technique', 'Tactic', 'Description', 'Level', 'Rule ID']}

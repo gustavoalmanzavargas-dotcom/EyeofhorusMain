@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { PageHeader, Card } from '../UI';
+import { t } from '../../services/i18n';
 import { authFetch } from '../../services/api';
 
 // Approved additions console: ransomware canary/rollback, identity
@@ -61,22 +62,22 @@ export const AdditionsView: React.FC = () => {
     setError(''); setMessage('');
     try {
       const r = await fn();
-      setMessage(`${label}: ${r?.message || r?.status || 'done'}`);
+      setMessage(`${t(label)}: ${r?.message || r?.status || t('done')}`);
       await refresh();
       return r;
-    } catch (e: any) { setError(`${label}: ${e.message}`); }
+    } catch (e: any) { setError(`${t(label)}: ${e.message}`); }
   };
   const post = (path: string, body: any) => call(path, { method: 'POST', body: JSON.stringify(body) });
   const agentPicker = (
     <select className={inputCls} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-      <option value="">Select agent…</option>
+      <option value="">{t('Select agent…')}</option>
       {agents.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.status})</option>)}
     </select>
   );
   const rows = (items: any[], render: (x: any) => string, empty: string) => (
     items?.length
       ? <ul className="text-sm space-y-1">{items.map((x, i) => <li key={x.id || i}>{render(x)}</li>)}</ul>
-      : <p className="text-sm text-slate-500">{empty}</p>
+      : <p className="text-sm text-slate-500">{t(empty)}</p>
   );
 
   return (
@@ -85,44 +86,44 @@ export const AdditionsView: React.FC = () => {
       <div className="flex flex-wrap gap-2">
         {TABS.map(([id, label]) => (
           <button key={id} onClick={() => setTab(id)}
-            className={tab === id ? btnCls : ghostCls}>{label}</button>
+            className={tab === id ? btnCls : ghostCls}>{t(label)}</button>
         ))}
       </div>
       {message && <div className="text-sm text-emerald-700 dark:text-emerald-300">{message}</div>}
       {error && <div className="text-sm text-red-600 dark:text-red-400">{error}</div>}
 
       {tab === 'canary' && (
-        <Card><h3 className="font-bold mb-3">Ransomware canaries & rollback</h3>
+        <Card><h3 className="font-bold mb-3">{t('Ransomware canaries & rollback')}</h3>
           <div className="space-y-3">
             {agentPicker}
-            <input className={inputCls} placeholder="Canary dirs (comma-separated, blank = agent defaults)" onChange={set('dirs')} />
+            <input className={inputCls} placeholder={t('Canary dirs (comma-separated, blank = agent defaults)')} onChange={set('dirs')} />
             <div className="flex gap-2">
               <button className={btnCls} onClick={() => act('Deploy canaries', () =>
                 post('/api/additions/canaries/deploy', { agentId, dirs: (form.dirs || '').split(',').map((s) => s.trim()).filter(Boolean), autoIsolate: true }))}>
-                Deploy canaries (auto-isolate on)</button>
+                {t('Deploy canaries (auto-isolate on)')}</button>
               <button className={ghostCls} onClick={() => act('Snapshot', () =>
                 post('/api/additions/snapshots', { agentId, paths: (form.dirs || '').split(',').map((s) => s.trim()).filter(Boolean) }))}>
-                Snapshot those paths</button>
+                {t('Snapshot those paths')}</button>
             </div>
-            <h4 className="font-bold text-sm">Armed sets</h4>
+            <h4 className="font-bold text-sm">{t('Armed sets')}</h4>
             {rows(data.canaries, (c) => `${c.agentName}: ${c.status}, ${c.files?.length || 0} file(s), auto-isolate ${c.autoIsolate ? 'on' : 'off'}`, 'No canaries deployed yet.')}
-            <h4 className="font-bold text-sm">Trigger events</h4>
+            <h4 className="font-bold text-sm">{t('Trigger events')}</h4>
             {rows(data.events, (e) => `${e.receivedAt} ${e.agentName}: ${e.kind} — ${e.detail}`, 'No canary events.')}
-            <h4 className="font-bold text-sm">Snapshots</h4>
+            <h4 className="font-bold text-sm">{t('Snapshots')}</h4>
             {(data.snapshots || []).map((s: any) => (
               <div key={s.id} className="flex items-center gap-3 text-sm">
                 <span>{s.agentName} {s.id} — {s.files} file(s), {s.createdAt}</span>
                 <button className={ghostCls} onClick={() => act('Rollback', () =>
-                  post(`/api/additions/snapshots/${s.id}/rollback`, {}))}>Rollback</button>
+                  post(`/api/additions/snapshots/${s.id}/rollback`, {}))}>{t('Rollback')}</button>
               </div>
             ))}
-            {!(data.snapshots || []).length && <p className="text-sm text-slate-500">No snapshots yet. Rollback restores only snapshotted paths.</p>}
+            {!(data.snapshots || []).length && <p className="text-sm text-slate-500">{t('No snapshots yet. Rollback restores only snapshotted paths.')}</p>}
           </div>
         </Card>
       )}
 
       {tab === 'identity' && (
-        <Card><h3 className="font-bold mb-3">Identity monitoring (AD / Microsoft 365)</h3>
+        <Card><h3 className="font-bold mb-3">{t('Identity monitoring (AD / Microsoft 365)')}</h3>
           <div className="space-y-3">
             <p className="text-sm text-slate-500">{data.identity?.limits}</p>
             {rows(data.identity?.connectors, (c) => `${c.name} (${c.type}/${c.mode}): ${c.status}, ${c.eventsReceived} event(s)`, 'No connectors. Create one to get a webhook URL + secret.')}
@@ -134,49 +135,49 @@ export const AdditionsView: React.FC = () => {
                 const r = await post('/api/additions/identity/connectors', { type: form.idType || 'm365', mode: 'webhook' });
                 setMessage(`Webhook: ${r.webhookUrl} secret (shown once): ${r.webhookSecret}`);
                 return r;
-              })}>Create webhook connector</button>
+              })}>{t('Create webhook connector')}</button>
             </div>
-            <h4 className="font-bold text-sm">Recent identity events</h4>
+            <h4 className="font-bold text-sm">{t('Recent identity events')}</h4>
             {rows(data.identity?.events, (e) => `${e.at} ${e.user} ${e.type} ${e.success ? 'ok' : 'FAILED'} ${e.country || e.ip || ''} ${(e.detections || []).join(', ')}`, 'No identity events received yet.')}
           </div>
         </Card>
       )}
 
       {tab === 'vuln' && (
-        <Card><h3 className="font-bold mb-3">Vulnerability scanning & patching (OSV + agent)</h3>
+        <Card><h3 className="font-bold mb-3">{t('Vulnerability scanning & patching (OSV + agent)')}</h3>
           <div className="space-y-3">
             <p className="text-sm text-slate-500">{data.vuln?.limits}</p>
             {agentPicker}
             <div className="flex gap-2">
               <button className={btnCls} onClick={() => act('OSV scan', () =>
                 post('/api/additions/vuln/scan', { agentId, refreshInventory: true, waitSec: 120 }))}>
-                Scan packages vs OSV</button>
+                {t('Scan packages vs OSV')}</button>
             </div>
-            <h4 className="font-bold text-sm">Scans</h4>
+            <h4 className="font-bold text-sm">{t('Scans')}</h4>
             {rows(data.vuln?.scans, (s) => `${s.startedAt} ${s.agentName} ${s.ecosystem}: ${s.status}, ${s.matches ?? 0} match(es)${s.error ? ` — ${s.error}` : ''}`, 'No scans yet.')}
-            <h4 className="font-bold text-sm">Patch jobs</h4>
+            <h4 className="font-bold text-sm">{t('Patch jobs')}</h4>
             {rows(data.vuln?.patchJobs, (j) => `${j.createdAt} ${j.package} on ${j.agentName} (${j.cve}): ${j.status}`, 'No patch jobs yet. Patch from Vulnerability Management.')}
           </div>
         </Card>
       )}
 
       {tab === 'darkweb' && (
-        <Card><h3 className="font-bold mb-3">Dark-web credential monitoring</h3>
+        <Card><h3 className="font-bold mb-3">{t('Dark-web credential monitoring')}</h3>
           <div className="space-y-3">
             <p className="text-sm">{data.darkweb?.configured
               ? `Configured (key ${data.darkweb.apiKeyMasked}, ${data.darkweb.baseUrl})`
-              : 'Not configured — set a Have I Been Pwned API key. Nothing is checked until then.'}</p>
+              : t('Not configured — set a Have I Been Pwned API key. Nothing is checked until then.')}</p>
             <p className="text-sm text-slate-500">{data.darkweb?.limits}</p>
-            <input className={inputCls} placeholder="HIBP API key (admin)" type="password" onChange={set('hibpKey')} />
+            <input className={inputCls} placeholder={t('HIBP API key (admin)')} type="password" onChange={set('hibpKey')} />
             <button className={btnCls} onClick={() => act('Save key', () =>
               call('/api/additions/darkweb/config', { method: 'PUT', body: JSON.stringify({ apiKey: form.hibpKey || '' }) }))}>
-              Save API key</button>
-            <input className={inputCls} placeholder="Domain to monitor (e.g. client.com)" onChange={set('dwDomain')} />
+              {t('Save API key')}</button>
+            <input className={inputCls} placeholder={t('Domain to monitor (e.g. client.com)')} onChange={set('dwDomain')} />
             <div className="flex gap-2">
               <button className={ghostCls} onClick={() => act('Add domain', () =>
-                post('/api/additions/darkweb/domains', { domain: form.dwDomain }))}>Add domain</button>
+                post('/api/additions/darkweb/domains', { domain: form.dwDomain }))}>{t('Add domain')}</button>
               <button className={btnCls} onClick={() => act('Check domain', () =>
-                post('/api/additions/darkweb/check', { domain: form.dwDomain }))}>Check now</button>
+                post('/api/additions/darkweb/check', { domain: form.dwDomain }))}>{t('Check now')}</button>
             </div>
             {rows(data.darkweb?.domains, (d) => `${d.domain}: last ${d.lastCheckedAt || 'never'} ${d.lastResult || ''}`, 'No monitored domains.')}
             {rows(data.darkweb?.checks, (c) => `${c.at} ${c.target}: ${c.status}${c.breaches?.length ? ` (${c.breaches.length} breach(es))` : ''}${c.error ? ` — ${c.error}` : ''}`, 'No checks run.')}
@@ -185,33 +186,33 @@ export const AdditionsView: React.FC = () => {
       )}
 
       {tab === 'phishing' && (
-        <Card><h3 className="font-bold mb-3">Phishing simulation & training</h3>
+        <Card><h3 className="font-bold mb-3">{t('Phishing simulation & training')}</h3>
           <div className="space-y-3">
-            <p className="text-sm text-slate-500">{data.phishing?.limits} SMTP: {data.phishing?.smtpConfigured ? 'configured' : 'NOT configured'}.</p>
-            <input className={inputCls} placeholder="Template name" onChange={set('tplName')} />
-            <input className={inputCls} placeholder="Subject" onChange={set('tplSubject')} />
-            <textarea className={inputCls} placeholder="Body — use {{name}} and {{link}}" onChange={set('tplBody')} />
+            <p className="text-sm text-slate-500">{data.phishing?.limits} SMTP: {data.phishing?.smtpConfigured ? t('configured') : t('NOT configured')}.</p>
+            <input className={inputCls} placeholder={t('Template name')} onChange={set('tplName')} />
+            <input className={inputCls} placeholder={t('Subject')} onChange={set('tplSubject')} />
+            <textarea className={inputCls} placeholder={t('Body — use {{name}} and {{link}}')} onChange={set('tplBody')} />
             <button className={btnCls} onClick={() => act('Create template', () =>
               post('/api/additions/phishing/templates', { name: form.tplName, subject: form.tplSubject, body: form.tplBody }))}>
-              Create template</button>
-            <input className={inputCls} placeholder="Campaign targets (comma-separated emails)" onChange={set('targets')} />
-            {(data.phishing?.templates || []).map((t: any) => (
-              <div key={t.id} className="flex items-center gap-3 text-sm">
-                <span>{t.name} — {t.subject}</span>
+              {t('Create template')}</button>
+            <input className={inputCls} placeholder={t('Campaign targets (comma-separated emails)')} onChange={set('targets')} />
+            {(data.phishing?.templates || []).map((tpl: any) => (
+              <div key={tpl.id} className="flex items-center gap-3 text-sm">
+                <span>{tpl.name} — {tpl.subject}</span>
                 <button className={ghostCls} onClick={() => act('Create+launch campaign', async () => {
                   const c = await post('/api/additions/phishing/campaigns', {
-                    templateId: t.id,
+                    templateId: tpl.id,
                     targets: (form.targets || '').split(',').map((s) => s.trim()).filter(Boolean),
                   });
                   return post(`/api/additions/phishing/campaigns/${c.id}/launch`, {});
-                })}>Launch to targets</button>
+                })}>{t('Launch to targets')}</button>
               </div>
             ))}
-            <h4 className="font-bold text-sm">Campaigns</h4>
+            <h4 className="font-bold text-sm">{t('Campaigns')}</h4>
             {rows(data.phishing?.campaigns, (c) =>
               `${c.name}: ${c.status} — sent ${c.stats.sent}/${c.stats.targets}, clicked ${c.stats.clicked} (${c.stats.clickRate ?? '—'}%), reported ${c.stats.reported}`,
               'No campaigns yet.')}
-            <h4 className="font-bold text-sm">Training</h4>
+            <h4 className="font-bold text-sm">{t('Training')}</h4>
             {rows(data.phishing?.training, (m) => m.title, 'No training modules. Create via API or ask your admin.')}
             {rows(data.phishing?.completions, (c) => `${c.email} completed ${c.moduleTitle} ${c.completedAt}`, 'No completions recorded.')}
           </div>
@@ -219,36 +220,36 @@ export const AdditionsView: React.FC = () => {
       )}
 
       {tab === 'shadow' && (
-        <Card><h3 className="font-bold mb-3">Shadow-IT / asset discovery</h3>
+        <Card><h3 className="font-bold mb-3">{t('Shadow-IT / asset discovery')}</h3>
           <div className="space-y-3">
             <p className="text-sm text-slate-500">{data.shadow?.limits}</p>
-            <input className={inputCls} placeholder="Targets (IPs / CIDR /24+, comma-separated) — authorized networks only" onChange={set('scanTargets')} />
+            <input className={inputCls} placeholder={t('Targets (IPs / CIDR /24+, comma-separated) — authorized networks only')} onChange={set('scanTargets')} />
             <button className={btnCls} onClick={() => act('Shadow scan', () =>
               post('/api/additions/shadow/scan', {
                 authorized: true,
                 targets: (form.scanTargets || '').split(',').map((s) => s.trim()).filter(Boolean),
-              }))}>Run authorized scan</button>
+              }))}>{t('Run authorized scan')}</button>
             {rows(data.shadow?.assets, (a) => `${a.ip} ports ${a.openPorts?.join(',')} — ${a.managed ? `managed (${a.agentName})` : 'UNMANAGED'}`, 'No assets discovered yet.')}
-            <textarea className={inputCls} placeholder="Paste DNS/proxy log lines for SaaS discovery" onChange={set('saasLogs')} />
+            <textarea className={inputCls} placeholder={t('Paste DNS/proxy log lines for SaaS discovery')} onChange={set('saasLogs')} />
             <button className={ghostCls} onClick={() => act('SaaS discovery', () =>
-              post('/api/additions/shadow/saas-logs', { text: form.saasLogs || '' }))}>Analyze logs</button>
+              post('/api/additions/shadow/saas-logs', { text: form.saasLogs || '' }))}>{t('Analyze logs')}</button>
             {rows(data.shadow?.saas, (s) => `${s.service} (${s.domain}) x${s.count} — ${s.sanctioned ? 'sanctioned' : 'unsanctioned'}`, 'No SaaS discovered yet.')}
           </div>
         </Card>
       )}
 
       {tab === 'report' && (
-        <Card><h3 className="font-bold mb-3">Monthly client value report</h3>
+        <Card><h3 className="font-bold mb-3">{t('Monthly client value report')}</h3>
           <div className="space-y-3">
-            <input className={inputCls} placeholder="Client name" onChange={set('client')} />
-            <input className={inputCls} placeholder="Email report to (optional, needs SMTP)" onChange={set('reportEmail')} />
+            <input className={inputCls} placeholder={t('Client name')} onChange={set('client')} />
+            <input className={inputCls} placeholder={t('Email report to (optional, needs SMTP)')} onChange={set('reportEmail')} />
             <div className="flex gap-2">
               <button className={btnCls} onClick={() => act('Generate report', () =>
                 post('/api/additions/reports/generate', { client: form.client, emailTo: form.reportEmail }))}>
-                Generate now</button>
+                {t('Generate now')}</button>
               <button className={ghostCls} onClick={() => act('Schedule monthly', () =>
                 post('/api/additions/reports/schedules', { client: form.client, emailTo: form.reportEmail, dayOfMonth: 1 }))}>
-                Schedule monthly (1st)</button>
+                {t('Schedule monthly (1st)')}</button>
             </div>
             {rows(data.reports?.schedules, (s) => `${s.client || s.instanceId}: day ${s.dayOfMonth}, ${s.enabled ? 'enabled' : 'disabled'}, last ${s.lastRunMonth || 'never'}`, 'No schedules.')}
             {(data.reports?.generated || []).map((r: any) => (
@@ -258,17 +259,17 @@ export const AdditionsView: React.FC = () => {
                 <a className="text-indigo-600 underline" href={`/api/additions/reports/${r.id}.md`} target="_blank" rel="noreferrer">Markdown</a>
               </div>
             ))}
-            {!(data.reports?.generated || []).length && <p className="text-sm text-slate-500">No reports generated yet.</p>}
+            {!(data.reports?.generated || []).length && <p className="text-sm text-slate-500">{t('No reports generated yet.')}</p>}
           </div>
         </Card>
       )}
 
       {tab === 'insurance' && (
-        <Card><h3 className="font-bold mb-3">Cyber-insurance readiness</h3>
+        <Card><h3 className="font-bold mb-3">{t('Cyber-insurance readiness')}</h3>
           <div className="space-y-3">
             <p className="text-sm">
               {data.insurance?.score === null || data.insurance?.score === undefined
-                ? 'Score: not assessed yet (no evidence/attestations).'
+                ? t('Score: not assessed yet (no evidence/attestations).')
                 : `Score: ${data.insurance.score}/100 over ${data.insurance.assessedItems}/${data.insurance.totalItems} assessed items.`}
             </p>
             <p className="text-sm text-slate-500">{data.insurance?.note}</p>
@@ -278,9 +279,9 @@ export const AdditionsView: React.FC = () => {
                 <span className="text-slate-500">{i.insurer}. {i.evidence}</span>
                 <div className="flex gap-2 mt-1">
                   <button className={ghostCls} onClick={() => act('Attest met', () =>
-                    call('/api/additions/insurance/answers', { method: 'PUT', body: JSON.stringify({ answers: { [i.id]: { met: true } } }) }))}>Attest met</button>
+                    call('/api/additions/insurance/answers', { method: 'PUT', body: JSON.stringify({ answers: { [i.id]: { met: true } } }) }))}>{t('Attest met')}</button>
                   <button className={ghostCls} onClick={() => act('Attest not met', () =>
-                    call('/api/additions/insurance/answers', { method: 'PUT', body: JSON.stringify({ answers: { [i.id]: { met: false } } }) }))}>Attest not met</button>
+                    call('/api/additions/insurance/answers', { method: 'PUT', body: JSON.stringify({ answers: { [i.id]: { met: false } } }) }))}>{t('Attest not met')}</button>
                 </div>
               </div>
             ))}
