@@ -41,10 +41,20 @@ export interface Alert {
 export interface Vulnerability {
   id: string;
   cve: string;
-  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+  severity: string; // recorded word/vector; may be empty (unknown, never invented)
   package: string;
   affected_agents: number;
   status: string;
+  agentId?: string;
+  agentName?: string;
+  cvssScore?: number | null;
+  cvssVector?: string;
+  fixedVersion?: string;
+  installedVersion?: string;
+  summary?: string;
+  source?: string;
+  firstSeenAt?: string;
+  lastSeenAt?: string;
 }
 
 export interface FimEvent {

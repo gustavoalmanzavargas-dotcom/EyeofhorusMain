@@ -157,6 +157,26 @@ export const api = {
     }));
   },
 
+  // Exposure risk prioritization queue (KEV/CVSS/SLA/criticality/exposure)
+  async getExposureQueue(query = ''): Promise<any> {
+    return handleResponse<any>(await authFetch(
+      `${API_BASE}/exposure/queue${query ? `?${query}` : ''}`));
+  },
+
+  async runExposureSlaCheck(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/exposure/sla/check`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    }));
+  },
+
+  async setExposureAssetProfile(agentId: string, patch: any): Promise<any> {
+    return handleResponse<any>(await authFetch(
+      `${API_BASE}/exposure/assets/${encodeURIComponent(agentId)}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      }));
+  },
+
   // FIM
   async getFimEvents(): Promise<FimEvent[]> {
     return handleResponse<FimEvent[]>(await authFetch(`${API_BASE}/fim`));
