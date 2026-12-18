@@ -16,7 +16,8 @@
     "i18n-check": "node scripts/i18n-check.mjs",
     "agent-sim": "node scripts/agent-simulation.mjs",
     "test:client-soc": "node scripts/client-soc-test.mjs",
-    "test:identity-mdm": "node scripts/identity-mdm-e2e.mjs"
+    "test:identity-mdm": "node scripts/identity-mdm-e2e.mjs",
+    "test:oidc": "node scripts/oidc-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",
