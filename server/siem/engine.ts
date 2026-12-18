@@ -28,6 +28,17 @@ const MITRE_MAP: Array<[RegExp, string, string]> = [
   [/sql injection|xss|cross.site|path traversal|exploit/i, 'Initial Access', 'T1190'],
   [/firewall.*(drop|deny|block)|connection (denied|blocked|refused)/i, 'Defense Evasion', 'T1562'],
   [/file (deleted|modified|changed)|fim|integrity/i, 'Impact', 'T1565'],
+  [/kerberoast|4769.*(0x17|rc4)/i, 'Credential Access', 'T1558.003'],
+  [/dcsync|4662.*replicat/i, 'Credential Access', 'T1003.006'],
+  [/audit log (was )?cleared|eventid[=:\s]+1102\b|wevtutil.*clear/i, 'Defense Evasion', 'T1070.001'],
+  [/authorized_keys/i, 'Persistence', 'T1098.004'],
+  [/account (was )?created|eventid[=:\s]+4720\b/i, 'Persistence', 'T1136'],
+  [/added to.*(domain admins|administrators)|eventid[=:\s]+(4728|4732|4756)\b/i, 'Privilege Escalation', 'T1098'],
+  [/certutil.*urlcache|bitsadmin.*transfer|downloadstring/i, 'Command and Control', 'T1105'],
+  [/consent to application|oauth.*consent grant/i, 'Persistence', 'T1528'],
+  [/inboxrule.*forward|forwardingsmtpaddress/i, 'Collection', 'T1114.003'],
+  [/impossible travel/i, 'Initial Access', 'T1078'],
+  [/threat intel|ioc match|known malicious/i, 'Command and Control', 'T1071'],
 ];
 export function inferMitre(text: string): { tactic: string; technique: string } {
   for (const [re, tactic, technique] of MITRE_MAP) if (re.test(text || '')) return { tactic, technique };
@@ -212,6 +223,16 @@ function setField(event: any, field: string, value: any) {
   if (field === 'srcip' || field === 'source_ip') { event.source_ip = value; event.source = { ip: value }; }
   if (field === 'host' || field === 'hostname') event.host = { ...(event.host || { id: value, os: '', ip: '' }), name: value };
   if (field === 'process') event.process = { name: value };
+  if (field === 'dstip' || field === 'destination_ip')
+    event.destination = { ...(event.destination || {}), ip: value };
+  if (field === 'domain')
+    event.destination = { ...(event.destination || {}), domain: value };
+  if (field === 'hash')
+    event.file = { ...(event.file || { name: '', path: '' }), hash: String(value).toLowerCase() };
+  if (field === 'srcport' && event.source) event.source.port = Number(value) || undefined;
+  if (field === 'dstport' && event.destination) event.destination.port = Number(value) || undefined;
+  if (field === 'command' || field === 'commandLine')
+    event.process = { ...(event.process || { name: '' }), command_line: value };
 }
 
 export function cdbMatches(event: any, cdbLists: any[]): string[] {

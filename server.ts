@@ -21,7 +21,12 @@ import {
   dataLifecycles,
   securityContentPacks
 } from './services/elasticSecurityService';
-import { realThreatFeedService } from './services/realThreatFeedService';
+import {
+  registerThreatFeedRoutes, refreshThreatFeeds, matchEventIocs, recordIocMatches,
+  persistedAttacks, persistedStats,
+} from './server/threatFeed';
+import { libraryCatalog, LIBRARY_DECODERS, LIBRARY_RULES } from './server/siem/packs';
+import { soarLibraryCatalog, LIBRARY_PLAYBOOKS } from './server/soarLibrary';
 import { initDb } from './server/db/index';
 import { loadState, persistState, type StateSnapshot } from './server/db/stateStore';
 import {
@@ -759,6 +764,22 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
       .then((results) => { alert.deliveries = results; if (results.length) saveState(); })
       .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; });
   }
+  // SOAR auto-triggers: playbooks with trigger {type:'alert',...} fire on
+  // matching alerts. SOAR-created alerts never re-trigger (recursion guard).
+  if (!/^SOAR\b/i.test(alert.rule || '') && event.ingestionSource !== 'soar') {
+    for (const pb of soarPlaybooks) {
+      if (pb.enabled === false || recordInstance(pb) !== alert.instanceId) continue;
+      const trig = pb.trigger;
+      if (!trig || typeof trig !== 'object' || trig.type !== 'alert') continue;
+      if (trig.minLevel && alert.level < Number(trig.minLevel)) continue;
+      if (trig.ruleContains && !`${alert.rule} ${alert.description}`.toLowerCase()
+        .includes(String(trig.ruleContains).toLowerCase())) continue;
+      if (trig.technique && alert.technique !== trig.technique) continue;
+      executePlaybook(pb, { alert, actor: 'soar-auto-trigger' })
+        .then(() => saveState())
+        .catch((e) => console.warn('[SOAR] auto-trigger failed:', e?.message || e));
+    }
+  }
   return { alert, deduped: false };
 }
 
@@ -811,7 +832,37 @@ function ingestEvent(rawInput: any, opts: { source: string; instanceId?: string;
     return { event, alerts: [], filtered: false, suppressed: true, suppressionReason: reason };
   }
 
+  // Threat-intel IOC matching against the persistent IOC store: a hit
+  // raises the event level, tags it, records the match, and alerts below.
+  const iocHits = matchEventIocs(event);
+  if (iocHits.length) {
+    event.threatIntel = iocHits.map((h: any) => ({
+      iocId: h.id, type: h.type, value: h.value, source: h.source,
+      malwareFamily: h.malwareFamily, severity: h.severity,
+    }));
+    event.level = Math.max(event.level, iocHits.some((h: any) => h.severity === 'CRITICAL') ? 14 : 12);
+    event.event.severity = event.level;
+    event.risk = { score: Math.min(100, event.level * 7), severity: levelToSeverity(event.level) };
+    event.threat.tactic = event.threat.tactic || 'Command and Control';
+    event.threat.technique = event.threat.technique || 'T1071.001';
+    recordIocMatches(event, iocHits);
+  }
+
   const alerts: any[] = [];
+  if (iocHits.length) {
+    const hit = iocHits[0];
+    alerts.push(createAlertFromEvent(event, {
+      level: event.level, ruleId: '90600', rule: 'Threat Intel IOC Match',
+      technique: 'T1071.001', tactic: 'Command and Control',
+      description: `IOC match: ${hit.type} ${hit.value} (${hit.source}${hit.malwareFamily ? `, ${hit.malwareFamily}` : ''}) observed in telemetry from ${event.host?.name || event.agentName || 'unknown host'}${event.source_ip ? ` src ${event.source_ip}` : ''}.`,
+    }).alert);
+    // createAlertFromEvent uses event.message as description; keep the IOC
+    // context on the alert record itself.
+    const a = alerts[alerts.length - 1];
+    a.indicator = hit.value; a.iocMatches = event.threatIntel;
+    if (!String(a.description).includes(hit.value))
+      a.description = `${a.description} [IOC ${hit.type}: ${hit.value} via ${hit.source}]`;
+  }
   const allRules = [
     ...rules.filter((r) => recordInstance(r) === instanceId)
       .map((r) => ({ ...r, _kind: 'rule', ruleId: r.ruleId || r.id, rule: r.rule || r.description || r.name || '' })),
@@ -852,6 +903,140 @@ function ingestEvent(rawInput: any, opts: { source: string; instanceId?: string;
   }
   pruneRetention();
   return { event, alerts, filtered: false, suppressed: false };
+}
+
+
+// ---------------------------------------------------------------------------
+// SOAR executor: runs playbook actions for real (alert/case/ack/webhook/
+// notify/block_ip/agent command via the command channel), with approval
+// gates that pause execution until an admin approves. Used by the manual
+// execute route, the approval-resume route, and alert auto-triggers.
+// ---------------------------------------------------------------------------
+function soarSubstitute(value: any, alert: any): any {
+  if (typeof value === 'string')
+    return value.replace(/\{\{alert\.(\w+)\}\}/g, (_m, k) =>
+      alert && alert[k] !== undefined && alert[k] !== '' ? String(alert[k]) : `{{alert.${k}}}`);
+  if (Array.isArray(value)) return value.map((v) => soarSubstitute(v, alert));
+  if (value && typeof value === 'object') {
+    const out: any = {};
+    for (const [k, v] of Object.entries(value)) out[k] = soarSubstitute(v, alert);
+    return out;
+  }
+  return value;
+}
+
+async function executePlaybook(pb: any, context: {
+  alert?: any; agentName?: string; actor?: string; params?: any;
+  resumeExecution?: any; startIndex?: number;
+}): Promise<any> {
+  const instanceId = recordInstance(pb);
+  const alert = context.alert || null;
+  const execution = context.resumeExecution || {
+    id: `exec-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
+    actor: context.actor || '', alertId: alert?.id || null,
+    status: 'running', results: [] as any[], ok: true,
+  };
+  execution.status = 'running';
+  const actions = pb.actions || [];
+  for (let i = context.startIndex || 0; i < actions.length; i++) {
+    const rawAction = actions[i];
+    const action = soarSubstitute(rawAction, alert);
+    try {
+      if (action.type === 'approval') {
+        execution.status = 'pending_approval';
+        execution.pendingActionIndex = i + 1;
+        execution.pendingMessage = action.message || 'Approval required to continue this playbook.';
+        execution.context = {
+          alertId: alert?.id || null, agentName: context.agentName || alert?.agentName || '',
+          params: context.params || null,
+        };
+        execution.results.push({ type: 'approval', ok: true, pending: true, message: execution.pendingMessage });
+        execution.ok = execution.results.every((r: any) => r.ok);
+        if (!context.resumeExecution) (pb.executions ||= []).unshift(execution);
+        pb.executions = (pb.executions || []).slice(0, 100);
+        return execution;
+      } else if (action.type === 'create_alert') {
+        const r = ingestEvent({ message: action.message || `SOAR playbook "${pb.name}" executed`,
+          level: Number(action.level) || 10, rule: action.rule || pb.name,
+          agentName: action.agentName || context.agentName || alert?.agentName || '' },
+          { source: 'soar', instanceId, explicitAlert: true });
+        execution.results.push({ type: action.type, ok: true, alertId: r.alerts[0]?.id || null });
+      } else if (action.type === 'create_case') {
+        const createdAt = new Date().toISOString();
+        const c: any = { id: `CASE-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          title: action.title || `[SOAR] ${pb.name}`,
+          priority: action.priority || 'HIGH', status: 'OPEN',
+          owner: action.owner || context.actor || '',
+          description: action.description || '', createdAt, instanceId,
+          alertIds: alert?.id ? [alert.id] : [],
+          notes: [], auditTrail: [{ timestamp: createdAt, actor: context.actor || 'soar', action: 'created by SOAR playbook', detail: pb.id }] };
+        Object.assign(c, slaFields(c.priority, createdAt, 'OPEN'));
+        cases.unshift(c);
+        execution.results.push({ type: action.type, ok: true, caseId: c.id });
+      } else if (action.type === 'acknowledge_alert') {
+        const target = securityAlerts.find((a) => a.id === (action.alertId || alert?.id) && recordInstance(a) === instanceId);
+        if (!target) execution.results.push({ type: action.type, ok: false, error: 'Alert not found' });
+        else {
+          target.status = 'Acknowledged'; target.acknowledgedBy = context.actor || 'soar';
+          target.acknowledgedAt = new Date().toISOString();
+          (target.auditTrail ||= []).push({ timestamp: target.acknowledgedAt, actor: 'soar', action: 'acknowledged', detail: pb.name });
+          execution.results.push({ type: action.type, ok: true, alertId: target.id });
+        }
+      } else if (action.type === 'webhook') {
+        const url = action.url || systemConfig.webhookUrl;
+        const delivery = await sendWebhook(url || '', { id: pb.id, level: Number(action.level) || 10,
+          rule: pb.name, description: action.message || 'SOAR playbook executed',
+          agentName: alert?.agentName || '', technique: alert?.technique || '' } as any);
+        execution.results.push({ type: action.type, ok: delivery.ok, delivery });
+      } else if (action.type === 'notify') {
+        const note: any = { id: pb.id, level: Number(action.level) || alert?.level || 10,
+          rule: pb.name, description: action.message || 'SOAR playbook executed',
+          agentName: alert?.agentName || '', technique: alert?.technique || '',
+          timestamp: new Date().toISOString(), instanceId };
+        const deliveries = await dispatchAlert(note, systemConfig, integrationsConfig);
+        execution.results.push({ type: action.type,
+          ok: deliveries.length > 0 && deliveries.some((d: any) => d.ok),
+          configured: deliveries.length > 0, deliveries,
+          ...(deliveries.length ? {} : { error: 'No alerting channel is configured; nothing was sent.' }) });
+      } else if (action.type === 'block_ip') {
+        const ip = String(action.ip || alert?.srcip || '').trim();
+        if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip))
+          execution.results.push({ type: action.type, ok: false, error: 'No valid source IP to block (alert has no srcip and action.ip not set)' });
+        else {
+          const lists = ipListsFor(instanceId);
+          if (!lists.blacklist.includes(ip)) lists.blacklist.push(ip);
+          execution.results.push({ type: action.type, ok: true, ip,
+            note: 'Added to instance IP blacklist; enforced in the ingestion pipeline (level raise) and by agents that consume block lists. No network firewall push is claimed.' });
+        }
+      } else if (action.type === 'agent_command') {
+        const wanted = action.agentId || action.agentName || context.agentName || alert?.agentName || '';
+        const agent = agents.find((a) => (a.id === wanted || a.name === wanted) && recordInstance(a) === instanceId);
+        const command = String(action.command || action.params?.command || '');
+        if (!agent) execution.results.push({ type: action.type, ok: false, error: `Agent "${wanted}" not found in this instance` });
+        else if (!command) execution.results.push({ type: action.type, ok: false, error: 'agent_command action requires a command (e.g. isolate, scan, kill_process)' });
+        else {
+          const params = { ...(action.params || {}), ...(context.params || {}) };
+          delete params.command;
+          const cmd = queueCommand({ saveState } as any, agent, command, params, context.actor || 'soar');
+          execution.results.push({ type: action.type, ok: true, command, commandId: cmd.id,
+            agentId: agent.id, agentName: agent.name, queued: true,
+            agentOnlineAtQueue: cmd.agentOnlineAtQueue,
+            note: cmd.agentOnlineAtQueue ? 'Command queued on the agent command channel.'
+              : 'Agent is offline; command is queued and will run when it reconnects.' });
+        }
+      } else {
+        execution.results.push({ type: action.type || 'unknown', ok: false, error: `Unsupported action type "${action.type}"` });
+      }
+    } catch (e: any) {
+      execution.results.push({ type: rawAction.type, ok: false, error: String(e?.message || e) });
+    }
+  }
+  execution.status = 'completed';
+  execution.completedAt = new Date().toISOString();
+  execution.ok = execution.results.every((r: any) => r.ok);
+  if (!context.resumeExecution) (pb.executions ||= []).unshift(execution);
+  pb.executions = (pb.executions || []).slice(0, 100);
+  return execution;
 }
 
 /** Run one scheduled detection rule over its lookback window. */
@@ -1131,6 +1316,9 @@ async function startServer() {
           (path.startsWith('/ip-lists') && method !== 'GET') ||
           path.startsWith('/devtools/') ||
           path === '/data-health/retention/run' || path === '/threats/refresh' ||
+          path === '/threat-feed/refresh' || path === '/threat-feed/config' ||
+          path === '/siem/library/install' || path === '/soar/library/install' ||
+          /^\/soar\/playbooks\/[^/]+\/executions\/[^/]+\/approve$/.test(path) ||
           path === '/wazuh/rules/export' ||
           // Agent credential issuance + destructive/global agent actions.
           (method === 'POST' && path === '/agents') ||
@@ -1930,6 +2118,86 @@ async function startServer() {
     res.json({ success: true });
   });
 
+  // Built-in SIEM library: decoder pack + MITRE rule pack (definitions in
+  // server/siem/packs.ts). Install is idempotent per instance; the pipeline
+  // test runs samples through normalize -> library decoders -> library rules
+  // (with threshold correlation across the sample set) without persisting.
+  app.get('/api/siem/library', (req: any, res) => {
+    const instanceId = req.instanceId === 'all' ? 'default' : (req.instanceId || 'default');
+    res.json({ ...libraryCatalog(),
+      installed: {
+        decoders: decoders.filter(d => d.libraryId && recordInstance(d) === instanceId).length,
+        rules: detectionRules.filter((r: any) => r.libraryId && recordInstance(r) === instanceId).length,
+      } });
+  });
+  app.post('/api/siem/library/install', (req: any, res) => {
+    const instanceId = createInstanceId(req, req.body?.instanceId);
+    let decodersInstalled = 0, rulesInstalled = 0, skipped = 0;
+    if (req.body?.decoders !== false) {
+      // Library decoders go first (specific before generic; first match wins).
+      const fresh = [];
+      for (const d of LIBRARY_DECODERS) {
+        if (decoders.some(x => x.libraryId === d.libraryId && recordInstance(x) === instanceId)) { skipped++; continue; }
+        fresh.push({ id: `dec-${crypto.randomUUID()}`, libraryId: d.libraryId, name: d.name,
+          description: d.description, category: d.category, prematch: d.prematch || '',
+          pattern: d.pattern || '', extract: d.extract || null, status: 'Active',
+          instanceId, createdAt: new Date().toISOString(), createdBy: req.auth?.email || '' });
+        decodersInstalled++;
+      }
+      decoders = [...fresh, ...decoders];
+    }
+    if (req.body?.rules !== false) {
+      for (const r of LIBRARY_RULES) {
+        if (detectionRules.some((x: any) => x.libraryId === r.libraryId && recordInstance(x) === instanceId)) { skipped++; continue; }
+        detectionRules.unshift({ id: `det-${crypto.randomUUID()}`, libraryId: r.libraryId,
+          name: r.name, description: r.description, level: r.level,
+          severity: levelToSeverity(r.level), condition: r.condition,
+          threshold: r.threshold || null, mitre: r.mitre, status: 'Production',
+          enabled: true, instanceId, createdAt: new Date().toISOString(),
+          createdBy: req.auth?.email || '' } as any);
+        rulesInstalled++;
+      }
+    }
+    audit(req, 'siem.library.install', `${decodersInstalled} decoders, ${rulesInstalled} rules, ${skipped} already present`);
+    res.status(201).json({ success: true, decodersInstalled, rulesInstalled, skipped, instanceId });
+  });
+  app.post('/api/siem/library/test', (req: any, res) => {
+    const samples = Array.isArray(req.body?.samples) ? req.body.samples.slice(0, 200) : [];
+    if (!samples.length) return res.status(400).json({ error: 'samples[] is required (strings or {message,...} objects)' });
+    const instanceId = req.instanceId === 'all' ? 'default' : (req.instanceId || 'default');
+    const libDecoders = LIBRARY_DECODERS.map(d => ({ ...d, status: 'Active' }));
+    const events = samples.map((s: any) => {
+      const input = typeof s === 'string' ? { message: s } : (s || {});
+      const event = normalizeEvent(input, { source: 'library-test', instanceId });
+      applyDecoders(event, libDecoders as any[]);
+      return event;
+    });
+    const results = events.map((event: any, idx: number) => {
+      const matchedRules: any[] = [];
+      for (const rule of LIBRARY_RULES) {
+        let matched = false;
+        try { matched = ruleMatches(rule as any, event); } catch { matched = false; }
+        if (!matched) continue;
+        let thresholdMet = true, matchCount = 1;
+        if (rule.threshold?.count > 1) {
+          const groupVal = rule.threshold.field ? getField(event, rule.threshold.field) : null;
+          matchCount = events.filter((e: any) =>
+            (!rule.threshold!.field || getField(e, rule.threshold!.field) === groupVal) &&
+            (() => { try { return ruleMatches(rule as any, e); } catch { return false; } })()).length;
+          thresholdMet = matchCount >= rule.threshold.count;
+        }
+        matchedRules.push({ libraryId: rule.libraryId, name: rule.name, level: rule.level,
+          mitre: rule.mitre, threshold: rule.threshold || null, matchCount, thresholdMet,
+          wouldAlert: thresholdMet });
+      }
+      return { index: idx, message: event.message, decoderMatched: event.decoderMatched,
+        category: event.event.category, user: event.user?.name || '', sourceIp: event.source_ip || '',
+        fields: event.fields, mitreInferred: event.threat, matchedRules };
+    });
+    res.json({ samples: results.length, results,
+      note: 'Dry run against library definitions only; nothing was ingested or persisted.' });
+  });
+
   // Decoders (applied during ingestion normalization)
   app.get('/api/decoders', (req: any, res) => res.json(scoped(req, decoders)));
   app.post('/api/decoders', (req: any, res) => {
@@ -2210,61 +2478,69 @@ async function startServer() {
     res.json({ success: true });
   });
 
+  app.get('/api/soar/library', (req: any, res) => res.json(soarLibraryCatalog()));
+  app.post('/api/soar/library/install', (req: any, res) => {
+    const instanceId = createInstanceId(req, req.body?.instanceId);
+    const wanted: string[] | null = Array.isArray(req.body?.libraryIds) ? req.body.libraryIds : null;
+    let installed = 0, skipped = 0;
+    for (const tpl of LIBRARY_PLAYBOOKS) {
+      if (wanted && !wanted.includes(tpl.libraryId)) continue;
+      if (soarPlaybooks.some((p) => p.libraryId === tpl.libraryId && recordInstance(p) === instanceId)) { skipped++; continue; }
+      soarPlaybooks.unshift({
+        id: `pb-${crypto.randomUUID()}`, libraryId: tpl.libraryId, name: tpl.name,
+        description: tpl.description, trigger: tpl.trigger,
+        actions: JSON.parse(JSON.stringify(tpl.actions)),
+        enabled: true, executions: [], instanceId,
+        createdAt: new Date().toISOString(), createdBy: req.auth?.email || '',
+      });
+      installed++;
+    }
+    audit(req, 'soar.library.install', `${installed} installed, ${skipped} already present`);
+    res.status(201).json({ success: true, installed, skipped, instanceId });
+  });
+
   app.post('/api/soar/playbooks/:id/execute', async (req: any, res) => {
     const pb = soarPlaybooks.find(p => p.id === req.params.id && inScope(req, p));
     if (!pb) return res.status(404).json({ error: 'Playbook not found' });
     if (pb.enabled === false) return res.status(400).json({ error: 'Playbook is disabled' });
-    const instanceId = recordInstance(pb);
-    const results: any[] = [];
-    for (const action of pb.actions || []) {
-      try {
-        if (action.type === 'create_alert') {
-          const r = ingestEvent({ message: action.message || `SOAR playbook "${pb.name}" executed`,
-            level: Number(action.level) || 10, rule: action.rule || pb.name, agentName: action.agentName || req.body?.agentName || '' },
-            { source: 'soar', instanceId, explicitAlert: true });
-          results.push({ type: action.type, ok: true, alertId: r.alerts[0]?.id || null });
-        } else if (action.type === 'create_case') {
-          const createdAt = new Date().toISOString();
-          const c: any = { id: `CASE-${Date.now()}`, title: action.title || `[SOAR] ${pb.name}`,
-            priority: action.priority || 'HIGH', status: 'OPEN', owner: action.owner || req.auth?.email || '',
-            description: action.description || '', createdAt, instanceId, alertIds: req.body?.alertId ? [req.body.alertId] : [],
-            notes: [], auditTrail: [{ timestamp: createdAt, actor: req.auth?.email || '', action: 'created by SOAR playbook', detail: pb.id }] };
-          Object.assign(c, slaFields(c.priority, createdAt, 'OPEN'));
-          cases.unshift(c);
-          results.push({ type: action.type, ok: true, caseId: c.id });
-        } else if (action.type === 'acknowledge_alert') {
-          const alert = securityAlerts.find(a => a.id === (action.alertId || req.body?.alertId) && recordInstance(a) === instanceId);
-          if (!alert) results.push({ type: action.type, ok: false, error: 'Alert not found' });
-          else {
-            alert.status = 'Acknowledged'; alert.acknowledgedBy = req.auth?.email || 'soar';
-            alert.acknowledgedAt = new Date().toISOString();
-            (alert.auditTrail ||= []).push({ timestamp: alert.acknowledgedAt, actor: 'soar', action: 'acknowledged', detail: pb.name });
-            results.push({ type: action.type, ok: true, alertId: alert.id });
-          }
-        } else if (action.type === 'webhook') {
-          const url = action.url || systemConfig.webhookUrl;
-          const delivery = await sendWebhook(url || '', { id: pb.id, level: Number(action.level) || 10,
-            rule: pb.name, description: action.message || 'SOAR playbook executed', agentName: '', technique: '' });
-          results.push({ type: action.type, ok: delivery.ok, delivery });
-        } else if (action.type === 'agent_command') {
-          const agent = agents.find(a => (a.id === action.agentId || a.name === action.agentName) && recordInstance(a) === instanceId);
-          if (!agent) results.push({ type: action.type, ok: false, error: 'Agent not found in this instance' });
-          else if (!agent.commandChannel)
-            results.push({ type: action.type, ok: false, configured: false,
-              error: 'No agent command channel is connected for this agent; command was not sent.' });
-          else results.push({ type: action.type, ok: false, configured: false, error: 'Agent command dispatch is handled by the agent workstream channel.' });
-        } else {
-          results.push({ type: action.type || 'unknown', ok: false, error: `Unsupported action type "${action.type}"` });
-        }
-      } catch (e: any) {
-        results.push({ type: action.type, ok: false, error: String(e?.message || e) });
-      }
+    const alert = req.body?.alertId
+      ? securityAlerts.find(a => a.id === req.body.alertId && recordInstance(a) === recordInstance(pb)) : null;
+    if (req.body?.alertId && !alert) return res.status(404).json({ error: 'Alert not found in this instance' });
+    const execution = await executePlaybook(pb, {
+      alert, agentName: req.body?.agentName || '', actor: req.auth?.email || '',
+      params: req.body?.params || null,
+    });
+    audit(req, 'soar.execute', `${pb.name}: ${execution.status}, ${execution.results.filter((r: any) => r.ok).length}/${execution.results.length} actions ok`);
+    res.json({ success: execution.ok, playbookId: pb.id, execution, results: execution.results });
+  });
+
+  // Resume an approval-gated execution (admin-only via RBAC: SOAR execute
+  // and this approve route are both destructive-action surfaces).
+  app.post('/api/soar/playbooks/:id/executions/:execId/approve', async (req: any, res) => {
+    const pb = soarPlaybooks.find(p => p.id === req.params.id && inScope(req, p));
+    if (!pb) return res.status(404).json({ error: 'Playbook not found' });
+    const execution = (pb.executions || []).find((e: any) => e.id === req.params.execId);
+    if (!execution) return res.status(404).json({ error: 'Execution not found' });
+    if (execution.status !== 'pending_approval')
+      return res.status(409).json({ error: `Execution is ${execution.status}, not pending_approval` });
+    if (req.body?.approved === false) {
+      execution.status = 'rejected';
+      execution.rejectedBy = req.auth?.email || '';
+      execution.rejectedAt = new Date().toISOString();
+      audit(req, 'soar.approve', `${pb.name}: execution ${execution.id} rejected`);
+      return res.json({ success: true, playbookId: pb.id, execution });
     }
-    const execution = { id: `exec-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
-      actor: req.auth?.email || '', results, ok: results.every(r => r.ok) };
-    (pb.executions ||= []).unshift(execution);
-    audit(req, 'soar.execute', `${pb.name}: ${results.filter(r => r.ok).length}/${results.length} actions ok`);
-    res.json({ success: execution.ok, playbookId: pb.id, execution, results });
+    const alert = execution.context?.alertId
+      ? securityAlerts.find(a => a.id === execution.context.alertId) : null;
+    execution.approvedBy = req.auth?.email || '';
+    execution.approvedAt = new Date().toISOString();
+    const done = await executePlaybook(pb, {
+      alert, agentName: execution.context?.agentName || '',
+      actor: req.auth?.email || '', params: execution.context?.params || null,
+      resumeExecution: execution, startIndex: execution.pendingActionIndex || 0,
+    });
+    audit(req, 'soar.approve', `${pb.name}: execution ${execution.id} approved -> ${done.status}`);
+    res.json({ success: done.ok, playbookId: pb.id, execution: done, results: done.results });
   });
 
   // Oracle AI Assistant: Gemini when GEMINI_API_KEY is set, grounded on
@@ -2726,40 +3002,42 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   app.get('/api/threats/realtime-attacks', async (req, res) => {
     try {
       const limit = Math.min(200, Math.max(1, req.query.limit ? parseInt(req.query.limit as string, 10) || 40 : 40));
-      const attacks = await realThreatFeedService.getLiveAttacks(limit);
+      const attacks = await persistedAttacks(limit);
       res.json(attacks);
     } catch (e: any) {
       res.status(500).json({ error: 'Failed to fetch live attacks', details: e.message });
     }
   });
 
-  app.get('/api/threats/stats', (req, res) => {
+  app.get('/api/threats/stats', async (req, res) => {
     try {
-      const stats = realThreatFeedService.getAttackStats();
+      const stats = await persistedStats();
       res.json(stats);
     } catch (e: any) {
       res.status(500).json({ error: 'Failed to fetch threat stats', details: e.message });
     }
   });
 
-  app.get('/api/threats/pulse', (req, res) => {
-    const pulse = realThreatFeedService.generateDynamicPulse();
+  app.get('/api/threats/pulse', async (req, res) => {
+    const pulse = (await persistedAttacks(1))[0] || null;
     if (!pulse) {
-      return res.json({ pulse: null, configured: true, source: 'none', error: 'No threat feed data has been fetched yet.' });
+      return res.json({ pulse: null, configured: true, source: 'none', error: 'No IOCs in the persistent store yet; refresh the threat feed.' });
     }
     res.json(pulse);
   });
 
   app.post('/api/threats/refresh', async (req, res) => {
-    const result = await realThreatFeedService.refreshFeeds();
-    const stats = realThreatFeedService.getAttackStats();
+    const result = await refreshThreatFeeds();
+    const stats = await persistedStats();
     if (!result.ok) {
-      return res.status(502).json({ success: false, error: result.error || 'Threat feed refresh failed.', stats });
+      return res.status(502).json({ success: false, error: 'All public threat feeds failed; persisted IOCs were kept.', feeds: result.feeds, stats });
     }
-    res.json({ success: true, stats });
+    res.json({ success: true, added: result.added, updated: result.updated, total: result.total, feeds: result.feeds, stats });
   });
 
 
+
+  registerThreatFeedRoutes(app, { audit });
 
   // Built-in compliance automation (frameworks, host scan, gaps,
   // one-click remediation, documentation) -- see server/compliance.ts.
