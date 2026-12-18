@@ -162,8 +162,8 @@ export function normalizeEvent(input: any, opts: { source: string; instanceId: s
     user: userName ? { name: userName, domain: input.domain || '' } : undefined,
     process: input.process?.name || input.processName
       ? { name: input.process?.name || input.processName, command_line: input.commandLine || input.process?.command_line || '' } : undefined,
-    file: input.file?.path || input.filePath || extracted.hash
-      ? { name: input.file?.name || '', path: input.file?.path || input.filePath || '', hash: input.hash || extracted.hash || '' } : undefined,
+    file: input.file?.path || input.filePath || input.file?.hash || input.hash || extracted.hash
+      ? { name: input.file?.name || '', path: input.file?.path || input.filePath || '', hash: input.file?.hash || input.hash || extracted.hash || '' } : undefined,
     source_ip: srcip,
     source: srcip ? { ip: srcip, port: Number(input.srcport || extracted.srcport) || undefined } : undefined,
     destination: (input.dstip || input.destination_ip || input.destination?.ip || extracted.dstip || input.destination?.domain || input.domainName)
@@ -340,72 +340,304 @@ export function parseDurationMs(text: any, fallback = 0): number {
 }
 
 // --- SOC analytics derived from real alerts/events -------------------------
-export function incidentGraph(alerts: any[]) {
-  const nodes = new Map<string, any>(); const edges: any[] = [];
-  const addNode = (id: string, type: string, label: string) => {
-    if (id && !nodes.has(id)) nodes.set(id, { id, type, label });
-  };
-  for (const a of alerts.slice(0, 100)) {
-    const aid = `alert:${a.id}`;
-    addNode(aid, 'alert', a.rule || a.description || a.id);
-    const links: Array<[string, string, string]> = [
-      [a.agentName && `host:${a.agentName}`, 'host', a.agentName],
-      [a.user && `user:${a.user}`, 'user', a.user],
-      [a.srcip && `ip:${a.srcip}`, 'ip', a.srcip],
-      [a.technique && `technique:${a.technique}`, 'technique', a.technique],
-      [a.indicator && `ioc:${a.indicator}`, 'ioc', a.indicator],
-    ] as any;
-    for (const [id, type, label] of links) if (id) { addNode(id, type, label); edges.push({ from: aid, to: id, relation: type }); }
+// --- Alert correlation (incident graph + attack-discovery stories) --------
+// Real correlation over stored alerts, shared by both views so they can
+// never disagree: two alerts link only when they share a concrete entity
+// (host, user, source/destination IP, domain, file hash, IOC indicator or
+// case) AND occur within the correlation window. A shared MITRE technique
+// or a killchain-ordered tactic progression only strengthens an existing
+// entity link; technique alone never creates one (too generic). Every edge
+// carries its score and human-readable reasons so an analyst can audit why
+// alerts were grouped. This is deterministic correlation, not ML/AI, and it
+// does not attribute activity to any threat actor.
+export const TACTIC_ORDER = [
+  'Reconnaissance', 'Resource Development', 'Initial Access', 'Execution',
+  'Persistence', 'Privilege Escalation', 'Defense Evasion',
+  'Credential Access', 'Discovery', 'Lateral Movement', 'Collection',
+  'Command and Control', 'Exfiltration', 'Impact',
+];
+const ENTITY_WEIGHTS: Record<string, number> = {
+  case: 50, hash: 40, ioc: 40, domain: 30, dstip: 30, user: 25,
+  host: 20, srcip: 20, process: 5, technique: 5,
+};
+export interface CorrelationOptions { windowHours?: number; limit?: number; minLevel?: number }
+
+export function alertTimeMs(a: any): number {
+  for (const v of [a?.eventTimestamp, a?.createdAt, a?.timestamp, a?.lastSeen]) {
+    if (!v) continue;
+    const ms = Date.parse(String(v).includes('T') ? String(v) : `${String(v).replace(' ', 'T')}Z`);
+    if (Number.isFinite(ms)) return ms;
   }
-  // Correlation edges: alerts sharing host/user/IP/IOC are linked.
-  const byKey = new Map<string, string[]>();
-  for (const a of alerts.slice(0, 100)) {
-    for (const k of [a.agentName && `host:${a.agentName}`, a.user && `user:${a.user}`,
-      a.srcip && `ip:${a.srcip}`, a.indicator && `ioc:${a.indicator}`].filter(Boolean) as string[]) {
-      (byKey.get(k) || byKey.set(k, []).get(k)!).push(a.id);
-    }
-  }
-  const correlated: any[] = [];
-  for (const [shared, ids] of byKey) for (let i = 0; i < ids.length; i++)
-    for (let j = i + 1; j < ids.length && correlated.length < 200; j++)
-      correlated.push({ from: `alert:${ids[i]}`, to: `alert:${ids[j]}`, relation: 'correlated', shared });
-  return { nodes: [...nodes.values()], edges: [...edges, ...correlated], correlatedPairs: correlated.length };
+  return NaN;
 }
 
-export function attackStories(alerts: any[], previous: any[] = []) {
-  const groups = new Map<string, any[]>();
-  for (const a of alerts) {
-    const key = a.agentName || a.user || a.srcip || '';
-    if (!key) continue;
-    (groups.get(key) || groups.set(key, []).get(key)!).push(a);
+/** Concrete entities an alert actually carries. Values are normalized for
+ *  matching (case-insensitive); the display label keeps the stored value. */
+export function alertEntities(a: any): Array<{ key: string; type: string; label: string }> {
+  const out: Array<{ key: string; type: string; label: string }> = [];
+  const seen = new Set<string>();
+  const add = (type: string, value: any) => {
+    const label = String(value ?? '').trim();
+    if (!label) return;
+    const key = `${type}:${label.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key); out.push({ key, type, label });
+  };
+  add('host', a.agentName || a.agent || a.host?.name || a.host);
+  add('user', a.user?.name || a.user);
+  add('srcip', a.srcip || a.source_ip || a.source?.ip);
+  add('dstip', a.dstip || a.destination_ip || a.destination?.ip);
+  add('domain', a.domain || a.destination?.domain);
+  add('hash', a.hash || a.file?.hash);
+  // Indicator defaults to the source IP / hash at ingest; only count it as
+  // its own entity when it adds information beyond those fields.
+  const ind = String(a.indicator || '').trim();
+  if (ind && ind.toLowerCase() !== String(a.srcip || '').toLowerCase() &&
+      ind.toLowerCase() !== String(a.hash || a.file?.hash || '').toLowerCase())
+    add('ioc', ind);
+  add('case', a.caseId);
+  add('process', a.process?.name || a.processName);
+  add('technique', a.technique);
+  return out;
+}
+
+export function correlateAlerts(alerts: any[], opts: CorrelationOptions = {}) {
+  const windowHours = Math.min(720, Math.max(1, Number(opts.windowHours) || 24));
+  const limit = Math.min(1000, Math.max(1, Number(opts.limit) || 500));
+  const minLevel = Number(opts.minLevel) || 0;
+  const windowMs = windowHours * 3600e3;
+  const eligible = (alerts || [])
+    .filter((a) => a && a.id && (Number(a.level) || 0) >= minLevel)
+    .map((a) => ({ a, t: alertTimeMs(a), entities: alertEntities(a) }))
+    .sort((x, y) => (Number.isFinite(y.t) ? y.t : 0) - (Number.isFinite(x.t) ? x.t : 0));
+  const considered = eligible.slice(0, limit);
+  const byId = new Map(considered.map((c) => [c.a.id, c]));
+
+  // Entity frequency drives a rarity factor: an entity present on most
+  // alerts (e.g. one busy host) is weaker evidence than a rare hash.
+  const freq = new Map<string, number>();
+  for (const c of considered) for (const e of c.entities) freq.set(e.key, (freq.get(e.key) || 0) + 1);
+  const rarity = (key: string) => {
+    const f = freq.get(key) || 1;
+    if (considered.length < 10 || f <= 2) return 1;
+    return Math.max(0.35, Math.min(1, Math.log(considered.length / f + 1) / Math.log(considered.length / 2 + 1)));
+  };
+
+  // Candidate pairs: alerts sharing an entity, chained in time order so a
+  // busy entity cannot produce a quadratic clique. Consecutive-in-time
+  // links preserve the connected component and stay explainable.
+  const pairShared = new Map<string, Map<string, { type: string; label: string }>>();
+  const byEntity = new Map<string, typeof considered>();
+  for (const c of considered) for (const e of c.entities) {
+    if (e.type === 'technique' || e.type === 'process') continue; // boost-only
+    (byEntity.get(e.key) || byEntity.set(e.key, []).get(e.key)!).push(c);
   }
+  for (const [key, list] of byEntity) {
+    const sorted = [...list].sort((x, y) => (x.t || 0) - (y.t || 0));
+    const label = sorted[0].entities.find((e) => e.key === key)!;
+    for (let i = 1; i < sorted.length; i++) {
+      const x = sorted[i - 1], y = sorted[i];
+      if (x.a.id === y.a.id) continue;
+      if (Number.isFinite(x.t) && Number.isFinite(y.t) && Math.abs(y.t - x.t) > windowMs) continue;
+      const pk = [x.a.id, y.a.id].sort().join('|');
+      (pairShared.get(pk) || pairShared.set(pk, new Map()).get(pk)!).set(key, label);
+    }
+  }
+
+  const edges: any[] = [];
+  const parent = new Map<string, string>(considered.map((c) => [c.a.id, c.a.id]));
+  const find = (id: string): string => {
+    let r = id; while (parent.get(r) !== r) r = parent.get(r)!;
+    while (parent.get(id) !== r) { const n = parent.get(id)!; parent.set(id, r); id = n; }
+    return r;
+  };
+  for (const [pk, sharedMap] of pairShared) {
+    const [idA, idB] = pk.split('|');
+    const x = byId.get(idA)!, y = byId.get(idB)!;
+    const shared = [...sharedMap.entries()].map(([key, e]) => ({ key, ...e }));
+    let score = shared.reduce((s, e) => s + (ENTITY_WEIGHTS[e.type] || 10) * rarity(e.key), 0);
+    const reasons = shared.map((e) => `shared ${e.type} "${e.label}"`);
+    const techX = x.entities.find((e) => e.type === 'technique');
+    const techY = y.entities.find((e) => e.type === 'technique');
+    if (techX && techY && techX.key === techY.key) {
+      score += ENTITY_WEIGHTS.technique; reasons.push(`same technique ${techX.label}`);
+    }
+    const [early, late] = (x.t || 0) <= (y.t || 0) ? [x, y] : [y, x];
+    const ti = TACTIC_ORDER.indexOf(early.a.tactic || '');
+    const tj = TACTIC_ORDER.indexOf(late.a.tactic || '');
+    if (ti >= 0 && tj > ti) {
+      score += 10;
+      reasons.push(`tactic progression ${early.a.tactic} -> ${late.a.tactic}`);
+    }
+    const deltaMin = Number.isFinite(x.t) && Number.isFinite(y.t)
+      ? Math.round(Math.abs(y.t - x.t) / 60000) : null;
+    if (deltaMin !== null) reasons.push(`${deltaMin} min apart (window ${windowHours}h)`);
+    score = Math.round(Math.min(100, score));
+    if (score < 15) continue; // e.g. only a ubiquitous host: too weak alone
+    edges.push({
+      from: `alert:${early.a.id}`, to: `alert:${late.a.id}`,
+      fromAlertId: early.a.id, toAlertId: late.a.id,
+      relation: 'correlated', score, shared, reasons, timeDeltaMinutes: deltaMin,
+    });
+    parent.set(find(idA), find(idB));
+  }
+  edges.sort((a, b) => b.score - a.score);
+
+  const groups = new Map<string, typeof considered>();
+  for (const c of considered) {
+    const r = find(c.a.id);
+    (groups.get(r) || groups.set(r, []).get(r)!).push(c);
+  }
+  const clusters = [...groups.values()]
+    .filter((g) => g.length >= 2)
+    .map((g) => {
+      const sorted = [...g].sort((x, y) => (x.t || 0) - (y.t || 0));
+      const ids = new Set(sorted.map((c) => c.a.id));
+      const clusterEdges = edges.filter((e) => ids.has(e.fromAlertId) && ids.has(e.toAlertId));
+      return { alerts: sorted.map((c) => c.a), alertIds: sorted.map((c) => c.a.id), edges: clusterEdges };
+    })
+    .sort((a, b) => b.alerts.length - a.alerts.length);
+  return {
+    windowHours, limit, minLevel,
+    totalAlerts: eligible.length, consideredAlerts: considered.length,
+    truncated: eligible.length > considered.length,
+    clusters, edges,
+    singletonAlerts: considered.length - clusters.reduce((n, c) => n + c.alerts.length, 0),
+    method: 'deterministic correlation: shared host/user/IP/domain/hash/IOC/case within the time window; ' +
+      'shared technique and tactic progression only strengthen an entity link; not ML, no actor attribution',
+  };
+}
+
+export function incidentGraph(alerts: any[], opts: CorrelationOptions = {}) {
+  const corr = correlateAlerts(alerts, opts);
+  const inClusters = new Set(corr.clusters.flatMap((c) => c.alertIds));
+  // Graph shows every alert in a cluster plus the most recent singletons,
+  // so uncorrelated alerts stay visible and honestly labeled as such.
+  const recent = [...(alerts || [])]
+    .filter((a) => a && a.id && (Number(a.level) || 0) >= corr.minLevel)
+    .sort((x, y) => (alertTimeMs(y) || 0) - (alertTimeMs(x) || 0));
+  const shown = recent.filter((a) => inClusters.has(a.id) ||
+    recent.filter((r) => !inClusters.has(r.id)).indexOf(a) < 25);
+  const nodes = new Map<string, any>();
+  const edges: any[] = [];
+  const addNode = (id: string, node: any) => { if (!nodes.has(id)) nodes.set(id, node); };
+  for (const a of shown) {
+    const aid = `alert:${a.id}`;
+    addNode(aid, {
+      id: aid, type: 'alert', label: a.rule || a.description || a.id, alertId: a.id,
+      level: Number(a.level) || 0, severity: a.severity || levelToSeverity(Number(a.level) || 0),
+      tactic: a.tactic || '', technique: a.technique || '', status: a.status || '',
+      timestamp: a.eventTimestamp || a.createdAt || a.timestamp || '',
+      correlated: inClusters.has(a.id),
+    });
+    for (const e of alertEntities(a)) {
+      if (e.type === 'process') continue;
+      addNode(e.key, { id: e.key, type: e.type, label: e.label });
+      edges.push({ from: aid, to: e.key, relation: e.type });
+    }
+  }
+  const shownIds = new Set(shown.map((a) => a.id));
+  const correlated = corr.edges.filter((e) => shownIds.has(e.fromAlertId) && shownIds.has(e.toAlertId));
+  return {
+    nodes: [...nodes.values()], edges: [...edges, ...correlated],
+    correlatedPairs: correlated.length,
+    clusters: corr.clusters.map((c, i) => ({
+      id: `cluster-${i + 1}`, alertIds: c.alertIds, alertCount: c.alerts.length,
+      maxLevel: Math.max(...c.alerts.map((a) => Number(a.level) || 0)),
+      edgeCount: c.edges.length,
+      strongestLinkScore: c.edges.length ? Math.max(...c.edges.map((e) => e.score)) : 0,
+    })),
+    windowHours: corr.windowHours, totalAlerts: corr.totalAlerts,
+    consideredAlerts: corr.consideredAlerts, truncated: corr.truncated,
+    singletonAlerts: corr.singletonAlerts, method: corr.method,
+    generatedAt: nowIso(),
+  };
+}
+
+export function attackStories(alerts: any[], previous: any[] = [], opts: CorrelationOptions = {}) {
+  const corr = correlateAlerts(alerts, opts);
   const stories: any[] = [];
-  for (const [key, list] of groups) {
-    if (list.length < 2) continue;
-    const sorted = [...list].sort((x, y) => String(x.timestamp).localeCompare(String(y.timestamp)));
+  for (const cluster of corr.clusters) {
+    const sorted = cluster.alerts; // time-ordered by correlateAlerts
     const maxLevel = Math.max(...sorted.map((a) => Number(a.level) || 0));
-    const id = `HD-${crypto.createHash('sha256').update(key + sorted[0].id).digest('hex').slice(0, 8)}`;
-    const prev = previous.find((s) => s.id === id);
+    const entities = sorted.flatMap((a) => alertEntities(a));
+    const byType = (type: string) =>
+      [...new Set(entities.filter((e) => e.type === type).map((e) => e.label))];
+    // Primary entity: the strongest shared link entity in the cluster.
+    const sharedCounts = new Map<string, { type: string; label: string; n: number }>();
+    for (const e of cluster.edges) for (const s of e.shared) {
+      const cur = sharedCounts.get(s.key) || { type: s.type, label: s.label, n: 0 };
+      cur.n += 1; sharedCounts.set(s.key, cur);
+    }
+    const primary = [...sharedCounts.values()]
+      .sort((a, b) => (ENTITY_WEIGHTS[b.type] || 0) - (ENTITY_WEIGHTS[a.type] || 0) || b.n - a.n)[0];
+    const hosts = byType('host'), users = byType('user');
+    const id = `HD-${crypto.createHash('sha256')
+      .update(`${sorted[0].id}|${primary ? `${primary.type}:${primary.label}` : ''}`)
+      .digest('hex').slice(0, 8)}`;
+    // A stored story keeps its status when the cluster grows: match by id
+    // or by any overlapping alert.
+    const prev = (previous || []).find((s) => s && (s.id === id ||
+      (Array.isArray(s.alertIds) && s.alertIds.some((x: string) => cluster.alertIds.includes(x)))));
+    const tactics = [...new Set(sorted.map((a) => a.tactic).filter(Boolean))]
+      .sort((a, b) => TACTIC_ORDER.indexOf(a) - TACTIC_ORDER.indexOf(b));
+    const avgEdge = cluster.edges.length
+      ? cluster.edges.reduce((s, e) => s + e.score, 0) / cluster.edges.length : 0;
+    const entityTypes = new Set([...sharedCounts.values()].map((s) => s.type)).size;
+    // Documented, deterministic risk: severity dominates, then cluster
+    // size, link strength, entity diversity and killchain breadth.
+    const riskScore = Math.min(100, Math.round(
+      maxLevel * 4 + Math.min(20, sorted.length * 3) + avgEdge * 0.2 +
+      entityTypes * 3 + tactics.length * 2));
+    const confidence = avgEdge >= 45 && entityTypes >= 2 ? 'CRITICAL'
+      : avgEdge >= 25 || entityTypes >= 2 ? 'HIGH' : 'MEDIUM';
+    const linkSummary = [...sharedCounts.values()]
+      .map((s) => `${s.type} "${s.label}"`).join(', ');
+    const actions = ['Review linked alerts and correlation evidence'];
+    if (hosts.length) actions.push(`Consider isolating host ${hosts.join(', ')} via the agent command channel`);
+    if (users.length) actions.push(`Review/disable account ${users.join(', ')} if compromise is confirmed`);
+    const ips = [...byType('srcip'), ...byType('dstip')];
+    if (ips.length) actions.push(`Consider blocking IP ${[...new Set(ips)].join(', ')} at the perimeter`);
+    if (byType('hash').length) actions.push('Hunt the shared file hash across the fleet');
+    actions.push('Open a case if not already created');
     stories.push({
-      id, title: `Correlated activity on ${key}`,
-      summary: `${sorted.length} alerts share ${sorted[0].agentName ? 'host' : sorted[0].user ? 'user' : 'source IP'} "${key}" (derived by correlation of stored alerts, not AI-generated).`,
-      confidence: maxLevel >= 12 ? 'CRITICAL' : maxLevel >= 10 ? 'HIGH' : 'MEDIUM',
-      riskScore: Math.min(100, maxLevel * 6 + sorted.length * 2),
-      startTime: sorted[0].timestamp, lastUpdate: sorted[sorted.length - 1].timestamp,
-      status: prev?.status || 'Investigating', alertIds: sorted.map((a) => a.id),
+      id,
+      title: primary
+        ? `Correlated activity linked by ${primary.type} "${primary.label}"`
+        : `Correlated activity (${sorted.length} alerts)`,
+      summary: `${sorted.length} alerts correlated within ${corr.windowHours}h windows via ${linkSummary || 'shared entities'} ` +
+        `(deterministic correlation of stored alerts, not AI-generated; no threat-actor attribution).`,
+      confidence, riskScore,
+      startTime: sorted[0].eventTimestamp || sorted[0].createdAt || sorted[0].timestamp,
+      lastUpdate: sorted[sorted.length - 1].eventTimestamp ||
+        sorted[sorted.length - 1].createdAt || sorted[sorted.length - 1].timestamp,
+      status: prev?.status || 'Investigating',
+      alertIds: cluster.alertIds,
       affectedEntities: {
-        users: [...new Set(sorted.map((a) => a.user).filter(Boolean))],
-        endpoints: [...new Set(sorted.map((a) => a.agentName).filter(Boolean))],
-        servers: [], ips: [...new Set(sorted.map((a) => a.srcip).filter(Boolean))],
+        users, endpoints: hosts, servers: [],
+        ips: [...new Set(ips)], domains: byType('domain'),
+        hashes: byType('hash'), indicators: byType('ioc'),
       },
       stages: sorted.map((a, i) => ({
         stageNumber: i + 1, tactic: a.tactic || '', technique: a.technique || '',
-        timestamp: a.timestamp, description: a.description || a.rule || '',
+        timestamp: a.eventTimestamp || a.createdAt || a.timestamp,
+        description: a.description || a.rule || '',
         severity: levelToSeverity(Number(a.level) || 0), source: a.rule || '',
+        alertId: a.id, host: a.agentName || a.agent || '', user: a.user || '',
       })),
       mitreCoverage: [...new Set(sorted.map((a) => a.technique).filter(Boolean))],
-      recommendedActions: ['Review linked alerts', 'Open a case if not already created'],
-      method: 'correlation: shared host/user/IP across stored alerts',
+      tacticProgression: tactics,
+      correlation: {
+        windowHours: corr.windowHours, edgeCount: cluster.edges.length,
+        averageLinkScore: Math.round(avgEdge), sharedEntityTypes: entityTypes,
+        edges: cluster.edges.map((e) => ({
+          fromAlertId: e.fromAlertId, toAlertId: e.toAlertId, score: e.score,
+          shared: e.shared, reasons: e.reasons, timeDeltaMinutes: e.timeDeltaMinutes,
+        })),
+      },
+      threatActor: 'Unknown (not attributed)',
+      recommendedActions: actions,
+      method: corr.method,
     });
   }
   return stories.sort((a, b) => b.riskScore - a.riskScore);

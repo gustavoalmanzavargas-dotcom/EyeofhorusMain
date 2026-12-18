@@ -1349,6 +1349,20 @@ const ES: Record<string, string> = {
   'Share': 'Compartir',
   'Share with (comma-separated emails; empty = whole instance)': 'Compartir con (correos separados por comas; vacío = toda la instancia)',
   'Delete this saved query?': '¿Eliminar esta consulta guardada?',
+  'Correlated clusters': 'Clústeres correlacionados',
+  'No alerts have been returned by the server yet. Connect an agent; when alerts share a host, user, IP, domain, hash or IOC within the correlation window they will appear here as a correlated chain with the evidence for each link.': 'El servidor aún no ha devuelto alertas. Conecte un agente; cuando las alertas compartan host, usuario, IP, dominio, hash o IOC dentro de la ventana de correlación, aparecerán aquí como una cadena correlacionada con la evidencia de cada vínculo.',
+  'Correlated Attack Chain': 'Cadena de ataque correlacionada',
+  'Recent Alerts (no correlation found)': 'Alertas recientes (sin correlación)',
+  'window': 'ventana',
+  'Link score': 'Puntuación del vínculo',
+  'Showing correlation over the most recent': 'Correlación sobre las',
+  'of': 'de',
+  'Part of a correlated cluster': 'Parte de un clúster correlacionado',
+  'Not correlated with any other alert in the window': 'Sin correlación con ninguna otra alerta en la ventana',
+  'Correlation Evidence': 'Evidencia de correlación',
+  'links': 'vínculos',
+  'average link score': 'puntuación media del vínculo',
+  'Tactic progression': 'Progresión de tácticas',
 };
 
 /** Translate an English UI string; untranslated strings stay English. */

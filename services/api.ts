@@ -887,6 +887,11 @@ export const api = {
     return handleResponse<any[]>(await authFetch(`${API_BASE}/attack-discovery`));
   },
 
+  async getIncidentGraph(windowHours?: number): Promise<any> {
+    const q = windowHours ? `?windowHours=${encodeURIComponent(windowHours)}` : '';
+    return handleResponse<any>(await authFetch(`${API_BASE}/incident-graph${q}`));
+  },
+
   async containAttackStory(id: string): Promise<any> {
     return handleResponse<any>(await authFetch(`${API_BASE}/attack-discovery/${id}/contain`, {
       method: 'POST'
