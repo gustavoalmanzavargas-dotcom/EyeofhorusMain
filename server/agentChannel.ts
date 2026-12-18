@@ -56,6 +56,7 @@ export const COMMAND_TYPES = [
   'fim_baseline', 'fim_check', 'fim_status', 'persistence_scan',
   'foothold_quarantine', 'unblock_ip',
   'prevention_scan', 'prevention_action', 'prevention_policy',
+  'deep_scan', 'script_log_scan', 'removable_scan', 'realtime_status',
 ] as const;
 
 // Built-in live-query packs: a catalog of real queries the agent can run
@@ -215,6 +216,7 @@ function applyTelemetry(agent: any, t: any) {
   if (typeof t.quarantineCount === 'number') agent.quarantineCount = t.quarantineCount;
   if (t.update && typeof t.update === 'object') agent.updateStatus = { ...(agent.updateStatus || {}), ...t.update };
   if (t.sca) agent.sca = t.sca;
+  if (t.prevention && typeof t.prevention === 'object') agent.prevention = t.prevention;
   if (t.fim && typeof t.fim === 'object') agent.fim = t.fim;
   if (t.persistence && typeof t.persistence === 'object') agent.persistence = t.persistence;
   if (Array.isArray(t.dnsBlocklist)) agent.dnsBlocklist = t.dnsBlocklist;

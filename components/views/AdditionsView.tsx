@@ -157,6 +157,19 @@ export const AdditionsView: React.FC = () => {
             <p className="text-sm text-slate-500">
               {t('Severity 1-6 is handled by the AI; severity 7+ escalates with a case. Default policy is monitor + dry-run — nothing is killed or quarantined until you enable prevent mode below.')}
             </p>
+            <p className="text-sm">
+              {t('NGAV rules')}: {[
+                ['realtimeFile', t('real-time file monitor')],
+                ['deepScan', t('deep string/YARA scan')],
+                ['browserCredential', t('browser credential-store')],
+                ['scriptLogging', t('script-log ingestion')],
+                ['removableMedia', t('removable media')],
+              ].map(([k, label]) =>
+                `${label} ${data.prevention?.policy?.rules?.[k] ? t('on') : t('off')}`).join(', ')}.
+              {data.prevention?.byKind && Object.keys(data.prevention.byKind).length > 0 &&
+                ` ${t('Events by kind')}: ${Object.entries(data.prevention.byKind)
+                  .map(([k, v]) => `${k}=${v}`).join(', ')}.`}
+            </p>
             {agentPicker}
             <div className="flex flex-wrap gap-2">
               <button className={btnCls} onClick={() => act('Behavior scan', () =>
@@ -185,10 +198,28 @@ export const AdditionsView: React.FC = () => {
                 post('/api/prevention/action', { agentId, pid: Number(form.prevPid), action: 'quarantine', dryRun: true }))}>
                 {t('Dry-run quarantine for PID')}</button>
             </div>
+            <div className="flex flex-wrap gap-2 items-center">
+              <input className={inputCls + ' w-72'} type="text"
+                placeholder={t('File path on agent for deep scan')}
+                onChange={set('deepPath')} aria-label={t('File path on agent for deep scan')} />
+              <button className={ghostCls} onClick={() => act('Deep scan file', () =>
+                post('/api/prevention/deep-scan', { agentId, path: form.deepPath || '', waitSec: 60 }))}>
+                {t('Deep-scan file')}</button>
+              <button className={ghostCls} onClick={() => act('Script-log scan', () =>
+                post('/api/prevention/script-log-scan', { agentId, waitSec: 60 }))}>
+                {t('Scan script logs now')}</button>
+              <button className={ghostCls} onClick={() => act('Removable-media scan', () =>
+                post('/api/prevention/removable-scan', { agentId, waitSec: 60 }))}>
+                {t('Scan removable media now')}</button>
+              <button className={ghostCls} onClick={() => act('Real-time monitor status', () =>
+                post('/api/prevention/realtime-status', { agentId, waitSec: 30 }))}>
+                {t('Real-time monitor + watchdog status')}</button>
+            </div>
             <h4 className="font-bold text-sm">{t('Behavioral events')}</h4>
             {rows(data.preventionEvents, (e) =>
               `${e.receivedAt} ${e.agentName} [severity ${e.severity}/10, ${e.disposition}] ${e.kind} — ${e.detail}` +
-              `${e.action ? ` | action ${e.action.type} ${e.action.dryRun ? '(dry-run)' : e.action.executed ? 'EXECUTED' : 'not executed'}` : ''}`,
+              `${e.action ? ` | action ${e.action.type} ${e.action.dryRun ? '(dry-run)' : e.action.executed ? 'EXECUTED' : 'not executed'}` : ''}` +
+              `${e.deepScan ? ` | deep scan ${e.deepScan.verdict} ${e.deepScan.score}/10 (${(e.deepScan.findings || []).map((f: any) => f.id).join(', ')})` : ''}`,
               'No behavioral events yet.')}
             <h4 className="font-bold text-sm">{t('Exploit-mitigation posture (ASLR/NX/RELRO)')}</h4>
             {rows(data.preventionPosture, (p) =>
