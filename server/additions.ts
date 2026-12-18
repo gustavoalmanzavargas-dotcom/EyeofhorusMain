@@ -1424,9 +1424,14 @@ async function osvScan(packages: any[], ecosystem: string) {
     for (const aff of v?.affected || [])
       for (const range of aff.ranges || [])
         for (const e of range.events || []) if (e.fixed) fixedVersion = e.fixed;
-    const sev = v?.database_specific?.severity ||
-      (v?.severity?.[0]?.score ? `CVSS ${v.severity[0].score}` : '');
-    return { ...m, cve, summary: v?.summary || '', severity: sev, fixedVersion, source: 'OSV (api.osv.dev)' };
+    const sev = v?.database_specific?.severity || '';
+    // OSV severity[].score is a CVSS vector string; keep it verbatim so the
+    // exposure queue can compute the base score from the recorded vector
+    // instead of losing it behind the severity word.
+    const cvssVector = (v?.severity || [])
+      .map((x: any) => String(x?.score || ''))
+      .find((x: string) => /CVSS:[23]|AV:[NALP]\//.test(x)) || '';
+    return { ...m, cve, summary: v?.summary || '', severity: sev, cvssVector, fixedVersion, source: 'OSV (api.osv.dev)' };
   });
 }
 function recordVulnMatches(agent: any, matches: any[], source: string) {
@@ -1435,7 +1440,11 @@ function recordVulnMatches(agent: any, matches: any[], source: string) {
   for (const m of matches) {
     const existing = vulns.find((v) => v.cve === m.cve && v.package === m.package && v.agentId === agent.id);
     const rec = {
-      instanceId: recInstance(agent), cve: m.cve, severity: m.severity || '', package: m.package,
+      instanceId: recInstance(agent), cve: m.cve, severity: m.severity || '',
+      cvssVector: m.cvssVector || '',
+      cvssScore: m.cvssScore !== null && m.cvssScore !== undefined && m.cvssScore !== '' &&
+        Number.isFinite(Number(m.cvssScore)) ? Number(m.cvssScore) : null,
+      package: m.package,
       installedVersion: m.installedVersion || '', fixedVersion: m.fixedVersion || '',
       summary: m.summary || '', agentId: agent.id, agentName: agent.name,
       affected_agents: 1, source, lastSeenAt: nowIso(),
@@ -1514,8 +1523,10 @@ function registerVuln(app: any) {
     for (const p of packages) for (const f of feed) {
       if (String(f.package).toLowerCase() !== String(p.name).toLowerCase()) continue;
       const cmp = f.fixedVersion ? compareVersions(String(p.version || ''), String(f.fixedVersion)) : null;
-      if (cmp === null) { matches.push({ package: p.name, installedVersion: p.version, cve: f.cve, fixedVersion: f.fixedVersion || '', severity: f.severity || '', note: 'version unparseable; flagged for manual review' }); }
-      else if (cmp < 0) matches.push({ package: p.name, installedVersion: p.version, cve: f.cve, fixedVersion: f.fixedVersion, severity: f.severity || '' });
+      const extra = { severity: f.severity || '', cvssVector: f.cvssVector || '',
+        cvssScore: f.cvssScore ?? null };
+      if (cmp === null) { matches.push({ package: p.name, installedVersion: p.version, cve: f.cve, fixedVersion: f.fixedVersion || '', ...extra, note: 'version unparseable; flagged for manual review' }); }
+      else if (cmp < 0) matches.push({ package: p.name, installedVersion: p.version, cve: f.cve, fixedVersion: f.fixedVersion, ...extra });
     }
     let recorded = null;
     if (agent) recorded = recordVulnMatches(agent, matches, 'local-feed');

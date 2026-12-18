@@ -194,21 +194,171 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                 : `Patch failed: ${data.error || res.status}`);
         } catch (e: any) { setPatchMsg(`Patch failed: ${e.message}`); }
         if (onRefresh) onRefresh();
+        loadQueue();
     };
+
+    // Exposure risk prioritization queue (Phase 7B): server-scored from
+    // CISA KEV presence, recorded CVSS/severity, age vs SLA clock, asset
+    // criticality, and internet exposure. Unknown inputs stay unknown.
+    const [queueData, setQueueData] = useState<any>(null);
+    const [queueError, setQueueError] = useState('');
+    const [priorityFilter, setPriorityFilter] = useState('');
+    const [kevOnly, setKevOnly] = useState(false);
+    const [breachedOnly, setBreachedOnly] = useState(false);
+    const [slaMsg, setSlaMsg] = useState('');
+    const loadQueue = async () => {
+        try {
+            const params = new URLSearchParams({ limit: '200' });
+            if (priorityFilter) params.set('priority', priorityFilter);
+            if (kevOnly) params.set('kev', 'true');
+            if (breachedOnly) params.set('breached', 'true');
+            setQueueData(await api.getExposureQueue(params.toString()));
+            setQueueError('');
+        } catch (e: any) { setQueueError(e.message || 'Failed to load exposure queue'); }
+    };
+    useEffect(() => { loadQueue(); }, [priorityFilter, kevOnly, breachedOnly, data.length]);
+
+    const runSlaCheck = async () => {
+        setSlaMsg(t('Checking SLA clocks…'));
+        try {
+            const r = await api.runExposureSlaCheck();
+            setSlaMsg(`${t('SLA check complete')}: ${r.created?.length || 0} ${t('new alert(s)')}, ${r.alreadyAlerted || 0} ${t('already alerted')}.`);
+        } catch (e: any) { setSlaMsg(`${t('SLA check failed')}: ${e.message}`); }
+        loadQueue();
+    };
+    const setAssetProfile = async (item: any, patch: any) => {
+        if (!item.agentId) return;
+        try { await api.setExposureAssetProfile(item.agentId, patch); } catch { /* surfaced on reload */ }
+        loadQueue();
+    };
+    const priorityCls = (p: string) => p === 'P1'
+        ? 'bg-red-100 dark:bg-red-950/40 text-red-800 dark:text-red-300'
+        : p === 'P2' ? 'bg-amber-100 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+        : p === 'P3' ? 'bg-indigo-100 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-300'
+        : 'bg-slate-100 dark:bg-gray-700 text-slate-700 dark:text-gray-300';
+    const summary = queueData?.summary;
 
     return (
         <div className="p-8 space-y-6">
             <PageHeader title="Vulnerability Management & CVEs" />
             {patchMsg && <div className="text-sm text-slate-600 dark:text-gray-300">{patchMsg}</div>}
-            <Table<Vulnerability> 
-                headers={['CVE ID', 'Severity', 'Package', 'Affected Agents', 'Status', 'Remediation']} 
-                data={data} 
+
+            <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <h2 className="text-lg font-bold text-slate-900 dark:text-white">{t('Prioritized Exposure Queue')}</h2>
+                    <button onClick={runSlaCheck} className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-xs transition-colors">
+                        {t('Run SLA Check')}
+                    </button>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-gray-400">
+                    {t('Scored from CISA KEV presence, recorded CVSS/severity, age against the remediation SLA clock, asset criticality, and internet exposure. Unknown inputs score zero and are shown as unknown — nothing is invented.')}
+                </p>
+                {slaMsg && <div className="text-sm text-slate-600 dark:text-gray-300">{slaMsg}</div>}
+                {queueError && <div className="text-sm text-red-600 dark:text-red-400">{queueError}</div>}
+                {summary && (
+                    <div className="flex flex-wrap gap-2 text-xs font-bold">
+                        <span className={`px-2.5 py-1 rounded-full ${priorityCls('P1')}`}>P1: {summary.byPriority.P1}</span>
+                        <span className={`px-2.5 py-1 rounded-full ${priorityCls('P2')}`}>P2: {summary.byPriority.P2}</span>
+                        <span className={`px-2.5 py-1 rounded-full ${priorityCls('P3')}`}>P3: {summary.byPriority.P3}</span>
+                        <span className={`px-2.5 py-1 rounded-full ${priorityCls('P4')}`}>P4: {summary.byPriority.P4}</span>
+                        <span className="px-2.5 py-1 rounded-full bg-red-100 dark:bg-red-950/40 text-red-800 dark:text-red-300">{t('Known exploited (KEV)')}: {summary.kevKnownExploited}</span>
+                        <span className="px-2.5 py-1 rounded-full bg-red-100 dark:bg-red-950/40 text-red-800 dark:text-red-300">{t('SLA breached')}: {summary.slaBreached}</span>
+                        <span className="px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300">{t('SLA at risk')}: {summary.slaAtRisk}</span>
+                    </div>
+                )}
+                {queueData && !queueData.kevCatalog?.loaded && (
+                    <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl px-3 py-2">
+                        {t('CISA KEV catalog is not loaded yet — refresh the threat feed. KEV status below is unknown, not negative.')}
+                    </div>
+                )}
+                <div className="flex flex-wrap items-center gap-3 text-xs font-bold text-slate-600 dark:text-gray-300">
+                    <select value={priorityFilter} onChange={(e) => setPriorityFilter(e.target.value)} className="bg-slate-50 dark:bg-gray-900 border border-slate-200 dark:border-gray-700 rounded-xl px-3 py-1.5 text-slate-800 dark:text-white focus:outline-none">
+                        <option value="">{t('All priorities')}</option>
+                        <option value="P1">P1</option><option value="P2">P2</option>
+                        <option value="P3">P3</option><option value="P4">P4</option>
+                    </select>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={kevOnly} onChange={(e) => setKevOnly(e.target.checked)} />
+                        {t('KEV only')}
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={breachedOnly} onChange={(e) => setBreachedOnly(e.target.checked)} />
+                        {t('SLA breached only')}
+                    </label>
+                </div>
+                <Table<any>
+                    headers={['Priority', 'Score', 'Finding', 'Asset', 'KEV', 'CVSS / Severity', 'Age / SLA', 'Asset Criticality', 'Internet Exposure', 'Why This Score']}
+                    data={queueData?.queue || []}
+                    renderRow={(item: any) => (
+                        <tr key={`${item.kind}-${item.id}`} className={`border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors ${focusId === item.id ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
+                            <td className="p-3"><span className={`px-2.5 py-1 rounded-full text-xs font-bold ${priorityCls(item.priority)}`}>{item.priority}</span></td>
+                            <td className="p-3 font-mono text-xs font-bold text-slate-800 dark:text-gray-200" title={`${t('Evidence completeness')}: ${item.completenessPct}%`}>{item.score}</td>
+                            <td className="p-3 text-slate-800 dark:text-gray-300 font-medium text-xs">
+                                <div className="font-bold">{item.title}</div>
+                                <div className="text-slate-400 dark:text-gray-500">{item.kind} · {item.source} · {item.status}</div>
+                            </td>
+                            <td className="p-3 text-indigo-600 dark:text-indigo-300 font-bold text-xs">{item.agentName || item.target || t('Unknown')}</td>
+                            <td className="p-3 text-xs">
+                                {item.kev.status === 'known-exploited'
+                                    ? <span className="px-2.5 py-0.5 rounded-full font-bold bg-red-100 dark:bg-red-950/40 text-red-800 dark:text-red-300" title={`${t('CISA due date')}: ${item.kev.dueDate || t('Unknown')}`}>{t('Known exploited')}</span>
+                                    : item.kev.status === 'not-in-catalog'
+                                        ? <span className="text-slate-500 dark:text-gray-400">{t('Not in catalog')}</span>
+                                        : <span className="text-amber-600 dark:text-amber-400">{t('Unknown')}</span>}
+                            </td>
+                            <td className="p-3 text-xs text-slate-700 dark:text-gray-300">
+                                {item.severity.cvssScore !== null
+                                    ? <span className="font-mono font-bold">CVSS {item.severity.cvssScore}</span>
+                                    : item.severity.severityWord || <span className="text-amber-600 dark:text-amber-400">{t('Unknown')}</span>}
+                            </td>
+                            <td className="p-3 text-xs">
+                                {item.sla.status === 'unknown-age'
+                                    ? <span className="text-amber-600 dark:text-amber-400">{t('Unknown age')}</span>
+                                    : <span className={item.sla.status === 'breached' ? 'text-red-600 dark:text-red-400 font-bold' : item.sla.status === 'at-risk' ? 'text-amber-600 dark:text-amber-400 font-bold' : 'text-slate-600 dark:text-gray-300'}>
+                                        {item.ageDays}d · {item.sla.status === 'breached' ? t('Breached') : item.sla.status === 'at-risk' ? t('At risk') : t('Within SLA')}
+                                      </span>}
+                            </td>
+                            <td className="p-3 text-xs">
+                                {item.agentId ? (
+                                    <select value={item.asset.criticality} onChange={(e) => setAssetProfile(item, { criticality: e.target.value })} className="bg-slate-50 dark:bg-gray-900 border border-slate-200 dark:border-gray-700 rounded-lg px-2 py-1 text-slate-800 dark:text-white focus:outline-none">
+                                        <option value="unknown">{t('Unknown')}</option>
+                                        <option value="critical">{t('Critical')}</option>
+                                        <option value="high">{t('High')}</option>
+                                        <option value="medium">{t('Medium')}</option>
+                                        <option value="low">{t('Low')}</option>
+                                    </select>
+                                ) : <span className="text-slate-500 dark:text-gray-400">{t('Unknown')}</span>}
+                            </td>
+                            <td className="p-3 text-xs">
+                                {item.agentId ? (
+                                    <select
+                                        value={item.asset.internetExposure === 'internet-facing' ? 'true' : item.asset.internetExposure === 'not-internet-facing' ? 'false' : ''}
+                                        onChange={(e) => setAssetProfile(item, { internetFacing: e.target.value === '' ? null : e.target.value === 'true' })}
+                                        title={item.asset.exposureSource}
+                                        className="bg-slate-50 dark:bg-gray-900 border border-slate-200 dark:border-gray-700 rounded-lg px-2 py-1 text-slate-800 dark:text-white focus:outline-none">
+                                        <option value="">{item.asset.internetExposure === 'unknown' ? t('Unknown') : item.asset.internetExposure}</option>
+                                        <option value="true">{t('Internet-facing')}</option>
+                                        <option value="false">{t('Not internet-facing')}</option>
+                                    </select>
+                                ) : <span className="text-slate-500 dark:text-gray-400" title={item.asset.exposureSource}>{item.asset.internetExposure}</span>}
+                            </td>
+                            <td className="p-3 text-[11px] text-slate-500 dark:text-gray-400 max-w-[260px]">
+                                {(item.factors || []).map((f: any) => `${f.key} +${f.points}`).join(' · ')}
+                                <div>{t('Evidence completeness')}: {item.completenessPct}%</div>
+                            </td>
+                        </tr>
+                    )}
+                />
+            </div>
+
+            <Table<Vulnerability>
+                headers={['CVE ID', 'Severity', 'Package', 'Affected Agents', 'Status', 'Remediation']}
+                data={data}
                 renderRow={(item) => (
                     <tr key={item.id} className={`border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors ${focusId === item.id ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
                         <td className="p-3 font-bold text-indigo-600 dark:text-indigo-400 font-mono text-xs">{item.cve}</td>
                         <td className="p-3">
                             <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${getSeverityColor(item.severity)}`}>
-                                {item.severity}
+                                {item.severity || t('Unknown')}
                             </span>
                         </td>
                         <td className="p-3 text-slate-800 dark:text-gray-300 font-medium">{item.package}</td>
@@ -232,7 +382,7 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                             )}
                         </td>
                     </tr>
-                )} 
+                )}
             />
         </div>
     );

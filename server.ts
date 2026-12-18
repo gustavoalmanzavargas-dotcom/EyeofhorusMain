@@ -95,6 +95,7 @@ import { registerCyveraxNovaIntegrations } from './server/integrations';
 import {
   registerAdditionsRoutes, canaryListHandler, canaryTriggerTestHandler,
 } from './server/additions';
+import { registerExposureRoutes } from './server/exposure';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
   resetAgentChannel, enrichAgent, queueCommand,
@@ -2106,14 +2107,35 @@ async function startServer() {
     if (!req.body.cve) {
       return res.status(400).json({ error: 'cve is required; vulnerability records are not generated.' });
     }
+    const cvssRaw = req.body.cvssScore ?? req.body.cvss;
+    const cvssScore = cvssRaw === undefined || cvssRaw === null || cvssRaw === ''
+      ? null : Number(cvssRaw);
+    if (cvssScore !== null && (!Number.isFinite(cvssScore) || cvssScore < 0 || cvssScore > 10))
+      return res.status(400).json({ error: 'cvssScore must be a number between 0 and 10 (omit it when unknown; it is never invented).' });
+    // Optional agent link must name a real agent in scope.
+    let linkedAgent: any = null;
+    if (req.body.agentId) {
+      linkedAgent = agents.find((a) => a.id === String(req.body.agentId) && inScope(req, a));
+      if (!linkedAgent) return res.status(404).json({ error: 'Agent not found' });
+    }
+    const nowIsoVuln = new Date().toISOString();
     const newVuln = {
       id: `vuln-${crypto.randomUUID()}`,
       cve: String(req.body.cve).slice(0, 100),
       severity: String(req.body.severity || '').slice(0, 50),
+      cvssScore,
+      cvssVector: String(req.body.cvssVector || '').slice(0, 200),
       package: String(req.body.package || '').slice(0, 200),
-      affected_agents: Number(req.body.affected_agents) || 0,
-      status: /^(patched|fixed)/i.test(String(req.body.status || '')) ? 'Open' : String(req.body.status || ''),
-      instanceId: createInstanceId(req, req.body.instanceId),
+      affected_agents: Number(req.body.affected_agents) || (linkedAgent ? 1 : 0),
+      agentId: linkedAgent?.id || '',
+      agentName: linkedAgent?.name || '',
+      status: /^(patched|fixed)/i.test(String(req.body.status || '')) ? 'Open' : String(req.body.status || 'Open'),
+      // First-seen starts the exposure SLA clock; operator-entered records
+      // are first seen when entered (backdating is not accepted).
+      firstSeenAt: nowIsoVuln, lastSeenAt: nowIsoVuln,
+      source: 'operator-entered',
+      instanceId: linkedAgent ? recordInstance(linkedAgent)
+        : createInstanceId(req, req.body.instanceId),
     };
     vulnerabilities.unshift(newVuln);
     res.status(201).json(newVuln);
@@ -4125,6 +4147,19 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getVulns: () => vulnerabilities,
     getConfig: () => ({ systemConfig, integrationsConfig }),
     audit,
+  });
+
+  // Exposure risk prioritization (server/exposure.ts): KEV/CVSS/age-SLA/
+  // asset-criticality/internet-exposure scored queue over vulnerability,
+  // pentest, and unmanaged-asset findings, with SLA breach alerting through
+  // the normal alert pipeline (neural triage + dispatch + auto-case).
+  registerExposureRoutes(app, {
+    getAgents: () => agents,
+    getVulns: () => vulnerabilities,
+    getInventories: () => inventories,
+    inScope, scoped,
+    createAlert: createAlertFromEvent,
+    saveState, audit,
   });
 
   // Behavioral prevention (NGAV depth): agent process-behavior events,

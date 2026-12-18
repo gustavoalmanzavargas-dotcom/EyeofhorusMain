@@ -34,6 +34,18 @@ export interface Ioc {
   sources?: string[]; // every feed that corroborated this IOC
   geo?: { country: string; countryCode: string; city: string; lat: number | null; lng: number | null; asn: string; org: string; source?: string; accuracy?: string };
   port?: number | null; reporter?: string; attackReportsCount?: number;
+  kev?: KevEntry; // CISA KEV catalog fields (cve IOCs from the KEV feed)
+}
+/** One CISA Known Exploited Vulnerabilities catalog entry, as published. */
+export interface KevEntry {
+  dateAdded: string | null;
+  dueDate: string | null;
+  knownRansomwareCampaignUse: boolean | null;
+  vendorProject: string | null;
+  product: string | null;
+  vulnerabilityName: string | null;
+  requiredAction: string | null;
+  cwes: string[];
 }
 interface FeedState {
   iocs: Ioc[];
@@ -142,6 +154,7 @@ function upsertIocs(s: FeedState, incoming: Array<Partial<Ioc> & { type: IocType
       existing.sources = [...srcs];
       if (expiresAt) existing.expiresAt = expiresAt;
       if (inc.geo) existing.geo = inc.geo;
+      if (inc.kev) existing.kev = inc.kev;
       if (inc.malwareFamily) existing.malwareFamily = inc.malwareFamily;
       updated++;
     } else {
@@ -152,7 +165,7 @@ function upsertIocs(s: FeedState, incoming: Array<Partial<Ioc> & { type: IocType
         expiresAt, referenceUrl: inc.referenceUrl || '', hits: 0, lastHitAt: null,
         sources: [inc.source || 'manual'],
         geo: inc.geo, port: inc.port ?? null, reporter: inc.reporter,
-        attackReportsCount: inc.attackReportsCount,
+        attackReportsCount: inc.attackReportsCount, kev: inc.kev,
       };
       s.iocs.push(ioc); byKey.set(k, ioc); added++;
     }
@@ -425,7 +438,17 @@ export async function refreshThreatFeeds(): Promise<RefreshResult> {
       incoming.push({ type: 'cve', value: v.cveID, source: 'CISA KEV',
         threatType: 'Known Exploited Vulnerability', severity: 'HIGH',
         malwareFamily: `${v.vendorProject || ''} ${v.product || ''} — ${v.vulnerabilityName || ''}`.trim(),
-        referenceUrl: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog' });
+        referenceUrl: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog',
+        kev: {
+          dateAdded: v.dateAdded || null, dueDate: v.dueDate || null,
+          knownRansomwareCampaignUse:
+            v.knownRansomwareCampaignUse === 'Known' ? true
+            : v.knownRansomwareCampaignUse === 'Unknown' ? false : null,
+          vendorProject: v.vendorProject || null, product: v.product || null,
+          vulnerabilityName: v.vulnerabilityName || null,
+          requiredAction: v.requiredAction || null,
+          cwes: Array.isArray(v.cwes) ? v.cwes.slice(0, 20).map(String) : [],
+        } });
       if (++n >= 3000) break;
     }
     return n;
@@ -837,6 +860,55 @@ export async function enrichIocGeo(limit = 300): Promise<{
 }
 
 // --- Routes -----------------------------------------------------------------
+/** Sanitize operator-supplied KEV catalog fields on manual IOC import. */
+export function sanitizeKev(raw: any): KevEntry | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const date = (v: any) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null;
+  return {
+    dateAdded: date(raw.dateAdded), dueDate: date(raw.dueDate),
+    knownRansomwareCampaignUse: typeof raw.knownRansomwareCampaignUse === 'boolean'
+      ? raw.knownRansomwareCampaignUse : null,
+    vendorProject: cleanStr(raw.vendorProject, 200) || null,
+    product: cleanStr(raw.product, 200) || null,
+    vulnerabilityName: cleanStr(raw.vulnerabilityName, 300) || null,
+    requiredAction: cleanStr(raw.requiredAction, 1000) || null,
+    cwes: Array.isArray(raw.cwes)
+      ? raw.cwes.slice(0, 20).map((c: any) => cleanStr(c, 30)).filter(Boolean) : [],
+  };
+}
+
+/**
+ * The loaded CISA KEV catalog (CVE -> catalog entry), for exposure
+ * prioritization. Entries ingested before KEV fields were preserved still
+ * count as catalog presence, with null catalog fields (honest unknowns)
+ * until the next feed refresh fills them in.
+ */
+export async function getKevCatalog(): Promise<{
+  entries: Map<string, KevEntry>; total: number;
+  lastOkAt: string | null; lastRefreshAt: string | null; lastError: string | null;
+}> {
+  const s = await loadIndex();
+  const entries = new Map<string, KevEntry>();
+  for (const ioc of s.iocs) {
+    if (ioc.type !== 'cve') continue;
+    const sources = ioc.sources || [ioc.source];
+    if (!sources.some((src) => /CISA KEV/i.test(src))) continue;
+    if (ioc.expiresAt && Date.parse(ioc.expiresAt) <= Date.now()) continue;
+    entries.set(ioc.value.toUpperCase(), ioc.kev || {
+      dateAdded: null, dueDate: null, knownRansomwareCampaignUse: null,
+      vendorProject: null, product: null, vulnerabilityName: null,
+      requiredAction: null, cwes: [],
+    });
+  }
+  const feed = s.feeds['cisa-kev'];
+  return {
+    entries, total: entries.size,
+    lastOkAt: feed?.lastOkAt || null,
+    lastRefreshAt: feed?.lastRefreshAt || null,
+    lastError: feed?.lastError || null,
+  };
+}
+
 export function registerThreatFeedRoutes(app: any, ctx: {
   audit: (req: any, a: string, d?: string) => void;
   retroHunt?: (req: any, opts: { days: number; limit: number }) => Promise<any>;
@@ -897,7 +969,8 @@ export function registerThreatFeedRoutes(app: any, ctx: {
         severity: ['CRITICAL', 'HIGH', 'MEDIUM'].includes(extra.severity) ? extra.severity : 'HIGH',
         referenceUrl: cleanStr(extra.referenceUrl, 500),
         expiresAt: Number(req.body?.ttlDays) > 0
-          ? new Date(Date.now() + Number(req.body.ttlDays) * 864e5).toISOString() : null });
+          ? new Date(Date.now() + Number(req.body.ttlDays) * 864e5).toISOString() : null,
+        kev: sanitizeKev(extra.kev) });
     };
     if (Array.isArray(req.body?.iocs)) {
       for (const it of req.body.iocs.slice(0, 5000))
