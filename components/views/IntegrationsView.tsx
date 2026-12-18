@@ -106,13 +106,25 @@ export const IntegrationsView: React.FC = () => {
     });
   };
 
-  const handleTestSaml = () => {
-    setSamlTestResult({
-      success: false,
-      message: samlConfig.idpEntityId
-        ? 'Server-side SAML metadata verification is not available yet. Save the configuration to store it.'
-        : 'Configure integration first: enter the identity provider details.'
-    });
+  const handleTestSaml = async () => {
+    // Real check against the SAML SP status endpoint: login is driven by
+    // SAML_* server environment (entry point, IdP entity ID, signing
+    // cert), not by the stored form below.
+    setTestingSaml(true);
+    try {
+      const r = await fetch('/api/auth/saml/status');
+      const d = await r.json();
+      setSamlTestResult({
+        success: !!d.configured,
+        message: d.configured
+          ? `SAML SP login is configured on the server (${d.providerName}). SP metadata: /api/auth/saml/metadata`
+          : 'SAML SP login is not configured on the server. Set SAML_ENTRY_POINT, SAML_IDP_ENTITY_ID and SAML_IDP_CERT in the server environment; the form below only stores reference values.',
+      });
+    } catch {
+      setSamlTestResult({ success: false, message: 'Could not reach the SAML status endpoint.' });
+    } finally {
+      setTestingSaml(false);
+    }
   };
 
   const handleTestJira = () => {

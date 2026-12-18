@@ -104,3 +104,25 @@ export async function exchangeOidcCode(code: string): Promise<OperatorUser> {
   storeSession(data.token, data.user);
   return data.user;
 }
+
+export async function fetchSamlStatus(): Promise<{ configured: boolean; providerName: string | null }> {
+  try {
+    const res = await fetch('/api/auth/saml/status');
+    if (!res.ok) return { configured: false, providerName: null };
+    return await res.json();
+  } catch {
+    return { configured: false, providerName: null };
+  }
+}
+
+/** Swap an SSO exchange code (OIDC or SAML callback redirect) for a local
+ *  session. Each code lives in exactly one namespace and is single-use. */
+export async function exchangeSsoCode(code: string): Promise<OperatorUser> {
+  try {
+    return await exchangeOidcCode(code);
+  } catch {
+    const data = await authRequest('/api/auth/saml/exchange', { code });
+    storeSession(data.token, data.user);
+    return data.user;
+  }
+}
