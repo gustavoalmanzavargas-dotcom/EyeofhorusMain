@@ -21,7 +21,8 @@
     "test:saml": "node scripts/saml-e2e.mjs",
     "test:access-policies": "node scripts/access-policies-e2e.mjs",
     "test:my-account": "node scripts/my-account-e2e.mjs",
-    "test:backup-ui": "node scripts/backup-ui-e2e.mjs"
+    "test:backup-ui": "node scripts/backup-ui-e2e.mjs",
+    "test:threatmap-filters": "node scripts/threatmap-filters-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

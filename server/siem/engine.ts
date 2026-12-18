@@ -130,7 +130,7 @@ export function normalizeEvent(input: any, opts: { source: string; instanceId: s
     ? new Date(String(tsRaw).replace(' ', 'T')).toISOString() : nowIso();
   const hostName = input.host?.name || input.host || input.agentName || input.hostname || '';
   const userName = input.user?.name || input.user || extracted.user || '';
-  const srcip = input.srcip || input.source?.ip || input.sourceIp || extracted.srcip || opts.remoteIp || '';
+  const srcip = input.srcip || input.source_ip || input.source?.ip || input.sourceIp || extracted.srcip || opts.remoteIp || '';
   const category = inferCategory(message, input.category || input.event?.category);
   const outcome = input.outcome || input.event?.outcome ||
     (/fail|denied|invalid|blocked|refused/i.test(message) ? 'failure'
@@ -155,8 +155,10 @@ export function normalizeEvent(input: any, opts: { source: string; instanceId: s
       ? { name: input.file?.name || '', path: input.file?.path || input.filePath || '', hash: input.hash || extracted.hash || '' } : undefined,
     source_ip: srcip,
     source: srcip ? { ip: srcip, port: Number(input.srcport || extracted.srcport) || undefined } : undefined,
-    destination: (input.dstip || extracted.dstip)
-      ? { ip: input.dstip || extracted.dstip, port: Number(input.dstport) || undefined, domain: input.domainName || '' } : undefined,
+    destination: (input.dstip || input.destination_ip || input.destination?.ip || extracted.dstip || input.destination?.domain || input.domainName)
+      ? { ip: input.dstip || input.destination_ip || input.destination?.ip || extracted.dstip || '',
+          port: Number(input.dstport || input.destination?.port) || undefined,
+          domain: input.domainName || input.destination?.domain || '' } : undefined,
     dns: input.dnsQuestion ? { question: input.dnsQuestion } : undefined,
     threat: {
       indicator: input.indicator || extracted.hash || srcip || '',

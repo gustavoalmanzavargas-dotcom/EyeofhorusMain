@@ -61,6 +61,10 @@ import { dispatchAlert, testChannel, sendWebhook } from './server/siem/alerting'
 import { registerOidc } from './server/oidc';
 import { registerSaml } from './server/saml';
 import {
+  validateConditions, canonicalCondition, eventMatchesFilter,
+  filterSavings, FILTER_STATUSES,
+} from './server/eventFilters';
+import {
   ensureAccessPolicyCatalog, effectivePermissions, requiredPermission,
   validatePolicyResource, ENFORCED_RESOURCES,
 } from './server/accessPolicies';
@@ -883,18 +887,26 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
     event.threat.tactic = event.threat.tactic || 'Initial Access';
   }
 
-  // Event filters (storage reduction): matching events are dropped+counted.
+  // Event filters (storage reduction): Active drops + counts measured
+  // bytes; Simulating counts would-drop events but lets them through.
   for (const f of eventFilters as any[]) {
     if (f.status && /disabled/i.test(f.status)) continue;
     if (recordInstance(f) !== instanceId) continue;
-    const m = /^([\w.]+)\s*(==|contains)\s*(.+)$/i.exec(String(f.condition || ''));
-    if (m && String(getField(event, m[1]) ?? '').toLowerCase() ===
-        (m[2].toLowerCase() === 'contains' ? String(getField(event, m[1]) ?? '').toLowerCase() : m[3].trim().toLowerCase()) &&
-        (m[2].toLowerCase() !== 'contains' || String(getField(event, m[1]) ?? '').toLowerCase().includes(m[3].trim().toLowerCase()))) {
-      ingestionCounters.filtered += 1;
-      f.filteredCount = (f.filteredCount || 0) + 1;
-      return { event, alerts: [], filtered: true, suppressed: false };
+    if (f.dataSource && event.event?.dataset && f.dataSource !== 'all' &&
+        String(f.dataSource).toLowerCase() !== String(event.event.dataset).toLowerCase() &&
+        String(f.dataSource).toLowerCase() !== String(opts.source).toLowerCase()) continue;
+    if (!eventMatchesFilter(f, event, getField)) continue;
+    if (/simulating/i.test(f.status || '')) {
+      f.simulatedCount = (f.simulatedCount || 0) + 1;
+      f.lastSimulatedAt = new Date().toISOString();
+      continue;
     }
+    ingestionCounters.filtered += 1;
+    f.filteredCount = (f.filteredCount || 0) + 1;
+    f.filteredBytes = (f.filteredBytes || 0) +
+      Buffer.byteLength(JSON.stringify(rawInput || {}));
+    f.lastFilteredAt = new Date().toISOString();
+    return { event, alerts: [], filtered: true, suppressed: false };
   }
 
   const reason = whitelisted ? 'whitelist' :
@@ -3140,23 +3152,71 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     res.json({ success: true });
   });
 
-  app.get('/api/event-filters', (req: any, res) => res.json(scoped(req, eventFilters)));
+  const eventFilterView = (f: any) => ({ ...f, ...filterSavings(f),
+    estimatedReductionGbDay: filterSavings(f).measuredReductionGbDay ?? 0 });
+  app.get('/api/event-filters', (req: any, res) =>
+    res.json(scoped(req, eventFilters).map(eventFilterView)));
+  // Dry-run preview against stored HSC events: counts what a condition
+  // set would drop, with samples. Drops nothing.
+  app.post('/api/event-filters/preview', (req: any, res) => {
+    const validated = validateConditions(req.body || {});
+    if ('error' in validated) return res.status(400).json({ error: validated.error });
+    const limit = Math.min(50000, Math.max(1, Number(req.body?.limit) || 5000));
+    const events = scoped(req, hscEvents).slice(0, limit);
+    const probe = { conditions: validated.conditions };
+    const matches = events.filter((e: any) => eventMatchesFilter(probe, e, getField));
+    res.json({
+      scanned: events.length, wouldFilter: matches.length,
+      condition: canonicalCondition(validated.conditions),
+      samples: matches.slice(0, 5).map((e: any) => ({
+        id: e.id, timestamp: e.timestamp, source_ip: e.source_ip || null,
+        host: e.host?.name || e.agentName || null,
+        message: String(e.message || '').slice(0, 160),
+      })),
+    });
+  });
   app.post('/api/event-filters', (req: any, res) => {
+    const validated = validateConditions(req.body || {});
+    if ('error' in validated) return res.status(400).json({ error: validated.error });
+    const status = FILTER_STATUSES.includes(req.body?.status) ? req.body.status : 'Active';
     const filter = {
-      id: `ef-${crypto.randomUUID()}`, name: req.body.name || '',
-      dataSource: req.body.dataSource || '', condition: req.body.condition || '',
-      estimatedReductionGbDay: 0, filteredCount: 0,
-      status: req.body.status || 'Active',
-      instanceId: createInstanceId(req, req.body.instanceId),
+      id: `ef-${crypto.randomUUID()}`,
+      name: String(req.body?.name || '').trim().slice(0, 120) || 'Untitled filter',
+      dataSource: String(req.body?.dataSource || 'all').slice(0, 80),
+      conditions: validated.conditions,
+      condition: canonicalCondition(validated.conditions),
+      filteredCount: 0, filteredBytes: 0, simulatedCount: 0,
+      lastFilteredAt: null, lastSimulatedAt: null,
+      createdAt: new Date().toISOString(), createdBy: req.auth?.email || '',
+      status,
+      instanceId: createInstanceId(req, req.body?.instanceId),
     };
     eventFilters.unshift(filter as any);
-    res.status(201).json(filter);
+    audit(req, 'event-filter.create', `${filter.name}: ${filter.condition} (${status})`);
+    res.status(201).json(eventFilterView(filter));
   });
   app.put('/api/event-filters/:id', (req: any, res) => {
     const idx = eventFilters.findIndex(r => r.id === req.params.id && inScope(req, r));
     if (idx === -1) return res.status(404).json({ error: 'Event filter not found' });
-    eventFilters[idx] = { ...eventFilters[idx], ...stripProtected(req.body), id: eventFilters[idx].id, instanceId: recordInstance(eventFilters[idx]) };
-    res.json(eventFilters[idx]);
+    const current: any = eventFilters[idx];
+    const patch: any = {};
+    if (req.body?.name !== undefined) patch.name = String(req.body.name).trim().slice(0, 120);
+    if (req.body?.dataSource !== undefined) patch.dataSource = String(req.body.dataSource).slice(0, 80);
+    if (req.body?.status !== undefined) {
+      if (!FILTER_STATUSES.includes(req.body.status))
+        return res.status(400).json({ error: `Status must be one of: ${FILTER_STATUSES.join(', ')}.` });
+      patch.status = req.body.status;
+    }
+    if (req.body?.conditions !== undefined || req.body?.condition !== undefined) {
+      const validated = validateConditions(req.body);
+      if ('error' in validated) return res.status(400).json({ error: validated.error });
+      patch.conditions = validated.conditions;
+      patch.condition = canonicalCondition(validated.conditions);
+    }
+    eventFilters[idx] = { ...current, ...patch, id: current.id,
+      instanceId: recordInstance(current) };
+    audit(req, 'event-filter.update', `${eventFilters[idx].name} (${eventFilters[idx].status})`);
+    res.json(eventFilterView(eventFilters[idx]));
   });
   app.delete('/api/event-filters/:id', (req: any, res) => {
     for (let i = eventFilters.length - 1; i >= 0; i--)
@@ -3386,8 +3446,17 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   // =========================================================================
   app.get('/api/threats/realtime-attacks', async (req, res) => {
     try {
-      const limit = Math.min(200, Math.max(1, req.query.limit ? parseInt(req.query.limit as string, 10) || 40 : 40));
-      const attacks = await persistedAttacks(limit);
+      const limit = Math.min(500, Math.max(1, req.query.limit ? parseInt(req.query.limit as string, 10) || 40 : 40));
+      const attacks = await persistedAttacks(limit, {
+        severity: ['CRITICAL', 'HIGH', 'MEDIUM'].includes(String(req.query.severity || ''))
+          ? String(req.query.severity) : undefined,
+        source: String(req.query.source || '').slice(0, 80) || undefined,
+        country: String(req.query.country || '').slice(0, 80) || undefined,
+        q: String(req.query.q || '').slice(0, 120) || undefined,
+        minConfidence: Math.min(100, Math.max(0, Number(req.query.minConfidence) || 0)) || undefined,
+        observedOnly: /^(true|1)$/i.test(String(req.query.observedOnly || '')),
+        geoOnly: /^(true|1)$/i.test(String(req.query.geoOnly || '')),
+      });
       res.json(attacks);
     } catch (e: any) {
       res.status(500).json({ error: 'Failed to fetch live attacks', details: e.message });

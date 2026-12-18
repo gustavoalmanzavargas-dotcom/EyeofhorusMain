@@ -454,7 +454,13 @@ export interface EventFilterPolicy {
   name: string;
   dataSource: string;
   condition: string;
+  conditions?: Array<{ field: string; operator: string; value?: string }>;
   estimatedReductionGbDay: number;
+  measuredReductionGbDay?: number | null;
+  filteredCount?: number;
+  filteredBytes?: number;
+  simulatedCount?: number;
+  lastFilteredAt?: string | null;
   status: 'Active' | 'Simulating' | 'Disabled';
 }
 

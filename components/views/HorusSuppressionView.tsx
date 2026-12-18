@@ -19,6 +19,9 @@ export const HorusSuppressionView: React.FC = () => {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [newSup, setNewSup] = useState({ name: '', field: 'process', value: '' });
   const [newExc, setNewExc] = useState({ title: '', scope: 'Trusted Hash', targetValue: '', reason: '', expiration: '2026-12-31' });
+  const [newFilter, setNewFilter] = useState({ name: '', dataSource: 'all', field: 'process.name', operator: '==', value: '', status: 'Simulating' });
+  const [filterPreview, setFilterPreview] = useState<any>(null);
+  const [filterError, setFilterError] = useState<string | null>(null);
 
   useEffect(() => {
     loadAll();
@@ -45,7 +48,7 @@ export const HorusSuppressionView: React.FC = () => {
       await api.createSuppressionRule(newSup);
       setIsAddModalOpen(false);
       setNewSup({ name: '', field: 'process', value: '' });
-      setNotification('Suppression rule saved. It is not applied to ingestion until the correlation engine enforces it.');
+      setNotification('Suppression rule saved. The ingestion pipeline applies it to matching events.');
       loadAll();
       setTimeout(() => setNotification(null), 3000);
     } catch (e) {
@@ -70,7 +73,38 @@ export const HorusSuppressionView: React.FC = () => {
     }
   };
 
-  const totalReductionGb = filters.reduce((acc, f) => acc + f.estimatedReductionGbDay, 0);
+  const totalFiltered = filters.reduce((acc, f) => acc + (f.filteredCount || 0), 0);
+  const totalFilteredBytes = filters.reduce((acc, f) => acc + (f.filteredBytes || 0), 0);
+
+  const filterPayload = () => ({
+    name: newFilter.name, dataSource: newFilter.dataSource, status: newFilter.status,
+    conditions: [{ field: newFilter.field, operator: newFilter.operator, value: newFilter.value }],
+  });
+  const handlePreviewFilter = async () => {
+    setFilterError(null);
+    try { setFilterPreview(await api.previewEventFilter(filterPayload())); }
+    catch (e: any) { setFilterError(e?.message || 'Preview failed.'); }
+  };
+  const handleAddFilter = async () => {
+    setFilterError(null);
+    try {
+      await api.createEventFilter(filterPayload());
+      setIsAddModalOpen(false);
+      setFilterPreview(null);
+      setNewFilter({ name: '', dataSource: 'all', field: 'process.name', operator: '==', value: '', status: 'Simulating' });
+      setNotification('Event filter saved. Simulating filters count would-drop events without dropping them.');
+      loadAll();
+      setTimeout(() => setNotification(null), 4000);
+    } catch (e: any) { setFilterError(e?.message || 'Failed to save filter.'); }
+  };
+  const handleFilterStatus = async (f: EventFilterPolicy, status: string) => {
+    try { await api.updateEventFilter(f.id, { status }); loadAll(); }
+    catch (e: any) { setFilterError(e?.message || 'Failed to update filter.'); }
+  };
+  const handleDeleteFilter = async (f: EventFilterPolicy) => {
+    try { await api.deleteEventFilter(f.id); loadAll(); }
+    catch (e: any) { setFilterError(e?.message || 'Failed to delete filter.'); }
+  };
 
   return (
     <div className="p-8 space-y-6">
@@ -196,28 +230,66 @@ export const HorusSuppressionView: React.FC = () => {
                 <Database size={20} />
               </div>
               <div>
-                <div className="text-sm font-black text-white">{t('Ingestion Pre-Filtering Savings Engine')}</div>
-                <div className="text-xs text-emerald-300">{t('Configured ingestion filters and their estimated reduction.')}</div>
+                <div className="text-sm font-black text-white">{t('Ingestion Pre-Filtering')}</div>
+                <div className="text-xs text-emerald-300">{t('Measured drops from Active filters. Simulating filters count would-drop events without dropping them.')}</div>
               </div>
             </div>
             <div className="text-right">
-              <div className="text-2xl font-black font-mono text-emerald-400">-{totalReductionGb} GB / Day</div>
-              <div className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">{t('Estimated reduction from configured filters')}</div>
+              <div className="text-2xl font-black font-mono text-emerald-400">
+                {totalFiltered.toLocaleString()} {t('events')} · {(totalFilteredBytes / 1024).toFixed(1)} KB
+              </div>
+              <div className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">{t('Measured filtered volume (not estimated)')}</div>
             </div>
           </div>
-
+          {filterError && (
+            <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-2xl text-xs font-semibold text-red-800 dark:text-red-200">{filterError}</div>
+          )}
+          {filters.length === 0 && (
+            <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">
+              {t('No event filters yet. Add one in Simulating mode, preview what it would drop, then activate it.')}
+            </Card>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {filters.map((f) => (
               <Card key={f.id} className="p-5 space-y-3">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold text-slate-500 font-mono text-[10px] uppercase">{f.dataSource}</span>
-                  <span className="px-2 py-0.5 bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 rounded-full font-bold text-[10px]">
-                    -{f.estimatedReductionGbDay} GB/day
+                  <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                    f.status === 'Active' ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400'
+                    : f.status === 'Simulating' ? 'bg-amber-100 dark:bg-amber-950 text-amber-600 dark:text-amber-400'
+                    : 'bg-slate-100 dark:bg-gray-800 text-slate-500'}`}>
+                    {t(f.status)}
                   </span>
                 </div>
                 <h4 className="text-xs font-bold text-slate-900 dark:text-white">{f.name}</h4>
                 <div className="bg-gray-950 p-2.5 rounded-xl border border-gray-800 font-mono text-[10px] text-emerald-400 break-all">
                   {f.condition}
+                </div>
+                <div className="text-[11px] text-slate-500 font-mono space-y-0.5">
+                  <div>{t('Filtered:')} {(f.filteredCount || 0).toLocaleString()} {t('events')} · {((f.filteredBytes || 0) / 1024).toFixed(1)} KB</div>
+                  <div>{t('Simulated would-drop:')} {(f.simulatedCount || 0).toLocaleString()}</div>
+                  {f.measuredReductionGbDay != null && (
+                    <div>{t('Measured reduction:')} {f.measuredReductionGbDay} GB/{t('day')}</div>
+                  )}
+                  {f.lastFilteredAt && <div>{t('Last filtered:')} {new Date(f.lastFilteredAt).toLocaleString()}</div>}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {f.status !== 'Active' && (
+                    <button className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold"
+                      onClick={() => handleFilterStatus(f, 'Active')}>{t('Activate')}</button>
+                  )}
+                  {f.status !== 'Simulating' && (
+                    <button className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[11px] font-bold"
+                      onClick={() => handleFilterStatus(f, 'Simulating')}>{t('Simulate')}</button>
+                  )}
+                  {f.status !== 'Disabled' && (
+                    <button className="px-3 py-1.5 bg-slate-200 dark:bg-gray-800 text-slate-700 dark:text-gray-200 rounded-lg text-[11px] font-bold"
+                      onClick={() => handleFilterStatus(f, 'Disabled')}>{t('Disable')}</button>
+                  )}
+                  <button className="p-1.5 hover:bg-red-950/40 text-red-400 rounded transition-colors"
+                    title={t('Delete filter')} onClick={() => handleDeleteFilter(f)}>
+                    <Trash2 size={16} />
+                  </button>
                 </div>
               </Card>
             ))}
@@ -229,7 +301,7 @@ export const HorusSuppressionView: React.FC = () => {
       {isAddModalOpen && (
         <Modal
           isOpen={isAddModalOpen}
-          title={activeTab === 'suppression' ? 'Create Alert Suppression Rule' : 'Authorize Security Exception'} 
+          title={activeTab === 'suppression' ? 'Create Alert Suppression Rule' : activeTab === 'filters' ? 'Create Event Filter' : 'Authorize Security Exception'} 
           onClose={() => setIsAddModalOpen(false)}
         >
           {activeTab === 'suppression' ? (
@@ -283,6 +355,85 @@ export const HorusSuppressionView: React.FC = () => {
                 >
                   Save Suppression Rule
                 </button>
+              </div>
+            </div>
+          ) : activeTab === 'filters' ? (
+            <div className="space-y-4 text-xs">
+              {filterError && <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-xl font-semibold text-red-800 dark:text-red-200">{filterError}</div>}
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Filter name')} *</label>
+                <input type="text" value={newFilter.name}
+                  onChange={(e) => setNewFilter({ ...newFilter, name: e.target.value })}
+                  placeholder={t('e.g., Drop backup agent heartbeat noise')}
+                  className="w-full px-3.5 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl focus:outline-none" />
+              </div>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Field')}</label>
+                  <input type="text" value={newFilter.field}
+                    onChange={(e) => setNewFilter({ ...newFilter, field: e.target.value })}
+                    placeholder="process.name"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl font-mono" />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Operator')}</label>
+                  <select value={newFilter.operator}
+                    onChange={(e) => setNewFilter({ ...newFilter, operator: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl font-semibold">
+                    {['==', '!=', 'contains', 'startsWith', 'endsWith', '>', '>=', '<', '<=', 'in', 'exists', 'notExists'].map((op) => (
+                      <option key={op} value={op}>{op}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Value')}</label>
+                  <input type="text" value={newFilter.value}
+                    onChange={(e) => setNewFilter({ ...newFilter, value: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl font-mono" />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Data source')}</label>
+                  <input type="text" value={newFilter.dataSource}
+                    onChange={(e) => setNewFilter({ ...newFilter, dataSource: e.target.value })}
+                    placeholder="all"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl font-mono" />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Status')}</label>
+                  <select value={newFilter.status}
+                    onChange={(e) => setNewFilter({ ...newFilter, status: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl font-semibold">
+                    <option value="Simulating">{t('Simulating (count only)')}</option>
+                    <option value="Active">{t('Active (drop matching)')}</option>
+                    <option value="Disabled">{t('Disabled')}</option>
+                  </select>
+                </div>
+              </div>
+              {filterPreview && (
+                <div className="p-3 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl font-mono">
+                  {t('Preview:')} {filterPreview.wouldFilter} / {filterPreview.scanned} {t('stored events would be filtered')}
+                  {filterPreview.samples?.map((sm: any) => (
+                    <div key={sm.id} className="truncate text-slate-500">{sm.timestamp} {sm.host || ''} {sm.message}</div>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-gray-800">
+                <button onClick={() => setIsAddModalOpen(false)}
+                  className="px-4 py-2 bg-slate-200 dark:bg-gray-800 text-slate-700 dark:text-gray-300 font-bold rounded-xl text-xs">
+                  {t('Cancel')}
+                </button>
+                <div className="flex gap-2">
+                  <button onClick={handlePreviewFilter}
+                    className="px-4 py-2 bg-slate-200 dark:bg-gray-800 text-slate-700 dark:text-gray-300 font-bold rounded-xl text-xs">
+                    {t('Preview against stored events')}
+                  </button>
+                  <button onClick={handleAddFilter}
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs shadow-md">
+                    {t('Save Event Filter')}
+                  </button>
+                </div>
               </div>
             </div>
           ) : (

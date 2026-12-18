@@ -725,6 +725,33 @@ export const api = {
     return handleResponse<any[]>(await authFetch(`${API_BASE}/event-filters`));
   },
 
+  async createEventFilter(filter: any): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/event-filters`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify(filter)
+    }));
+  },
+
+  async updateEventFilter(id: string, filter: any): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/event-filters/${id}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify(filter)
+    }));
+  },
+
+  async deleteEventFilter(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/event-filters/${id}`, {
+      method: 'DELETE', headers: { 'x-eoh-silent': '1' }
+    }));
+  },
+
+  async previewEventFilter(filter: any): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/event-filters/preview`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify(filter)
+    }));
+  },
+
   // =========================================================================
   // LIVE ENDPOINT QUERY (OSQUERY) (64)
   // =========================================================================
@@ -802,8 +829,9 @@ export const api = {
   // =========================================================================
   // REAL-TIME WORLD ATTACK MAP & LIVE THREAT INTELLIGENCE
   // =========================================================================
-  async getRealtimeAttacks(limit: number = 40): Promise<any[]> {
-    return handleResponse<any[]>(await authFetch(`${API_BASE}/threats/realtime-attacks?limit=${limit}`));
+  async getRealtimeAttacks(limit: number = 40, filters: Record<string, string> = {}): Promise<any[]> {
+    const qs = new URLSearchParams({ limit: String(limit), ...filters });
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/threats/realtime-attacks?${qs}`));
   },
 
   async getThreatStats(): Promise<any> {
