@@ -38,6 +38,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
   ]);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [saveQueryName, setSaveQueryName] = useState('');
+  const [saveVisibility, setSaveVisibility] = useState<'private' | 'shared' | 'instance'>('private');
 
   useEffect(() => {
     loadSavedQueries();
@@ -111,7 +112,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
     if (!queryInput.trim()) return;
     try {
       const name = saveQueryName.trim() || 'Untitled query';
-      await api.saveHqlQuery({ name, description: '', query: queryInput, category: 'Custom' });
+      await api.saveHqlQuery({ name, description: '', query: queryInput, category: 'Custom', visibility: saveVisibility });
       setSaveQueryName('');
       await loadSavedQueries();
       setActionSuccess(`Saved query "${name}".`);
@@ -380,6 +381,12 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                     placeholder={t('Name for current query')}
                     className="flex-1 min-w-0 px-2.5 py-1.5 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs focus:outline-none focus:border-indigo-500"
                   />
+                  <select value={saveVisibility} onChange={(e) => setSaveVisibility(e.target.value as any)}
+                    className="px-2 py-1.5 bg-slate-50 dark:bg-gray-950 border border-slate-200 dark:border-gray-800 rounded-xl text-xs">
+                    <option value="private">{t('Private')}</option>
+                    <option value="instance">{t('Whole instance')}</option>
+                    <option value="shared">{t('Shared')}</option>
+                  </select>
                   <button
                     onClick={handleSaveQuery}
                     className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shrink-0"
@@ -403,9 +410,27 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-gray-400 line-clamp-1 mt-0.5">{sq.description}</div>
                       <div className="flex items-center justify-between mt-2 text-[10px] font-mono text-slate-400">
-                        <span>{sq.category}</span>
+                        <span>{sq.category} · {t(sq.visibility === 'instance' ? 'Whole instance' : sq.visibility === 'shared' ? 'Shared' : 'Private')}{sq.ownerEmail ? ` · ${sq.ownerEmail}` : ''}</span>
                         <span>{sq.lastRun}</span>
                       </div>
+                      {sq.canEdit && (
+                        <div className="flex gap-2 mt-2" onClick={(e) => e.stopPropagation()}>
+                          <button className="text-[10px] font-bold text-indigo-500 hover:text-indigo-700"
+                            onClick={async () => {
+                              const emails = window.prompt(t('Share with (comma-separated emails; empty = whole instance)'), (sq.sharedWith || []).join(', '));
+                              if (emails === null) return;
+                              const list = emails.split(',').map((x) => x.trim()).filter(Boolean);
+                              await api.shareSavedQuery(sq.id, list.length ? 'shared' : 'instance', list);
+                              await loadSavedQueries();
+                            }}>{t('Share')}</button>
+                          <button className="text-[10px] font-bold text-red-500 hover:text-red-700"
+                            onClick={async () => {
+                              if (!window.confirm(t('Delete this saved query?'))) return;
+                              await api.deleteSavedQuery(sq.id);
+                              await loadSavedQueries();
+                            }}>{t('Delete')}</button>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

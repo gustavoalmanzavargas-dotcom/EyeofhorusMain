@@ -39,6 +39,16 @@ const MITRE_MAP: Array<[RegExp, string, string]> = [
   [/inboxrule.*forward|forwardingsmtpaddress/i, 'Collection', 'T1114.003'],
   [/impossible travel/i, 'Initial Access', 'T1078'],
   [/threat intel|ioc match|known malicious/i, 'Command and Control', 'T1071'],
+  [/mfa.*(push|prompt).*(sent|requested)|push bombing/i, 'Credential Access', 'T1621'],
+  [/golden ticket|silver ticket/i, 'Credential Access', 'T1558.001'],
+  [/pass.the.(hash|ticket)/i, 'Lateral Movement', 'T1550.002'],
+  [/webshell|web shell/i, 'Persistence', 'T1505.003'],
+  [/xmrig|stratum\+tcp|cryptomining/i, 'Impact', 'T1496'],
+  [/rclone|exfil.*(dropbox|google drive|mega)/i, 'Exfiltration', 'T1567.002'],
+  [/keylog/i, 'Collection', 'T1056.001'],
+  [/docker\.sock|container escape|nsenter/i, 'Privilege Escalation', 'T1611'],
+  [/kubectl get secret/i, 'Credential Access', 'T1552.007'],
+  [/ssh\s+.*(-L|-R|-D)\s|ngrok|chisel/i, 'Command and Control', 'T1572'],
 ];
 export function inferMitre(text: string): { tactic: string; technique: string } {
   for (const [re, tactic, technique] of MITRE_MAP) if (re.test(text || '')) return { tactic, technique };

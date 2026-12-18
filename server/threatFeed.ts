@@ -23,6 +23,7 @@
 // pruned; GeoIP is best-effort enrichment for the map only.
 import { KvStore, uid, nowIso, cleanStr } from './suitesStore';
 import { safeFetch, readBodyCapped } from './security';
+import { geoLookupBatch, withCoarseCentroid, classifyNonPublicIp } from './siem/scaleDepth';
 
 export type IocType = 'ip' | 'domain' | 'url' | 'sha256' | 'md5' | 'cidr' | 'cve';
 export interface Ioc {
@@ -31,7 +32,7 @@ export interface Ioc {
   firstSeenAt: string; lastSeenAt: string; expiresAt: string | null;
   referenceUrl: string; hits: number; lastHitAt: string | null;
   sources?: string[]; // every feed that corroborated this IOC
-  geo?: { country: string; countryCode: string; city: string; lat: number | null; lng: number | null; asn: string; org: string };
+  geo?: { country: string; countryCode: string; city: string; lat: number | null; lng: number | null; asn: string; org: string; source?: string; accuracy?: string };
   port?: number | null; reporter?: string; attackReportsCount?: number;
 }
 interface FeedState {
@@ -217,13 +218,20 @@ async function geoEnrich(ips: string[]): Promise<Map<string, Ioc['geo']>> {
       });
       const data = res.ok ? await res.json().catch(() => null) : null;
       if (Array.isArray(data)) for (const g of data)
-        if (g?.status === 'success' && g.query) out.set(g.query, {
-          country: g.country || '', countryCode: g.countryCode || '',
-          city: g.city || g.regionName || '',
-          lat: typeof g.lat === 'number' ? g.lat : null,
-          lng: typeof g.lon === 'number' ? g.lon : null,
-          asn: g.as || '', org: g.org || g.isp || '',
-        });
+        if (g?.status === 'success' && g.query) {
+          const filled = withCoarseCentroid({
+            country: g.country || '', countryCode: g.countryCode || '',
+            lat: typeof g.lat === 'number' ? g.lat : null,
+            lng: typeof g.lon === 'number' ? g.lon : null,
+          });
+          out.set(g.query, {
+            country: filled.country || '', countryCode: filled.countryCode || '',
+            city: filled.accuracy === 'city' ? (g.city || g.regionName || '') : '',
+            lat: filled.lat ?? null, lng: filled.lng ?? null,
+            asn: g.as || '', org: g.org || g.isp || '',
+            source: 'ip-api.com (keyless)', accuracy: filled.accuracy,
+          });
+        }
     } catch { /* geo stays empty; IOC still published */ }
   }
   return out;
@@ -659,6 +667,8 @@ export async function persistedAttacks(limit = 40, filters: AttackFilters = {}) 
       sourceIp: i.value, sourceCountry: i.geo?.country || '', sourceCountryCode: i.geo?.countryCode || '',
       sourceCity: i.geo?.city || '', sourceLat: i.geo?.lat ?? null, sourceLng: i.geo?.lng ?? null,
       sourceAsn: i.geo?.asn || '', sourceOrg: i.geo?.org || '',
+      geoSource: i.geo?.source || (i.geo ? 'ip-api.com (keyless)' : ''),
+      geoAccuracy: i.geo?.accuracy || (i.geo?.lat != null ? 'city' : 'none'),
       targetNode: '', targetCountry: '', targetCountryCode: '', targetCity: '',
       targetLat: null, targetLng: null,
       threatType: i.threatType || 'Botnet C2', malwareFamily: i.malwareFamily,
@@ -775,6 +785,54 @@ export function buildStixBundle(iocs: Ioc[], opts: { minConfidence?: number } = 
   return {
     bundle: { type: 'bundle', id: stixId('bundle', `${now}:${objects.length}`), objects },
     exported: objects.length - 1, skipped,
+  };
+}
+
+/** All stored IOCs (for firewall blocklist export in server.ts). */
+export async function listIocs(): Promise<Ioc[]> {
+  const s = await loadIndex();
+  return s.iocs;
+}
+
+/**
+ * Operator-triggered GeoIP enrichment for IP IOCs that lack coordinates.
+ * Keyless ip-api.com batch lookup; only IOC IPs are sent, non-public
+ * ranges are classified locally and never sent. Results persist on the
+ * IOC with source + accuracy labels ('city' vs coarse
+ * 'country-centroid'). IPs with no lookup result stay unlocated.
+ */
+export async function enrichIocGeo(limit = 300): Promise<{
+  attempted: number; enriched: number; coarse: number; unlocated: number;
+  nonPublic: number; remainingWithoutGeo: number; source: string;
+}> {
+  const s0 = await loadIndex();
+  const missing = s0.iocs.filter((i) => i.type === 'ip' && i.geo?.lat == null);
+  const batch = missing.slice(0, Math.max(1, Math.min(1000, limit)));
+  const results = await geoLookupBatch(batch.map((i) => i.value));
+  let enriched = 0, coarse = 0, unlocated = 0, nonPublic = 0;
+  await store.mutate((s) => {
+    for (const ioc of s.iocs) {
+      const r = results.get(ioc.value);
+      if (!r || ioc.type !== 'ip') continue;
+      if (r.scope !== 'public') { nonPublic++; continue; }
+      if (r.accuracy === 'none' || r.lat == null) { unlocated++; continue; }
+      ioc.geo = {
+        country: r.country, countryCode: r.countryCode, city: r.city,
+        lat: r.lat, lng: r.lng, asn: r.asn, org: r.org,
+        source: r.source, accuracy: r.accuracy,
+      };
+      enriched++;
+      if (r.accuracy === 'country-centroid') coarse++;
+    }
+    indexVersion++;
+    rebuildIndex(s);
+  });
+  const after = await loadIndex();
+  return {
+    attempted: batch.length, enriched, coarse, unlocated, nonPublic,
+    remainingWithoutGeo: after.iocs.filter((i) => i.type === 'ip' && i.geo?.lat == null
+      && !classifyNonPublicIp(i.value)).length,
+    source: 'ip-api.com (keyless); country-centroid fallback is coarse and labelled',
   };
 }
 

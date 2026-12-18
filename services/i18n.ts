@@ -1237,6 +1237,15 @@ const ES: Record<string, string> = {
   'No rule references this tactic.': 'Ninguna regla hace referencia a esta táctica.',
   'Observed on alerts only': 'Observada solo en alertas',
   'alerts': 'alertas',
+  'IP addresses listed here are stored on the server blacklist. Export them with threat-intel IOCs as a pfSense/OPNsense alias, iptables/ipset script, or nftables set; the firewall applies the file — Eyeofhorus does not push rules to a perimeter device.': 'Las direcciones IP enumeradas aquí se guardan en la lista negra del servidor. Expórtelas con los IOC de inteligencia de amenazas como alias de pfSense/OPNsense, script de iptables/ipset o conjunto de nftables; el cortafuegos aplica el archivo: Eyeofhorus no envía reglas a un dispositivo perimetral.',
+  'Plain IP/CIDR list': 'Lista simple de IP/CIDR',
+  'Export blocklist': 'Exportar lista de bloqueo',
+  'Private': 'Privada',
+  'Whole instance': 'Toda la instancia',
+  'Shared': 'Compartida',
+  'Share': 'Compartir',
+  'Share with (comma-separated emails; empty = whole instance)': 'Compartir con (correos separados por comas; vacío = toda la instancia)',
+  'Delete this saved query?': '¿Eliminar esta consulta guardada?',
 };
 
 /** Translate an English UI string; untranslated strings stay English. */

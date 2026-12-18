@@ -23,8 +23,14 @@ import {
 } from './services/elasticSecurityService';
 import {
   registerThreatFeedRoutes, refreshThreatFeeds, matchEventIocs, recordIocMatches,
-  persistedAttacks, persistedStats,
+  persistedAttacks, persistedStats, listIocs, enrichIocGeo, iocConfidence,
 } from './server/threatFeed';
+import {
+  buildFirewallBlocklist, FIREWALL_FORMATS, geoLookupBatch, evaluateLogSources,
+  coldArchiveConfigFromEnv, coldArchiveStatus, uploadColdArchive,
+  normalizeVisibility, canAccessSavedQuery, canEditSavedQuery, isValidIpv4,
+  type FirewallFormat,
+} from './server/siem/scaleDepth';
 import { libraryCatalog, LIBRARY_DECODERS, LIBRARY_RULES } from './server/siem/packs';
 import { soarLibraryCatalog, LIBRARY_PLAYBOOKS } from './server/soarLibrary';
 import { initDb } from './server/db/index';
@@ -358,6 +364,10 @@ let systemConfig = {
   logRetentionDays: 90,
   retentionArchiveEnabled: true,
   retentionIntervalHours: 24,
+  // Cold-storage archival of pruned events to S3-compatible storage
+  // (phase 6). Credentials are env-only; see server/siem/scaleDepth.ts.
+  coldArchive: { enabled: false, endpoint: '', bucket: '', region: 'us-east-1', prefix: 'eyeofhorus/cold-archive/' },
+  logSourceAlertCooldownHours: 6,
   syslogPort: 514,
   webhookUrl: process.env.WEBHOOK_URL || '',
   webhookEnabled: false,
@@ -758,6 +768,80 @@ function pruneRetention(force = false): any {
     archiveFile: archive?.file || null, archiveSha256: archive?.sha256 || null,
   };
   return lastRetentionResult;
+}
+
+// Cold-storage archival (phase 6): when enabled, events about to be
+// pruned are first uploaded to the configured S3-compatible bucket and
+// read-back verified (SHA-256). Any failure aborts the prune -- cold
+// archival must never become a silent evidence-destruction path.
+let lastColdArchiveResult: any = null;
+const coldCfg = () => coldArchiveConfigFromEnv((systemConfig as any).coldArchive || {});
+async function pruneRetentionWithCold(force = false): Promise<any> {
+  const cfg = coldCfg();
+  const days = Number(systemConfig.logRetentionDays) || 0;
+  if (cfg.enabled && days > 0) {
+    const cutoff = Date.now() - days * 864e5;
+    const candidates = hscEvents.filter((e: any) => {
+      const ts = Date.parse(e.timestamp);
+      return Number.isFinite(ts) && ts < cutoff;
+    });
+    if (candidates.length) {
+      try {
+        const uploaded = await uploadColdArchive(cfg, candidates, { label: 'retention-prune' });
+        lastColdArchiveResult = { at: new Date().toISOString(), ...uploaded };
+        if (!uploaded.verified) {
+          lastRetentionResult = { at: new Date().toISOString(), eventsRemoved: 0, alertsRemoved: 0,
+            archived: 0, coldArchive: lastColdArchiveResult,
+            error: 'cold-archive read-back hash mismatch; nothing pruned' };
+          return lastRetentionResult;
+        }
+      } catch (err: any) {
+        lastRetentionResult = { at: new Date().toISOString(), eventsRemoved: 0, alertsRemoved: 0,
+          archived: 0, error: `cold archive failed, nothing pruned: ${err?.message || err}` };
+        return lastRetentionResult;
+      }
+    }
+  }
+  const pruned = pruneRetention(force);
+  return lastColdArchiveResult && cfg.enabled
+    ? { ...pruned, coldArchive: lastColdArchiveResult } : pruned;
+}
+
+// Log-source health / dead-source alerting (phase 6). Expected sources
+// live in the persisted logSourceHealth collection; evaluation is
+// against the real ingestion counters. A DEAD source raises one alert
+// per cooldown window (derived from measured silence, not telemetry).
+function expectedLogSources(req?: any) {
+  const all = (logSourceHealth as any[]).filter((r) => r && r.kind === 'expected-log-source');
+  return req ? all.filter((r) => inScope(req, r)) : all;
+}
+function checkDeadLogSources(): { evaluated: any[]; alertsCreated: any[] } {
+  const evaluated = evaluateLogSources(expectedLogSources(), ingestionCounters.bySource);
+  const cooldownMs = Math.max(1, Number((systemConfig as any).logSourceAlertCooldownHours) || 6) * 3600e3;
+  const alertsCreated: any[] = [];
+  for (const src of evaluated) {
+    const record = (logSourceHealth as any[]).find((r) => r.id === src.id);
+    if (record) record.lastStatus = src.status;
+    if (src.status !== 'DEAD') continue;
+    if (record?.lastAlertAt && Date.now() - Date.parse(record.lastAlertAt) < cooldownMs) continue;
+    const silence = src.silenceMinutes === null
+      ? `no events ever received (registered ${src.createdAt || 'unknown'})`
+      : `no events for ${src.silenceMinutes} minutes (last event ${src.lastEventAt})`;
+    const event: any = {
+      id: `hsc-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
+      instanceId: src.instanceId || 'default', ingestionSource: 'log-source-health',
+      message: `Log source "${src.name}" (${src.source}) is DEAD: ${silence}; expected every ${src.expectedIntervalMinutes} minutes.`,
+      level: 10, agentName: src.name, host: { name: src.name },
+      user: undefined, source_ip: '', threat: { indicator: src.source, technique: 'T1562', tactic: 'Defense Evasion' },
+    };
+    const { alert, deduped } = createAlertFromEvent(event, {
+      level: 10, ruleId: '90500', rule: 'Log Source Dead (no telemetry)',
+      technique: 'T1562', tactic: 'Defense Evasion',
+    });
+    if (record) record.lastAlertAt = new Date().toISOString();
+    if (!deduped) alertsCreated.push(alert);
+  }
+  return { evaluated, alertsCreated };
 }
 
 function createAlertFromEvent(event: any, ruleInfo: any): any {
@@ -1205,8 +1289,13 @@ function startSiemBackgroundJobs() {
     const intervalHours = Math.min(720, Math.max(1,
       Number((systemConfig as any).retentionIntervalHours) || 24));
     const retentionDue = Date.now() - lastRetentionRunAt >= intervalHours * 3600e3;
-    const pruned = retentionDue ? pruneRetention(true) : { eventsRemoved: 0, alertsRemoved: 0 };
-    if (changed || pruned.eventsRemoved || pruned.alertsRemoved) saveState();
+    if (retentionDue) {
+      pruneRetentionWithCold(true)
+        .then((pruned: any) => { if (pruned.eventsRemoved || pruned.alertsRemoved) saveState(); })
+        .catch((e) => console.warn('[Eyeofhorus] Retention/cold-archive failed:', e?.message || e));
+    }
+    const deadCheck = checkDeadLogSources();
+    if (changed || deadCheck.alertsCreated.length) saveState();
   }, Math.max(5000, intervalMs));
   timer.unref?.();
 }
@@ -1239,7 +1328,7 @@ async function startServer() {
   // middleware below), so nothing acknowledged is lost.
   const READ_ONLY_POSTS = new Set([
     '/horus-search/hql', '/devtools/test-log', '/webroot/threat-intel/lookup',
-    '/schema/parse-log', '/oracle/chat', '/auth/login',
+    '/schema/parse-log', '/oracle/chat', '/auth/login', '/geoip/lookup',
   ]);
   app.use('/api', (req: any, res: any, next: any) => {
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
@@ -1438,6 +1527,7 @@ async function startServer() {
         path.startsWith('/archive/messages') || path === '/compliance/export.csv' ||
         path === '/compliance/evidence.zip' ||
         path.startsWith('/compliance/docs/') ||
+        path === '/perimeter/blocklist/export' ||
         path === '/suites/billing-export' || path.startsWith('/master/licenses') ||
         path.startsWith('/billing/') || path.startsWith('/federation/') ||
         path.startsWith('/audit-log/')))
@@ -1502,8 +1592,12 @@ async function startServer() {
           /^\/soar\/playbooks\/[^/]+\/execute$/.test(path) ||
           path === '/archive/export' || path === '/suites/billing-export' ||
           path === '/compliance/evidence.zip' ||
-          // All deletes are admin-only (evidence/tenant records).
-          method === 'DELETE';
+          // All deletes are admin-only (evidence/tenant records), except
+          // owner-scoped saved searches / expected log sources, whose
+          // handlers enforce owner-or-admin.
+          (method === 'DELETE' &&
+            !/^\/horus-search\/saved-queries\/[^/]+$/.test(path) &&
+            !/^\/data-health\/sources\/[^/]+$/.test(path));
         if (adminOnly) return res.status(403).json({ error: 'Forbidden: administrator role required' });
       }
       // Access-policy enforcement: route categories require a permission
@@ -1624,6 +1718,7 @@ async function startServer() {
       collection.length = 0;
     }
     ingestionCounters = { total: 0, bytes: 0, suppressed: 0, filtered: 0, parserErrors: 0, bySource: {}, startedAt: new Date().toISOString(), lastEventAt: null };
+    lastColdArchiveResult = null; lastRetentionResult = null;
     res.json({ success: true, message: 'Telemetry logs and runtime events reset. User accounts, instances and API keys were kept.' });
   });
 
@@ -2182,6 +2277,90 @@ async function startServer() {
   });
 
   // =========================================================================
+  // PERIMETER ENFORCEMENT HOOKS + GEOIP (phase 6)
+  // Export-only firewall blocklists (pfSense/OPNsense URL-table alias,
+  // iptables+ipset script, nftables set, plain, JSON) rendered from the
+  // real IOC store and/or the instance IP blacklist. Eyeofhorus has no
+  // live firewall control channel and claims no perimeter enforcement;
+  // the firewall's own scheduler/host applies the file.
+  // =========================================================================
+  app.get('/api/perimeter/blocklist', async (req: any, res) => {
+    const iocs = await listIocs();
+    const lists = ipListsFor(createInstanceId(req));
+    const ipIocs = iocs.filter((i) => i.type === 'ip' || i.type === 'cidr');
+    res.json({
+      formats: FIREWALL_FORMATS,
+      iocIpEntries: ipIocs.length,
+      iocOtherEntries: iocs.length - ipIocs.length,
+      blacklistEntries: lists.blacklist.length,
+      whitelistEntries: lists.whitelist.length,
+      exportUrl: '/api/perimeter/blocklist/export?format=pfsense&source=both',
+      note: 'Export-only: no live pfSense/OPNsense/iptables/nftables push exists. ' +
+        'Point the firewall alias/URL-table scheduler at the export (with an operator session) ' +
+        'or download and apply it; enforcement happens on the firewall/host.',
+    });
+  });
+  app.get('/api/perimeter/blocklist/export', async (req: any, res) => {
+    const format = String(req.query.format || 'pfsense').toLowerCase() as FirewallFormat;
+    if (!FIREWALL_FORMATS.includes(format))
+      return res.status(400).json({ error: `format must be one of: ${FIREWALL_FORMATS.join(', ')}` });
+    const source = String(req.query.source || 'both').toLowerCase();
+    if (!['iocs', 'blacklist', 'both'].includes(source))
+      return res.status(400).json({ error: 'source must be iocs, blacklist, or both' });
+    const minConfidence = Math.max(0, Math.min(100, Number(req.query.minConfidence) || 0));
+    const includeNonPublic = /^(true|1)$/i.test(String(req.query.includeNonPublic || ''));
+    const inst = createInstanceId(req);
+    const lists = ipListsFor(inst);
+    const entries: any[] = [];
+    if (source !== 'blacklist') {
+      for (const ioc of await listIocs()) {
+        const confidence = iocConfidence(ioc).confidence;
+        if (confidence <= 0) continue; // expired IOCs never export
+        if (minConfidence && confidence < minConfidence) continue;
+        entries.push({ value: ioc.value, type: ioc.type, source: ioc.source,
+          severity: ioc.severity, confidence, hits: ioc.hits });
+      }
+    }
+    if (source !== 'iocs')
+      for (const ip of lists.blacklist)
+        entries.push({ value: ip, type: 'ip', source: 'instance-blacklist', severity: 'HIGH' });
+    const out = buildFirewallBlocklist(entries, format, {
+      whitelist: lists.whitelist, excludeNonPublic: !includeNonPublic, instanceId: inst,
+    });
+    audit(req, 'perimeter.blocklist.export',
+      `${format} source=${source} included=${out.included} skipped=${out.skipped.length}`);
+    res.setHeader('Content-Type', out.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.setHeader('X-Blocklist-Included', String(out.included));
+    res.setHeader('X-Blocklist-Skipped', String(out.skipped.length));
+    res.send(out.content);
+  });
+
+  // GeoIP: operator-triggered keyless lookup (ip-api.com) + local
+  // private/reserved classification. Only the queried IPs are sent out.
+  const geoLookupHandler = async (ips: string[], req: any, res: any) => {
+    const clean = [...new Set(ips.map((v) => String(v || '').trim()).filter(Boolean))].slice(0, 100);
+    if (!clean.length) return res.status(400).json({ error: 'At least one IP address is required.' });
+    const results = await geoLookupBatch(clean);
+    audit(req, 'geoip.lookup', `${clean.length} IPs`);
+    res.json({
+      source: 'ip-api.com (keyless) for public IPs; local RFC classification for private/reserved',
+      note: 'GeoIP is approximate. accuracy=country-centroid is a coarse country point, not a device location.',
+      results: clean.map((ip) => results.get(ip)),
+    });
+  };
+  app.get('/api/geoip/lookup', async (req: any, res) =>
+    geoLookupHandler([String(req.query.ip || '')], req, res));
+  app.post('/api/geoip/lookup', async (req: any, res) =>
+    geoLookupHandler(Array.isArray(req.body?.ips) ? req.body.ips : [req.body?.ip], req, res));
+  app.post('/api/threat-feed/geo/enrich', async (req: any, res) => {
+    const result = await enrichIocGeo(Number(req.body?.limit) || 300);
+    audit(req, 'threat-feed.geo.enrich',
+      `attempted=${result.attempted} enriched=${result.enriched} coarse=${result.coarse}`);
+    res.json({ success: true, ...result });
+  });
+
+  // =========================================================================
   // WAZUH INTEROPERABILITY: SCA CIS BENCHMARKS, LOG INGESTION & XML RULES
   // =========================================================================
   // SCA/CIS scanning, DNS blocking and content packs live in
@@ -2673,7 +2852,8 @@ async function startServer() {
     for (const f of ['serverName', 'alertThresholdLevel', 'autoAcknowledgeLowLevel',
       'logRetentionDays', 'retentionArchiveEnabled', 'retentionIntervalHours',
       'syslogPort', 'syslogInstanceId', 'webhookEnabled',
-      'emailNotifications', 'adminEmail', 'scaIntervalHours'])
+      'emailNotifications', 'adminEmail', 'scaIntervalHours',
+      'logSourceAlertCooldownHours'])
       if (req.body?.[f] !== undefined) rest[f] = sanitizeValue(req.body[f], 0);
     if (rest.syslogPort !== undefined &&
         (!Number.isInteger(Number(rest.syslogPort)) || Number(rest.syslogPort) < 1 || Number(rest.syslogPort) > 65535))
@@ -2681,6 +2861,29 @@ async function startServer() {
     if (rest.syslogInstanceId !== undefined && rest.syslogInstanceId &&
         !instances.some((i) => i.id === rest.syslogInstanceId))
       return res.status(400).json({ error: 'syslogInstanceId is not a known instance.' });
+    if (req.body?.coldArchive !== undefined) {
+      const ca = req.body.coldArchive || {};
+      const endpoint = String(ca.endpoint || '').trim().slice(0, 500);
+      if (ca.enabled === true) {
+        let okEndpoint = false;
+        try {
+          const u = new URL(endpoint);
+          okEndpoint = u.protocol === 'https:' ||
+            (u.protocol === 'http:' && ['127.0.0.1', 'localhost', '::1'].includes(u.hostname));
+        } catch { okEndpoint = false; }
+        if (!okEndpoint)
+          return res.status(400).json({ error: 'coldArchive.endpoint must be an https URL (http only for loopback).' });
+        if (!String(ca.bucket || '').trim())
+          return res.status(400).json({ error: 'coldArchive.bucket is required when cold archival is enabled.' });
+      }
+      rest.coldArchive = {
+        enabled: ca.enabled === true,
+        endpoint,
+        bucket: String(ca.bucket || '').trim().slice(0, 200),
+        region: String(ca.region || 'us-east-1').trim().slice(0, 100) || 'us-east-1',
+        prefix: String(ca.prefix || 'eyeofhorus/cold-archive/').trim().slice(0, 200),
+      };
+    }
     const oldPort = Number(systemConfig.syslogPort);
     systemConfig = { ...systemConfig, ...rest };
     if (webhookUrl && webhookUrl !== SECRET_MASK && !/^•+$/.test(String(webhookUrl))) {
@@ -2689,7 +2892,7 @@ async function startServer() {
     let syslog = syslogStatus();
     if (Number(systemConfig.syslogPort) !== oldPort)
       syslog = await startSyslog(Number(systemConfig.syslogPort), syslogMessageHandler);
-    const pruned = pruneRetention(true);
+    const pruned = await pruneRetentionWithCold(true);
     audit(req, 'config.update', `syslogPort=${systemConfig.syslogPort} threshold=${systemConfig.alertThresholdLevel}`);
     res.json({ ...sanitizeSystemConfig(systemConfig), syslogStatus: syslog, retentionPruned: pruned });
   });
@@ -2975,23 +3178,113 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     res.json(list.slice(0, lim));
   });
 
-  app.get('/api/horus-search/saved-queries', (req: any, res) => {
-    res.json(scoped(req, hqlSavedQueries));
+  // Saved searches with sharing (phase 6): visibility private (owner
+  // only) / shared (owner + sharedWith emails) / instance (everyone in
+  // the instance). Legacy records without visibility stay
+  // instance-visible. Owner is always the authenticated account --
+  // a client-supplied author cannot spoof ownership.
+  const savedQueryView = (req: any, q: any) => ({
+    ...q,
+    visibility: q.visibility ? normalizeVisibility(q.visibility) : 'instance',
+    sharedWith: q.sharedWith || [],
+    ownerEmail: q.ownerEmail || q.author || '',
+    mine: String(q.ownerEmail || q.author || '').toLowerCase() ===
+      String(req.auth?.email || '').toLowerCase(),
+    canEdit: canEditSavedQuery(q, req.auth || {}),
   });
-
+  const findSavedQuery = (req: any) =>
+    (hqlSavedQueries as any[]).find((q) => q.id === req.params.id && inScope(req, q));
+  const cleanSharedWith = (v: any): string[] | null => {
+    if (v === undefined) return [];
+    if (!Array.isArray(v)) return null;
+    const emails = v.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean);
+    if (emails.length > 50 || emails.some((e) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e))) return null;
+    return [...new Set(emails)];
+  };
+  app.get('/api/horus-search/saved-queries', (req: any, res) => {
+    res.json(scoped(req, hqlSavedQueries)
+      .filter((q: any) => canAccessSavedQuery(q, req.auth || {}))
+      .map((q: any) => savedQueryView(req, q)));
+  });
   app.post('/api/horus-search/saved-queries', (req: any, res) => {
-    const newQ = {
-      id: `hql-q${Date.now()}`,
-      name: req.body.name || '',
-      description: req.body.description || '',
-      query: req.body.query || '',
-      category: req.body.category || '',
-      author: req.body.author || (req as any).auth?.email || '',
-      lastRun: '',
-      instanceId: createInstanceId(req, req.body.instanceId),
+    const name = String(req.body?.name || '').trim().slice(0, 200);
+    const query = String(req.body?.query || '').slice(0, 4000);
+    if (!name || !query)
+      return res.status(400).json({ error: 'name and query are required.' });
+    const sharedWith = cleanSharedWith(req.body?.sharedWith);
+    if (sharedWith === null)
+      return res.status(400).json({ error: 'sharedWith must be an array of up to 50 email addresses.' });
+    const newQ: any = {
+      id: `hql-q-${crypto.randomUUID()}`,
+      name,
+      description: String(req.body?.description || '').slice(0, 1000),
+      query,
+      category: String(req.body?.category || '').slice(0, 100),
+      author: req.auth?.email || '',
+      ownerEmail: req.auth?.email || '',
+      visibility: normalizeVisibility(req.body?.visibility),
+      sharedWith,
+      lastRun: '', lastRunBy: '', runCount: 0,
+      createdAt: new Date().toISOString(),
+      instanceId: createInstanceId(req, req.body?.instanceId),
     };
     hqlSavedQueries.unshift(newQ);
-    res.status(201).json(newQ);
+    audit(req, 'saved-query.create', `${name} (${newQ.visibility})`);
+    res.status(201).json(savedQueryView(req, newQ));
+  });
+  app.put('/api/horus-search/saved-queries/:id', (req: any, res) => {
+    const q = findSavedQuery(req);
+    if (!q) return res.status(404).json({ error: 'Saved query not found' });
+    if (!canEditSavedQuery(q, req.auth || {}))
+      return res.status(403).json({ error: 'Forbidden: only the owner or an admin can edit this saved query' });
+    if (req.body?.sharedWith !== undefined) {
+      const sharedWith = cleanSharedWith(req.body.sharedWith);
+      if (sharedWith === null)
+        return res.status(400).json({ error: 'sharedWith must be an array of up to 50 email addresses.' });
+      q.sharedWith = sharedWith;
+    }
+    if (req.body?.name !== undefined) q.name = String(req.body.name).trim().slice(0, 200) || q.name;
+    if (req.body?.description !== undefined) q.description = String(req.body.description).slice(0, 1000);
+    if (req.body?.query !== undefined) q.query = String(req.body.query).slice(0, 4000) || q.query;
+    if (req.body?.category !== undefined) q.category = String(req.body.category).slice(0, 100);
+    if (req.body?.visibility !== undefined) q.visibility = normalizeVisibility(req.body.visibility);
+    q.updatedAt = new Date().toISOString();
+    audit(req, 'saved-query.update', `${q.name} (${q.visibility})`);
+    res.json(savedQueryView(req, q));
+  });
+  app.post('/api/horus-search/saved-queries/:id/share', (req: any, res) => {
+    const q = findSavedQuery(req);
+    if (!q) return res.status(404).json({ error: 'Saved query not found' });
+    if (!canEditSavedQuery(q, req.auth || {}))
+      return res.status(403).json({ error: 'Forbidden: only the owner or an admin can share this saved query' });
+    const sharedWith = cleanSharedWith(req.body?.sharedWith);
+    if (sharedWith === null)
+      return res.status(400).json({ error: 'sharedWith must be an array of up to 50 email addresses.' });
+    q.visibility = normalizeVisibility(req.body?.visibility || 'shared');
+    q.sharedWith = sharedWith;
+    q.updatedAt = new Date().toISOString();
+    audit(req, 'saved-query.share', `${q.name} -> ${q.visibility} (${sharedWith.length} recipients)`);
+    res.json(savedQueryView(req, q));
+  });
+  app.post('/api/horus-search/saved-queries/:id/run', (req: any, res) => {
+    const q = findSavedQuery(req);
+    if (!q || !canAccessSavedQuery(q, req.auth || {}))
+      return res.status(404).json({ error: 'Saved query not found' });
+    const result = evaluateHqlQuery(q.query, scoped(req, hscEvents));
+    q.lastRun = new Date().toISOString();
+    q.lastRunBy = req.auth?.email || '';
+    q.runCount = (q.runCount || 0) + 1;
+    res.json({ savedQuery: savedQueryView(req, q), result });
+  });
+  app.delete('/api/horus-search/saved-queries/:id', (req: any, res) => {
+    const q = findSavedQuery(req);
+    if (!q) return res.status(404).json({ error: 'Saved query not found' });
+    if (!canEditSavedQuery(q, req.auth || {}))
+      return res.status(403).json({ error: 'Forbidden: only the owner or an admin can delete this saved query' });
+    const idx = (hqlSavedQueries as any[]).indexOf(q);
+    hqlSavedQueries.splice(idx, 1);
+    audit(req, 'saved-query.delete', q.name);
+    res.json({ success: true });
   });
 
   // =========================================================================
@@ -3310,8 +3603,11 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       parserErrors: c.parserErrors || 0, queueDepth: '0',
       totalEvents: c.count,
     }));
+    const expectedSources = evaluateLogSources(expectedLogSources(req), ingestionCounters.bySource);
     res.json({
       sources, configured: sources.length > 0,
+      expectedSources,
+      deadSources: expectedSources.filter((x: any) => x.status === 'DEAD').length,
       source: sources.length > 0 ? 'local-database' : 'none',
       syslog: syslogStatus(),
       counters: req.auth?.role === 'admin' ? ingestionCounters : { total: events.length, suppressed: 0, filtered: 0 },
@@ -3326,8 +3622,8 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       },
     });
   });
-  app.post('/api/data-health/retention/run', (req: any, res) => {
-    const pruned = pruneRetention(true);
+  app.post('/api/data-health/retention/run', async (req: any, res) => {
+    const pruned = await pruneRetentionWithCold(true);
     audit(req, 'retention.run', JSON.stringify(pruned));
     res.status(pruned.error ? 500 : 200).json({
       success: !pruned.error, retentionDays: systemConfig.logRetentionDays,
@@ -3343,8 +3639,119 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       intervalHours: Number((systemConfig as any).retentionIntervalHours) || 24,
       lastRun: lastRetentionResult,
       archive: archiveStatus(),
+      coldArchive: { ...coldArchiveStatus(coldCfg()), lastUpload: lastColdArchiveResult },
       storedEvents: scoped(req, hscEvents).length,
     });
+  });
+
+  // Expected log sources + dead-source alerting (phase 6). Register the
+  // sources that SHOULD be sending (ingestion source keys such as
+  // syslog-udp, rest, wazuh); silence beyond 3x the expected interval
+  // is DEAD and raises an alert (background job + manual check).
+  app.get('/api/data-health/sources', (req: any, res) => {
+    res.json({
+      sources: evaluateLogSources(expectedLogSources(req), ingestionCounters.bySource),
+      observedSources: Object.keys(ingestionCounters.bySource),
+      alertCooldownHours: Number((systemConfig as any).logSourceAlertCooldownHours) || 6,
+      note: 'DEAD = silent beyond 3x the expected interval. Dead-source alerts are derived from measured ingestion silence.',
+    });
+  });
+  app.post('/api/data-health/sources', (req: any, res) => {
+    const name = String(req.body?.name || '').trim().slice(0, 200);
+    const source = String(req.body?.source || '').trim().slice(0, 100);
+    const interval = Number(req.body?.expectedIntervalMinutes);
+    if (!name || !source || !(interval >= 0.01 && interval <= 10080))
+      return res.status(400).json({ error: 'name, source, and expectedIntervalMinutes (0.01-10080) are required.' });
+    const record: any = {
+      id: `logsrc-${crypto.randomUUID()}`, kind: 'expected-log-source',
+      name, source, expectedIntervalMinutes: Math.round(interval * 100) / 100,
+      enabled: req.body?.enabled !== false,
+      instanceId: createInstanceId(req, req.body?.instanceId),
+      createdAt: new Date().toISOString(), createdBy: req.auth?.email || '',
+      lastAlertAt: null, lastStatus: 'NEVER_SEEN',
+    };
+    (logSourceHealth as any[]).unshift(record);
+    audit(req, 'log-source.create', `${name} (${source} every ${record.expectedIntervalMinutes}m)`);
+    res.status(201).json(evaluateLogSources([record], ingestionCounters.bySource)[0]);
+  });
+  app.put('/api/data-health/sources/:id', (req: any, res) => {
+    const record = expectedLogSources(req).find((r: any) => r.id === req.params.id);
+    if (!record) return res.status(404).json({ error: 'Expected log source not found' });
+    if (req.body?.name !== undefined) record.name = String(req.body.name).trim().slice(0, 200) || record.name;
+    if (req.body?.source !== undefined) record.source = String(req.body.source).trim().slice(0, 100) || record.source;
+    if (req.body?.expectedIntervalMinutes !== undefined) {
+      const interval = Number(req.body.expectedIntervalMinutes);
+      if (!(interval >= 0.01 && interval <= 10080))
+        return res.status(400).json({ error: 'expectedIntervalMinutes must be 0.01-10080.' });
+      record.expectedIntervalMinutes = Math.round(interval * 100) / 100;
+    }
+    if (req.body?.enabled !== undefined) record.enabled = req.body.enabled !== false;
+    res.json(evaluateLogSources([record], ingestionCounters.bySource)[0]);
+  });
+  app.delete('/api/data-health/sources/:id', (req: any, res) => {
+    const idx = (logSourceHealth as any[]).findIndex((r) =>
+      r.id === req.params.id && r.kind === 'expected-log-source' && inScope(req, r));
+    if (idx < 0) return res.status(404).json({ error: 'Expected log source not found' });
+    const [removed] = (logSourceHealth as any[]).splice(idx, 1);
+    audit(req, 'log-source.delete', removed.name);
+    res.json({ success: true });
+  });
+  app.post('/api/data-health/sources/check', (req: any, res) => {
+    const { evaluated, alertsCreated } = checkDeadLogSources();
+    const mine = evaluated.filter((x: any) => inScope(req, x));
+    audit(req, 'log-source.check',
+      `${mine.length} sources, ${mine.filter((x: any) => x.status === 'DEAD').length} dead, ${alertsCreated.length} alerts`);
+    res.json({ sources: mine, alertsCreated: alertsCreated.map((a: any) => a.id),
+      dead: mine.filter((x: any) => x.status === 'DEAD').length });
+  });
+
+  // Cold-storage archival (phase 6): upload events older than
+  // olderThanDays (default: retention days) to the S3-compatible bucket
+  // and read-back verify. Pruning only happens when prune=true AND the
+  // upload verified -- otherwise the events stay exactly where they are.
+  app.get('/api/data-health/cold-archive', (req: any, res) => {
+    res.json({ ...coldArchiveStatus(coldCfg()), lastUpload: lastColdArchiveResult,
+      retentionDays: systemConfig.logRetentionDays });
+  });
+  app.post('/api/data-health/cold-archive/run', async (req: any, res) => {
+    if (req.auth?.role !== 'admin')
+      return res.status(403).json({ error: 'Forbidden: administrator role required' });
+    const cfg = coldCfg();
+    const status = coldArchiveStatus(cfg);
+    if (!status.configured)
+      return res.status(501).json({ success: false, configured: false,
+        error: `Cold archive not configured: ${status.problems.join('; ')}`, ...status });
+    const olderThanDays = Math.max(0, Math.min(3650,
+      Number(req.body?.olderThanDays ?? systemConfig.logRetentionDays) || 0));
+    const cutoff = Date.now() - olderThanDays * 864e5;
+    const candidates = scoped(req, hscEvents).filter((e: any) => {
+      const ts = Date.parse(e.timestamp);
+      return Number.isFinite(ts) && ts < cutoff;
+    });
+    if (!candidates.length)
+      return res.json({ success: true, eventsArchived: 0, olderThanDays,
+        note: 'No stored events are older than the cutoff; nothing was uploaded.' });
+    try {
+      const uploaded = await uploadColdArchive(cfg, candidates, { label: 'cold-archive' });
+      lastColdArchiveResult = { at: new Date().toISOString(), ...uploaded };
+      let pruned = 0;
+      if (req.body?.prune === true && uploaded.verified) {
+        const ids = new Set(candidates.map((e: any) => e.id));
+        const before = hscEvents.length;
+        const kept = hscEvents.filter((e: any) => !ids.has(e.id));
+        hscEvents.length = 0; hscEvents.push(...kept);
+        pruned = before - hscEvents.length;
+      }
+      audit(req, 'cold-archive.run',
+        `${uploaded.eventsArchived} events -> ${uploaded.key} verified=${uploaded.verified} pruned=${pruned}`);
+      res.status(uploaded.verified ? 200 : 502).json({
+        success: uploaded.verified, olderThanDays, pruned, ...uploaded,
+        ...(uploaded.verified ? {} : { error: 'Read-back hash mismatch; events were NOT pruned.' }),
+      });
+    } catch (err: any) {
+      res.status(502).json({ success: false, configured: true,
+        error: `Cold archive failed; nothing pruned: ${err?.message || err}` });
+    }
   });
 
   // Backpressure / queue / pipeline metrics (phase 4D): real in-process
@@ -3392,8 +3799,14 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
         currentSizeGb: Math.round(sizeGb * 10000) / 10000, searchLatency: 'in-memory', costMonthly: 'self-hosted' },
       { tier: 'WARM', storageMedium: 'database', retentionDays: retention,
         currentSizeGb: 0, searchLatency: 'database', costMonthly: 'self-hosted' },
-      { tier: 'COLD', storageMedium: 'not configured', retentionDays: 0,
-        currentSizeGb: 0, searchLatency: 'n/a', costMonthly: 'n/a' },
+      { tier: 'COLD',
+        storageMedium: coldArchiveStatus(coldCfg()).configured
+          ? `S3-compatible bucket ${coldCfg().bucket} (${coldCfg().endpoint}), gzip NDJSON, read-back SHA-256 verified`
+          : `not configured (${coldArchiveStatus(coldCfg()).problems.join('; ')})`,
+        retentionDays: retention,
+        currentSizeGb: Math.round(((lastColdArchiveResult?.storedBytes || 0) / 1e9) * 10000) / 10000,
+        searchLatency: coldArchiveStatus(coldCfg()).configured ? 'object download + gunzip' : 'n/a',
+        costMonthly: 'operator bucket' },
       { tier: 'ARCHIVE',
         storageMedium: (systemConfig as any).retentionArchiveEnabled !== false
           ? `NDJSON files (${archiveStatus().dir})` : 'disabled by config',

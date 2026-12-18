@@ -256,6 +256,25 @@ export const api = {
     }));
   },
 
+  // Perimeter blocklist export (export-only; the firewall applies it).
+  async exportPerimeterBlocklist(format: string): Promise<void> {
+    const res = await authFetch(`${API_BASE}/perimeter/blocklist/export?format=${encodeURIComponent(format)}&source=both`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(serverMessage(errText) || `Export failed (HTTP ${res.status}).`);
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = `eyeofhorus-blocklist-${format}.${format === 'iptables' ? 'sh' : format === 'nftables' ? 'nft' : format === 'json' ? 'json' : 'txt'}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(objectUrl);
+    notify('success', 'Perimeter blocklist exported. Load it on the firewall to enforce it.');
+  },
+
   async removeWhitelistIp(ip: string): Promise<IpLists> {
     return handleResponse<IpLists>(await authFetch(`${API_BASE}/ip-lists/whitelist/${encodeURIComponent(ip)}`, {
       method: 'DELETE'
@@ -625,6 +644,20 @@ export const api = {
 
   async getSavedQueries(): Promise<any[]> {
     return handleResponse<any[]>(await authFetch(`${API_BASE}/horus-search/saved-queries`));
+  },
+
+  async shareSavedQuery(id: string, visibility: string, sharedWith: string[]): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/horus-search/saved-queries/${encodeURIComponent(id)}/share`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visibility, sharedWith })
+    }));
+  },
+
+  async deleteSavedQuery(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/horus-search/saved-queries/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }));
   },
 
   async saveHqlQuery(queryObj: any): Promise<any> {
