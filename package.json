@@ -26,7 +26,8 @@
     "test:threatmap-filters": "node scripts/threatmap-filters-e2e.mjs",
     "test:platform": "node scripts/platform-e2e.mjs",
     "test:siem-scale": "node scripts/siem-scale-e2e.mjs",
-    "test:agent-ngav": "node scripts/agent-ngav-e2e.mjs"
+    "test:agent-ngav": "node scripts/agent-ngav-e2e.mjs",
+    "test:ldap": "node scripts/ldap-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

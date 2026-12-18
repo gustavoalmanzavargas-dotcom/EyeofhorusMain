@@ -66,6 +66,7 @@ import {
 import { dispatchAlert, testChannel, sendWebhook } from './server/siem/alerting';
 import { registerOidc } from './server/oidc';
 import { registerSaml } from './server/saml';
+import { registerLdap } from './server/ldap';
 import {
   validateConditions, canonicalCondition, eventMatchesFilter,
   filterSavings, FILTER_STATUSES,
@@ -1328,7 +1329,7 @@ async function startServer() {
   // middleware below), so nothing acknowledged is lost.
   const READ_ONLY_POSTS = new Set([
     '/horus-search/hql', '/devtools/test-log', '/webroot/threat-intel/lookup',
-    '/schema/parse-log', '/oracle/chat', '/auth/login', '/geoip/lookup',
+    '/schema/parse-log', '/oracle/chat', '/auth/login', '/auth/ldap/login', '/geoip/lookup',
   ]);
   app.use('/api', (req: any, res: any, next: any) => {
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
@@ -1368,6 +1369,9 @@ async function startServer() {
     // SAML SP: status/start/metadata/ACS/exchange authenticate via the
     // signed assertion itself (server/saml.ts).
     if (req.path.startsWith('/auth/saml/')) return next();
+    // LDAP bind login: status/login authenticate via the directory bind
+    // itself (server/ldap.ts; rate-limited, empty passwords refused).
+    if (req.path.startsWith('/auth/ldap/')) return next();
     // Client invite accept: the hash-stored invite token is the credential.
     if (req.method === 'POST' && req.path === '/client/invites/accept') return next();
     // MDM device endpoints and the email-archive journaling webhook carry
@@ -1784,6 +1788,12 @@ async function startServer() {
     ensureDirectoryUser,
     audit,
   });
+  registerLdap(app, {
+    allowedUserEmails: ALLOWED_USER_EMAILS,
+    normalizeRole,
+    ensureDirectoryUser,
+    audit,
+  });
 
   app.post('/api/auth/register', async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
@@ -1852,6 +1862,7 @@ async function startServer() {
       sso: {
         oidcConfigured: !!(process.env.OIDC_ISSUER && process.env.OIDC_CLIENT_ID),
         samlConfigured: !!(process.env.SAML_ENTRY_POINT && process.env.SAML_IDP_ENTITY_ID),
+        ldapConfigured: !!(process.env.LDAP_URL && process.env.LDAP_BASE_DN),
       },
       recentActivity: auditLog
         .filter((a) => String(a.actor || '').toLowerCase() === account.email.toLowerCase())
