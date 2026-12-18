@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { PageHeader, Card } from '../UI';
+import { PageHeader, Card, Modal } from '../UI';
 import { t } from '../../services/i18n';
 import { authFetch } from '../../services/api';
 
@@ -40,6 +40,9 @@ export const SuitesView: React.FC = () => {
   const [archiveResults, setArchiveResults] = useState<any[]>([]);
   const [emlText, setEmlText] = useState('');
   const [scopeName, setScopeName] = useState('');
+  const [backupCfg, setBackupCfg] = useState<any>(null);
+  const [confirmAction, setConfirmAction] = useState<{ kind: 'restore' | 'delete'; backup: any } | null>(null);
+  const [confirmText, setConfirmText] = useState('');
   const [scopeTargets, setScopeTargets] = useState('');
 
   const refresh = useCallback(async () => {
@@ -65,6 +68,9 @@ export const SuitesView: React.FC = () => {
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    if (backup?.config) setBackupCfg(JSON.parse(JSON.stringify(backup.config)));
+  }, [backup]);
 
   const act = async (fn: () => Promise<any>, done: string) => {
     setError(''); setMessage('');
@@ -217,13 +223,30 @@ export const SuitesView: React.FC = () => {
         <Card className="space-y-4">
           <div className="text-sm">
             {t('Schedule:')} <b>{backup.config.enabled ? `${t('every')} ${backup.config.intervalHours}h` : t('disabled')}</b> ·
-            {t('Backups:')} <b>{backup.backupCount}</b> {t('· Last run:')} <b>{backup.lastRunAt || t('never')}</b> ·
+            {t('Backups:')} <b>{backup.backupCount}</b> {t('· Last run:')} <b>{backup.lastRunAt ? new Date(backup.lastRunAt).toLocaleString() : t('never')}</b> ·
+            {t('Next scheduled:')} <b>{backup.nextScheduledAt ? new Date(backup.nextScheduledAt).toLocaleString() : t('not scheduled')}</b> ·
             {t('Encryption key:')} <b>{backup.keySource}</b> ·
             {t('S3 credentials:')} <b>{backup.s3CredentialsConfigured ? t('configured') : t('not configured')}</b>
           </div>
+          {backup.health && (
+            <div className="text-xs text-slate-500 dark:text-gray-400">
+              {t('Total size:')} <b>{(backup.health.totalSizeBytes / 1024).toFixed(1)} KB</b> ·
+              {t('Failed:')} <b>{backup.health.failedCount}</b> ·
+              {t('Offsite (S3) copies:')} <b>{backup.health.offsiteCount}</b> ·
+              {t('Restore-tested:')} <b>{backup.health.restoreTestedCount}</b>
+              {backup.health.latestRestoreTest && (
+                <> · {t('Latest restore test:')} <b className={backup.health.latestRestoreTest.ok ? 'text-emerald-600' : 'text-red-600'}>
+                  {backup.health.latestRestoreTest.ok ? t('passed') : t('FAILED')}</b>
+                  {' '}({new Date(backup.health.latestRestoreTest.at).toLocaleString()})</>
+              )}
+              {backup.health.stale && (
+                <span className="text-amber-600 font-bold"> · {t('STALE: latest backup is older than twice the schedule interval.')}</span>
+              )}
+            </div>
+          )}
           {backup.keyWarning && <div className="text-xs text-amber-600">{backup.keyWarning}</div>}
-          {backup.lastError && <div className="text-xs text-red-600">Last error: {backup.lastError}</div>}
-          <div className="flex gap-2">
+          {backup.lastError && <div className="text-xs text-red-600">{t('Last error:')} {backup.lastError}</div>}
+          <div className="flex flex-wrap gap-2">
             <button className={btnCls} onClick={() => act(
               () => call('/api/backup/run', { method: 'POST', body: '{}' }),
               'Encrypted backup completed.')}>{t('Run backup now')}</button>
@@ -235,18 +258,142 @@ export const SuitesView: React.FC = () => {
               {backup.config.enabled ? t('Disable schedule') : t('Enable daily schedule')}
             </button>
           </div>
+
+          {backupCfg && (
+            <div className="border border-slate-200 dark:border-gray-800 rounded-2xl p-4 space-y-3">
+              <div className="text-sm font-bold">{t('Backup configuration')}</div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <label>{t('Interval (hours)')}
+                  <input type="number" min={1} max={720} className={inputCls} value={backupCfg.intervalHours}
+                    onChange={(e) => setBackupCfg({ ...backupCfg, intervalHours: Number(e.target.value) })} />
+                </label>
+                <label>{t('Keep daily')}
+                  <input type="number" min={1} max={365} className={inputCls} value={backupCfg.retention.keepDaily}
+                    onChange={(e) => setBackupCfg({ ...backupCfg, retention: { ...backupCfg.retention, keepDaily: Number(e.target.value) } })} />
+                </label>
+                <label>{t('Keep weekly')}
+                  <input type="number" min={0} max={104} className={inputCls} value={backupCfg.retention.keepWeekly}
+                    onChange={(e) => setBackupCfg({ ...backupCfg, retention: { ...backupCfg.retention, keepWeekly: Number(e.target.value) } })} />
+                </label>
+                <label>{t('Keep monthly')}
+                  <input type="number" min={0} max={120} className={inputCls} value={backupCfg.retention.keepMonthly}
+                    onChange={(e) => setBackupCfg({ ...backupCfg, retention: { ...backupCfg.retention, keepMonthly: Number(e.target.value) } })} />
+                </label>
+              </div>
+              <label className="block text-xs">{t('Local directory')}
+                <input className={inputCls} value={backupCfg.localDir}
+                  onChange={(e) => setBackupCfg({ ...backupCfg, localDir: e.target.value })} />
+              </label>
+              <label className="flex items-center gap-2 text-xs font-bold">
+                <input type="checkbox" checked={!!backupCfg.s3.enabled}
+                  onChange={(e) => setBackupCfg({ ...backupCfg, s3: { ...backupCfg.s3, enabled: e.target.checked } })} />
+                {t('S3-compatible offsite target')}
+                <span className="font-normal text-slate-500">
+                  {t('Credentials come from BACKUP_S3_ACCESS_KEY / BACKUP_S3_SECRET_KEY on the server and are never stored here.')}
+                </span>
+              </label>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <label className="md:col-span-2">{t('S3 endpoint (https)')}
+                  <input className={inputCls} placeholder="https://s3.example.com" value={backupCfg.s3.endpoint}
+                    onChange={(e) => setBackupCfg({ ...backupCfg, s3: { ...backupCfg.s3, endpoint: e.target.value } })} />
+                </label>
+                <label>{t('Bucket')}
+                  <input className={inputCls} value={backupCfg.s3.bucket}
+                    onChange={(e) => setBackupCfg({ ...backupCfg, s3: { ...backupCfg.s3, bucket: e.target.value } })} />
+                </label>
+                <label>{t('Region')}
+                  <input className={inputCls} value={backupCfg.s3.region}
+                    onChange={(e) => setBackupCfg({ ...backupCfg, s3: { ...backupCfg.s3, region: e.target.value } })} />
+                </label>
+                <label>{t('Prefix')}
+                  <input className={inputCls} value={backupCfg.s3.prefix}
+                    onChange={(e) => setBackupCfg({ ...backupCfg, s3: { ...backupCfg.s3, prefix: e.target.value } })} />
+                </label>
+              </div>
+              <button className={btnCls} onClick={() => act(
+                () => call('/api/backup/config', { method: 'PUT', body: JSON.stringify(backupCfg) }),
+                'Backup configuration saved.')}>{t('Save backup configuration')}</button>
+            </div>
+          )}
+
+          {backups.length === 0 && (
+            <div className="text-sm text-slate-500">{t('No backups yet. Run one now, then restore-test it.')}</div>
+          )}
           {backups.map((b) => (
-            <div key={b.id} className="flex flex-wrap items-center gap-2 text-sm border border-slate-200 dark:border-gray-800 rounded-xl p-3">
-              <span className="font-mono text-xs">{b.fileName}</span>
-              <span>{b.status} · {(b.sizeBytes / 1024).toFixed(1)} KB · {b.targets.join('+')}</span>
-              {b.restoreTest && <span className={b.restoreTest.ok ? 'text-emerald-600' : 'text-red-600'}>
-                {t('restore test')} {b.restoreTest.ok ? t('passed') : t('FAILED')}</span>}
-              <button className={ghostCls} onClick={() => act(async () => {
-                const r = await call(`/api/backup/backups/${b.id}/restore-test`, { method: 'POST', body: '{}' });
-                return r.detail;
-              }, '')}>{t('Restore test')}</button>
+            <div key={b.id} className="text-sm border border-slate-200 dark:border-gray-800 rounded-xl p-3 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-xs font-bold">{b.fileName}</span>
+                <span className={b.status === 'complete' ? 'text-emerald-600 font-bold' : 'text-red-600 font-bold'}>{b.status}</span>
+                <span>{(b.sizeBytes / 1024).toFixed(1)} KB · {b.targets.join('+')}</span>
+                <span className="text-slate-500">{new Date(b.createdAt).toLocaleString()} · {b.createdBy}</span>
+                {b.restoreTest && <span className={b.restoreTest.ok ? 'text-emerald-600' : 'text-red-600'}>
+                  {t('restore test')} {b.restoreTest.ok ? t('passed') : t('FAILED')}
+                  {' '}({new Date(b.restoreTest.at).toLocaleString()})</span>}
+              </div>
+              <div className="font-mono text-[11px] text-slate-500 break-all">SHA-256 {b.sha256}</div>
+              {b.error && <div className="text-xs text-red-600">{b.error}</div>}
+              <div className="flex flex-wrap gap-2">
+                <button className={ghostCls} onClick={() => act(async () => {
+                  const r = await call(`/api/backup/backups/${b.id}/restore-test`, { method: 'POST', body: '{}' });
+                  return r.detail;
+                }, '')}>{t('Restore test')}</button>
+                <button className={ghostCls} onClick={() => act(async () => {
+                  const res = await authFetch(`/api/backup/backups/${b.id}/download`);
+                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                  const blob = await res.blob();
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url; a.download = b.fileName; a.click();
+                  URL.revokeObjectURL(url);
+                  return t('Encrypted backup downloaded. It needs EYEOFHORUS_BACKUP_KEY to restore.');
+                }, '')}>{t('Download encrypted file')}</button>
+                <button className={ghostCls} onClick={() => { setConfirmText(''); setConfirmAction({ kind: 'restore', backup: b }); }}>
+                  {t('Restore…')}
+                </button>
+                <button className={ghostCls} onClick={() => { setConfirmText(''); setConfirmAction({ kind: 'delete', backup: b }); }}>
+                  {t('Delete…')}
+                </button>
+              </div>
             </div>
           ))}
+
+          {confirmAction && (
+            <Modal isOpen={true} onClose={() => setConfirmAction(null)}
+              title={confirmAction.kind === 'restore' ? t('Restore backup') : t('Delete backup')}>
+              <div className="space-y-4 text-xs">
+                <p>
+                  {confirmAction.kind === 'restore'
+                    ? t('Restore replaces the whole database with this backup and requires a server restart. Type RESTORE to confirm.')
+                    : t('Delete removes the encrypted backup file from local and S3 targets. Type DELETE to confirm.')}
+                </p>
+                <div className="font-mono font-bold">{confirmAction.backup.fileName}</div>
+                <input className={inputCls} value={confirmText}
+                  onChange={(e) => setConfirmText(e.target.value)}
+                  placeholder={confirmAction.kind === 'restore' ? 'RESTORE' : 'DELETE'} />
+                <div className="flex justify-end gap-2">
+                  <button className={ghostCls} onClick={() => setConfirmAction(null)}>{t('Cancel')}</button>
+                  <button className={btnCls}
+                    disabled={confirmText !== (confirmAction.kind === 'restore' ? 'RESTORE' : 'DELETE')}
+                    onClick={() => {
+                      const action = confirmAction;
+                      setConfirmAction(null);
+                      act(async () => {
+                        if (action.kind === 'restore') {
+                          const r = await call(`/api/backup/backups/${action.backup.id}/restore`, {
+                            method: 'POST', body: JSON.stringify({ confirm: 'RESTORE' }),
+                          });
+                          return r.note || t('Restore complete. Restart the server now.');
+                        }
+                        await call(`/api/backup/backups/${action.backup.id}`, { method: 'DELETE' });
+                        return t('Backup deleted.');
+                      }, '');
+                    }}>
+                    {confirmAction.kind === 'restore' ? t('Restore backup') : t('Delete backup')}
+                  </button>
+                </div>
+              </div>
+            </Modal>
+          )}
         </Card>
       )}
 

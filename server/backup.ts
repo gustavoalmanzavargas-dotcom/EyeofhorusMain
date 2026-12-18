@@ -323,10 +323,49 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
       nextScheduledAt: state.config.enabled && state.lastRunAt
         ? new Date(new Date(state.lastRunAt).getTime() + state.config.intervalHours * 3600_000).toISOString()
         : null,
+      // Health summary for the console: every figure is counted from the
+      // stored backup records, never estimated.
+      health: (() => {
+        const latestComplete = complete[complete.length - 1] || null;
+        const tested = complete.filter((b) => b.restoreTest);
+        const latestTest = tested[tested.length - 1] || null;
+        const ageHours = latestComplete
+          ? (Date.now() - Date.parse(latestComplete.createdAt)) / 3600_000 : null;
+        return {
+          failedCount: state.backups.filter((b) => b.status === 'failed').length,
+          totalSizeBytes: complete.reduce((n, b) => n + (b.sizeBytes || 0), 0),
+          latestAgeHours: ageHours === null ? null : Math.round(ageHours * 10) / 10,
+          stale: state.config.enabled && (ageHours === null ||
+            ageHours > state.config.intervalHours * 2),
+          restoreTestedCount: tested.length,
+          latestRestoreTest: latestTest
+            ? { at: latestTest.restoreTest!.at, ok: latestTest.restoreTest!.ok,
+                fileName: latestTest.fileName } : null,
+          offsiteCount: complete.filter((b) => b.targets.includes('s3')).length,
+        };
+      })(),
     });
   }));
 
   app.put('/api/backup/config', gate, requireAdmin, asyncRoute(async (req, res) => {
+    if (req.body?.s3?.enabled === true) {
+      const endpoint = cleanStr(req.body.s3.endpoint, 500);
+      const bucket = cleanStr(req.body.s3.bucket, 200);
+      let endpointOk = false;
+      try {
+        const u = new URL(endpoint);
+        endpointOk = u.protocol === 'https:' ||
+          (u.protocol === 'http:' && ['localhost', '127.0.0.1', '::1'].includes(u.hostname));
+      } catch { endpointOk = false; }
+      if (!endpointOk) {
+        res.status(400).json({ error: 'S3 endpoint must be an https URL (http only for loopback).' });
+        return;
+      }
+      if (!bucket) {
+        res.status(400).json({ error: 'S3 bucket is required when the S3 target is enabled.' });
+        return;
+      }
+    }
     const config = await store.mutate((s) => {
       const c = s.config;
       if (req.body?.enabled !== undefined) c.enabled = req.body.enabled === true;
@@ -422,6 +461,23 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
       restartRequired: true,
       note: 'Database contents were replaced. Restart the server so in-memory state reloads from the restored database.',
     });
+  }));
+
+  // Download the encrypted backup file itself (admin only). The file is
+  // AES-256-GCM ciphertext; it is useless without EYEOFHORUS_BACKUP_KEY,
+  // which is exactly why off-host copies are safe to keep.
+  app.get('/api/backup/backups/:id/download', gate, requireAdmin, asyncRoute(async (req, res) => {
+    const state = await store.load();
+    const record = state.backups.find((b) => b.id === req.params.id);
+    if (!record) { res.status(404).json({ error: 'Backup not found.' }); return; }
+    const file = await readBackupFile(record);
+    if (sha256Hex(file) !== record.sha256) {
+      res.status(500).json({ error: 'Encrypted file hash mismatch; download aborted.' }); return;
+    }
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${record.fileName}"`);
+    res.setHeader('X-Backup-Sha256', record.sha256);
+    res.send(file);
   }));
 
   app.delete('/api/backup/backups/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
