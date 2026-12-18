@@ -7,6 +7,7 @@ import {
 import { PageHeader, Card, Modal } from '../UI';
 import { Table } from '../Table';
 import { api } from '../../services/api';
+import { NeuralEnginePanel } from './NeuralEnginePanel';
 
 // =========================================================================
 // 1. HORUS INCIDENT GRAPH (CROSS-DOMAIN CORRELATED ATTACK GRAPH)
@@ -606,6 +607,7 @@ export const HorusOracleView: React.FC = () => {
           </button>
         </form>
       </div>
+      <NeuralEnginePanel />
     </div>
   );
 };

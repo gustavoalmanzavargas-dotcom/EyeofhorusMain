@@ -584,6 +584,108 @@ async function walkFiles(roots, cfg, maxFiles) {
   }
   return { files, truncated };
 }
+
+// Static file features for the console neural engine, in the exact
+// FILE_FEATURES order of server/neural/features.ts. Measured from real
+// bytes; only the feature vector leaves the host, never file content.
+// Detections carry features (malicious training samples) and each scan
+// reports a capped sample of clean files (known-good training samples).
+const NEURAL_SUSPICIOUS = ['virtualalloc','writeprocessmemory','createremotethread','shellcode','mimikatz','sekurlsa','lsass','ransom','bitcoin','wallet.dat','vssadmin','shadow copy','bcdedit','powershell -enc','encodedcommand','frombase64string','downloadstring','invoke-expression','iex(','wscript.shell','cmd.exe /c','reg add','schtasks /create','cryptencrypt','aesencrypt','keylogger','getasynckeystate','socket','connect(','reverse shell','bind shell','cobalt','meterpreter','beacon','c2','exfiltrat','credential dump'];
+function neuralEntropy(buf) {
+  if (!buf.length) return 0;
+  const counts = new Array(256).fill(0);
+  for (const b of buf) counts[b]++;
+  let h = 0;
+  for (const c of counts) if (c) { const p = c / buf.length; h -= p * Math.log2(p); }
+  return h;
+}
+function neuralFileFeatures(file) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > 8 * 1024 * 1024) return null;
+    const buf = fs.readFileSync(file);
+    const filename = path.basename(file);
+    const size = buf.length;
+    const entropy = neuralEntropy(buf);
+    const chunkEntropies = [];
+    for (let i = 0; i < size; i += 4096)
+      chunkEntropies.push(neuralEntropy(buf.subarray(i, Math.min(size, i + 4096))));
+    const maxChunkEntropy = chunkEntropies.length ? Math.max(...chunkEntropies) : 0;
+    const meanChunk = chunkEntropies.reduce((a, b) => a + b, 0) / (chunkEntropies.length || 1);
+    const entropyStd = Math.sqrt(chunkEntropies.reduce((a, b) => a + (b - meanChunk) ** 2, 0) / (chunkEntropies.length || 1));
+    let printable = 0, zeros = 0, high = 0;
+    for (const b of buf) {
+      if (b === 0) zeros++;
+      if (b >= 0x80) high++;
+      if ((b >= 0x20 && b < 0x7f) || b === 9 || b === 10 || b === 13) printable++;
+    }
+    const text = buf.toString('latin1');
+    const strings = text.match(/[\x20-\x7e]{4,}/g) || [];
+    const wide = (text.match(/(?:[\x20-\x7e]\x00){4,}/g) || []).map((x) => x.replace(/\x00/g, ''));
+    const allStrings = [...strings, ...wide];
+    const lowerText = `${text}\n${wide.join('\n')}`.toLowerCase();
+    const suspiciousHits = NEURAL_SUSPICIOUS.filter((x) => lowerText.includes(x)).length;
+    const urlCount = (lowerText.match(/https?:\/\/[^\s"'<>]+/g) || []).length;
+    const ipCount = (lowerText.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || []).length;
+    const base64Bytes = (text.match(/[A-Za-z0-9+/]{120,}={0,2}/g) || []).reduce((a, x) => a + x.length, 0);
+    const isPE = size > 0x40 && buf[0] === 0x4d && buf[1] === 0x5a;
+    let peSections = 0, peMaxSectionEntropy = 0, peExecutableSections = 0, overlayRatio = 0;
+    let fileType = 'unknown';
+    if (isPE) {
+      fileType = 'pe';
+      try {
+        const peOff = buf.readUInt32LE(0x3c);
+        if (peOff + 24 <= size && buf.toString('latin1', peOff, peOff + 4) === 'PE\0\0') {
+          peSections = buf.readUInt16LE(peOff + 6);
+          const optSize = buf.readUInt16LE(peOff + 20);
+          const secTable = peOff + 24 + optSize;
+          let lastEnd = 0;
+          for (let i = 0; i < Math.min(peSections, 32); i++) {
+            const off = secTable + i * 40;
+            if (off + 40 > size) break;
+            const rawSize = buf.readUInt32LE(off + 16);
+            const rawPtr = buf.readUInt32LE(off + 20);
+            if (buf.readUInt32LE(off + 36) & 0x20000000) peExecutableSections++;
+            if (rawPtr < size && rawSize > 0) {
+              peMaxSectionEntropy = Math.max(peMaxSectionEntropy,
+                neuralEntropy(buf.subarray(rawPtr, Math.min(size, rawPtr + rawSize))));
+              lastEnd = Math.max(lastEnd, rawPtr + rawSize);
+            }
+          }
+          if (lastEnd > 0 && lastEnd < size) overlayRatio = (size - lastEnd) / size;
+        }
+      } catch { /* malformed PE: measured defaults stand */ }
+    }
+    const isELF = size > 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46;
+    if (isELF) fileType = 'elf';
+    const head = text.slice(0, 512);
+    const isScript = /^#!/.test(head) || /<\?php|<script|function\s+\w+\s*\(|powershell|import\s+\w+/i.test(head)
+      || /\.(ps1|bat|cmd|vbs|js|sh|py|pl|rb)$/i.test(filename);
+    if (fileType === 'unknown' && isScript) fileType = 'script';
+    if (fileType === 'unknown' && printable / Math.max(1, size) > 0.95) fileType = 'text';
+    const importStrings = ['kernel32','ntdll','ws2_32','wininet','advapi32','user32','shell32']
+      .filter((x) => lowerText.includes(x)).length;
+    const packedIndicators = (entropy > 7.2 ? 1 : 0) + (peMaxSectionEntropy > 7.5 ? 1 : 0)
+      + (/upx|aspack|themida|vmprotect|packed/i.test(lowerText) ? 1 : 0) + (overlayRatio > 0.3 ? 1 : 0);
+    const extensionMismatch =
+      (/\.(txt|md|pdf|docx?|xlsx?|pptx?|csv|json|xml|log|png|jpe?g|gif)$/i.test(filename) && (isPE || isELF))
+      || (/\.(exe|dll|sys|scr|com|bat|cmd|ps1|vbs|js|jar|msi|elf|so|dylib)$/i.test(filename) && fileType === 'text') ? 1 : 0;
+    // knownBadHash is set server-side from reputation; agent reports 0.
+    return [
+      Math.log10(size + 1), entropy, maxChunkEntropy, entropyStd,
+      printable / Math.max(1, size), zeros / Math.max(1, size), high / Math.max(1, size),
+      allStrings.length / Math.max(1, size / 1024),
+      allStrings.length ? allStrings.reduce((a, x) => a + x.length, 0) / allStrings.length : 0,
+      suspiciousHits / NEURAL_SUSPICIOUS.length,
+      Math.min(urlCount, 50), Math.min(ipCount, 50),
+      isPE ? 1 : 0, isELF ? 1 : 0, isScript ? 1 : 0,
+      peSections, peMaxSectionEntropy, peExecutableSections, importStrings,
+      overlayRatio, extensionMismatch, packedIndicators,
+      base64Bytes / Math.max(1, size), 0,
+    ];
+  } catch { return null; }
+}
+
 async function scanPaths(cfg, roots, opts = {}) {
   const startedAt = new Date().toISOString();
   const maxFiles = Number(opts.maxFiles || 200000);
@@ -657,10 +759,30 @@ async function scanPaths(cfg, roots, opts = {}) {
     }
   }
 
+  for (const d of detections) {
+    const features = neuralFileFeatures(d.path);
+    if (features) d.features = features;
+  }
+  // Known-good training sample: deterministic stride over clean files,
+  // capped at 20, features + hash + basename only (no content, no paths).
+  const detectedPaths = new Set(detections.map((d) => d.path));
+  const clean = files.filter((f) => !detectedPaths.has(f));
+  const knownGoodSamples = [];
+  const stride = Math.max(1, Math.floor(clean.length / 20));
+  for (let i = 0; i < clean.length && knownGoodSamples.length < 20; i += stride) {
+    try {
+      if (fs.statSync(clean[i]).size > 2 * 1024 * 1024) continue;
+      const features = neuralFileFeatures(clean[i]);
+      if (!features) continue;
+      knownGoodSamples.push({ sha256: await hashFile(clean[i]),
+        name: path.basename(clean[i]), features });
+    } catch { /* vanished mid-scan */ }
+  }
+
   const result = {
     startedAt, finishedAt: new Date().toISOString(), roots,
     filesScanned: files.length, truncated, enginesUsed, errors,
-    detections, signatures: signatureStatus(cfg),
+    detections, knownGoodSamples, signatures: signatureStatus(cfg),
   };
   writeJson(stateFile(cfg, 'last-scan.json'), result);
   return result;

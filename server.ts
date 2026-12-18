@@ -2683,6 +2683,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getCases: () => cases,
     getIpLists: () => ipLists,
     getThreatHashes: () => threatIntelHashes,
+    getAgents: () => agents,
     getSystemConfig: () => systemConfig,
     getIntegrations: () => integrationsConfig,
     saveState,

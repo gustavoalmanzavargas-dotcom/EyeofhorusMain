@@ -16,7 +16,7 @@ Windows/macOS rows stay PARTIAL until tested on real machines.
 | Module | Capability | Status |
 |---|---|---|
 | Console & auth | Local operator accounts (argon2 + JWT), registration gating, dark/light/auto theme, EN/ES core navigation | **WORKING** |
-| Databases | PostgreSQL primary; MySQL/MariaDB and SQLite live-tested; SQL Server compile-verified only | **WORKING** (MSSQL: verify on your instance) |
+| Databases | PostgreSQL primary; MySQL/MariaDB, SQLite and SQL Server 2022 live-tested (2026-12-17: migrations/admin/login/enroll/ingest/restart) | **WORKING** |
 | Installers | Linux one-click (bundled PostgreSQL), live-tested; Windows one-click built/inspected, needs a real-Windows test; unsigned | **PARTIAL** |
 | Offline styling | Tailwind bundled at build time; console fully styled with no CDN/network | **WORKING** |
 | Branding | Server-persisted org name/subtitle/logo/accent applied to login + sidebar | **WORKING** |
@@ -44,7 +44,7 @@ Windows/macOS rows stay PARTIAL until tested on real machines.
 | Multi-instance / master licensing | Per-instance scoping, signed license tokens, per-client device limits enforced at enrollment (refuse or suite overage), client-bound agent download/scripts, agent health, update-framework channel (signed manifests, staged rollout/rollback) | **WORKING** server-side; separate update server + client tenancy polish **PARTIAL** |
 | Suites / MDM / Archive / Backup / Pentest | Cyverax suites + per-instance licensing/overage, MDM enrollment/policy/commands, email archiving (ingest/retention/search/legal hold), Tier-3 encrypted backup + restore test, external+internal penetration-testing module | **WORKING** server-side; native iOS/Android MDM needs Apple/Google programs; payment collection needs payment-provider keys |
 | HORUS AWARE | Phishing simulation campaigns + training completions (no credential harvesting) | **WORKING** (needs SMTP to send) |
-| Neural engine / AI triage | Self-hosted ML malware classification, isolation-forest anomaly, severity 1–10 (1–6 AI-handled, 7+ escalate), feedback retraining, model cards | **WORKING** (bootstrap synthetic seed corpus until real labels accumulate — stated in model cards) |
+| Neural engine / AI triage | Self-hosted ML malware classification, isolation-forest anomaly, severity 1–10 (1–6 AI-handled, 7+ escalate); train/validation/test split with validation-tuned threshold; honest test + real-data-only metrics incl. FPR in model cards and console panel; real-data harvesting (analyst/case dispositions, agent detections/quarantine, known-good scans, IOC detections); synthetic bootstrap separated, auto phase-out/removable; model versioning + rollback; drift monitoring | **WORKING** (bootstrap seed until real labels accumulate — stated in model cards; EICAR is an evaluation probe, not training data) |
 | Identity / dark-web / shadow-IT | AD/M365/generic identity detections, breach monitoring, shadow-IT + SaaS discovery | **PARTIAL** (needs connector credentials / breach-API key; honest not-configured otherwise) |
 | Vuln + patch | Package inventory vs OSV, agent patch_package, Patched only when agent-verified | **WORKING** on Linux (OSV backport false positives possible) |
 | Client reporting / insurance | Monthly client report (HTML/MD, schedule/SMTP), cyber-insurance readiness over assessed evidence only | **WORKING** |

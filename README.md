@@ -35,7 +35,7 @@ The current builds are for authorized development and testing. Production, comme
 > per-feature truth table — nothing there is labeled production
 > unless it is verified working.
 
-- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (MySQL/SQLite live-tested, SQL Server compile-verified), one-click Linux/Windows installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES core navigation.
+- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (PostgreSQL/MySQL/SQLite/SQL Server live-tested), one-click Linux/Windows installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES core navigation.
 - **Threat-feed map & dashboard**: Dashboard counts from stored alerts; global map of abuse.ch Feodo/URLhaus + SANS DShield IOCs (observed indicators only — no perimeter enforcement is claimed).
 - **SIEM + SOC**: REST/syslog ingestion with normalization, CDB lists, suppression/exception enforcement, rule engine and scheduled detection evaluation, correlation, alert acknowledge/notes, cases, and webhook/email/Slack/Teams/PagerDuty/Jira alerting when configured.
 - **Horus Search (HQL)**: Query parser and Discover explorer over the HSC dataset populated by ingestion, with saved queries.
@@ -266,11 +266,12 @@ migrations apply automatically on boot.
   For TLS set `DB_SSL=true` (plus `DB_TRUST_SERVER_CERTIFICATE=true` only
   for self-signed dev certificates). Local test instance:
   `docker compose --profile mssql up -d mssql`.
-  **Honesty note:** the SQL Server dialect is compile-verified but has
-  **not yet been live-tested** against a running SQL Server; validate
-  against your instance (boot, sign-in, create an agent, restart) before
-  relying on it in production. PostgreSQL, MySQL 8, and SQLite have been
-  live-tested end to end.
+  **Live-tested 2026-12-17** against a real Microsoft SQL Server 2022
+  (16.0.4335.5, Developer Edition on Linux): migrations, admin seed,
+  sign-in, agent enrollment, SIEM ingest with API key (bogus key
+  rejected), neural training, and restart persistence all passed with
+  no dialect fixes needed. Still validate TLS/certificate settings
+  against your own instance before production use.
 - **MySQL 8+ / MariaDB 10.6+**:
   `DATABASE_URL='mysql://eyeofhorus:<password>@db-host:3306/eyeofhorus'`.
   Prefer `DB_SSL=true`; on a trusted network without TLS, MySQL 8's

@@ -23,7 +23,9 @@ initNeural({
   getAiClient: () => null,
 });
 
-const files = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const noBootstrap = argv.includes('--no-bootstrap');
+const files = argv.filter((a) => a !== '--no-bootstrap');
 if (!files.length) {
   console.error('Usage: npm run train:neural -- <dataset.jsonl> [...]');
   process.exit(2);
@@ -46,11 +48,12 @@ for (const file of files) {
   }
 }
 console.log(`Imported ${imported} labeled sample(s). Training...`);
-const cards = trainAll();
+const cards = trainAll(noBootstrap ? { bootstrap: 'off' } : {});
 for (const card of cards) {
   console.log(`\n${card.kind} ${card.version} — ${card.algorithm}`);
   console.log('  training composition:', JSON.stringify(card.training));
-  console.log('  holdout metrics:', JSON.stringify(card.holdoutMetrics));
+  console.log('  threshold:', card.threshold, ' bootstrap:', JSON.stringify(card.bootstrap));
+  console.log('  test metrics:', JSON.stringify(card.holdoutMetrics));
   if (card.realHoldoutMetrics)
     console.log('  real-data holdout metrics:', JSON.stringify(card.realHoldoutMetrics));
   console.log('  notes:', card.notes);
