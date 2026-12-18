@@ -24,6 +24,7 @@ import { allDocs, gapsCsv, markdownToHtml } from './complianceDocs';
 import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
 import { getDb, getDbConfig } from './db/index';
 import { crossMapping, evidenceFreshness, evidenceTtlDays, scanRegressions } from './complianceDepth';
+import { buildZip } from './zip';
 
 export interface ComplianceContext {
   getSnapshot(): any;
@@ -801,5 +802,148 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     if (!scan) return res.status(409).json({ error: 'No compliance scan has run yet; there is no evidence to export.' });
     res.setHeader('Content-Disposition', 'attachment; filename="compliance-gap-register.csv"');
     res.type('text/csv').send(gapsCsv(scan));
+  });
+
+  // Framework depth: family/domain rollup + POA&M for one framework
+  // (CMMC domains / PCI DSS requirements get their native grouping).
+  // Derived only from the latest real scan + catalog mappings; a mapped-
+  // control score is explicitly NOT an official SPRS score or QSA result.
+  app.get('/api/compliance/frameworks/:id/depth', (req: any, res: any) => {
+    const fw = String(req.params.id) as FrameworkId;
+    const framework = FRAMEWORKS.find((f) => f.id === fw);
+    if (!framework) return res.status(404).json({ error: 'Unknown framework.' });
+    const scan = scopedAdd(req, state.scans)[0] || null;
+    const familyOf = (control: string): string => {
+      if (fw === 'cmmc') return control.split('.')[0]; // AC, AT, AU, CA, ...
+      if (fw === 'pci-dss') {
+        const m = /Req\s+(\d+)/.exec(control); return m ? `Requirement ${m[1]}` : control;
+      }
+      return control.split(/[-. ]/)[0];
+    };
+    const CMMC_DOMAINS: Record<string, string> = {
+      AC: 'Access Control', AT: 'Awareness & Training', AU: 'Audit & Accountability',
+      CA: 'Assessment, Authorization & Monitoring', CM: 'Configuration Management',
+      IA: 'Identification & Authentication', IR: 'Incident Response',
+      MA: 'Maintenance', MP: 'Media Protection', PE: 'Physical Protection',
+      PS: 'Personnel Security', RA: 'Risk Assessment', SC: 'System & Communications Protection',
+      SI: 'System & Information Integrity',
+    };
+    const PCI_REQS: Record<string, string> = {
+      'Requirement 1': 'Network security controls', 'Requirement 2': 'Secure configurations',
+      'Requirement 3': 'Protect stored account data', 'Requirement 4': 'Encrypt transmission',
+      'Requirement 5': 'Anti-malware', 'Requirement 6': 'Secure systems & software',
+      'Requirement 7': 'Restrict access by need to know', 'Requirement 8': 'Identify users & authenticate',
+      'Requirement 9': 'Restrict physical access', 'Requirement 10': 'Log & monitor access',
+      'Requirement 11': 'Test security regularly', 'Requirement 12': 'Security policies & programs',
+    };
+    const families = new Map<string, any>();
+    const poam: any[] = [];
+    let mappedControls = 0, passingControls = 0;
+    const seenControls = new Map<string, string>(); // control -> worst status
+    const rank: Record<string, number> = { PASS: 0, NOT_ASSESSED: 1, FAIL: 2 };
+    for (const check of scan?.checks || []) {
+      for (const control of check.mappings?.[fw] || []) {
+        const prev = seenControls.get(control);
+        if (!prev || rank[check.status] > rank[prev]) seenControls.set(control, check.status);
+      }
+    }
+    for (const [control, status] of seenControls) {
+      mappedControls += 1;
+      if (status === 'PASS') passingControls += 1;
+      const fam = familyOf(control);
+      const row = families.get(fam) || { family: fam,
+        title: (fw === 'cmmc' ? CMMC_DOMAINS[fam] : PCI_REQS[fam]) || fam,
+        controls: 0, pass: 0, fail: 0, notAssessed: 0, controlIds: [] as string[] };
+      row.controls += 1; row.controlIds.push(control);
+      if (status === 'PASS') row.pass += 1;
+      else if (status === 'FAIL') row.fail += 1;
+      else row.notAssessed += 1;
+      families.set(fam, row);
+    }
+    const sevDays: Record<string, number> = { critical: 30, high: 60, medium: 90, low: 180 };
+    for (const check of scan?.checks || []) {
+      if (!(check.mappings?.[fw]?.length) || check.status === 'PASS') continue;
+      poam.push({
+        id: `POAM-${fw}-${check.id}`, framework: fw, controls: check.mappings[fw],
+        checkId: check.id, weakness: check.title, severity: check.severity,
+        status: check.status, evidence: check.evidence,
+        remediation: check.remediation?.description || '',
+        remediationKind: check.remediation?.kind || 'manual',
+        milestone: check.status === 'NOT_ASSESSED'
+          ? 'Collect evidence (enroll host / configure collector), then re-scan'
+          : 'Remediate, then re-scan to verify PASS',
+        targetDate: new Date(Date.now() + (sevDays[check.severity] || 90) * 86400000)
+          .toISOString().slice(0, 10),
+        owner: 'unassigned - assign an accountable owner',
+      });
+    }
+    for (const m of MANUAL_CONTROLS[fw]) {
+      const att = scopedAdd(req, state.attestations)
+        .find((a: any) => a.framework === fw && a.controlId === m.id);
+      if (!att) poam.push({
+        id: `POAM-${fw}-manual-${m.id}`, framework: fw, controls: [m.id],
+        checkId: null, weakness: m.title, severity: 'medium', status: 'NOT_ASSESSED',
+        evidence: 'Manual-only control; no automated evidence and no attestation recorded.',
+        remediation: m.guidance, remediationKind: 'manual',
+        milestone: 'Produce evidence and record a self-attestation, or have an assessor assess it',
+        targetDate: new Date(Date.now() + 90 * 86400000).toISOString().slice(0, 10),
+        owner: 'unassigned - assign an accountable owner',
+      });
+    }
+    res.json({
+      framework, assessed: !!scan && scan.frameworks.includes(fw),
+      scanId: scan?.id || null, scanFinishedAt: scan?.finishedAt || null,
+      summary: scan?.summary?.[fw] || null,
+      families: [...families.values()].sort((a, b) => a.family.localeCompare(b.family, undefined, { numeric: true })),
+      mappedControlScore: mappedControls
+        ? { passing: passingControls, mapped: mappedControls,
+            percent: Math.round((passingControls / mappedControls) * 1000) / 10,
+            note: fw === 'cmmc'
+              ? 'Mapped-control pass rate only. This is NOT an official SPRS score (which weights all 110 NIST SP 800-171 requirements) and not a CMMC certification.'
+              : 'Mapped-control pass rate only; not a QSA/ASV validation result.' }
+        : null,
+      poam,
+      assessorNote: framework.assessorNote,
+      note: scan ? 'Family rollup uses the worst check status per mapped control from the latest scan.'
+        : 'No scan yet: run POST /api/compliance/scan. POA&M lists manual controls only until then.',
+    });
+  });
+
+  // Auditor evidence bundle (ZIP): scan JSON, gap CSV, framework depth,
+  // attestations, freshness, and a SHA-256 manifest. 409 until a scan
+  // exists - an empty/fabricated bundle would be worse than none.
+  app.get('/api/compliance/evidence.zip', (req: any, res: any) => {
+    const scan = scopedAdd(req, state.scans)[0];
+    if (!scan) return res.status(409).json({ error: 'No compliance scan has run yet; there is no evidence to bundle.' });
+    const attestations = scopedAdd(req, state.attestations);
+    const files: Array<{ name: string; data: string }> = [
+      { name: 'README.txt', data:
+        `Eyeofhorus compliance evidence bundle\nGenerated: ${new Date().toISOString()}\n` +
+        `Scan: ${scan.id} finished ${scan.finishedAt} on ${scan.host?.hostname || 'unknown host'}\n` +
+        `Frameworks: ${scan.frameworks.join(', ')}\n\n` +
+        'Contents: scan.json (full check results + evidence), gap-register.csv,\n' +
+        'attestations.json (self-reported/unverified where present), freshness.json,\n' +
+        'manifest.json (SHA-256 of every other file).\n\n' +
+        'This bundle is readiness evidence, not a certification: SOC 2 / ISO 27001 /\n' +
+        'PCI DSS / CMMC still require their respective auditors/assessors.\n' },
+      { name: 'scan.json', data: JSON.stringify(scan, null, 2) },
+      { name: 'gap-register.csv', data: gapsCsv(scan) },
+      { name: 'attestations.json', data: JSON.stringify({
+        note: 'Self-attested by operators; unverified until an assessor reviews the underlying evidence.',
+        attestations }, null, 2) },
+      { name: 'freshness.json', data: JSON.stringify(evidenceFreshness({
+        latestScan: scan, attestations, docPacks: scopedAdd(req, state.docPacks) }), null, 2) },
+      { name: 'cross-mapping.json', data: JSON.stringify(crossMapping(scan), null, 2) },
+    ];
+    const manifest = {
+      generatedAt: new Date().toISOString(), scanId: scan.id,
+      files: files.map((f) => ({ name: f.name, bytes: Buffer.byteLength(f.data),
+        sha256: crypto.createHash('sha256').update(f.data).digest('hex') })),
+    };
+    files.push({ name: 'manifest.json', data: JSON.stringify(manifest, null, 2) });
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition',
+      `attachment; filename="eyeofhorus-evidence-${scan.id}.zip"`);
+    res.send(buildZip(files));
   });
 }

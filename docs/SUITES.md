@@ -21,9 +21,13 @@ webhook carry their own token/secret auth).
   testing returns 403 on Business; an expired term blocks suite features.
   An instance with no suite assigned is explicitly `unconfigured`
   (evaluation / not yet provisioned) rather than pretending to be licensed.
-- **No payment processing**: no Stripe/payment keys are configured.
-  `GET /api/suites/billing-export?format=csv|json` produces the invoice
-  lines for billing elsewhere. Assigning/changing a suite is admin-only
+- **Billing**: local invoices from measured usage with PDF + dunning
+  (`/api/billing/*`, Suites > Billing & Platform). Stripe collection is
+  connection-ready: set `STRIPE_SECRET_KEY` + `STRIPE_WEBHOOK_SECRET` to
+  sync invoices to Stripe and reconcile webhooks; without keys,
+  `paymentProcessing: not_configured` and payment is collected externally.
+  `GET /api/suites/billing-export?format=csv|json` still produces invoice
+  lines. See docs/PLATFORM.md. Assigning/changing a suite is admin-only
   (`PUT /api/suites/license`).
 
 ## MDM
@@ -107,8 +111,8 @@ Deeper manual testing is recorded as findings by the tester.
 
 ## Needs-Gustavo
 
-- Payment processing keys (e.g. Stripe) if in-product billing is wanted;
-  until then billing is export-only.
+- Stripe account + `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` for live
+  in-product collection (test keys first); until then invoices are local.
 - Apple Business Manager + APNs MDM certificate and Android Enterprise
   enrollment for forced iOS/Android MDM control.
 - Offsite S3-compatible storage + credentials, and escrow of

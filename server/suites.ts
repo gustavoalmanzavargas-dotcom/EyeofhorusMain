@@ -210,9 +210,12 @@ function licenseView(license: LicenseState, usage: UsageReport, admin = true) {
     notes: admin ? license.notes : '',
     history: admin ? license.history.slice(-50) : [],
     usage,
-    billing: {
+    billing: process.env.STRIPE_SECRET_KEY ? {
+      paymentProcessing: 'stripe_configured',
+      note: 'Stripe is configured; generate and sync invoices from Billing (see /api/billing/status).',
+    } : {
       paymentProcessing: 'not_configured',
-      note: 'No payment keys are configured; use the billing export for invoicing.',
+      note: 'No payment keys are configured; local invoices/PDFs/dunning work, or set STRIPE_SECRET_KEY to enable Stripe.',
     },
   };
 }
@@ -288,7 +291,7 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
       suiteId: license.suiteId, period, currency: 'USD', lines,
       totalUsd: usage.monthly.totalUsd,
       endpoints: usage.endpoints, generatedAt: usage.generatedAt,
-      paymentProcessing: 'not_configured',
+      paymentProcessing: process.env.STRIPE_SECRET_KEY ? 'stripe_configured' : 'not_configured',
     };
     if (String(req.query.format || '').toLowerCase() === 'csv') {
       const esc = csvCell;

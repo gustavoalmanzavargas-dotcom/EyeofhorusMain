@@ -83,6 +83,7 @@ import {
   clearComplianceState, getPasswordMinLength,
 } from './server/compliance';
 import { registerSuitesModules } from './server/suitesRegister';
+import { registerPlatformRoutes, forwardAuditEntry } from './server/platform';
 import { registerClientSocRoutes } from './server/clientSoc';
 import { registerCyveraxNovaIntegrations } from './server/integrations';
 import {
@@ -703,6 +704,8 @@ function audit(req: any, action: string, detail = '') {
     method: req?.method || '', path: req?.path || '', instanceId: req?.instanceId || 'default',
   });
   if (auditLog.length > 2000) auditLog.length = 2000;
+  // Optional CEF/syslog forwarding to an operator collector (phase 6).
+  try { forwardAuditEntry(auditLog[0]); } catch { /* forwarding never breaks auditing */ }
 }
 
 // Retention/archival job (phase 4D). Previously pruneRetention() ran a
@@ -1290,6 +1293,10 @@ async function startServer() {
     // Client-bound agent download: the signed binding token in the query
     // is the credential (verified inside the master-licensing module).
     if (req.method === 'GET' && req.path.startsWith('/master/agent-download/')) return next();
+    // Stripe webhook (signature-verified) and federation summary
+    // (HMAC-signed master request) authenticate inside server/platform.ts.
+    if (req.method === 'POST' && req.path === '/billing/stripe/webhook') return next();
+    if (req.method === 'GET' && req.path === '/federation/summary') return next();
 
     // --- Strict credential separation (Workstream E) ---
     // Binding tokens + the shared enrollment key are ENROLLMENT/INSTALLER
@@ -1429,8 +1436,11 @@ async function startServer() {
         return res.status(403).json({ error: 'Forbidden: viewer role is read-only' });
       if (role === 'viewer' && (
         path.startsWith('/archive/messages') || path === '/compliance/export.csv' ||
+        path === '/compliance/evidence.zip' ||
         path.startsWith('/compliance/docs/') ||
-        path === '/suites/billing-export' || path.startsWith('/master/licenses')))
+        path === '/suites/billing-export' || path.startsWith('/master/licenses') ||
+        path.startsWith('/billing/') || path.startsWith('/federation/') ||
+        path.startsWith('/audit-log/')))
         return res.status(403).json({ error: 'Forbidden: viewer role cannot export sensitive records' });
       if (role !== 'admin') {
         const bodyType = String(req.body?.type || req.body?.action || '');
@@ -1438,7 +1448,9 @@ async function startServer() {
           'rollback_restore', 'apply_update', 'rollback_update', 'patch_package',
           'foothold_quarantine', 'fim_baseline'].includes(bodyType);
         const adminOnly =
-          path === '/reset-data' || path === '/audit-log' ||
+          path === '/reset-data' || path === '/audit-log' || path.startsWith('/audit-log/') ||
+          path.startsWith('/federation/') || path.startsWith('/platform/') ||
+          (path.startsWith('/billing/') && method !== 'GET') ||
           ((path.startsWith('/users') || path.startsWith('/roles') || path.startsWith('/policies')) &&
             !(method === 'GET' && req.auth.permissions?.includes('read:users'))) ||
           path.startsWith('/api-keys') ||
@@ -1489,6 +1501,7 @@ async function startServer() {
           // SOAR execution, archive export, billing export.
           /^\/soar\/playbooks\/[^/]+\/execute$/.test(path) ||
           path === '/archive/export' || path === '/suites/billing-export' ||
+          path === '/compliance/evidence.zip' ||
           // All deletes are admin-only (evidence/tenant records).
           method === 'DELETE';
         if (adminOnly) return res.status(403).json({ error: 'Forbidden: administrator role required' });
@@ -3652,6 +3665,16 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   // penetration testing (server/suites*.ts, mdm.ts, archive.ts, backup.ts,
   // pentest.ts). Operator-authenticated by the middleware above.
   registerSuitesModules(app, () => agents);
+
+  // Phase 6 platform: billing/Stripe + dunning + invoice PDFs, master->
+  // child federation, audit CEF/syslog export+forwarding, HA status.
+  registerPlatformRoutes(app, {
+    getAgents: () => agents,
+    getAlerts: () => securityAlerts,
+    getCases: () => cases,
+    getInstances: () => instances,
+    getAuditLog: () => auditLog,
+  });
 
   // Cyverax Nova integrations: Horus Support tickets, Nexus RMM, LightNas,
   // NovaCloud (server/integrations.ts). Operator-authenticated by the
