@@ -90,6 +90,9 @@ import {
   registerScaDnsPackRoutes, persistScaResult, appendDnsLogs,
 } from './server/scaDnsPacks';
 import {
+  registerPreventionRoutes, handlePreventionTelemetry, handlePreventionCommandResult,
+} from './server/prevention';
+import {
   agentKeyMatches, hashAgentKeyInPlace, stripProtected, sanitizeValue,
   createInstanceId, xmlEscape, regexSafetyError, MAX_BATCH,
 } from './server/security';
@@ -1208,14 +1211,14 @@ async function startServer() {
     const isInstallerRoute = req.method === 'GET' &&
       (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1' ||
        req.path.startsWith('/agent-bundle/'));
-    const selfMatch = /^\/agents\/([^/]+)\/(heartbeat|inventory|commands|telemetry|tamper-event|canary-event|unlock\/verify|update-report|dns-blocklist)(?:\/(.+))?$/.exec(req.path);
+    const selfMatch = /^\/agents\/([^/]+)\/(heartbeat|inventory|commands|telemetry|tamper-event|canary-event|prevention-event|prevention-policy|unlock\/verify|update-report|dns-blocklist)(?:\/(.+))?$/.exec(req.path);
     const isAgentSelfRoute = !!selfMatch && (
       (selfMatch[2] === 'heartbeat' && req.method === 'POST') ||
       (selfMatch[2] === 'inventory' && req.method === 'POST') ||
       (selfMatch[2] === 'commands' && ((req.method === 'GET' && !selfMatch[3]) ||
         (req.method === 'POST' && /^[^/]+\/result$/.test(selfMatch[3] || '')))) ||
-      (['telemetry', 'tamper-event', 'canary-event', 'unlock/verify', 'update-report'].includes(selfMatch[2]) && req.method === 'POST') ||
-      (selfMatch[2] === 'dns-blocklist' && req.method === 'GET'));
+      (['telemetry', 'tamper-event', 'canary-event', 'prevention-event', 'unlock/verify', 'update-report'].includes(selfMatch[2]) && req.method === 'POST') ||
+      ((selfMatch[2] === 'dns-blocklist' || selfMatch[2] === 'prevention-policy') && req.method === 'GET'));
     if (isAgentSelfRoute) {
       const idOrName = decodeURIComponent(selfMatch[1]);
       const candidates = agents.filter((a) => a.id === idOrName || a.name === idOrName);
@@ -1444,9 +1447,11 @@ async function startServer() {
     onAgentTelemetry: (agent: any, body: any) => {
       if (body?.kind === 'sca' && body.sca) persistScaResult(scaDnsPacksCtx, agent, body.sca, 'scheduled');
       if (body?.kind === 'dns' && Array.isArray(body.events)) appendDnsLogs(scaDnsPacksCtx, agent, body.events);
+      handlePreventionTelemetry(agent, body);
     },
     onCommandResult: (agent: any, cmd: any) => {
       if (cmd.type === 'sca_scan') persistScaResult(scaDnsPacksCtx, agent, cmd.result, 'on-demand');
+      handlePreventionCommandResult(agent, cmd);
       if ((cmd.type === 'dns_block' || cmd.type === 'dns_unblock') && cmd.result?.dnsEvent)
         appendDnsLogs(scaDnsPacksCtx, agent, [cmd.result.dnsEvent]);
     },
@@ -3231,6 +3236,16 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getVulns: () => vulnerabilities,
     getConfig: () => ({ systemConfig, integrationsConfig }),
     audit,
+  });
+
+  // Behavioral prevention (NGAV depth): agent process-behavior events,
+  // per-instance policy (monitor+dry-run default), exploit posture.
+  // Events flow through createAlertFromEvent (neural severity routing
+  // 1-6 AI-handled / 7+ escalates, auto-case at level>=12).
+  registerPreventionRoutes(app, {
+    ...agentChannelCtx,
+    audit,
+    createAlert: createAlertFromEvent,
   });
 
   // Master licensing (Gustavo's main instance), client-bound agent

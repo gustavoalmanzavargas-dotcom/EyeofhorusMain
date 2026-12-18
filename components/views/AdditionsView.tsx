@@ -24,7 +24,7 @@ const inputCls = 'w-full px-3 py-2 rounded-xl border border-slate-200 dark:borde
 const btnCls = 'px-3 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-500 disabled:opacity-50';
 const ghostCls = 'px-3 py-2 rounded-xl border border-slate-200 dark:border-gray-700 text-sm font-semibold';
 const TABS = [
-  ['canary', 'Ransomware Canary'], ['identity', 'Identity'], ['vuln', 'Vuln & Patch'],
+  ['canary', 'Ransomware Canary'], ['prevention', 'Behavioral Prevention'], ['identity', 'Identity'], ['vuln', 'Vuln & Patch'],
   ['darkweb', 'Dark Web'], ['phishing', 'Phishing & Training'], ['shadow', 'Shadow IT'],
   ['report', 'Monthly Report'], ['insurance', 'Insurance Readiness'],
 ] as const;
@@ -41,7 +41,7 @@ export const AdditionsView: React.FC = () => {
 
   const refresh = useCallback(async () => {
     try {
-      const [canaries, events, snapshots, identity, vuln, darkweb, phishing, shadow, reports, insurance, agentList] =
+      const [canaries, events, snapshots, identity, vuln, darkweb, phishing, shadow, reports, insurance, agentList, prevention, preventionEvents, preventionPosture] =
         await Promise.all([
           call('/api/additions/canaries'), call('/api/additions/canary-events'),
           call('/api/additions/snapshots'), call('/api/additions/identity/status'),
@@ -49,8 +49,11 @@ export const AdditionsView: React.FC = () => {
           call('/api/additions/phishing/status'), call('/api/additions/shadow/status'),
           call('/api/additions/reports'), call('/api/additions/insurance'),
           call('/api/agents').catch(() => []),
+          call('/api/prevention/status').catch(() => null),
+          call('/api/prevention/events').catch(() => []),
+          call('/api/prevention/posture').catch(() => []),
         ]);
-      setData({ canaries, events, snapshots, identity, vuln, darkweb, phishing, shadow, reports, insurance });
+      setData({ canaries, events, snapshots, identity, vuln, darkweb, phishing, shadow, reports, insurance, prevention, preventionEvents, preventionPosture });
       const list = Array.isArray(agentList) ? agentList : agentList.agents || [];
       setAgents(list);
       if (!agentId && list.length) setAgentId(list[0].id);
@@ -133,6 +136,65 @@ export const AdditionsView: React.FC = () => {
               </div>
             ))}
             {!(data.snapshots || []).length && <p className="text-sm text-slate-500">{t('No snapshots yet. Rollback restores only snapshotted paths.')}</p>}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'prevention' && (
+        <Card><h3 className="font-bold mb-3">{t('Behavioral prevention (NGAV)')}</h3>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-500">{data.prevention?.limits}</p>
+            <p className="text-sm">
+              {t('Policy')}: {data.prevention?.policy?.enabled ? t('enabled') : t('disabled')},
+              {' '}{t('mode')} {data.prevention?.policy?.mode},
+              {' '}{data.prevention?.policy?.dryRun ? t('dry-run (actions recorded, not executed)') : t('live actions')},
+              {' '}{t('kill tree')} {data.prevention?.policy?.killTree ? t('on') : t('off')},
+              {' '}{t('quarantine executable')} {data.prevention?.policy?.quarantineExe ? t('on') : t('off')},
+              {' '}{t('minimum severity to act')} {data.prevention?.policy?.minSeverityToAct}/10.
+              {' '}{data.prevention?.eventCount ?? 0} {t('event(s)')}, {data.prevention?.escalated ?? 0} {t('escalated (severity 7+)')},
+              {' '}{data.prevention?.actionsExecuted ?? 0} {t('action(s) executed')}, {data.prevention?.actionsDryRun ?? 0} {t('dry-run action(s)')}.
+            </p>
+            <p className="text-sm text-slate-500">
+              {t('Severity 1-6 is handled by the AI; severity 7+ escalates with a case. Default policy is monitor + dry-run — nothing is killed or quarantined until you enable prevent mode below.')}
+            </p>
+            {agentPicker}
+            <div className="flex flex-wrap gap-2">
+              <button className={btnCls} onClick={() => act('Behavior scan', () =>
+                post('/api/prevention/scan', { agentId, waitSec: 30 }))}>
+                {t('Run behavior scan now')}</button>
+              <button className={ghostCls} onClick={() => act('Enable monitor + dry-run', () =>
+                call('/api/prevention/policy', { method: 'PUT', body: JSON.stringify({
+                  policy: { enabled: true, mode: 'monitor', dryRun: true, killTree: false, quarantineExe: false } }) }))}>
+                {t('Monitor + dry-run (safe default)')}</button>
+              <button className={ghostCls} onClick={() => act('Enable prevent mode', () =>
+                call('/api/prevention/policy', { method: 'PUT', body: JSON.stringify({
+                  policy: { enabled: true, mode: 'prevent', dryRun: false, killTree: true, quarantineExe: true, minSeverityToAct: 7 } }) }))}>
+                {t('Prevent: kill tree + quarantine at severity 7+')}</button>
+              <button className={ghostCls} onClick={() => act('Disable prevention', () =>
+                call('/api/prevention/policy', { method: 'PUT', body: JSON.stringify({
+                  policy: { enabled: false } }) }))}>
+                {t('Disable')}</button>
+            </div>
+            <div className="flex flex-wrap gap-2 items-center">
+              <input className={inputCls + ' w-40'} type="number" min={2} placeholder={t('PID')}
+                onChange={set('prevPid')} aria-label={t('PID')} />
+              <button className={ghostCls} onClick={() => act('Dry-run kill tree', () =>
+                post('/api/prevention/action', { agentId, pid: Number(form.prevPid), action: 'kill-tree', dryRun: true }))}>
+                {t('Dry-run kill tree for PID')}</button>
+              <button className={ghostCls} onClick={() => act('Dry-run quarantine', () =>
+                post('/api/prevention/action', { agentId, pid: Number(form.prevPid), action: 'quarantine', dryRun: true }))}>
+                {t('Dry-run quarantine for PID')}</button>
+            </div>
+            <h4 className="font-bold text-sm">{t('Behavioral events')}</h4>
+            {rows(data.preventionEvents, (e) =>
+              `${e.receivedAt} ${e.agentName} [severity ${e.severity}/10, ${e.disposition}] ${e.kind} — ${e.detail}` +
+              `${e.action ? ` | action ${e.action.type} ${e.action.dryRun ? '(dry-run)' : e.action.executed ? 'EXECUTED' : 'not executed'}` : ''}`,
+              'No behavioral events yet.')}
+            <h4 className="font-bold text-sm">{t('Exploit-mitigation posture (ASLR/NX/RELRO)')}</h4>
+            {rows(data.preventionPosture, (p) =>
+              `${p.agentName} (${p.posture?.platform}) ${p.reportedAt}: ${p.posture?.passCount} passed, ${p.posture?.failCount} failed, ${p.posture?.notAssessedCount} not assessed — ` +
+              (p.posture?.checks || []).map((c: any) => `${c.title}: ${c.result}`).join('; '),
+              'No posture reported yet. Run a behavior scan or SCA scan.')}
           </div>
         </Card>
       )}

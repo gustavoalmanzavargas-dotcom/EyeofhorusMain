@@ -54,6 +54,7 @@ export const COMMAND_TYPES = [
   'sca_scan', 'dns_block', 'dns_unblock', 'dns_status',
   'fim_baseline', 'fim_check', 'fim_status', 'persistence_scan',
   'foothold_quarantine', 'unblock_ip',
+  'prevention_scan', 'prevention_action', 'prevention_policy',
 ] as const;
 
 // Built-in live-query packs: a catalog of real queries the agent can run
