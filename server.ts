@@ -58,6 +58,7 @@ import {
   slaFields, parseDurationMs, getField,
 } from './server/siem/engine';
 import { dispatchAlert, testChannel, sendWebhook } from './server/siem/alerting';
+import { registerOidc } from './server/oidc';
 import { startSyslog, syslogStatus } from './server/siem/syslog';
 import { generateTotpSecret, verifyTotp, otpauthUrl, totpCounter } from './server/siem/totp';
 import {
@@ -1246,6 +1247,9 @@ async function startServer() {
   app.use('/api', async (req: any, res: any, next: any) => {
     if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready' || req.path === '/branding')) return next();
     if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
+    // OIDC SSO: status/start/callback/exchange authenticate via the IdP
+    // flow itself (state+nonce+PKCE, JWKS-verified ID token) in server/oidc.ts.
+    if (req.path.startsWith('/auth/oidc/')) return next();
     // Client invite accept: the hash-stored invite token is the credential.
     if (req.method === 'POST' && req.path === '/client/invites/accept') return next();
     // MDM device endpoints and the email-archive journaling webhook carry
@@ -1612,6 +1616,13 @@ async function startServer() {
     }
     const token = await issueToken(account);
     res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: mfa.enabled } });
+  });
+
+  registerOidc(app, {
+    allowedUserEmails: ALLOWED_USER_EMAILS,
+    normalizeRole,
+    ensureDirectoryUser,
+    audit,
   });
 
   app.post('/api/auth/register', async (req, res) => {

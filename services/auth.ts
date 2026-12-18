@@ -85,3 +85,22 @@ export async function logout(): Promise<void> {
   }
   clearSession();
 }
+
+/** OIDC SSO: whether the server has an IdP configured, and its label. */
+export async function fetchOidcStatus(): Promise<{ configured: boolean; providerName: string | null }> {
+  try {
+    const res = await fetch('/api/auth/oidc/status');
+    if (!res.ok) return { configured: false, providerName: null };
+    return await res.json();
+  } catch {
+    return { configured: false, providerName: null };
+  }
+}
+
+/** Swap the single-use SSO exchange code (from the IdP callback redirect)
+ *  for a local session. The session token itself never travels in a URL. */
+export async function exchangeOidcCode(code: string): Promise<OperatorUser> {
+  const data = await authRequest('/api/auth/oidc/exchange', { code });
+  storeSession(data.token, data.user);
+  return data.user;
+}

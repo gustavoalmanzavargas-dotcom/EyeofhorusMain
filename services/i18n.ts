@@ -147,6 +147,8 @@ const ES: Record<string, string> = {
   'SECURITY CONSOLE': 'CONSOLA DE SEGURIDAD',
   'Security operations console': 'Consola de operaciones de seguridad',
   'Operator Sign In': 'Iniciar sesión',
+  'Sign in with': 'Iniciar sesión con',
+  'SSO sign-in failed. Please try again.': 'El inicio de sesión SSO falló. Inténtelo de nuevo.',
   'Register Account': 'Crear cuenta',
   'Full Name / Operator ID': 'Nombre completo / ID de operador',
   'Email Address': 'Correo electrónico',
