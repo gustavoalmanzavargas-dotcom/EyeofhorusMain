@@ -232,6 +232,37 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
                   </div>
                 </div>
 
+                {/* Correlation evidence: why these alerts form one story */}
+                {(selectedStory as any).correlation && (
+                  <div className="space-y-2 text-xs">
+                    <h4 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <GitCommit size={14} className="text-indigo-500" /> {t('Correlation Evidence')}
+                      <span className="font-mono normal-case text-slate-400">
+                        {(selectedStory as any).correlation.edgeCount} {t('links')} • {t('average link score')} {(selectedStory as any).correlation.averageLinkScore} • {(selectedStory as any).correlation.windowHours}h {t('window')}
+                      </span>
+                    </h4>
+                    {(selectedStory as any).tacticProgression?.length > 0 && (
+                      <p className="font-mono text-[11px] text-slate-500 dark:text-gray-400">
+                        {t('Tactic progression')}: {(selectedStory as any).tacticProgression.join(' → ')}
+                      </p>
+                    )}
+                    <div className="space-y-1">
+                      {((selectedStory as any).correlation.edges || []).map((e: any, i: number) => (
+                        <p key={i} className="font-mono text-[11px] text-slate-600 dark:text-gray-300 bg-slate-50 dark:bg-gray-950 px-3 py-2 rounded-lg border border-slate-200 dark:border-gray-800">
+                          {t('Link score')} {e.score}: {(e.reasons || []).join(' • ')}
+                        </p>
+                      ))}
+                    </div>
+                    {((selectedStory as any).affectedEntities.domains?.length > 0 ||
+                      (selectedStory as any).affectedEntities.hashes?.length > 0) && (
+                      <p className="font-mono text-[11px] text-slate-500 dark:text-gray-400 break-all">
+                        {[...((selectedStory as any).affectedEntities.domains || []),
+                          ...((selectedStory as any).affectedEntities.hashes || [])].join(', ')}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {/* Killchain Progression Flow */}
                 <div className="space-y-4">
                   <h4 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white flex items-center gap-1.5">
