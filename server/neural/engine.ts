@@ -21,7 +21,9 @@ import path from 'path';
 import {
   rng, gaussian, clamp, trainMlp, predictMlp, explainMlp, computeMetrics,
   splitTrainValTest, selectThreshold, trainIsolationForest, anomalyScore,
+  fitPlatt, applyPlatt, calibrationReport, psiVsNormalBaseline,
   type LabeledSample, type MlpModel, type IsoForest, type Metrics,
+  type PlattCalibrator, type CalibrationReport,
 } from './ml';
 import {
   FILE_FEATURES, EVENT_FEATURES, ENTITY_FEATURES,
@@ -73,8 +75,26 @@ interface ModelCard {
     phaseOutAtRealPerClass: number; phasedOut: boolean };
   positiveRate?: number;
   featureBaseline?: { mean: number[]; std: number[] };
+  /** Platt probability calibration fitted on validation; reliability
+   *  reported on the untouched test split (and real-only subset). */
+  calibration?: { calibrator: PlattCalibrator | null;
+    validation: CalibrationReport | null; test: CalibrationReport | null;
+    realTest: CalibrationReport | null } | null;
+  /** Champion/challenger gate outcome for this training run. */
+  gate?: GateDecision;
   rolledBackFrom?: string;
   notes: string;
+}
+export interface GateDecision {
+  decision: 'promoted' | 'rejected' | 'promoted-forced' | 'promoted-no-champion';
+  championVersion: string | null; challengerVersion: string;
+  /** Which labeled data judged the contest (real-only when enough exists). */
+  judgedOn: 'real-test' | 'mixed-test' | 'none';
+  judgedSamples: number;
+  criteria: { maxF1Regression: number; maxFprRegression: number;
+    maxRecallRegression: number; maxBrierRegression: number };
+  champion: Metrics | null; challenger: Metrics | null;
+  reasons: string[];
 }
 interface NeuralState {
   models: { malware?: { card: ModelCard; model: MlpModel }; triage?: { card: ModelCard; model: MlpModel };
@@ -89,6 +109,10 @@ interface NeuralState {
   /** Previous model weights per kind, newest first (rollback targets). */
   snapshots: { malware: Array<{ card: ModelCard; model: MlpModel }>;
                triage: Array<{ card: ModelCard; model: MlpModel }> };
+  /** Gate-rejected challengers, retained for inspection (cap 3/kind). */
+  challengers: { malware: Array<{ card: ModelCard; model: MlpModel }>;
+                 triage: Array<{ card: ModelCard; model: MlpModel }> };
+  driftHistory: any[];
   versionSeq: Record<string, number>;
   /** Rolling window of scored inputs for drift monitoring (features+score). */
   driftWindow: { malware: Array<{ x: number[]; p: number; at: string }>;
@@ -99,7 +123,8 @@ interface NeuralState {
 const freshState = (): NeuralState => ({
   models: {}, history: [], samples: [], actions: [], escalations: [],
   feedbackSinceTrain: 0,
-  snapshots: { malware: [], triage: [] }, versionSeq: {},
+  snapshots: { malware: [], triage: [] },
+  challengers: { malware: [], triage: [] }, driftHistory: [], versionSeq: {},
   driftWindow: { malware: [], triage: [] }, lastDriftLogAt: {},
   counters: { scored: 0, suppressed: 0, autoTriaged: 0, escalated: 0, autoRemediated: 0 },
 });
@@ -109,6 +134,8 @@ export function setNeuralState(v: any) {
   if (!v || typeof v !== 'object') return;
   state = { ...freshState(), ...v, counters: { ...freshState().counters, ...(v.counters || {}) },
     snapshots: { malware: v.snapshots?.malware || [], triage: v.snapshots?.triage || [] },
+    challengers: { malware: v.challengers?.malware || [], triage: v.challengers?.triage || [] },
+    driftHistory: Array.isArray(v.driftHistory) ? v.driftHistory : [],
     driftWindow: { malware: v.driftWindow?.malware || [], triage: v.driftWindow?.triage || [] } };
 }
 export function clearNeuralState() { state = freshState(); }
@@ -311,7 +338,7 @@ export function harvestRealSamples() {
 }
 
 function trainClassifier(kind: 'malware' | 'triage',
-  opts: { bootstrap?: BootstrapMode } = {}): ModelCard {
+  opts: { bootstrap?: BootstrapMode; force?: boolean } = {}): ModelCard {
   harvestRealSamples();
   const real: LabeledSample[] = state.samples
     .filter((s) => s.kind === kind)
@@ -353,22 +380,90 @@ function trainClassifier(kind: 'malware' | 'triage',
     return card;
   }
   // Proper three-way stratified split: train fits weights, validation picks
-  // the decision threshold, test is touched once for reported metrics.
+  // the decision threshold AND fits Platt probability calibration, test is
+  // touched once for reported metrics/reliability. Threshold and metrics
+  // below are on calibrated probabilities, matching live scoring.
   const { train, validation, test } = splitTrainValTest(all, kind === 'malware' ? 11 : 22);
   const model = trainMlp(train, { hiddenDim: 12, epochs: 70, seed: kind === 'malware' ? 31 : 47 });
+  const calibrator = fitPlatt(validation.map((s) => s.y),
+    validation.map((s) => predictMlp(model, s.x)), 'validation split');
+  const calibrated = (m: MlpModel, cal: PlattCalibrator | null | undefined, rows: LabeledSample[]) =>
+    rows.map((s) => applyPlatt(cal, predictMlp(m, s.x)));
   const threshold = selectThreshold(validation.map((s) => s.y),
-    validation.map((s) => predictMlp(model, s.x)));
+    calibrated(model, calibrator, validation));
   const validationMetrics = validation.length
     ? computeMetrics(validation.map((s) => s.y),
-        validation.map((s) => predictMlp(model, s.x)), threshold) : null;
+        calibrated(model, calibrator, validation), threshold) : null;
   const holdoutMetrics = test.length
-    ? computeMetrics(test.map((s) => s.y), test.map((s) => predictMlp(model, s.x)), threshold)
+    ? computeMetrics(test.map((s) => s.y), calibrated(model, calibrator, test), threshold)
     : null;
   const realTest = test.filter((s) => s.source !== 'bootstrap-synthetic-seed');
-  const realHoldoutMetrics = realTest.length >= 20 &&
-    realTest.some((s) => s.y === 1) && realTest.some((s) => s.y === 0)
-    ? computeMetrics(realTest.map((s) => s.y), realTest.map((s) => predictMlp(model, s.x)), threshold)
+  const realTestUsable = realTest.length >= 20 &&
+    realTest.some((s) => s.y === 1) && realTest.some((s) => s.y === 0);
+  const realHoldoutMetrics = realTestUsable
+    ? computeMetrics(realTest.map((s) => s.y), calibrated(model, calibrator, realTest), threshold)
     : null;
+  const calibration = {
+    calibrator,
+    validation: calibrationReport(validation.map((s) => s.y), calibrated(model, calibrator, validation)),
+    test: calibrationReport(test.map((s) => s.y), calibrated(model, calibrator, test)),
+    realTest: realTestUsable
+      ? calibrationReport(realTest.map((s) => s.y), calibrated(model, calibrator, realTest)) : null,
+  };
+  // --- Champion/challenger gate -------------------------------------------
+  // A retrain never silently replaces the serving model. The challenger is
+  // judged against the current champion on the SAME held-out rows (real-only
+  // when >=20 with both classes, else the mixed test split, labelled).
+  // It must not materially regress F1 / false-positive rate / recall /
+  // Brier. A rejected challenger is retained for inspection, the champion
+  // keeps serving, and the decision + numbers are audit-logged. An admin
+  // may force promotion (force:true), which is also logged as forced.
+  const champion = state.models[kind] as { card: ModelCard; model: MlpModel } | undefined;
+  const judgedRows = realTestUsable ? realTest : test;
+  const criteria = {
+    maxF1Regression: Number(process.env.NEURAL_GATE_MAX_F1_REGRESSION) || 0.02,
+    maxFprRegression: Number(process.env.NEURAL_GATE_MAX_FPR_REGRESSION) || 0.02,
+    maxRecallRegression: Number(process.env.NEURAL_GATE_MAX_RECALL_REGRESSION) || 0.05,
+    maxBrierRegression: Number(process.env.NEURAL_GATE_MAX_BRIER_REGRESSION) || 0.05,
+  };
+  let gate: GateDecision;
+  if (!champion) {
+    gate = { decision: 'promoted-no-champion', championVersion: null, challengerVersion: version,
+      judgedOn: 'none', judgedSamples: 0, criteria, champion: null,
+      challenger: holdoutMetrics, reasons: ['No serving champion existed; first model promoted.'] };
+  } else if (!judgedRows.length || !judgedRows.some((r) => r.y === 1) || !judgedRows.some((r) => r.y === 0)) {
+    gate = { decision: opts.force ? 'promoted-forced' : 'rejected',
+      championVersion: champion.card.version, challengerVersion: version,
+      judgedOn: 'none', judgedSamples: judgedRows.length, criteria,
+      champion: null, challenger: null,
+      reasons: ['Held-out rows lack both classes, so no honest contest is possible; ' +
+        (opts.force ? 'admin forced promotion anyway.' : 'champion kept.')] };
+  } else {
+    const champMetrics = computeMetrics(judgedRows.map((r) => r.y),
+      calibrated(champion.model, champion.card.calibration?.calibrator, judgedRows),
+      champion.card.threshold ?? 0.5);
+    const chalMetrics = computeMetrics(judgedRows.map((r) => r.y),
+      calibrated(model, calibrator, judgedRows), threshold);
+    const reasons: string[] = [];
+    if (chalMetrics.f1 < champMetrics.f1 - criteria.maxF1Regression)
+      reasons.push(`F1 ${chalMetrics.f1} regresses vs champion ${champMetrics.f1} (allowed -${criteria.maxF1Regression})`);
+    if (chalMetrics.falsePositiveRate > champMetrics.falsePositiveRate + criteria.maxFprRegression)
+      reasons.push(`FPR ${chalMetrics.falsePositiveRate} regresses vs champion ${champMetrics.falsePositiveRate} (allowed +${criteria.maxFprRegression})`);
+    if (chalMetrics.recall < champMetrics.recall - criteria.maxRecallRegression)
+      reasons.push(`recall ${chalMetrics.recall} regresses vs champion ${champMetrics.recall} (allowed -${criteria.maxRecallRegression})`);
+    if (chalMetrics.brier > champMetrics.brier + criteria.maxBrierRegression)
+      reasons.push(`Brier ${chalMetrics.brier} regresses vs champion ${champMetrics.brier} (allowed +${criteria.maxBrierRegression})`);
+    gate = { decision: reasons.length ? (opts.force ? 'promoted-forced' : 'rejected') : 'promoted',
+      championVersion: champion.card.version, challengerVersion: version,
+      judgedOn: realTestUsable ? 'real-test' : 'mixed-test',
+      judgedSamples: judgedRows.length, criteria,
+      champion: champMetrics, challenger: chalMetrics,
+      reasons: reasons.length
+        ? (opts.force ? [...reasons, 'Admin forced promotion despite gate regression.'] : reasons)
+        : [`Challenger within gate tolerances on ${judgedRows.length} held-out ` +
+           `${realTestUsable ? 'real' : 'mixed seed+real'} rows (F1 ${chalMetrics.f1} vs ${champMetrics.f1}, ` +
+           `FPR ${chalMetrics.falsePositiveRate} vs ${champMetrics.falsePositiveRate}).`] };
+  }
   const dim = train[0].x.length;
   const mean = new Array(dim).fill(0);
   for (const s of train) for (let i = 0; i < dim; i++) mean[i] += s.x[i] / train.length;
@@ -381,7 +476,7 @@ function trainClassifier(kind: 'malware' | 'triage',
     featureNames: [...(kind === 'malware' ? FILE_FEATURES : EVENT_FEATURES)],
     training: { total: all.length, train: train.length, validation: validation.length,
       holdout: test.length, bySource: bySource(all) },
-    holdoutMetrics, validationMetrics, realHoldoutMetrics, threshold,
+    holdoutMetrics, validationMetrics, realHoldoutMetrics, threshold, calibration, gate,
     bootstrap: { mode, perClass, included: bootstrap.length, realPerClass,
       phaseOutAtRealPerClass: phaseOutAt, phasedOut: perClass === 0 },
     positiveRate: Math.round((all.filter((s) => s.y === 1).length / all.length) * 10000) / 10000,
@@ -400,16 +495,24 @@ function trainClassifier(kind: 'malware' | 'triage',
         : 'No real labeled samples yet: metrics describe the synthetic seed corpus only. ' +
           'Analyst dispositions, agent detections/known-good scans and imported datasets ground it.'),
   };
-  const prev = state.models[kind];
-  if (prev) {
-    state.snapshots[kind].unshift(prev as any);
-    if (state.snapshots[kind].length > 5) state.snapshots[kind].length = 5;
+  if (gate.decision === 'rejected') {
+    state.challengers[kind].unshift({ card, model } as any);
+    if (state.challengers[kind].length > 3) state.challengers[kind].length = 3;
+    card.notes += ` GATE REJECTED: champion ${gate.championVersion} kept serving; ` +
+      `challenger retained for inspection. ${gate.reasons.join(' ')}`;
+  } else {
+    const prev = state.models[kind];
+    if (prev) {
+      state.snapshots[kind].unshift(prev as any);
+      if (state.snapshots[kind].length > 5) state.snapshots[kind].length = 5;
+    }
+    state.models[kind] = { card, model } as any;
   }
-  state.models[kind] = { card, model } as any;
   state.history.unshift(card);
   if (state.history.length > 50) state.history.length = 50;
-  logAction('model.train', { kind, version, training: card.training, threshold,
-    holdoutMetrics, realHoldoutMetrics });
+  logAction(gate.decision === 'rejected' ? 'model.gate.rejected' : 'model.train',
+    { kind, version, training: card.training, threshold,
+      holdoutMetrics, realHoldoutMetrics, gate });
   return card;
 }
 
@@ -449,41 +552,170 @@ function recordDrift(kind: 'malware' | 'triage', x: number[], p: number) {
   if (w.length > 1000) w.splice(0, w.length - 1000);
 }
 
-/** Feature/prediction drift of recently scored inputs vs the training
- *  baseline on the model card. Shift is in training-std units. Honest
- *  'insufficient-data' until 30 scored inputs since boot/last clear. */
+/** Feature/prediction/concept drift of recently scored inputs vs the
+ *  training baseline on the model card. Three independent signals:
+ *  (1) feature mean shift in training-std units, (2) per-feature PSI vs the
+ *  training Normal baseline, (3) concept drift: performance on labels that
+ *  arrived AFTER the champion trained (post-training ground truth only, so
+ *  it is not in-sample). Honest 'insufficient-data' until 30 scored inputs. */
 export function driftReport() {
   const report: any = {};
   for (const kind of ['malware', 'triage'] as const) {
     const card = state.models[kind]?.card;
+    const model = (state.models[kind] as any)?.model as MlpModel | undefined;
     const w = state.driftWindow[kind];
+    // Concept drift is computable even before the feature window fills.
+    let concept: any = { status: 'insufficient-data', postTrainingLabels: 0,
+      note: 'Needs >=20 labels (both classes) recorded after the champion trained.' };
+    if (card && model) {
+      const post = state.samples.filter((x) => x.kind === kind && x.at > card.trainedAt);
+      if (post.length >= 20 && post.some((x) => x.y === 1) && post.some((x) => x.y === 0)) {
+        const m = computeMetrics(post.map((x) => x.y),
+          post.map((x) => applyPlatt(card.calibration?.calibrator, predictMlp(model, x.x))),
+          card.threshold ?? 0.5);
+        const baselineF1 = card.realHoldoutMetrics?.f1 ?? card.holdoutMetrics?.f1 ?? null;
+        const f1Drop = baselineF1 === null ? null : Math.round((baselineF1 - m.f1) * 10000) / 10000;
+        concept = { status: f1Drop !== null && f1Drop >= 0.15 ? 'drift'
+            : f1Drop !== null && f1Drop >= 0.07 ? 'watch' : 'stable',
+          postTrainingLabels: post.length, metrics: m, baselineF1, f1Drop,
+          note: 'Labels recorded after training only (not in-sample). F1 drop >=0.15 vs card baseline = concept drift.' };
+      } else concept.postTrainingLabels = post.length;
+    }
     if (!card?.featureBaseline || w.length < 30) {
-      report[kind] = { status: 'insufficient-data', observations: w.length,
-        needed: 30, modelVersion: card?.version || null,
-        note: 'Drift needs >=30 scored inputs against a model with a training baseline.' };
+      report[kind] = { status: concept.status === 'drift' ? 'drift' : 'insufficient-data',
+        observations: w.length, needed: 30, modelVersion: card?.version || null,
+        conceptDrift: concept,
+        note: 'Feature drift needs >=30 scored inputs against a model with a training baseline.' };
       continue;
     }
     const { mean, std } = card.featureBaseline;
     const shifts = card.featureNames.map((feature, i) => {
-      const m = w.reduce((a, o) => a + o.x[i], 0) / w.length;
-      return { feature, shiftStd: Math.round(Math.abs(m - mean[i]) / (std[i] || 1) * 1000) / 1000 };
-    }).sort((a, b) => b.shiftStd - a.shiftStd);
-    const maxShift = shifts[0]?.shiftStd || 0;
+      const vals = w.map((o) => o.x[i]);
+      const m = vals.reduce((a, v) => a + v, 0) / vals.length;
+      return { feature,
+        shiftStd: Math.round(Math.abs(m - mean[i]) / (std[i] || 1) * 1000) / 1000,
+        psi: psiVsNormalBaseline(vals, mean[i], std[i] || 1),
+        recentMean: Math.round(m * 10000) / 10000,
+        trainingMean: Math.round(mean[i] * 10000) / 10000 };
+    }).sort((a, b) => Math.max(b.shiftStd, b.psi * 4) - Math.max(a.shiftStd, a.psi * 4));
+    const maxShift = Math.max(...shifts.map((x) => x.shiftStd));
+    const maxPsi = Math.max(...shifts.map((x) => x.psi));
     const meanP = w.reduce((a, o) => a + o.p, 0) / w.length;
-    const status = maxShift >= 1 ? 'drift' : maxShift >= 0.5 ? 'watch' : 'stable';
-    report[kind] = { status, observations: w.length, modelVersion: card.version,
-      maxFeatureShiftStd: maxShift, topShiftedFeatures: shifts.slice(0, 5),
+    const aboveThreshold = w.filter((o) => o.p >= (card.threshold ?? 0.5)).length / w.length;
+    const featureStatus = (maxShift >= 1 || maxPsi >= 0.25) ? 'drift'
+      : (maxShift >= 0.5 || maxPsi >= 0.1) ? 'watch' : 'stable';
+    const status = featureStatus === 'drift' || concept.status === 'drift' ? 'drift'
+      : featureStatus === 'watch' || concept.status === 'watch' ? 'watch' : 'stable';
+    report[kind] = { status, featureStatus, observations: w.length,
+      windowFrom: w[0]?.at || null, windowTo: w[w.length - 1]?.at || null,
+      modelVersion: card.version,
+      maxFeatureShiftStd: maxShift, maxPsi,
+      topShiftedFeatures: shifts.slice(0, 5),
       meanPrediction: Math.round(meanP * 10000) / 10000,
+      predictionAboveThresholdRate: Math.round(aboveThreshold * 10000) / 10000,
       trainingPositiveRate: card.positiveRate ?? null,
-      note: 'Shift = |recent mean - training mean| / training std per feature; ' +
-        '>=1.0 drift, >=0.5 watch. Retrain on fresh labeled data when drift persists.' };
+      conceptDrift: concept,
+      recommendation: status === 'drift'
+        ? 'Collect fresh analyst labels and retrain; the champion/challenger gate will judge the challenger on held-out data before anything is promoted.'
+        : status === 'watch' ? 'Keep labelling; re-check drift after more scored inputs.'
+        : 'No action; distributions match the training baseline within tolerances.',
+      note: 'Shift = |recent mean - training mean| / training std (>=1 drift, >=0.5 watch). ' +
+        'PSI vs training Normal baseline (>=0.25 drift, >=0.1 watch; conventional bands). ' +
+        'Drift is a distribution signal, not proof of accuracy loss; conceptDrift measures that directly.' };
     const last = Date.parse(state.lastDriftLogAt[kind] || '') || 0;
     if (status === 'drift' && Date.now() - last > 3600_000) {
       state.lastDriftLogAt[kind] = nowIso();
-      logAction('model.drift', { kind, maxShift, top: shifts.slice(0, 3) });
+      logAction('model.drift', { kind, maxShift, maxPsi, top: shifts.slice(0, 3),
+        conceptStatus: concept.status });
     }
   }
   return report;
+}
+
+/** Explicit drift check: snapshot the report into history and, on drift,
+ *  raise one deduped (24h/kind) in-console alert + escalation so drift is
+ *  acted on, not just displayed. Returns report + what was raised. */
+export async function driftCheck(actor = 'operator') {
+  const report = driftReport();
+  const raised: any[] = [];
+  for (const kind of ['malware', 'triage'] as const) {
+    const r = report[kind];
+    state.driftHistory.unshift({ id: uid('drift'), at: nowIso(), kind,
+      status: r.status, observations: r.observations,
+      maxFeatureShiftStd: r.maxFeatureShiftStd ?? null, maxPsi: r.maxPsi ?? null,
+      conceptStatus: r.conceptDrift?.status || null, modelVersion: r.modelVersion });
+    if (r.status !== 'drift') continue;
+    const alerts = ctx?.getAlerts() || [];
+    const recent = alerts.some((a) => a.rule === `Neural model drift (${kind})` &&
+      Date.now() - Date.parse(a.createdAt || a.timestamp || '') < 86400000 &&
+      !/closed|resolved/i.test(a.status || ''));
+    if (recent) { raised.push({ kind, alertCreated: false, reason: 'drift alert already open within 24h (deduped)' }); continue; }
+    const alert: any = {
+      id: `alert-${crypto.randomUUID()}`, createdAt: nowIso(), timestamp: nowIso(),
+      instanceId: 'default', agentName: '', user: '', srcip: '',
+      rule: `Neural model drift (${kind})`, ruleId: 'neural-drift',
+      description: `Distribution drift detected for the ${kind} model ${r.modelVersion}: ` +
+        `max feature shift ${r.maxFeatureShiftStd ?? 'n/a'} std, max PSI ${r.maxPsi ?? 'n/a'}, ` +
+        `concept drift ${r.conceptDrift?.status}. ${r.recommendation || ''}`,
+      level: 12, severity: 'high', status: 'New', count: 1,
+      notes: [], auditTrail: [{ timestamp: nowIso(), actor, action: 'created', detail: 'drift check' }],
+      deliveries: [],
+    };
+    alerts.unshift(alert);
+    const decision = scoreEvent({ ...alert, description: alert.description });
+    // Drift of the triage model itself must not suppress its own alert.
+    alert.neural = { severity: Math.max(7, decision.severity), action: 'escalate',
+      pEscalate: decision.pEscalate, modelVersion: decision.modelVersion,
+      reasons: ['model drift requires human review (severity floor 7 by policy)'],
+      guardrails: decision.guardrails, scoredAt: nowIso() };
+    const rec = await escalate(alert,
+      { ...decision, severity: alert.neural.severity, action: 'escalate' },
+      { drift: r }).catch((e: any) => ({ delivered: false, error: String(e?.message || e) }));
+    raised.push({ kind, alertCreated: true, alertId: alert.id, delivered: (rec as any).delivered ?? false });
+    logAction('model.drift.alert', { kind, alertId: alert.id });
+  }
+  if (state.driftHistory.length > 200) state.driftHistory.length = 200;
+  return { report, raised, history: state.driftHistory.slice(0, 20) };
+}
+
+/** Severity calibration from real analyst outcomes: for each severity the
+ *  engine assigned, how often did an analyst later confirm it was
+ *  escalation-worthy? Empty buckets are reported empty. This is the loop
+ *  that proves (or refutes) that severity 7+ means what it claims. */
+export function severityCalibration() {
+  const buckets = Array.from({ length: 10 }, (_, i) => ({
+    severity: i + 1, n: 0, confirmedEscalationWorthy: 0, observedRate: null as number | null,
+    handledByPolicy: i + 1 >= 7 ? 'gustavo-escalation' : 'ai',
+  }));
+  let labeled = 0;
+  for (const a of ctx?.getAlerts() || []) {
+    const sev = Number(a.neural?.severity);
+    const disp = String(a.neuralFeedback?.disposition ?? a.disposition ?? '').toLowerCase();
+    if (!sev || sev < 1 || sev > 10 || !disp) continue;
+    const y = /true.?positive|confirmed|malicious|escalat/.test(disp) ? 1
+      : /false.?positive|benign|noise|not.?malicious/.test(disp) ? 0 : null;
+    if (y === null) continue;
+    buckets[sev - 1].n++; buckets[sev - 1].confirmedEscalationWorthy += y; labeled++;
+  }
+  for (const b of buckets) if (b.n) b.observedRate = Math.round((b.confirmedEscalationWorthy / b.n) * 10000) / 10000;
+  const aiSide = buckets.slice(0, 6), escSide = buckets.slice(6);
+  const rate = (bs: typeof buckets) => {
+    const n = bs.reduce((a, b) => a + b.n, 0);
+    return n ? { n, observedRate: Math.round((bs.reduce((a, b) => a + b.confirmedEscalationWorthy, 0) / n) * 10000) / 10000 }
+      : { n: 0, observedRate: null };
+  };
+  return {
+    labeledAlerts: labeled, buckets,
+    policyCheck: { severity1to6: rate(aiSide), severity7plus: rate(escSide) },
+    models: {
+      malware: state.models.malware?.card.calibration || null,
+      triage: state.models.triage?.card.calibration || null,
+    },
+    note: labeled
+      ? 'Observed rates are analyst-confirmed escalation-worthiness per assigned severity. ' +
+        'A calibrated policy shows low rates at 1-6 and high rates at 7+; small buckets are noisy and shown with their n.'
+      : 'No analyst-labeled alerts with an assigned severity yet; severity calibration cannot be measured until dispositions accumulate. Model probability calibration (Platt, validation-fitted) is in models.*.calibration.',
+  };
 }
 
 /** Training-data inventory: exactly what is real, what is synthetic, and
@@ -568,7 +800,7 @@ export function trainAnomaly(): ModelCard {
   return card;
 }
 
-export function trainAll(opts: { bootstrap?: BootstrapMode } = {}): ModelCard[] {
+export function trainAll(opts: { bootstrap?: BootstrapMode; force?: boolean } = {}): ModelCard[] {
   const cards = [trainClassifier('malware', opts), trainClassifier('triage', opts), trainAnomaly()];
   state.feedbackSinceTrain = 0;
   return cards;
@@ -594,11 +826,78 @@ function corpusContext() {
   };
 }
 
+export interface Explanation {
+  summary: string;
+  factors: Array<{ feature: string; contribution: number; value: number;
+    direction: 'increases-risk' | 'decreases-risk';
+    vsTrainingMean: string }>;
+  counterfactual: string | null;
+  method: string;
+}
+/** Plain-language explanation: gradient x input factors with direction and
+ *  distance from the training mean, plus a model-level counterfactual --
+ *  the smallest single-feature change (to 0, the training mean, or 1) that
+ *  would move the calibrated probability across the decision threshold.
+ *  Guardrails are applied outside the model and may still floor severity;
+ *  that is stated, not hidden. */
+export function explainScore(kind: 'malware' | 'triage', vector: number[],
+  featureNames: string[], threshold: number): Explanation {
+  const entry = state.models[kind] as { card: ModelCard; model: MlpModel };
+  const { model, card } = entry;
+  const cal = card.calibration?.calibrator;
+  const pNow = applyPlatt(cal, predictMlp(model, vector));
+  const baseline = card.featureBaseline;
+  const factors = explainMlp(model, vector, featureNames, 5).map((f) => {
+    const i = featureNames.indexOf(f.feature);
+    const z = baseline ? (f.value - baseline.mean[i]) / (baseline.std[i] || 1) : 0;
+    return { ...f,
+      direction: (f.contribution >= 0 ? 'increases-risk' : 'decreases-risk') as
+        'increases-risk' | 'decreases-risk',
+      vsTrainingMean: baseline
+        ? `${z >= 0 ? '+' : ''}${z.toFixed(2)} std vs training mean ${baseline.mean[i].toFixed(3)}`
+        : 'no training baseline on card' };
+  });
+  let counterfactual: string | null = null;
+  let bestDelta = Infinity;
+  for (let i = 0; i < vector.length; i++) {
+    const candidates = [0, 1, baseline?.mean[i] ?? 0];
+    for (const cand of candidates) {
+      if (Math.abs(cand - vector[i]) < 1e-9) continue;
+      const trial = [...vector]; trial[i] = cand;
+      const pTrial = applyPlatt(cal, predictMlp(model, trial));
+      const crosses = (pNow >= threshold) !== (pTrial >= threshold);
+      const delta = Math.abs(cand - vector[i]) / (baseline?.std[i] || 1);
+      if (crosses && delta < bestDelta) {
+        bestDelta = delta;
+        counterfactual = `If ${featureNames[i]} were ${Number(cand.toFixed(3))} instead of ` +
+          `${Number(vector[i].toFixed(3))}, the calibrated model probability would move ` +
+          `${pNow.toFixed(3)} -> ${pTrial.toFixed(3)}, crossing the ${threshold} decision threshold ` +
+          '(model-level only; severity guardrails may still apply).';
+      }
+    }
+  }
+  const top = factors.filter((f) => Math.abs(f.contribution) > 0.001).slice(0, 3);
+  return {
+    summary: top.length
+      ? `Calibrated P=${pNow.toFixed(3)} (threshold ${threshold}, model ${card.version}). ` +
+        'Main drivers: ' + top.map((f) =>
+          `${f.feature}=${Number(f.value.toFixed(3))} (${f.direction}, ${f.vsTrainingMean})`).join('; ') + '.'
+      : `Calibrated P=${pNow.toFixed(3)} (threshold ${threshold}, model ${card.version}); no single feature dominates.`,
+    factors, counterfactual,
+    method: 'gradient x input attribution on standardized features; Platt-calibrated probability; ' +
+      'counterfactual = smallest single-feature change crossing threshold',
+  };
+}
+
 export interface TriageDecision {
   severity: number; // 1-10
   action: 'escalate' | 'auto-handle' | 'suppress';
   handledBy: 'ai' | 'gustavo-escalation';
   pEscalate: number;
+  /** Uncalibrated model score, kept for transparency. */
+  pEscalateRaw: number;
+  calibration: { method: string; testEce: number | null } | null;
+  explanation: Explanation;
   reasons: string[];
   topFeatures: Array<{ feature: string; contribution: number; value: number }>;
   modelVersion: string;
@@ -611,7 +910,8 @@ export function scoreEvent(input: any): TriageDecision {
   ensureModels();
   const { model, card } = state.models.triage!;
   const { vector, named, signals } = extractEventFeatures(input, corpusContext());
-  const p = predictMlp(model, vector);
+  const pRaw = predictMlp(model, vector);
+  const p = applyPlatt(card.calibration?.calibrator, pRaw);
   recordDrift('triage', vector, p);
   const level = Number(input.level) ||
     ({ critical: 14, high: 11, medium: 8, low: 4 } as any)[String(input.severity || input.priority || '').toLowerCase()] || 0;
@@ -640,8 +940,13 @@ export function scoreEvent(input: any): TriageDecision {
     severity, action,
     handledBy: action === 'escalate' ? 'gustavo-escalation' : 'ai',
     pEscalate: Math.round(p * 10000) / 10000,
+    pEscalateRaw: Math.round(pRaw * 10000) / 10000,
+    calibration: card.calibration ? { method: card.calibration.calibrator
+        ? 'platt (validation-fitted)' : 'none (insufficient validation data)',
+      testEce: card.calibration.test?.ece ?? null } : null,
+    explanation: explainScore('triage', vector, [...EVENT_FEATURES], card.threshold ?? 0.5),
     reasons: [
-      `triage model ${card.version} P(escalation-worthy)=${p.toFixed(3)}`,
+      `triage model ${card.version} calibrated P(escalation-worthy)=${p.toFixed(3)} (raw ${pRaw.toFixed(3)})`,
       `source level ${level || 'unset'}`,
       ...signals,
     ],
@@ -658,6 +963,7 @@ export interface FileVerdict {
   features: Record<string, number>;
   topFeatures: Array<{ feature: string; contribution: number; value: number }>;
   reputation: string; modelVersion: string; reasons: string[];
+  pMaliciousRaw: number; explanation: Explanation;
 }
 
 export function knownBadHashSet(): Set<string> {
@@ -673,9 +979,10 @@ export function scoreFile(buf: Buffer, filename = ''): FileVerdict {
   ensureModels();
   const { model, card } = state.models.malware!;
   const feats: FileFeatures = extractFileFeatures(buf, filename, knownBadHashSet());
-  let p = predictMlp(model, feats.vector);
+  const pRaw = predictMlp(model, feats.vector);
+  let p = applyPlatt(card.calibration?.calibrator, pRaw);
   recordDrift('malware', feats.vector, p);
-  const reasons = [`malware model ${card.version} P(malicious)=${p.toFixed(3)} from static features`];
+  const reasons = [`malware model ${card.version} calibrated P(malicious)=${p.toFixed(3)} (raw ${pRaw.toFixed(3)}) from static features`];
   let verdict: FileVerdict['verdict'];
   let reputation = 'unknown hash (no reputation entry)';
   let severity: number;
@@ -704,6 +1011,8 @@ export function scoreFile(buf: Buffer, filename = ''): FileVerdict {
     sha256: feats.sha256, md5: feats.md5, size: feats.size, fileType: feats.fileType,
     features: feats.named, topFeatures: explainMlp(model, feats.vector, [...FILE_FEATURES]),
     reputation, modelVersion: card.version, reasons,
+    pMaliciousRaw: Math.round(pRaw * 10000) / 10000,
+    explanation: explainScore('malware', feats.vector, [...FILE_FEATURES], card.threshold ?? 0.5),
   };
 }
 
@@ -942,7 +1251,11 @@ export function neuralStatus() {
     },
     counters: state.counters,
     versions: modelVersions(),
+    gate: { criteria: 'challenger must not regress F1/FPR/recall/Brier beyond NEURAL_GATE_* tolerances vs champion on same held-out rows (real-only when >=20 both classes)',
+      rejectedChallengers: { malware: state.challengers.malware.map((c) => c.card.version),
+        triage: state.challengers.triage.map((c) => c.card.version) } },
     drift: driftReport(),
+    driftHistory: state.driftHistory.slice(0, 20),
     dataset: datasetSummary(),
     actionsLogged: state.actions.length,
     escalations: state.escalations.length,

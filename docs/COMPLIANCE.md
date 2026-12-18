@@ -64,5 +64,26 @@ attestations.
 `GET /api/compliance/frameworks|status|scans|export.csv`,
 `POST /api/compliance/scan|remediate|guidance|attest|docs/generate`,
 `GET /api/compliance/docs/:packId/:file`. All require operator auth.
+
+## Depth: cross-mapping, evidence freshness, regressions
+
+- **Cross-mapping** (`GET /api/compliance/cross-mapping`): per-check
+  framework/control coverage, per-framework mapped vs manual controls,
+  single-evidence controls (one check is the only evidence), pairwise
+  framework overlap (shared checks + Jaccard), and a **leverage ranking**
+  of non-PASS checks (severity weight × frameworks mapped) so the fix that
+  evidences the most frameworks at once comes first.
+- **Evidence freshness** (`GET /api/compliance/freshness`, also in
+  `status`): each check records `collectedAt`/`evidenceExpiresAt` with a
+  severity TTL (critical 7d, high 30d, medium 90d, low 180d;
+  `COMPLIANCE_EVIDENCE_TTL_<SEVERITY>_DAYS` overrides; attestations 365d).
+  PASS results resting on expired evidence are flagged `stale-evidence`
+  with `relyOnEvidence: false` — historical scans are never mutated.
+- **Regressions** (`GET /api/compliance/regressions`): every scan is
+  diffed against the previous scan of the instance. PASS→FAIL is a
+  regression, PASS→NOT_ASSESSED is evidence loss, FAIL→PASS an
+  improvement, with per-framework readiness deltas. Critical/high
+  regressions raise real alerts through the normal pipeline (neural
+  triage + dispatch/escalation) and are audit-logged.
 Scans/remediations/audit/attestations persist in the database
 (write-through state, `kv.compliance`); the 20 most recent scans are kept.

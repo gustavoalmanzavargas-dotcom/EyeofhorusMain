@@ -77,6 +77,8 @@ import {
   neuralEnabled, anomalyScan,
 } from './server/neural/engine';
 import { registerNeuralRoutes } from './server/neural/routes';
+import { localOracleAnswer } from './server/oracle';
+import { neuralStatus } from './server/neural/engine';
 import { registerMasterRoutes, verifyBindingTokenSync } from './server/masterLicensing';
 import {
   registerScaDnsPackRoutes, persistScaResult, appendDnsLogs,
@@ -2265,28 +2267,30 @@ async function startServer() {
     res.json({ success: execution.ok, playbookId: pb.id, execution, results });
   });
 
-  // Oracle AI Assistant: answered by Gemini when GEMINI_API_KEY is set.
-  // Without a key (or if the call fails) it says so -- it never invents
-  // an analysis, hosts, scores, or actions taken.
+  // Oracle AI Assistant: Gemini when GEMINI_API_KEY is set, grounded on
+  // the same stored facts; keyless (or on Gemini failure) a deterministic
+  // extractive summary of stored alerts/agents/cases/compliance/neural
+  // data answers instead, labelled as such. It never invents analysis,
+  // hosts, scores, or actions taken.
   app.post('/api/oracle/chat', async (req: any, res) => {
     const query = String(req.body?.query || '').slice(0, 4000);
     if (!query) return res.status(400).json({ error: 'Query is required' });
-
+    const local = localOracleAnswer(query, {
+      alerts: scoped(req, securityAlerts), agents: scoped(req, agents),
+      cases: scoped(req, cases), events: scoped(req, hscEvents),
+      compliance: getComplianceState(),
+      neural: (() => { try { return neuralStatus(); } catch { return null; } })(),
+    });
     const ai = getAiClient();
     if (!ai) {
-      return res.json({
-        reply: 'Horus Oracle is not configured: set GEMINI_API_KEY on the server to enable AI answers. No analysis was generated.',
-        configured: false,
-        source: 'none'
-      });
+      return res.json({ reply: local.reply, configured: false,
+        source: 'local-extractive', intent: local.intent, facts: local.facts,
+        note: 'GEMINI_API_KEY is not set; this is an extractive summary of stored data, not LLM analysis.' });
     }
     try {
       const systemPrompt = `You are Horus Oracle, an AI security assistant for the Eye of Horus platform.
-Current platform status (only data actually stored):
-- Total Alerts: ${scoped(req, securityAlerts).length}
-- Critical Level 12+ Alerts: ${scoped(req, securityAlerts).filter(a => Number(a.level) >= 12).length}
-- Registered Agents: ${scoped(req, agents).length ? scoped(req, agents).map(a => `${a.name} (${a.ip || 'no IP reported'}, ${a.os || 'OS not reported'})`).join(', ') : 'none'}
-- Most recent alerts: ${scoped(req, securityAlerts).slice(0, 3).map(a => `${a.rule}: ${a.description}`).join('; ') || 'none'}
+Ground every claim in these stored facts (extractive summary); do not add hosts, scores, or actions not present:
+${local.reply}
 
 Do not claim integrations, scans, blocks, or containment that are not in the data above. Provide concise cybersecurity guidance for the operator.`;
       const response = await ai.models.generateContent({
@@ -2294,12 +2298,16 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
         contents: `${systemPrompt}\n\nOperator Query: ${query}`
       });
       if (!response.text) {
-        return res.status(502).json({ error: 'Gemini returned an empty response.', configured: true, source: 'gemini' });
+        return res.json({ reply: local.reply, configured: true,
+          source: 'local-extractive-fallback', intent: local.intent, facts: local.facts,
+          note: 'Gemini returned an empty response; extractive summary of stored data shown instead.' });
       }
       return res.json({ reply: response.text, configured: true, source: 'gemini' });
     } catch (err) {
       console.warn('Gemini API call failed:', err);
-      return res.status(502).json({ error: 'Gemini API call failed; no analysis was generated.', configured: true, source: 'gemini' });
+      return res.json({ reply: local.reply, configured: true,
+        source: 'local-extractive-fallback', intent: local.intent, facts: local.facts,
+        note: 'Gemini API call failed; extractive summary of stored data shown instead. No LLM analysis was generated.' });
     }
   });
 
@@ -2768,6 +2776,22 @@ Return strictly a valid JSON object representing the HSC mapping.`;
       return before - apiKeys.length;
     },
     getAiClient,
+    // PASS->FAIL compliance regressions (critical/high) become real alerts
+    // through the normal pipeline (neural triage + dispatch/escalation).
+    onRegression: (regressions, scan) => {
+      for (const r of regressions.slice(0, 10)) {
+        createAlertFromEvent({
+          id: `compliance-regression-${scan.id}-${r.checkId}`,
+          instanceId: scan.instanceId || 'default',
+          message: `Compliance regression: ${r.title} (${r.checkId}) went PASS -> FAIL. ` +
+            `Frameworks affected: ${r.frameworks.join(', ')}. Scan ${scan.id} at ${scan.finishedAt}.`,
+          host: { name: scan.host?.hostname || '' }, agentName: scan.host?.hostname || '',
+          level: r.severity === 'critical' ? 14 : 12,
+        }, { rule: `Compliance regression: ${r.title}`,
+             ruleId: `compliance-regression-${r.checkId}`,
+             level: r.severity === 'critical' ? 14 : 12 });
+      }
+    },
   });
 
   // --- Multi-instance management ---

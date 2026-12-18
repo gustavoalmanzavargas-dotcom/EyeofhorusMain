@@ -303,3 +303,110 @@ export function selectThreshold(yTrue: number[], p: number[]): number {
   }
   return best;
 }
+
+// --- Probability calibration (Platt scaling) + reliability ------------------
+// Raw MLP sigmoid outputs are scores, not guaranteed probabilities. Platt
+// scaling fits a 1-D logistic map on validation predictions only; the test
+// split then reports calibrated reliability (ECE / bins) untouched by the fit.
+export interface PlattCalibrator { method: 'platt'; a: number; b: number; fittedOn: string; n: number }
+const logit = (p: number) => Math.log(clamp(p, 1e-6, 1 - 1e-6) / (1 - clamp(p, 1e-6, 1 - 1e-6)));
+export function applyPlatt(cal: PlattCalibrator | null | undefined, p: number): number {
+  if (!cal) return p;
+  return sigmoid(cal.a * logit(p) + cal.b);
+}
+export function fitPlatt(yTrue: number[], p: number[], fittedOn = 'validation'): PlattCalibrator | null {
+  if (yTrue.length < 20 || !yTrue.some((y) => y === 1) || !yTrue.some((y) => y === 0)) return null;
+  let a = 1, b = 0;
+  const z = p.map(logit);
+  // Newton iterations on the 2-parameter logistic loss with a weak prior
+  // toward identity (a=1,b=0) so small validation sets cannot explode.
+  for (let iter = 0; iter < 50; iter++) {
+    let ga = 0.01 * (a - 1), gb = 0.01 * b, haa = 0.01, hab = 0, hbb = 0.01;
+    for (let i = 0; i < z.length; i++) {
+      const q = sigmoid(a * z[i] + b);
+      const d = q - yTrue[i]; const w = Math.max(1e-9, q * (1 - q));
+      ga += d * z[i]; gb += d;
+      haa += w * z[i] * z[i]; hab += w * z[i]; hbb += w;
+    }
+    const det = haa * hbb - hab * hab;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) break;
+    const da = (hbb * ga - hab * gb) / det;
+    const db = (haa * gb - hab * ga) / det;
+    a -= da; b -= db;
+    if (Math.abs(da) < 1e-10 && Math.abs(db) < 1e-10) break;
+  }
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return { method: 'platt', a: Math.round(a * 10000) / 10000,
+    b: Math.round(b * 10000) / 10000, fittedOn, n: yTrue.length };
+}
+
+export interface CalibrationReport {
+  n: number; positives: number;
+  /** Expected calibration error: weighted |observed - predicted| per bin. */
+  ece: number; maxCalibrationError: number; brier: number;
+  bins: Array<{ range: [number, number]; n: number;
+    meanPredicted: number | null; observedRate: number | null }>;
+  note: string;
+}
+export function calibrationReport(yTrue: number[], p: number[], binCount = 10): CalibrationReport | null {
+  if (!yTrue.length) return null;
+  const r4 = (v: number) => Math.round(v * 10000) / 10000;
+  const bins = Array.from({ length: binCount }, (_, i) => ({
+    range: [r4(i / binCount), r4((i + 1) / binCount)] as [number, number],
+    n: 0, sumP: 0, sumY: 0,
+  }));
+  let brier = 0;
+  for (let i = 0; i < yTrue.length; i++) {
+    const idx = Math.min(binCount - 1, Math.floor(clamp(p[i]) * binCount));
+    bins[idx].n++; bins[idx].sumP += p[i]; bins[idx].sumY += yTrue[i];
+    brier += (p[i] - yTrue[i]) ** 2;
+  }
+  let ece = 0, mce = 0;
+  const outBins = bins.map((b) => {
+    const meanPredicted = b.n ? b.sumP / b.n : null;
+    const observedRate = b.n ? b.sumY / b.n : null;
+    if (b.n && meanPredicted !== null && observedRate !== null) {
+      const gap = Math.abs(observedRate - meanPredicted);
+      ece += (b.n / yTrue.length) * gap;
+      mce = Math.max(mce, gap);
+    }
+    return { range: b.range, n: b.n,
+      meanPredicted: meanPredicted === null ? null : r4(meanPredicted),
+      observedRate: observedRate === null ? null : r4(observedRate) };
+  });
+  return { n: yTrue.length, positives: yTrue.filter((y) => y === 1).length,
+    ece: r4(ece), maxCalibrationError: r4(mce), brier: r4(brier / yTrue.length),
+    bins: outBins,
+    note: 'ECE near 0 = predicted probability matches observed frequency. ' +
+      'Bins with n=0 carry no evidence and are reported empty, not interpolated.' };
+}
+
+// --- Drift statistics ---------------------------------------------------------
+const normalCdf = (z: number) => {
+  const t = 1 / (1 + 0.2316419 * Math.abs(z));
+  const poly = t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 +
+    t * (-1.821255978 + t * 1.330274429))));
+  const upper = 1 - Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI) * poly;
+  return z >= 0 ? upper : 1 - upper;
+};
+/** Population Stability Index of recent values vs a Normal(mean,std)
+ *  training baseline, over fixed z-bins. PSI <0.1 stable, 0.1-0.25 watch,
+ *  >=0.25 significant shift (conventional credit-risk bands, labelled as
+ *  convention, not a proof of performance loss). */
+export function psiVsNormalBaseline(values: number[], mean: number, std: number): number {
+  if (!values.length || !(std > 0)) return 0;
+  const edges = [-Infinity, -2, -1, -0.5, 0, 0.5, 1, 2, Infinity];
+  let psi = 0;
+  for (let i = 0; i < edges.length - 1; i++) {
+    const lo = edges[i], hi = edges[i + 1];
+    const expected = Math.max(1e-4,
+      (hi === Infinity ? 1 : normalCdf(hi)) - (lo === -Infinity ? 0 : normalCdf(lo)));
+    const count = values.filter((v) => {
+      const z = (v - mean) / std;
+      return z >= lo && z < hi;
+    }).length;
+    const actual = Math.max(1e-4, count / values.length);
+    psi += (actual - expected) * Math.log(actual / expected);
+  }
+  return Math.round(psi * 10000) / 10000;
+}

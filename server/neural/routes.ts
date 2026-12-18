@@ -8,7 +8,8 @@ import {
   initNeural, neuralStatus, trainAll, trainAnomaly, scoreEvent, scoreFile,
   escalate, addFeedback, feedbackForAlert, anomalyScan, complianceSuggestion,
   getNeuralState, logAction, harvestRealSamples, datasetSummary, driftReport,
-  rollbackModel, modelVersions, evaluationProbes, type NeuralContext,
+  rollbackModel, modelVersions, evaluationProbes, driftCheck,
+  severityCalibration, type NeuralContext,
 } from './engine';
 import { extractFileFeatures, extractEventFeatures } from './features';
 import { CHECK_BY_ID } from '../complianceCatalog';
@@ -52,8 +53,9 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
     if (!requireAdmin(req, res)) return;
     const bootstrap = ['auto', 'off', 'on'].includes(req.body?.bootstrap)
       ? req.body.bootstrap : undefined;
-    const cards = trainAll({ bootstrap });
-    logAction('model.train.requested', { by: req.auth?.email || '', bootstrap: bootstrap || 'auto' });
+    const cards = trainAll({ bootstrap, force: req.body?.force === true });
+    logAction('model.train.requested', { by: req.auth?.email || '', bootstrap: bootstrap || 'auto',
+      force: req.body?.force === true });
     res.json({ trained: cards, status: neuralStatus() });
   });
 
@@ -82,6 +84,43 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   });
 
   app.get('/api/neural/drift', (_req: any, res: any) => res.json(driftReport()));
+  // Explicit drift check: records history; on drift raises a deduped
+  // severity-7+ alert + escalation (drift must be acted on, not just shown).
+  app.post('/api/neural/drift/check', async (req: any, res: any) => {
+    res.json(await driftCheck(req.auth?.email || 'operator'));
+  });
+  app.get('/api/neural/drift/history', (_req: any, res: any) =>
+    res.json({ history: state().driftHistory.slice(0, 100) }));
+  // Probability + severity calibration: Platt reliability per model and
+  // analyst-confirmed outcome rate per assigned severity 1-10.
+  app.get('/api/neural/calibration', (_req: any, res: any) => res.json(severityCalibration()));
+  // Gate-rejected challengers retained for inspection.
+  app.get('/api/neural/models/challengers', (_req: any, res: any) => res.json({
+    malware: state().challengers.malware.map((c: any) => c.card),
+    triage: state().challengers.triage.map((c: any) => c.card),
+    note: 'Challengers the champion/challenger gate rejected; the champion kept serving. ' +
+      'POST /api/neural/train {force:true} (admin) overrides the gate and is audit-logged as forced.',
+  }));
+  // Plain-language explanation + counterfactual for one record or file.
+  app.post('/api/neural/explain', (req: any, res: any) => {
+    if (req.body?.kind === 'malware' || req.body?.contentBase64 || req.body?.content) {
+      const buf = decodeFile(req.body || {});
+      if (!buf) return res.status(400).json({ error: 'contentBase64 or content is required for file explanation' });
+      const verdict = scoreFile(buf, String(req.body?.filename || ''));
+      return res.json({ kind: 'malware', verdict: verdict.verdict,
+        pMalicious: verdict.pMalicious, pMaliciousRaw: verdict.pMaliciousRaw,
+        severity: verdict.severity, explanation: verdict.explanation,
+        topFeatures: verdict.topFeatures, reasons: verdict.reasons });
+    }
+    const record = req.body?.record || req.body?.event || req.body || {};
+    const decision = scoreEvent(record);
+    res.json({ kind: 'triage', severity: decision.severity, action: decision.action,
+      handledBy: decision.handledBy, pEscalate: decision.pEscalate,
+      pEscalateRaw: decision.pEscalateRaw, calibration: decision.calibration,
+      explanation: decision.explanation, topFeatures: decision.topFeatures,
+      guardrails: decision.guardrails, reasons: decision.reasons,
+      policy: 'severity 1-6 AI handles autonomously; 7+ escalates to Gustavo' });
+  });
   app.get('/api/neural/evaluate', (_req: any, res: any) => res.json(evaluationProbes()));
 
   // Import a labeled dataset (e.g. a public corpus converted to feature
