@@ -309,7 +309,9 @@ export function installHardening(app: Express): void {
   );
 
   const bodyLimit = process.env.BODY_LIMIT || '2mb';
-  app.use(express.json({ limit: bodyLimit }));
+  app.use(express.json({ limit: bodyLimit,
+    // Keep the raw body for signature-verified webhooks (Stripe).
+    verify: (req: any, _res: any, buf: Buffer) => { req.rawBody = buf; } }));
   app.use(express.urlencoded({ extended: false, limit: bodyLimit }));
 }
 

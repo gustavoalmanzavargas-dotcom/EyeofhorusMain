@@ -24,7 +24,7 @@ const btnCls = 'px-3 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semib
 const ghostCls = 'px-3 py-2 rounded-xl border border-slate-200 dark:border-gray-700 text-sm font-semibold';
 
 export const SuitesView: React.FC = () => {
-  const [tab, setTab] = useState<'license' | 'mdm' | 'archive' | 'backup' | 'pentest'>('license');
+  const [tab, setTab] = useState<'license' | 'mdm' | 'archive' | 'backup' | 'pentest' | 'platform'>('license');
   const [license, setLicense] = useState<any>(null);
   const [mdm, setMdm] = useState<any>(null);
   const [devices, setDevices] = useState<any[]>([]);
@@ -44,6 +44,10 @@ export const SuitesView: React.FC = () => {
   const [confirmAction, setConfirmAction] = useState<{ kind: 'restore' | 'delete'; backup: any } | null>(null);
   const [confirmText, setConfirmText] = useState('');
   const [scopeTargets, setScopeTargets] = useState('');
+  const [billing, setBilling] = useState<any>(null);
+  const [invoices, setInvoices] = useState<any[]>([]);
+  const [federation, setFederation] = useState<any>(null);
+  const [auditFwd, setAuditFwd] = useState<any>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -54,6 +58,14 @@ export const SuitesView: React.FC = () => {
       setLicense(lic); setMdm(mdmStatus); setDevices(devs);
       setArchive(arc); setBackup(bkp); setBackups(bkps);
       setTenantName(lic.tenantName || '');
+      // Platform depth (billing/federation/audit forwarding) is admin-
+      // gated server-side; non-admins simply see it as unavailable.
+      try {
+        setBilling(await call('/api/billing/status'));
+        setInvoices(await call('/api/billing/invoices'));
+        setFederation(await call('/api/federation/dashboard?cached=1'));
+        setAuditFwd(await call('/api/audit-log/forwarding'));
+      } catch { setBilling(null); setInvoices([]); setFederation(null); setAuditFwd(null); }
       // Pentest is Enterprise-only; a Business suite gets an honest 403.
       try {
         setPentest(await call('/api/pentest/status'));
@@ -85,7 +97,7 @@ export const SuitesView: React.FC = () => {
 
   const tabs: Array<[typeof tab, string]> = [
     ['license', 'Suite & Licensing'], ['mdm', 'MDM'], ['archive', 'Email Archive'],
-    ['backup', 'Tier 3 Backup'], ['pentest', 'Penetration Testing'],
+    ['backup', 'Tier 3 Backup'], ['pentest', 'Penetration Testing'], ['platform', 'Billing & Platform'],
   ];
 
   return (
@@ -433,6 +445,74 @@ export const SuitesView: React.FC = () => {
                 </div>
               ))}
               {findings.length === 0 && <div className="text-sm text-slate-500">{t('No findings yet.')}</div>}
+            </>
+          )}
+        </Card>
+      )}
+
+      {tab === 'platform' && (
+        <Card className="space-y-4">
+          {!billing ? (
+            <div className="text-sm">{t('Billing & platform tools require an admin account.')}</div>
+          ) : (
+            <>
+              <div className="text-sm">
+                {t('Payment processing:')} <b>{billing.paymentProcessing}</b>
+                {billing.stripeMode && <> ({billing.stripeMode})</>} · {t('Invoices:')} <b>{billing.invoices}</b> ·
+                {t('Outstanding:')} <b>${billing.outstandingUsd.toLocaleString()} USD</b> · {t('Past due:')} <b>{billing.pastDue}</b>
+              </div>
+              <div className="text-xs text-slate-500">{billing.note}</div>
+              <div className="flex flex-wrap gap-2">
+                <button className={btnCls} onClick={() => act(
+                  () => call('/api/billing/invoices', { method: 'POST', body: '{}' }),
+                  'Draft invoice generated from measured usage.')}>{t('Generate invoice')}</button>
+                <button className={ghostCls} onClick={() => act(
+                  () => call('/api/billing/dunning/run', { method: 'POST', body: '{}' }),
+                  'Dunning evaluated.')}>{t('Run dunning')}</button>
+                <a className={ghostCls} href="/api/audit-log/export?format=cef">{t('Audit export (CEF)')}</a>
+                <a className={ghostCls} href="/api/compliance/evidence.zip">{t('Compliance evidence (ZIP)')}</a>
+              </div>
+              {invoices.map((inv) => (
+                <div key={inv.id} className="flex flex-wrap items-center gap-2 text-sm border border-slate-200 dark:border-gray-800 rounded-xl p-3">
+                  <span className="font-bold">{inv.number}</span>
+                  <span>{inv.period}</span>
+                  <span className={inv.status === 'paid' ? 'text-emerald-600 font-bold' : inv.status === 'past_due' ? 'text-red-600 font-bold' : 'font-bold'}>{inv.status}</span>
+                  <span>${inv.totalUsd.toLocaleString()} USD</span>
+                  {inv.dueAt && <span className="text-slate-500">{t('due')} {new Date(inv.dueAt).toLocaleDateString()}</span>}
+                  {inv.stripe?.hostedInvoiceUrl && (
+                    <a className={ghostCls} href={inv.stripe.hostedInvoiceUrl} target="_blank" rel="noreferrer">{t('Pay (Stripe)')}</a>)}
+                  <a className={ghostCls} href={`/api/billing/invoices/${inv.id}/pdf`}>{t('Invoice PDF')}</a>
+                  {inv.status === 'draft' && (
+                    <button className={ghostCls} onClick={() => act(
+                      () => call(`/api/billing/invoices/${inv.id}/finalize`, { method: 'POST', body: '{}' }),
+                      'Invoice finalized.')}>{t('Finalize')}</button>)}
+                  {['open', 'past_due'].includes(inv.status) && (
+                    <button className={ghostCls} onClick={() => act(
+                      () => call(`/api/billing/invoices/${inv.id}/mark-paid`, { method: 'POST', body: '{}' }),
+                      'Invoice marked paid.')}>{t('Mark paid')}</button>)}
+                </div>
+              ))}
+              {invoices.length === 0 && (
+                <div className="text-sm text-slate-500">{t('No invoices yet. Assign a suite, then generate one from measured usage.')}</div>)}
+              {federation && (
+                <div className="text-sm border border-slate-200 dark:border-gray-800 rounded-xl p-3 space-y-1">
+                  <div className="font-bold">{t('Federation (master / child instances)')}</div>
+                  <div>{t('Instances reporting:')} <b>{federation.totals.instancesReporting}</b> ·
+                    {t('Agents:')} <b>{federation.totals.agentsActive}/{federation.totals.agentsTotal}</b> ·
+                    {t('Open alerts:')} <b>{federation.totals.alertsOpen}</b>
+                    {federation.totals.partial && <span className="text-amber-600 font-bold"> · {t('PARTIAL (a child is unreachable)')}</span>}</div>
+                  <div className="text-xs text-slate-500">{federation.note}</div>
+                </div>
+              )}
+              {auditFwd && (
+                <div className="text-sm border border-slate-200 dark:border-gray-800 rounded-xl p-3 space-y-1">
+                  <div className="font-bold">{t('Audit forwarding (CEF / syslog)')}</div>
+                  <div>{auditFwd.enabled
+                    ? `${auditFwd.format} -> ${auditFwd.host}:${auditFwd.port}/${auditFwd.protocol} · sent ${auditFwd.sent} · failed ${auditFwd.failed}`
+                    : t('Not configured. Set a collector via the API to forward audit entries.')}</div>
+                  {auditFwd.lastError && <div className="text-xs text-red-600">{auditFwd.lastError}</div>}
+                </div>
+              )}
             </>
           )}
         </Card>
