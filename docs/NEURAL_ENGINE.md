@@ -42,15 +42,31 @@ threat-intel database is `malicious`; the EICAR test file is labelled
 
 ## Training data and honest metrics
 
-Every model carries a **model card** (`GET /api/neural/models`):
-training-set composition by source, and holdout precision/recall/F1/AUC
-computed on a stratified 25% holdout the model never trained on.
+Every model carries a **model card** (`GET /api/neural/models`, and the
+model-card panel under HORUS ORACLE AI in the console):
+training-set composition by source, and test-split
+accuracy/precision/recall/F1/false-positive-rate/AUC. Training uses a
+proper stratified **train/validation/test split (60/20/20)**: weights fit
+on train, the decision threshold is picked on validation (max F1, ties
+toward lower FPR), and reported metrics come from the test split, touched
+once. Real-data-only test metrics are reported separately when ≥20 real
+test samples with both classes exist.
 
 Sources, in order of authority:
 
-1. **Analyst feedback** — `POST /api/neural/feedback` dispositions
-   (true/false positive per alert, benign/malicious per file). Weighted
-   5×. Auto-retrains after `NEURAL_RETRAIN_AFTER` (default 25) new labels.
+1. **Analyst feedback / dispositions** — `POST /api/neural/feedback`
+   (true/false positive per alert, benign/malicious per file), plus
+   **harvested** ground truth (`POST /api/neural/datasets/harvest`, also run
+   automatically before every train): alert analyst dispositions, case
+   dispositions, agent AV detections/quarantine entries carrying measured
+   file features, and agent-reported known-good scanned files (features +
+   hash only, never file content). Weighted 5×, deduped by source+ref.
+   Auto-retrains after `NEURAL_RETRAIN_AFTER` (default 25) new labels.
+   Threat-feed IOC hashes drive known-bad reputation immediately and train
+   the feature model when an agent detection of that hash carries features
+   (`threat-feed-ioc-detection`); no features are fabricated for hash-only
+   IOCs. EICAR is a known-answer evaluation probe (`GET /api/neural/evaluate`),
+   deliberately not a training sample.
 2. **Imported labeled datasets** — `POST /api/neural/datasets/import`
    with feature vectors, labeled files, or labeled events (e.g. a public
    corpus converted offline; provenance string recorded per sample).
@@ -61,15 +77,28 @@ Sources, in order of authority:
    documented, deliberately overlapping class-conditional distributions
    (benign documents/binaries vs packed malware/scripts; routine noise vs
    escalation-worthy events — see `bootstrapMalware`/`bootstrapTriage` in
-   `server/neural/engine.ts`). **Holdout metrics on the seed corpus
-   describe seed performance, not field accuracy**, and the model card
-   says so until real labeled holdout data (≥20, both classes) exists,
-   after which real-data metrics are reported separately.
+   `server/neural/engine.ts`). It is **clearly separated**
+   (`source=bootstrap-synthetic-seed` on every card) and **removable**:
+   it scales linearly to zero as real labeled data reaches
+   `NEURAL_BOOTSTRAP_MIN_REAL_PER_CLASS` (default 100) samples in the
+   smaller class, and can be dropped immediately with
+   `POST /api/neural/train {"bootstrap":"off"}` or `NEURAL_BOOTSTRAP=off`
+   (training then refuses, keeping the previous model, if real data is
+   insufficient or single-class). **Test metrics over a mixed split
+   describe seed+real performance, not pure field accuracy**, and the
+   model card says so.
 
-Retrain any time: `POST /api/neural/train` (admin) or offline with
-`npm run train:neural -- dataset.jsonl` (see `scripts/train-neural.ts`).
-Models are versioned (`v1`, `v2`, …), history is kept, and weights +
-samples + action log persist in the database with the rest of the state.
+Retrain any time: `POST /api/neural/train` (admin, optional
+`{"bootstrap":"auto|off|on"}`) or offline with
+`npm run train:neural -- [--no-bootstrap] dataset.jsonl`.
+Models are versioned (`v1`, `v2`, …); the last 5 replaced versions keep
+their weights as **rollback targets**
+(`POST /api/neural/models/:kind/rollback`, reversible). **Drift
+monitoring** (`GET /api/neural/drift`) compares the rolling window of
+scored inputs against each card's training feature baseline (shift in
+training-std units; ≥1.0 drift, ≥0.5 watch, honest insufficient-data
+below 30 scored inputs) and audit-logs drift at most hourly. Weights +
+snapshots + samples + action log persist in the database.
 
 ## API
 
@@ -81,7 +110,11 @@ and other Nova apps integrate.
 |---|---|
 | `GET /api/neural/status` | Engine, policy, model cards, counters |
 | `GET /api/neural/models` | Current + historical model cards with metrics |
-| `POST /api/neural/train` | Retrain all models (admin) |
+| `POST /api/neural/train` | Retrain all models (admin; `bootstrap: auto\|off\|on`) |
+| `GET /api/neural/datasets` / `POST /api/neural/datasets/harvest` | Training-data inventory / harvest real labels (admin) |
+| `GET /api/neural/models/versions` / `POST /api/neural/models/:kind/rollback` | Retained versions / roll back (admin) |
+| `GET /api/neural/drift` | Feature/prediction drift vs training baseline |
+| `GET /api/neural/evaluate` | Known-answer probes (EICAR, known-good server files) — probes, not accuracy |
 | `POST /api/neural/datasets/import` | Import labeled samples (admin) |
 | `POST /api/neural/score/event` | Severity decision for one record |
 | `POST /api/neural/score/file` | Malware verdict for `contentBase64` (server `BODY_LIMIT`, default 2 MB request body; raise it for larger samples) |
@@ -109,6 +142,8 @@ outbound dispatch; severity ≥ 7 keep status `New` and escalate.
 | `NEURAL_ESCALATION_WEBHOOK_URL` | system `webhookUrl` | Dedicated severity 7+ destination |
 | `NEURAL_AUTO_REMEDIATE` | `false` | When `true`, severity 4–6 alerts with malicious signals auto-block the source IP (blacklist add, audited; never deletes/quarantines) |
 | `NEURAL_RETRAIN_AFTER` | `25` | New analyst labels before auto-retrain |
+| `NEURAL_BOOTSTRAP` | `auto` | `off` removes the synthetic seed immediately |
+| `NEURAL_BOOTSTRAP_MIN_REAL_PER_CLASS` | `100` | Real samples/class at which bootstrap fully phases out |
 | `GEMINI_API_KEY` | unset | Optional labelled enrichment only |
 
 ## Honest limits

@@ -12,6 +12,8 @@ import path from 'path';
 import crypto from 'crypto';
 import { checkEnrollmentGate, getAutoIsolatePolicySync, verifyBindingTokenSync } from './masterLicensing';
 import { updateDirectiveFor } from './agentUpdates';
+import { addFeedback } from './neural/engine';
+import { EICAR_SHA256 } from './neural/features';
 
 export interface AgentChannelContext {
   getAgents: () => any[];
@@ -102,7 +104,19 @@ export function handleDetections(ctx: AgentChannelContext, agent: any, detection
       level: d.severity === 'critical' ? 14 : 12,
       ruleId: '91000', rule: `Endpoint AV Detection (${source})`,
       filePath: d.path, sha256: d.sha256 || '', signature: d.signature, engine: d.engine,
+      ...(Array.isArray(d.features) ? { features: d.features } : {}),
     });
+    // Real labeled training sample for the neural engine: measured file
+    // features only (no file content). EICAR is a test file, never training.
+    if (Array.isArray(d.features) && d.sha256 &&
+        String(d.sha256).toLowerCase() !== EICAR_SHA256) {
+      try {
+        addFeedback('malware', d.features.map(Number), 1,
+          /hash-ioc|malwarebazaar/i.test(String(d.engine || ''))
+            ? 'threat-feed-ioc-detection' : 'agent-detection',
+          String(d.sha256), d.signature || '', { deferRetrain: true, silent: true });
+      } catch { /* training intake must never break detection handling */ }
+    }
     created++;
   }
   // Auto-isolate policy (Workstream A): a qualifying critical detection
@@ -163,6 +177,20 @@ function applyScanResult(ctx: AgentChannelContext, agent: any, scan: any) {
     errors: scan.errors || [],
   };
   if (scan.signatures) agent.signatures = scan.signatures;
+  if (Array.isArray(scan.knownGoodSamples)) {
+    // Capped, features-only known-good files from this scan (real benign
+    // training data). Retained on the agent for harvest; deduped by hash.
+    const seen = new Set((agent.knownGoodSamples || []).map((g: any) => g.sha256));
+    agent.knownGoodSamples = [...(agent.knownGoodSamples || []),
+      ...scan.knownGoodSamples.filter((g: any) =>
+        g?.sha256 && Array.isArray(g.features) && !seen.has(g.sha256))].slice(-200);
+    for (const g of agent.knownGoodSamples) {
+      try {
+        addFeedback('malware', g.features.map(Number), 0, 'agent-known-good-scan',
+          String(g.sha256), g.name || '', { deferRetrain: true, silent: true });
+      } catch { /* see above */ }
+    }
+  }
   if (Array.isArray(scan.quarantined)) {
     agent.quarantine = [...(agent.quarantine || []),
       ...scan.quarantined.filter((q: any) => q.id)];

@@ -36,6 +36,9 @@ export interface LabeledSample {
 export interface Metrics {
   n: number; positives: number; negatives: number;
   accuracy: number; precision: number; recall: number; f1: number;
+  /** False-positive rate fp/(fp+tn): the alert-fatigue number. */
+  falsePositiveRate: number; specificity: number;
+  threshold: number;
   auc: number | null; brier: number;
   confusion: { tp: number; fp: number; tn: number; fn: number };
 }
@@ -67,6 +70,9 @@ export function computeMetrics(yTrue: number[], p: number[], threshold = 0.5): M
     n, positives: pos.length, negatives: neg.length,
     accuracy: r4(n ? (tp + tn) / n : 0), precision: r4(precision),
     recall: r4(recall), f1: r4(precision + recall ? (2 * precision * recall) / (precision + recall) : 0),
+    falsePositiveRate: r4(fp + tn ? fp / (fp + tn) : 0),
+    specificity: r4(fp + tn ? tn / (fp + tn) : 0),
+    threshold,
     auc: auc === null ? null : r4(auc), brier: r4(n ? brier / n : 0),
     confusion: { tp, fp, tn, fn },
   };
@@ -261,4 +267,39 @@ export function anomalyScore(forest: IsoForest, x: number[]): number {
   const avg = forest.trees.reduce((acc, t) => acc + pathLength(t, x), 0) / forest.trees.length;
   const c = avgPathC(forest.subsample) || 1;
   return clamp(2 ** (-avg / c));
+}
+
+/** Stratified three-way split: train / validation / test. The validation
+ *  set is used only to pick the decision threshold; the test set is touched
+ *  once, for the reported metrics. Neither is trained on. */
+export function splitTrainValTest(samples: LabeledSample[], seed: number,
+  valFrac = 0.2, testFrac = 0.2) {
+  const rand = rng(seed);
+  const train: LabeledSample[] = []; const validation: LabeledSample[] = []; const test: LabeledSample[] = [];
+  for (const y of [0, 1] as const) {
+    const group = samples.filter((s) => s.y === y);
+    const idx = group.map((_, i) => i);
+    for (let i = idx.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1)); [idx[i], idx[j]] = [idx[j], idx[i]];
+    }
+    const nTest = group.length >= 5 ? Math.max(1, Math.round(group.length * testFrac)) : 0;
+    const nVal = group.length - nTest >= 5 ? Math.max(1, Math.round(group.length * valFrac)) : 0;
+    idx.forEach((g, i) => (i < nTest ? test : i < nTest + nVal ? validation : train).push(group[g]));
+  }
+  return { train, validation, test };
+}
+
+/** Pick the decision threshold on validation data only: highest F1,
+ *  ties broken toward the lower false-positive rate. Falls back to 0.5
+ *  when validation lacks either class. */
+export function selectThreshold(yTrue: number[], p: number[]): number {
+  if (!yTrue.some((y) => y === 1) || !yTrue.some((y) => y === 0)) return 0.5;
+  let best = 0.5, bestF1 = -1, bestFpr = Infinity;
+  for (let t = 0.05; t <= 0.951; t += 0.05) {
+    const m = computeMetrics(yTrue, p, Math.round(t * 100) / 100);
+    if (m.f1 > bestF1 + 1e-9 || (Math.abs(m.f1 - bestF1) <= 1e-9 && m.falsePositiveRate < bestFpr)) {
+      best = m.threshold; bestF1 = m.f1; bestFpr = m.falsePositiveRate;
+    }
+  }
+  return best;
 }

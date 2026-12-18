@@ -7,7 +7,8 @@
 import {
   initNeural, neuralStatus, trainAll, trainAnomaly, scoreEvent, scoreFile,
   escalate, addFeedback, feedbackForAlert, anomalyScan, complianceSuggestion,
-  getNeuralState, logAction, type NeuralContext,
+  getNeuralState, logAction, harvestRealSamples, datasetSummary, driftReport,
+  rollbackModel, modelVersions, evaluationProbes, type NeuralContext,
 } from './engine';
 import { extractFileFeatures, extractEventFeatures } from './features';
 import { CHECK_BY_ID } from '../complianceCatalog';
@@ -49,10 +50,39 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   // datasets (+ real telemetry for the anomaly baseline). Admin only.
   app.post('/api/neural/train', (req: any, res: any) => {
     if (!requireAdmin(req, res)) return;
-    const cards = trainAll();
-    logAction('model.train.requested', { by: req.auth?.email || '' });
+    const bootstrap = ['auto', 'off', 'on'].includes(req.body?.bootstrap)
+      ? req.body.bootstrap : undefined;
+    const cards = trainAll({ bootstrap });
+    logAction('model.train.requested', { by: req.auth?.email || '', bootstrap: bootstrap || 'auto' });
     res.json({ trained: cards, status: neuralStatus() });
   });
+
+  // Training-data inventory + harvest from real data paths (analyst/case
+  // dispositions, agent detections/quarantine, known-good scans).
+  app.get('/api/neural/datasets', (_req: any, res: any) => res.json(datasetSummary()));
+  app.post('/api/neural/datasets/harvest', (req: any, res: any) => {
+    if (!requireAdmin(req, res)) return;
+    const result = harvestRealSamples();
+    res.json({ ...result, dataset: datasetSummary(),
+      note: 'Harvested samples join the next training run. POST /api/neural/train to retrain now.' });
+  });
+
+  // Model versioning: retained snapshots + rollback (admin).
+  app.get('/api/neural/models/versions', (_req: any, res: any) => res.json(modelVersions()));
+  app.post('/api/neural/models/:kind/rollback', (req: any, res: any) => {
+    if (!requireAdmin(req, res)) return;
+    const kind = req.params.kind;
+    if (kind !== 'malware' && kind !== 'triage')
+      return res.status(400).json({ error: 'kind must be malware or triage' });
+    const card = rollbackModel(kind, req.body?.version || undefined);
+    if (!card) return res.status(404).json({
+      error: `No retained snapshot${req.body?.version ? ` ${req.body.version}` : ''} for ${kind}; ` +
+        'snapshots are kept for the last 5 replaced versions.' });
+    res.json({ rolledBackTo: card, versions: modelVersions() });
+  });
+
+  app.get('/api/neural/drift', (_req: any, res: any) => res.json(driftReport()));
+  app.get('/api/neural/evaluate', (_req: any, res: any) => res.json(evaluationProbes()));
 
   // Import a labeled dataset (e.g. a public corpus converted to feature
   // vectors, or labeled files/events). Samples: {kind, label, features[] |

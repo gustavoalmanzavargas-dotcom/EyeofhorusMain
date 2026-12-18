@@ -16,9 +16,11 @@
 // labeled data accumulates; real labeled samples are weighted 5x and
 // progressively replace it. Gemini is optional enrichment only.
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import {
   rng, gaussian, clamp, trainMlp, predictMlp, explainMlp, computeMetrics,
-  splitHoldout, trainIsolationForest, anomalyScore,
+  splitTrainValTest, selectThreshold, trainIsolationForest, anomalyScore,
   type LabeledSample, type MlpModel, type IsoForest, type Metrics,
 } from './ml';
 import {
@@ -33,6 +35,7 @@ export interface NeuralContext {
   getCases(): any[];
   getIpLists(): { blacklist: string[]; whitelist: string[] };
   getThreatHashes(): any[];
+  getAgents?: () => any[];
   getSystemConfig(): any;
   getIntegrations(): any;
   saveState(): Promise<void> | void;
@@ -46,6 +49,11 @@ export function initNeural(c: NeuralContext) { ctx = c; }
 export const neuralEnabled = () => !/^(0|false|no)$/i.test(process.env.NEURAL_ENABLED || 'true');
 const autoRemediateEnabled = () => /^(1|true|yes)$/i.test(process.env.NEURAL_AUTO_REMEDIATE || '');
 const retrainAfter = () => Math.max(1, Number(process.env.NEURAL_RETRAIN_AFTER) || 25);
+/** Real labeled samples per class at which the synthetic bootstrap seed is
+ *  fully phased out (it scales down linearly before that). */
+export const bootstrapMinRealPerClass = () =>
+  Math.max(1, Number(process.env.NEURAL_BOOTSTRAP_MIN_REAL_PER_CLASS) || 100);
+export type BootstrapMode = 'auto' | 'off' | 'on';
 export const escalationWebhookUrl = () =>
   process.env.NEURAL_ESCALATION_WEBHOOK_URL || ctx?.getSystemConfig()?.webhookUrl || '';
 
@@ -53,9 +61,19 @@ interface ModelCard {
   id: string; kind: 'malware' | 'triage' | 'anomaly';
   version: string; trainedAt: string; algorithm: string;
   featureNames: string[];
-  training: { total: number; train: number; holdout: number; bySource: Record<string, number> };
+  training: { total: number; train: number; validation?: number; holdout: number; bySource: Record<string, number> };
+  /** Test-set metrics (the split formerly called holdout; never trained on,
+   *  threshold chosen on the separate validation split). */
   holdoutMetrics: Metrics | null;
+  validationMetrics?: Metrics | null;
   realHoldoutMetrics: Metrics | null;
+  threshold?: number;
+  bootstrap?: { mode: BootstrapMode; perClass: number; included: number;
+    realPerClass: { negative: number; positive: number };
+    phaseOutAtRealPerClass: number; phasedOut: boolean };
+  positiveRate?: number;
+  featureBaseline?: { mean: number[]; std: number[] };
+  rolledBackFrom?: string;
   notes: string;
 }
 interface NeuralState {
@@ -68,18 +86,30 @@ interface NeuralState {
   actions: any[];
   escalations: any[];
   feedbackSinceTrain: number;
+  /** Previous model weights per kind, newest first (rollback targets). */
+  snapshots: { malware: Array<{ card: ModelCard; model: MlpModel }>;
+               triage: Array<{ card: ModelCard; model: MlpModel }> };
+  versionSeq: Record<string, number>;
+  /** Rolling window of scored inputs for drift monitoring (features+score). */
+  driftWindow: { malware: Array<{ x: number[]; p: number; at: string }>;
+                 triage: Array<{ x: number[]; p: number; at: string }> };
+  lastDriftLogAt: Record<string, string>;
   counters: { scored: number; suppressed: number; autoTriaged: number; escalated: number; autoRemediated: number };
 }
 const freshState = (): NeuralState => ({
   models: {}, history: [], samples: [], actions: [], escalations: [],
   feedbackSinceTrain: 0,
+  snapshots: { malware: [], triage: [] }, versionSeq: {},
+  driftWindow: { malware: [], triage: [] }, lastDriftLogAt: {},
   counters: { scored: 0, suppressed: 0, autoTriaged: 0, escalated: 0, autoRemediated: 0 },
 });
 let state: NeuralState = freshState();
 export const getNeuralState = () => state;
 export function setNeuralState(v: any) {
   if (!v || typeof v !== 'object') return;
-  state = { ...freshState(), ...v, counters: { ...freshState().counters, ...(v.counters || {}) } };
+  state = { ...freshState(), ...v, counters: { ...freshState().counters, ...(v.counters || {}) },
+    snapshots: { malware: v.snapshots?.malware || [], triage: v.snapshots?.triage || [] },
+    driftWindow: { malware: v.driftWindow?.malware || [], triage: v.driftWindow?.triage || [] } };
 }
 export function clearNeuralState() { state = freshState(); }
 
@@ -212,50 +242,301 @@ function bySource(samples: LabeledSample[]): Record<string, number> {
   return out;
 }
 
-function trainClassifier(kind: 'malware' | 'triage'): ModelCard {
+function nextVersion(kind: string): string {
+  const cur = state.models[kind as 'malware' | 'triage' | 'anomaly']?.card.version;
+  const curN = cur ? Number(cur.slice(1)) || 0 : 0;
+  const n = Math.max(state.versionSeq[kind] || 0, curN) + 1;
+  state.versionSeq[kind] = n;
+  return `v${n}`;
+}
+
+/** Harvest labeled samples from this deployment's own real data paths.
+ *  Only explicit ground truth becomes a label -- never a model's own guess:
+ *  analyst dispositions on alerts, case dispositions, agent AV detections /
+ *  quarantine entries carrying measured file features, and agent-reported
+ *  known-good scanned files. Threat-feed IOC hashes without a sample are
+ *  counted in datasetSummary() but cannot train a feature model, so no
+ *  features are fabricated for them. Idempotent (dedup by source+ref). */
+export function harvestRealSamples() {
+  const bySource: Record<string, number> = {};
+  let added = 0, updated = 0;
+  const put = (kind: 'malware' | 'triage', x: number[], y: 0 | 1,
+    source: string, ref: string, note = '') => {
+    if (!x?.length || x.some((v) => !Number.isFinite(v))) return;
+    const before = state.samples.length;
+    const r: any = addFeedback(kind, x, y, source, ref, note, { deferRetrain: true, silent: true });
+    if (state.samples.length > before) { added++; bySource[source] = (bySource[source] || 0) + 1; }
+    else if (r.updated) updated++;
+  };
+  const labelOf = (d: any): 0 | 1 | null => {
+    const t = String(d || '').toLowerCase();
+    if (/true.?positive|confirmed|malicious|escalat/.test(t)) return 1;
+    if (/false.?positive|benign|noise|not.?malicious/.test(t)) return 0;
+    return null;
+  };
+  const iocHashes = knownBadHashSet();
+  for (const a of ctx?.getAlerts() || []) {
+    const y = labelOf(a.neuralFeedback?.disposition ?? a.disposition);
+    if (y !== null) put('triage', extractEventFeatures(a, corpusContext()).vector, y,
+      'analyst-disposition', a.id, String(a.neuralFeedback?.disposition ?? a.disposition));
+    if (Array.isArray(a.features) && a.sha256) {
+      const isIoc = iocHashes.has(String(a.sha256).toLowerCase());
+      const isEicar = String(a.sha256).toLowerCase() === EICAR_SHA256;
+      if (!isEicar) put('malware', a.features.map(Number), 1,
+        isIoc ? 'threat-feed-ioc-detection' : 'agent-detection', String(a.sha256),
+        a.signature || '');
+    }
+  }
+  for (const c of ctx?.getCases() || []) {
+    const y = labelOf(c.disposition ?? c.outcome);
+    if (y !== null) put('triage',
+      extractEventFeatures({ ...c, rule: c.title }, corpusContext()).vector, y,
+      'case-disposition', c.id, String(c.disposition ?? c.outcome));
+  }
+  for (const agent of ctx?.getAgents?.() || []) {
+    for (const q of agent.quarantine || []) {
+      if (Array.isArray(q.features) && (q.sha256 || q.id) &&
+          String(q.sha256 || '').toLowerCase() !== EICAR_SHA256)
+        put('malware', q.features.map(Number), 1, 'agent-quarantine-detection',
+          String(q.sha256 || q.id), q.signature || q.reason || '');
+    }
+    for (const g of agent.knownGoodSamples || []) {
+      if (Array.isArray(g.features) && g.sha256)
+        put('malware', g.features.map(Number), 0, 'agent-known-good-scan',
+          String(g.sha256), g.name || '');
+    }
+  }
+  if (added || updated) logAction('dataset.harvest', { added, updated, bySource });
+  return { added, updated, bySource, totalSamples: state.samples.length };
+}
+
+function trainClassifier(kind: 'malware' | 'triage',
+  opts: { bootstrap?: BootstrapMode } = {}): ModelCard {
+  harvestRealSamples();
   const real: LabeledSample[] = state.samples
     .filter((s) => s.kind === kind)
     .map((s) => ({ x: s.x, y: s.y, source: s.source, weight: 5 }));
-  const bootstrap = kind === 'malware' ? bootstrapMalware() : bootstrapTriage();
+  const realPerClass = {
+    negative: real.filter((s) => s.y === 0).length,
+    positive: real.filter((s) => s.y === 1).length,
+  };
+  const minReal = Math.min(realPerClass.negative, realPerClass.positive);
+  const mode: BootstrapMode = opts.bootstrap ||
+    (/^(0|false|no|off)$/i.test(process.env.NEURAL_BOOTSTRAP || '') ? 'off' : 'auto');
+  const phaseOutAt = bootstrapMinRealPerClass();
+  // Synthetic bootstrap is clearly separated and removable: 'off' drops it
+  // immediately; 'auto' scales it linearly to zero as real labeled data
+  // reaches phaseOutAt samples in the smaller class.
+  const perClass = mode === 'off' ? 0
+    : mode === 'on' ? 600
+    : Math.round(600 * Math.max(0, 1 - minReal / phaseOutAt));
+  const bootstrap = perClass > 0
+    ? (kind === 'malware' ? bootstrapMalware(perClass) : bootstrapTriage(perClass)) : [];
   const all = [...bootstrap, ...real];
-  const { train, holdout } = splitHoldout(all, 0.25, kind === 'malware' ? 11 : 22);
+  const version = nextVersion(kind);
+  if (all.length < 10 || !all.some((s) => s.y === 1) || !all.some((s) => s.y === 0)) {
+    const card: ModelCard = {
+      id: uid(`model-${kind}`), kind, version, trainedAt: nowIso(),
+      algorithm: 'MLP — NOT retrained: insufficient labeled data with bootstrap off/phased out',
+      featureNames: [...(kind === 'malware' ? FILE_FEATURES : EVENT_FEATURES)],
+      training: { total: all.length, train: 0, validation: 0, holdout: 0, bySource: bySource(all) },
+      holdoutMetrics: null, validationMetrics: null, realHoldoutMetrics: null,
+      bootstrap: { mode, perClass, included: bootstrap.length, realPerClass,
+        phaseOutAtRealPerClass: phaseOutAt, phasedOut: perClass === 0 },
+      notes: `Only ${real.length} real labeled sample(s) (${realPerClass.negative} negative / ` +
+        `${realPerClass.positive} positive) and bootstrap ${mode === 'off' ? 'disabled' : 'phased out'}; ` +
+        'the previous model (if any) was kept. No model was fabricated from insufficient data.',
+    };
+    state.history.unshift(card);
+    if (state.history.length > 50) state.history.length = 50;
+    logAction('model.train.skipped', { kind, version, reason: card.notes });
+    return card;
+  }
+  // Proper three-way stratified split: train fits weights, validation picks
+  // the decision threshold, test is touched once for reported metrics.
+  const { train, validation, test } = splitTrainValTest(all, kind === 'malware' ? 11 : 22);
   const model = trainMlp(train, { hiddenDim: 12, epochs: 70, seed: kind === 'malware' ? 31 : 47 });
-  const holdoutMetrics = computeMetrics(holdout.map((s) => s.y),
-    holdout.map((s) => predictMlp(model, s.x)));
-  const realHoldout = holdout.filter((s) => s.source !== 'bootstrap-synthetic-seed');
-  const realHoldoutMetrics = realHoldout.length >= 20 &&
-    realHoldout.some((s) => s.y === 1) && realHoldout.some((s) => s.y === 0)
-    ? computeMetrics(realHoldout.map((s) => s.y), realHoldout.map((s) => predictMlp(model, s.x)))
+  const threshold = selectThreshold(validation.map((s) => s.y),
+    validation.map((s) => predictMlp(model, s.x)));
+  const validationMetrics = validation.length
+    ? computeMetrics(validation.map((s) => s.y),
+        validation.map((s) => predictMlp(model, s.x)), threshold) : null;
+  const holdoutMetrics = test.length
+    ? computeMetrics(test.map((s) => s.y), test.map((s) => predictMlp(model, s.x)), threshold)
     : null;
-  const prev = state.models[kind]?.card;
-  const version = `v${(prev ? Number(prev.version.slice(1)) || 0 : 0) + 1}`;
+  const realTest = test.filter((s) => s.source !== 'bootstrap-synthetic-seed');
+  const realHoldoutMetrics = realTest.length >= 20 &&
+    realTest.some((s) => s.y === 1) && realTest.some((s) => s.y === 0)
+    ? computeMetrics(realTest.map((s) => s.y), realTest.map((s) => predictMlp(model, s.x)), threshold)
+    : null;
+  const dim = train[0].x.length;
+  const mean = new Array(dim).fill(0);
+  for (const s of train) for (let i = 0; i < dim; i++) mean[i] += s.x[i] / train.length;
+  const std = new Array(dim).fill(0);
+  for (const s of train) for (let i = 0; i < dim; i++) std[i] += (s.x[i] - mean[i]) ** 2 / train.length;
+  for (let i = 0; i < dim; i++) std[i] = Math.sqrt(std[i]) || 1;
   const card: ModelCard = {
     id: uid(`model-${kind}`), kind, version, trainedAt: nowIso(),
     algorithm: 'MLP (12 hidden tanh units, Adam, L2) — self-hosted, no external ML service',
     featureNames: [...(kind === 'malware' ? FILE_FEATURES : EVENT_FEATURES)],
-    training: { total: all.length, train: train.length, holdout: holdout.length, bySource: bySource(all) },
-    holdoutMetrics, realHoldoutMetrics,
-    notes: real.length
-      ? `Trained on bootstrap seed + ${real.length} real labeled sample(s) weighted 5x. ` +
-        (realHoldoutMetrics ? 'Real-data holdout metrics reported separately.'
-          : 'Not enough real labeled holdout data yet (<20 or single-class) for separate real-data metrics.')
-      : 'Bootstrap model: trained only on the synthetic seed corpus (documented distributions). ' +
-        'Holdout metrics describe seed-corpus performance, NOT field accuracy. ' +
-        'Submit analyst feedback / import labeled datasets and retrain to ground it in real data.',
+    training: { total: all.length, train: train.length, validation: validation.length,
+      holdout: test.length, bySource: bySource(all) },
+    holdoutMetrics, validationMetrics, realHoldoutMetrics, threshold,
+    bootstrap: { mode, perClass, included: bootstrap.length, realPerClass,
+      phaseOutAtRealPerClass: phaseOutAt, phasedOut: perClass === 0 },
+    positiveRate: Math.round((all.filter((s) => s.y === 1).length / all.length) * 10000) / 10000,
+    featureBaseline: { mean, std },
+    notes: (bootstrap.length
+      ? `Includes ${bootstrap.length} synthetic bootstrap seed sample(s) (mode=${mode}, ` +
+        `${perClass}/class; phases out at ${phaseOutAt} real samples in the smaller class, ` +
+        `currently ${minReal}). Test metrics over the mixed test split describe seed+real ` +
+        'performance, not pure field accuracy. '
+      : 'Trained on real labeled data only; synthetic bootstrap fully removed. ') +
+      (real.length
+        ? `${real.length} real labeled sample(s) weighted 5x. ` +
+          (realHoldoutMetrics
+            ? 'Real-data-only test metrics reported separately (realHoldoutMetrics).'
+            : 'Not enough real labeled test data yet (<20 or single-class) for separate real-data metrics.')
+        : 'No real labeled samples yet: metrics describe the synthetic seed corpus only. ' +
+          'Analyst dispositions, agent detections/known-good scans and imported datasets ground it.'),
   };
+  const prev = state.models[kind];
+  if (prev) {
+    state.snapshots[kind].unshift(prev as any);
+    if (state.snapshots[kind].length > 5) state.snapshots[kind].length = 5;
+  }
   state.models[kind] = { card, model } as any;
   state.history.unshift(card);
   if (state.history.length > 50) state.history.length = 50;
-  logAction('model.train', { kind, version, training: card.training, holdoutMetrics });
+  logAction('model.train', { kind, version, training: card.training, threshold,
+    holdoutMetrics, realHoldoutMetrics });
   return card;
+}
+
+/** Roll back to a retained previous model version (weights kept, cap 5).
+ *  The displaced current model becomes a snapshot, so rollback is itself
+ *  reversible. Returns null when no such snapshot exists. */
+export function rollbackModel(kind: 'malware' | 'triage', version?: string) {
+  const snaps = state.snapshots[kind];
+  const idx = version ? snaps.findIndex((s) => s.card.version === version) : 0;
+  if (idx < 0 || !snaps[idx]) return null;
+  const [target] = snaps.splice(idx, 1);
+  const current = state.models[kind];
+  if (current) snaps.unshift(current as any);
+  target.card = { ...target.card, rolledBackFrom: current?.card.version,
+    notes: `${target.card.notes} [Rolled back to this version ${nowIso()}` +
+      `${current ? ` from ${current.card.version}` : ''}.]` };
+  state.models[kind] = target as any;
+  state.history.unshift(target.card);
+  if (state.history.length > 50) state.history.length = 50;
+  logAction('model.rollback', { kind, to: target.card.version, from: current?.card.version || null });
+  return target.card;
+}
+
+export function modelVersions() {
+  return {
+    malware: { current: state.models.malware?.card.version || null,
+      rollbackTargets: state.snapshots.malware.map((s) => s.card.version) },
+    triage: { current: state.models.triage?.card.version || null,
+      rollbackTargets: state.snapshots.triage.map((s) => s.card.version) },
+  };
+}
+
+// --- Drift monitoring ---------------------------------------------------------
+function recordDrift(kind: 'malware' | 'triage', x: number[], p: number) {
+  const w = state.driftWindow[kind];
+  w.push({ x, p, at: nowIso() });
+  if (w.length > 1000) w.splice(0, w.length - 1000);
+}
+
+/** Feature/prediction drift of recently scored inputs vs the training
+ *  baseline on the model card. Shift is in training-std units. Honest
+ *  'insufficient-data' until 30 scored inputs since boot/last clear. */
+export function driftReport() {
+  const report: any = {};
+  for (const kind of ['malware', 'triage'] as const) {
+    const card = state.models[kind]?.card;
+    const w = state.driftWindow[kind];
+    if (!card?.featureBaseline || w.length < 30) {
+      report[kind] = { status: 'insufficient-data', observations: w.length,
+        needed: 30, modelVersion: card?.version || null,
+        note: 'Drift needs >=30 scored inputs against a model with a training baseline.' };
+      continue;
+    }
+    const { mean, std } = card.featureBaseline;
+    const shifts = card.featureNames.map((feature, i) => {
+      const m = w.reduce((a, o) => a + o.x[i], 0) / w.length;
+      return { feature, shiftStd: Math.round(Math.abs(m - mean[i]) / (std[i] || 1) * 1000) / 1000 };
+    }).sort((a, b) => b.shiftStd - a.shiftStd);
+    const maxShift = shifts[0]?.shiftStd || 0;
+    const meanP = w.reduce((a, o) => a + o.p, 0) / w.length;
+    const status = maxShift >= 1 ? 'drift' : maxShift >= 0.5 ? 'watch' : 'stable';
+    report[kind] = { status, observations: w.length, modelVersion: card.version,
+      maxFeatureShiftStd: maxShift, topShiftedFeatures: shifts.slice(0, 5),
+      meanPrediction: Math.round(meanP * 10000) / 10000,
+      trainingPositiveRate: card.positiveRate ?? null,
+      note: 'Shift = |recent mean - training mean| / training std per feature; ' +
+        '>=1.0 drift, >=0.5 watch. Retrain on fresh labeled data when drift persists.' };
+    const last = Date.parse(state.lastDriftLogAt[kind] || '') || 0;
+    if (status === 'drift' && Date.now() - last > 3600_000) {
+      state.lastDriftLogAt[kind] = nowIso();
+      logAction('model.drift', { kind, maxShift, top: shifts.slice(0, 3) });
+    }
+  }
+  return report;
+}
+
+/** Training-data inventory: exactly what is real, what is synthetic, and
+ *  what cannot train a feature model (hash-only IOCs). */
+export function datasetSummary() {
+  const byKindSource: Record<string, Record<string, { total: number; positive: number; negative: number }>> = {};
+  for (const s of state.samples) {
+    byKindSource[s.kind] ||= {};
+    const e = byKindSource[s.kind][s.source] ||= { total: 0, positive: 0, negative: 0 };
+    e.total++; if (s.y === 1) e.positive++; else e.negative++;
+  }
+  return {
+    realSamples: state.samples.length, byKindSource,
+    bootstrap: { policy: 'synthetic seed, separated by source=bootstrap-synthetic-seed; ' +
+        'auto phase-out to zero, or removable immediately with bootstrap=off / NEURAL_BOOTSTRAP=off',
+      phaseOutAtRealPerClass: bootstrapMinRealPerClass(),
+      current: { malware: state.models.malware?.card.bootstrap || null,
+                 triage: state.models.triage?.card.bootstrap || null } },
+    threatFeedIocHashes: (ctx?.getThreatHashes() || []).length,
+    threatFeedNote: 'IOC hashes drive known-bad reputation immediately; they train the ' +
+      'feature model only when an agent detection of that hash carries measured file features ' +
+      '(source=threat-feed-ioc-detection). No features are fabricated for hash-only IOCs.',
+    eicarNote: 'EICAR is a known-answer evaluation probe (verdict test-file), deliberately ' +
+      'not a training sample: it is a text string, not malware.',
+  };
+}
+
+/** Known-answer probes, reported as probes -- not accuracy. EICAR must be
+ *  test-file; this server's own package.json/README are real known-good
+ *  files measured live. */
+export function evaluationProbes() {
+  const eicar = Buffer.from(
+    'X5O!P%@AP[4' + String.fromCharCode(92) + 'PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*', 'ascii');
+  const probes: any[] = [{ name: 'EICAR standard anti-virus test file',
+    expected: 'test-file', result: scoreFile(eicar, 'eicar.com') }];
+  for (const name of ['package.json', 'README.md']) {
+    try {
+      const buf = fs.readFileSync(path.join(process.cwd(), name));
+      probes.push({ name: `known-good server file ${name}`, expected: 'benign',
+        result: scoreFile(buf, name) });
+    } catch { /* file absent in this deployment layout; probe skipped, not faked */ }
+  }
+  return { probes: probes.map((p) => ({ name: p.name, expected: p.expected,
+      verdict: p.result.verdict, pMalicious: p.result.pMalicious,
+      pass: p.result.verdict === p.expected, modelVersion: p.result.modelVersion })),
+    note: 'Known-answer probes only; field accuracy comes from realHoldoutMetrics on the model card.' };
 }
 
 export function trainAnomaly(): ModelCard {
   const events = ctx?.getEvents() || [];
   const alerts = ctx?.getAlerts() || [];
   const entities = entityVectors(events, alerts);
-  const prev = state.models.anomaly?.card;
-  const version = `v${(prev ? Number(prev.version.slice(1)) || 0 : 0) + 1}`;
+  const version = nextVersion('anomaly');
   if (entities.length < 8) {
     const card: ModelCard = {
       id: uid('model-anomaly'), kind: 'anomaly', version, trainedAt: nowIso(),
@@ -287,8 +568,8 @@ export function trainAnomaly(): ModelCard {
   return card;
 }
 
-export function trainAll(): ModelCard[] {
-  const cards = [trainClassifier('malware'), trainClassifier('triage'), trainAnomaly()];
+export function trainAll(opts: { bootstrap?: BootstrapMode } = {}): ModelCard[] {
+  const cards = [trainClassifier('malware', opts), trainClassifier('triage', opts), trainAnomaly()];
   state.feedbackSinceTrain = 0;
   return cards;
 }
@@ -322,6 +603,7 @@ export interface TriageDecision {
   topFeatures: Array<{ feature: string; contribution: number; value: number }>;
   modelVersion: string;
   guardrails: string[];
+  threshold?: number;
 }
 
 /** Severity 1-10 + triage action for any alert/event/ticket record. */
@@ -330,6 +612,7 @@ export function scoreEvent(input: any): TriageDecision {
   const { model, card } = state.models.triage!;
   const { vector, named, signals } = extractEventFeatures(input, corpusContext());
   const p = predictMlp(model, vector);
+  recordDrift('triage', vector, p);
   const level = Number(input.level) ||
     ({ critical: 14, high: 11, medium: 8, low: 4 } as any)[String(input.severity || input.priority || '').toLowerCase()] || 0;
   // Blend model probability with the source level prior, then guardrails.
@@ -364,6 +647,7 @@ export function scoreEvent(input: any): TriageDecision {
     ],
     topFeatures: explainMlp(model, vector, [...EVENT_FEATURES]),
     modelVersion: card.version, guardrails,
+    threshold: card.threshold ?? 0.5,
   };
 }
 
@@ -390,6 +674,7 @@ export function scoreFile(buf: Buffer, filename = ''): FileVerdict {
   const { model, card } = state.models.malware!;
   const feats: FileFeatures = extractFileFeatures(buf, filename, knownBadHashSet());
   let p = predictMlp(model, feats.vector);
+  recordDrift('malware', feats.vector, p);
   const reasons = [`malware model ${card.version} P(malicious)=${p.toFixed(3)} from static features`];
   let verdict: FileVerdict['verdict'];
   let reputation = 'unknown hash (no reputation entry)';
@@ -403,7 +688,10 @@ export function scoreFile(buf: Buffer, filename = ''): FileVerdict {
     p = Math.max(p, 0.99); severity = 9;
     reasons.push('hash reputation: known-bad');
   } else {
-    verdict = p >= 0.8 ? 'malicious' : p >= 0.5 ? 'suspicious' : 'benign';
+    // Bands anchored on the validation-tuned threshold from the model card:
+    // suspicious at/above it, malicious 0.3 above it (capped at 0.95).
+    const t = card.threshold ?? 0.5;
+    verdict = p >= Math.min(0.95, t + 0.3) ? 'malicious' : p >= t ? 'suspicious' : 'benign';
     severity = verdict === 'malicious' ? Math.max(7, Math.round(1 + 9 * p))
       : verdict === 'suspicious' ? 5 : Math.max(1, Math.round(1 + 4 * p));
     if (feats.named.packedIndicators >= 2) reasons.push('packed/obfuscated indicators present');
@@ -523,12 +811,24 @@ export async function escalate(alert: any, decision: TriageDecision, extraContex
 
 // --- Feedback loop ------------------------------------------------------------
 export function addFeedback(kind: 'malware' | 'triage', x: number[], y: 0 | 1,
-  source: string, ref = '', note = '', opts: { deferRetrain?: boolean } = {}) {
+  source: string, ref = '', note = '',
+  opts: { deferRetrain?: boolean; silent?: boolean } = {}) {
+  // Same source+ref re-submitted (e.g. harvest re-run, disposition changed):
+  // update the label in place instead of double-counting one ground truth.
+  if (ref) {
+    const existing = state.samples.find((s) => s.kind === kind && s.source === source && s.ref === ref);
+    if (existing) {
+      const changed = existing.y !== y;
+      existing.y = y; existing.x = x; existing.note = note; existing.at = nowIso();
+      if (changed && !opts.silent) logAction('feedback.updated', { kind, label: y, source, ref });
+      return { sample: existing, retrained: null, updated: changed };
+    }
+  }
   const sample = { id: uid('sample'), kind, x, y, source, at: nowIso(), ref, note };
   state.samples.push(sample);
   if (state.samples.length > 20000) state.samples.splice(0, state.samples.length - 20000);
   state.feedbackSinceTrain++;
-  logAction('feedback.recorded', { kind, label: y, source, ref });
+  if (!opts.silent) logAction('feedback.recorded', { kind, label: y, source, ref });
   let retrained: ModelCard[] | null = null;
   if (!opts.deferRetrain && state.feedbackSinceTrain >= retrainAfter()) {
     retrained = [trainClassifier(kind)];
@@ -641,6 +941,9 @@ export function neuralStatus() {
       autoRetrainAfter: retrainAfter(),
     },
     counters: state.counters,
+    versions: modelVersions(),
+    drift: driftReport(),
+    dataset: datasetSummary(),
     actionsLogged: state.actions.length,
     escalations: state.escalations.length,
   };
