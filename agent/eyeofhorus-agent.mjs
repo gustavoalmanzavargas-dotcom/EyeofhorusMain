@@ -21,8 +21,19 @@
 //     one-time unlock token; attempts are reported to the SOC. Honest
 //     limit: a local root/admin can ultimately kill/remove any userland
 //     agent -- this raises the bar and alarms, it is not kernel protection;
+//   - file-integrity monitoring (FIM): SHA-256 baseline of critical files
+//     (configurable), periodic checks, created/modified/deleted/mode
+//     events shipped to the console (alerts there);
+//   - persistence/foothold inventory (systemd/cron/autostart, Windows
+//     Run keys/scheduled tasks/services/Startup, macOS LaunchAgents/
+//     LaunchDaemons/cron) with transparent heuristic scoring, and
+//     console-ordered foothold quarantine (disable the persistence entry
+//     reversibly + quarantine the executable when it is not a system
+//     binary);
 //   - local status UI on http://127.0.0.1:<statusPort> (protection state,
-//     signature freshness, last scan, scan-now).
+//     signature freshness, last scan, scan-now). Windows ships a tray
+//     (NotifyIcon) script + Start Menu shortcut, macOS a status app +
+//     LaunchAgent notifications; both open the same loopback page.
 //
 // Usage:
 //   eyeofhorus-agent.mjs run [--config path]
@@ -93,6 +104,9 @@ function loadConfig(args) {
     dnsmasqLogPath: cfg.dnsmasqLogPath || process.env.EOH_DNSMASQ_LOG || '',
     signatureIntervalHours: Number(cfg.signatureIntervalHours ?? 6),
     scanPaths: Array.isArray(cfg.scanPaths) && cfg.scanPaths.length ? cfg.scanPaths : defaultScanPaths(),
+    fimPaths: Array.isArray(cfg.fimPaths) && cfg.fimPaths.length ? cfg.fimPaths.map(String) : defaultFimPaths(),
+    fimIntervalSec: Number(cfg.fimIntervalSec ?? 300),
+    persistenceIntervalHours: Number(cfg.persistenceIntervalHours ?? 24),
     statusPort: Number(cfg.statusPort ?? 8917),
     abuseChAuthKey: cfg.abuseChAuthKey || process.env.ABUSE_CH_AUTH_KEY || '',
     // Client binding (pre-bound installer) + update-framework connection.
@@ -136,6 +150,28 @@ function defaultScanPaths() {
   if (IS_WIN) return ['C:\\Users', 'C:\\ProgramData', 'C:\\Windows\\Temp'];
   if (IS_MAC) return ['/Users', '/Applications', '/Library', '/private/tmp'];
   return ['/home', '/root', '/tmp', '/var/tmp', '/opt', '/srv', '/usr/local'];
+}
+function defaultFimPaths() {
+  // Critical system files whose silent change is a classic foothold /
+  // privilege-escalation signal. Directories are expanded one level.
+  // Missing/unreadable entries are reported in FIM status, never faked.
+  if (IS_WIN) {
+    const sys = process.env.SystemRoot || 'C:\\Windows';
+    return [
+      path.join(sys, 'System32', 'drivers', 'etc', 'hosts'),
+      path.join(sys, 'System32', 'drivers', 'etc', 'lmhosts.sam'),
+    ];
+  }
+  if (IS_MAC) return [
+    '/etc/passwd', '/etc/group', '/etc/hosts', '/etc/sudoers',
+    '/etc/ssh/sshd_config', '/Library/LaunchDaemons', '/Library/LaunchAgents',
+    '/etc/pf.conf',
+  ];
+  return [
+    '/etc/passwd', '/etc/group', '/etc/shadow', '/etc/hosts', '/etc/sudoers',
+    '/etc/sudoers.d', '/etc/ssh/sshd_config', '/etc/crontab', '/etc/cron.d',
+    '/etc/ld.so.preload', '/etc/systemd/system',
+  ];
 }
 function stateFile(cfg, name) { return path.join(cfg.stateDir, name); }
 function readJson(file, fallback) {
@@ -201,13 +237,13 @@ async function collectProcesses(limit = 500) {
     try {
       const parsed = JSON.parse(r.stdout || '[]');
       for (const p of Array.isArray(parsed) ? parsed : [parsed])
-        rows.push({ pid: p.ProcessId, name: p.Name || '', path: p.ExecutablePath || '', cmdline: p.CommandLine || '' });
+        rows.push({ pid: p.ProcessId, uid: '', user: '', name: p.Name || '', path: p.ExecutablePath || '', cmdline: p.CommandLine || '' });
     } catch { /* honest empty */ }
   } else {
-    const r = await run('ps', ['-eo', 'pid=,user=,comm=,args='], { timeout: 30000 });
+    const r = await run('ps', ['-eo', 'pid=,uid=,user=,comm=,args='], { timeout: 30000 });
     for (const line of r.stdout.split('\n')) {
-      const m = /^\s*(\d+)\s+(\S+)\s+(\S+)\s*(.*)$/.exec(line);
-      if (m) rows.push({ pid: Number(m[1]), user: m[2], name: path.basename(m[3]), path: m[3], cmdline: m[4] || m[3] });
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s*(.*)$/.exec(line);
+      if (m) rows.push({ pid: Number(m[1]), uid: Number(m[2]), user: m[3], name: path.basename(m[4]), path: m[4], cmdline: m[5] || m[4] });
       if (rows.length >= limit) break;
     }
   }
@@ -330,6 +366,10 @@ function telemetry(cfg) {
     },
     lastScan: lastScan ? { finishedAt: lastScan.finishedAt, detections: lastScan.detections?.length ?? 0, filesScanned: lastScan.filesScanned } : null,
     quarantineCount: Array.isArray(vault) ? vault.length : 0,
+    fim: fimStatus(cfg),
+    persistence: (() => { const r = readJson(stateFile(cfg, 'last-persistence.json'), null);
+      return r ? { scannedAt: r.scannedAt, footholds: r.footholds?.length ?? 0,
+        suspicious: (r.footholds || []).filter((f) => f.status === 'Suspicious').length } : null; })(),
     sca: (() => { const r = readJson(stateFile(cfg, 'last-sca.json'), null);
       return r ? { scannedAt: r.finishedAt, passCount: r.passCount, failCount: r.failCount,
         notAssessedCount: r.notAssessedCount } : null; })(),
@@ -980,10 +1020,16 @@ async function blockIp(cfg, ip) {
     return { blocked: ip, via: 'nftables' };
   }
   if (IS_WIN) {
-    const r = await run('netsh', ['advfirewall', 'firewall', 'add', 'rule',
-      `name=EyeOfHorus-Block-${ip}`, 'dir=out', 'action=block', `remoteip=${ip}`], { timeout: 30000 });
-    if (r.code !== 0) throw new Error(`Windows Firewall block failed: ${(r.stdout + r.stderr).trim().slice(0, 200)}`);
-    return { blocked: ip, via: 'windows-firewall' };
+    for (const dir of ['out', 'in']) {
+      const r = await run('netsh', ['advfirewall', 'firewall', 'add', 'rule',
+        `name=EyeOfHorus-Block-${ip}-${dir}`, `dir=${dir}`, 'action=block',
+        `remoteip=${ip}`, 'enable=yes', 'profile=any'], { timeout: 30000 });
+      if (r.code !== 0) throw new Error(`Windows Firewall block (${dir}) failed: ${(r.stdout + r.stderr).trim().slice(0, 200)}`);
+    }
+    const verify = await run('netsh', ['advfirewall', 'firewall', 'show', 'rule',
+      `name=EyeOfHorus-Block-${ip}-out`], { timeout: 30000 });
+    return { blocked: ip, via: 'windows-firewall', directions: ['in', 'out'],
+      verified: verify.code === 0 && /Enabled:\s*Yes/i.test(verify.stdout) };
   }
   if (IS_MAC) {
     const anchor = '/etc/pf.anchors/eyeofhorus-block';
@@ -993,28 +1039,535 @@ async function blockIp(cfg, ip) {
     catch (e) { throw new Error(`pf block failed writing anchor (needs root): ${e.message}`); }
     const r = await run('pfctl', ['-a', 'eyeofhorus-block', '-f', anchor], { timeout: 15000 });
     if (r.code !== 0) throw new Error(`pfctl block failed: ${(r.stderr || r.error).trim().slice(0, 200)}`);
-    return { blocked: ip, via: 'pf' };
+    await run('pfctl', ['-e'], { timeout: 15000 });
+    const verify = await run('pfctl', ['-a', 'eyeofhorus-block', '-sr'], { timeout: 15000 });
+    return { blocked: ip, via: 'pf', verified: verify.stdout.includes(String(ip)) };
   }
   throw new Error(`IP blocking not supported on ${process.platform}`);
 }
 
+async function unblockIp(cfg, ip) {
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(String(ip)) && !/^[0-9a-fA-F:]+$/.test(String(ip)))
+    throw new Error(`invalid IP address: ${ip}`);
+  if (process.platform === 'linux') {
+    if (!which('nft')) throw new Error('nftables (nft) not installed; cannot remove endpoint block');
+    const fam = String(ip).includes(':') ? 'ip6' : 'ip';
+    let removed = 0;
+    for (const dir of ['output', 'input']) {
+      const field = dir === 'output' ? 'daddr' : 'saddr';
+      const list = await run('nft', ['-a', 'list', 'chain', 'inet', 'eyeofhorus_block', dir], { timeout: 15000 });
+      for (const line of list.stdout.split('\n')) {
+        if (!line.includes(`${fam} ${field} ${ip} drop`)) continue;
+        const handle = /# handle (\d+)/.exec(line)?.[1];
+        if (!handle) continue;
+        const r = await run('nft', ['delete', 'rule', 'inet', 'eyeofhorus_block', dir, 'handle', handle], { timeout: 15000 });
+        if (r.code === 0) removed++;
+      }
+    }
+    return { unblocked: ip, via: 'nftables', rulesRemoved: removed };
+  }
+  if (IS_WIN) {
+    let removed = 0;
+    for (const name of [`EyeOfHorus-Block-${ip}-out`, `EyeOfHorus-Block-${ip}-in`, `EyeOfHorus-Block-${ip}`]) {
+      const r = await run('netsh', ['advfirewall', 'firewall', 'delete', 'rule', `name=${name}`], { timeout: 30000 });
+      if (r.code === 0) removed++;
+    }
+    return { unblocked: ip, via: 'windows-firewall', rulesRemoved: removed };
+  }
+  if (IS_MAC) {
+    const anchor = '/etc/pf.anchors/eyeofhorus-block';
+    let existing = '';
+    try { existing = fs.readFileSync(anchor, 'utf8'); } catch { /* none */ }
+    const kept = existing.split('\n').filter((l) => l && !l.includes(` ${ip}`) && !l.endsWith(String(ip)));
+    try { fs.writeFileSync(anchor, kept.length ? kept.join('\n') + '\n' : ''); }
+    catch (e) { throw new Error(`pf unblock failed writing anchor (needs root): ${e.message}`); }
+    const r = await run('pfctl', ['-a', 'eyeofhorus-block', '-f', anchor], { timeout: 15000 });
+    if (r.code !== 0) throw new Error(`pfctl unblock failed: ${(r.stderr || r.error).trim().slice(0, 200)}`);
+    return { unblocked: ip, via: 'pf', rulesRemaining: kept.length };
+  }
+  throw new Error(`IP unblocking not supported on ${process.platform}`);
+}
+
 // ---------------------------------------------------------------------------
-// Live query: a deliberately small, honest osquery-style subset.
-// Supported tables: processes, packages, services, listening_ports, users,
-// system_info. SELECT cols|* FROM table [WHERE col = 'x' | col IN (...)]
-// [LIMIT n]. Anything else returns an explicit unsupported error.
+// File-integrity monitoring (FIM)
+// Baseline = SHA-256 + size + mode of every configured file (directories
+// expanded one level, capped). First check creates the baseline silently;
+// later checks emit created/modified/deleted/mode-changed events, ship
+// them to the console (kind 'fim'), and re-baseline the changed entry so
+// one change alerts once -- the event itself is kept in the console.
+// Unreadable/missing configured paths are listed in status, never hidden.
 // ---------------------------------------------------------------------------
-async function liveQuery(query) {
+const FIM_MAX_FILES = 2000;
+const FIM_MAX_BYTES = 64 * 1024 * 1024;
+function fimExpandPaths(paths) {
+  const files = [];
+  const missing = [];
+  for (const raw of paths || []) {
+    const p = String(raw);
+    let st;
+    try { st = fs.statSync(p); } catch { missing.push(p); continue; }
+    if (st.isDirectory()) {
+      let names = [];
+      try { names = fs.readdirSync(p).sort(); } catch { missing.push(p); continue; }
+      for (const name of names) {
+        const full = path.join(p, name);
+        try { if (fs.statSync(full).isFile()) files.push(full); } catch { /* raced */ }
+        if (files.length >= FIM_MAX_FILES) break;
+      }
+    } else if (st.isFile()) files.push(p);
+    if (files.length >= FIM_MAX_FILES) break;
+  }
+  return { files: [...new Set(files)], missing };
+}
+async function fimSnapshot(cfg, paths) {
+  const { files, missing } = fimExpandPaths(paths || cfg.fimPaths);
+  const entries = {};
+  const errors = [];
+  for (const file of files) {
+    try {
+      const st = fs.statSync(file);
+      if (st.size > FIM_MAX_BYTES) { errors.push(`${file}: skipped, ${st.size} bytes over FIM cap`); continue; }
+      entries[file] = {
+        sha256: await hashFile(file), size: st.size,
+        mode: IS_WIN ? '' : '0' + (st.mode & 0o7777).toString(8),
+        mtime: st.mtime.toISOString(),
+      };
+    } catch (e) { errors.push(`${file}: ${e.message}`); }
+  }
+  return { entries, missing, errors };
+}
+function fimBaselineFile(cfg) { return stateFile(cfg, 'fim-baseline.json'); }
+function fimStatus(cfg) {
+  const base = readJson(fimBaselineFile(cfg), null);
+  const last = readJson(stateFile(cfg, 'last-fim-check.json'), null);
+  return {
+    configuredPaths: cfg.fimPaths,
+    intervalSec: cfg.fimIntervalSec,
+    baselineAt: base?.createdAt || null,
+    baselineFiles: base ? Object.keys(base.entries || {}).length : 0,
+    lastCheckAt: last?.checkedAt || null,
+    lastEventCount: last?.events?.length ?? null,
+    missing: last?.missing || base?.missing || [],
+    errors: (last?.errors || base?.errors || []).slice(0, 20),
+  };
+}
+async function fimBaseline(cfg, paths) {
+  const snap = await fimSnapshot(cfg, paths);
+  const baseline = { createdAt: new Date().toISOString(), paths: paths || cfg.fimPaths, ...snap };
+  writeJson(fimBaselineFile(cfg), baseline);
+  writeJson(stateFile(cfg, 'last-fim-check.json'),
+    { checkedAt: baseline.createdAt, events: [], missing: snap.missing, errors: snap.errors });
+  return { baselined: Object.keys(snap.entries).length, missing: snap.missing, errors: snap.errors, baselineAt: baseline.createdAt };
+}
+async function fimCheck(cfg, { report = true } = {}) {
+  const base = readJson(fimBaselineFile(cfg), null);
+  if (!base) {
+    const created = await fimBaseline(cfg);
+    return { ...created, events: [], note: 'no baseline existed; baseline created, no events emitted for initial state' };
+  }
+  const snap = await fimSnapshot(cfg);
+  const events = [];
+  const at = new Date().toISOString();
+  const push = (type, file, before, after) => events.push({
+    id: `fim-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+    timestamp: at.replace('T', ' ').substring(0, 19), at,
+    agent: os.hostname(), type, path: file,
+    beforeSha256: before?.sha256 || '', afterSha256: after?.sha256 || '',
+    beforeSize: before?.size ?? null, afterSize: after?.size ?? null,
+    beforeMode: before?.mode || '', afterMode: after?.mode || '',
+    source: 'agent-fim',
+  });
+  for (const [file, after] of Object.entries(snap.entries)) {
+    const before = base.entries?.[file];
+    if (!before) push('Added', file, null, after);
+    else if (before.sha256 !== after.sha256) push('Modified', file, before, after);
+    else if (!IS_WIN && before.mode !== after.mode) push('ModeChanged', file, before, after);
+  }
+  for (const [file, before] of Object.entries(base.entries || {})) {
+    if (!(file in snap.entries) && !snap.errors.some((e) => e.startsWith(`${file}:`)))
+      push('Deleted', file, before, null);
+  }
+  // Re-baseline to current state: one change = one event, not an alert
+  // every interval. The console keeps the event + hashes as evidence.
+  writeJson(fimBaselineFile(cfg),
+    { createdAt: base.createdAt, updatedAt: at, paths: cfg.fimPaths, ...snap });
+  writeJson(stateFile(cfg, 'last-fim-check.json'),
+    { checkedAt: at, events, missing: snap.missing, errors: snap.errors });
+  if (report && events.length && cfg.agentId && cfg.key) {
+    try {
+      await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+        { kind: 'fim', events });
+    } catch (e) {
+      const queue = readJson(stateFile(cfg, 'fim-queue.json'), []);
+      writeJson(stateFile(cfg, 'fim-queue.json'), [...queue, ...events].slice(-500));
+      log(`FIM event ship failed, queued ${events.length}: ${e.message}`);
+    }
+  }
+  return { checkedAt: at, filesChecked: Object.keys(snap.entries).length,
+    events, missing: snap.missing, errors: snap.errors };
+}
+async function flushFimQueue(cfg) {
+  const queue = readJson(stateFile(cfg, 'fim-queue.json'), []);
+  if (!queue.length || !cfg.agentId) return;
+  await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+    { kind: 'fim', events: queue });
+  writeJson(stateFile(cfg, 'fim-queue.json'), []);
+}
+
+// ---------------------------------------------------------------------------
+// Persistence / foothold inventory + quarantine
+// Enumerates real autostart locations per OS. Scoring is transparent:
+// every point comes with a named reason; nothing is labeled malicious on
+// score alone (status is Audited/Suspicious, never "confirmed malware").
+// ---------------------------------------------------------------------------
+function persistenceScore(entry) {
+  const reasons = [];
+  let score = 10;
+  const exe = String(entry.executablePath || '');
+  const cmd = String(entry.command || exe);
+  const low = `${exe} ${cmd}`.toLowerCase();
+  const add = (points, reason) => { score += points; reasons.push(reason); };
+  if (/[\\/]temp[\\/]|[\\/]tmp[\\/]|appdata[\\/]local[\\/]temp|%temp%|\$env:temp/.test(low))
+    add(35, 'executable/command runs from a temp directory');
+  if (/[\\/]downloads[\\/]|[\\/]public[\\/]|programdata/.test(low) && !/eyeofhorus/.test(low))
+    add(20, 'executable in Downloads/Public/ProgramData (user-writable)');
+  if (/\/home\/[^/]+\/|\/users\/[^/]+\/|c:\\users\\/.test(low) && !/eyeofhorus/.test(low))
+    add(15, 'executable under a user home directory');
+  if (/powershell(\.exe)?\s+.*(-enc|-encodedcommand|-windowstyle\s+hidden|-w\s+hidden|-noprofile.*-noninteractive)/.test(low))
+    add(35, 'hidden/encoded PowerShell invocation');
+  if (/frombase64string|downloadstring|invoke-expression|\biex\s*\(|curl[^|]*\|\s*(sh|bash)|wget[^|]*\|\s*(sh|bash)|certutil\s+.*-decode|bitsadmin/.test(low))
+    add(35, 'download-and-execute / decode pattern in command');
+  if (/\.(ps1|vbs|js|jse|hta|bat|cmd|scr|lnk)(\s|"|$)/.test(low) && !/eyeofhorus/.test(low))
+    add(15, 'script/shortcut autostart target');
+  if (exe && !fs.existsSync(exe)) add(10, 'target executable does not exist on disk');
+  if (exe && fs.existsSync(exe)) {
+    try {
+      const ageDays = (Date.now() - fs.statSync(exe).mtimeMs) / 86400000;
+      if (ageDays < 7) add(10, `target modified ${ageDays.toFixed(1)} day(s) ago`);
+    } catch { /* raced */ }
+  }
+  if (/eyeofhorus/.test(low)) { score = Math.min(score, 5); reasons.push('Eyeofhorus agent itself'); }
+  score = Math.max(0, Math.min(100, score));
+  return { threatScore: score, reasons,
+    status: score >= 50 ? 'Suspicious' : 'Audited' };
+}
+function footholdId(agentKey, location, mechanism, executablePath, command) {
+  return 'fh-' + crypto.createHash('sha256')
+    .update(`${agentKey}|${location}|${mechanism}|${executablePath}|${command}`)
+    .digest('hex').slice(0, 24);
+}
+function parseCommandExe(command) {
+  const c = String(command || '').trim();
+  const quoted = /^"([^"]+)"/.exec(c);
+  if (quoted) return quoted[1];
+  const first = c.split(/\s+/)[0] || '';
+  return first.replace(/^['"]|['"]$/g, '');
+}
+async function collectPersistence(cfg) {
+  const out = [];
+  const push = (mechanism, location, command, executablePath) => {
+    const exe = executablePath || parseCommandExe(command);
+    const entry = {
+      agentName: os.hostname(), mechanism, location: String(location).slice(0, 500),
+      command: String(command || '').slice(0, 1000),
+      executablePath: String(exe || '').slice(0, 1000),
+      mitreTechnique: 'T1547 Boot or Logon Autostart Execution',
+    };
+    Object.assign(entry, persistenceScore(entry));
+    entry.id = footholdId(cfg?.agentId || os.hostname(), entry.location,
+      entry.mechanism, entry.executablePath, entry.command);
+    out.push(entry);
+  };
+  const readDir = (dir) => { try { return fs.readdirSync(dir); } catch { return []; } };
+
+  if (process.platform === 'linux') {
+    for (const dir of ['/etc/systemd/system', '/usr/lib/systemd/system',
+      path.join(os.homedir(), '.config/systemd/user')]) {
+      for (const name of readDir(dir)) {
+        if (!name.endsWith('.service')) continue;
+        const file = path.join(dir, name);
+        const text = readText(file) || '';
+        const exec = (/^ExecStart=(.+)$/m.exec(text) || [])[1] || '';
+        // Vendor units in /usr/lib are baseline noise unless they point at
+        // user-writable locations; local/admin units always listed.
+        if (dir === '/usr/lib/systemd/system' &&
+            !/(\/tmp\/|\/home\/|curl|wget|powershell|base64)/.test(exec)) continue;
+        push('systemd service', file, exec.replace(/^[-@+!]+/, ''));
+      }
+    }
+    for (const file of ['/etc/crontab', ...readDir('/etc/cron.d').map((n) => path.join('/etc/cron.d', n)),
+      ...readDir('/var/spool/cron/crontabs').map((n) => path.join('/var/spool/cron/crontabs', n)),
+      ...readDir('/var/spool/cron').map((n) => path.join('/var/spool/cron', n))]) {
+      const text = readText(file);
+      if (!text) continue;
+      for (const line of text.split('\n')) {
+        const t = line.trim();
+        if (!t || t.startsWith('#') || /^[A-Z_]+=/.test(t)) continue;
+        push('cron', file, t);
+      }
+    }
+    for (const dir of ['/etc/xdg/autostart', path.join(os.homedir(), '.config/autostart')]) {
+      for (const name of readDir(dir)) {
+        if (!name.endsWith('.desktop')) continue;
+        const file = path.join(dir, name);
+        const exec = (/^Exec=(.+)$/m.exec(readText(file) || '') || [])[1] || '';
+        if (exec) push('XDG autostart', file, exec);
+      }
+    }
+    const preload = readText('/etc/ld.so.preload');
+    if (preload && preload.trim())
+      push('ld.so.preload', '/etc/ld.so.preload', preload.trim().split('\n')[0]);
+  } else if (IS_MAC) {
+    for (const dir of ['/Library/LaunchDaemons', '/Library/LaunchAgents',
+      path.join(os.homedir(), 'Library/LaunchAgents')]) {
+      for (const name of readDir(dir)) {
+        if (!name.endsWith('.plist')) continue;
+        const file = path.join(dir, name);
+        const text = readText(file) || '';
+        const program = (/<key>Program<\/key>\s*<string>([^<]+)<\/string>/.exec(text) || [])[1] || '';
+        const args = [...text.matchAll(/<string>([^<]+)<\/string>/g)].map((m) => m[1]);
+        const command = program || args.filter((a) => a.startsWith('/')).join(' ');
+        push(dir.includes('Daemons') ? 'launchd daemon' : 'launchd agent', file, command, program || parseCommandExe(command));
+      }
+    }
+    for (const file of ['/etc/crontab', ...readDir('/usr/lib/cron/tabs').map((n) => path.join('/usr/lib/cron/tabs', n))]) {
+      const text = readText(file);
+      if (!text) continue;
+      for (const line of text.split('\n')) {
+        const t = line.trim();
+        if (t && !t.startsWith('#')) push('cron', file, t);
+      }
+    }
+  } else if (IS_WIN) {
+    // One PowerShell round-trip: Run/RunOnce (HKLM+HKCU, incl. WOW6432),
+    // non-Microsoft scheduled tasks, auto-start services whose binary is
+    // outside System32, and Startup-folder items. Read-only.
+    const ps = [
+      "$out=@()",
+      "foreach($k in @('HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce')){",
+      "  if(Test-Path $k){ $p=Get-ItemProperty $k; foreach($prop in $p.PSObject.Properties){ if($prop.Name -notmatch '^PS'){ $out+=@{mechanism='Registry Run key';location=($k+' :: '+$prop.Name);command=[string]$prop.Value} } } }",
+      "}",
+      "try{ Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' } | ForEach-Object { foreach($a in $_.Actions){ $out+=@{mechanism='Scheduled task';location=($_.TaskPath+$_.TaskName);command=(($a.Execute+' '+$a.Arguments).Trim())} } } }catch{}",
+      "try{ Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object { $_.StartMode -eq 'Auto' -and $_.PathName -and $_.PathName -notmatch 'System32|SysWOW64' } | ForEach-Object { $out+=@{mechanism='Windows service (auto, non-System32)';location=('service:'+$_.Name);command=[string]$_.PathName} } }catch{}",
+      "foreach($d in @([Environment]::GetFolderPath('Startup'),[Environment]::GetFolderPath('CommonStartup'))){ if($d -and (Test-Path $d)){ Get-ChildItem $d -File | ForEach-Object { $out+=@{mechanism='Startup folder';location=$_.FullName;command=$_.FullName} } } }",
+      "$out | ConvertTo-Json -Compress -Depth 3",
+    ].join('\n');
+    const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 60000 });
+    try {
+      const parsed = JSON.parse(r.stdout || '[]');
+      for (const e of Array.isArray(parsed) ? parsed : [parsed])
+        if (e?.mechanism) push(e.mechanism, e.location, e.command);
+    } catch {
+      throw new Error(`persistence enumeration failed: ${(r.stderr || r.stdout || r.error).trim().slice(0, 300)}`);
+    }
+  }
+  const scannedAt = new Date().toISOString();
+  const result = { scannedAt, hostname: os.hostname(), footholds: out.slice(0, 1000) };
+  if (cfg) writeJson(stateFile(cfg, 'last-persistence.json'), result);
+  return result;
+}
+function isSystemBinary(p) {
+  const low = String(p || '').toLowerCase();
+  return /^\/usr\/(bin|sbin|lib|libexec)\//.test(low) || /^\/bin\//.test(low) ||
+    /^\/sbin\//.test(low) || low.startsWith('/system/') || low.startsWith('/usr/libexec/') ||
+    /\\windows\\(system32|syswow64|winsxs)\\/.test(low) ||
+    /^(c:\\windows\\(explorer|regedit)\.exe)$/.test(low);
+}
+// Console-ordered foothold quarantine: disable the persistence entry
+// (reversibly -- original content/value returned + kept in state), then
+// quarantine the executable unless it is a system binary or missing.
+// Refuses to touch the agent's own persistence.
+async function footholdQuarantine(cfg, p = {}) {
+  const location = String(p.location || '');
+  const mechanism = String(p.mechanism || '');
+  const command = String(p.command || '');
+  const exe = String(p.executablePath || parseCommandExe(command));
+  if (!location && !exe) throw new Error('foothold location or executablePath required');
+  if (/eyeofhorus/i.test(`${location} ${exe} ${command}`))
+    throw new Error('refusing to quarantine the Eyeofhorus agent itself');
+  const notes = [];
+  let disabled = false;
+  let backup = null;
+  const backupDir = path.join(cfg.stateDir, 'foothold-backups');
+  fs.mkdirSync(backupDir, { recursive: true });
+  const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+  if (IS_WIN) {
+    if (/Registry Run/.test(mechanism) && location.includes(' :: ')) {
+      const [key, valueName] = location.split(' :: ');
+      const ps = `$v=(Get-ItemProperty -Path '${key.replace(/'/g, "''")}' -Name '${valueName.replace(/'/g, "''")}' -ErrorAction Stop).'${valueName.replace(/'/g, "''")}'; ` +
+        `Remove-ItemProperty -Path '${key.replace(/'/g, "''")}' -Name '${valueName.replace(/'/g, "''")}' -ErrorAction Stop; $v`;
+      const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 30000 });
+      if (r.code !== 0) throw new Error(`registry Run removal failed: ${(r.stderr || r.error).trim().slice(0, 300)}`);
+      backup = { kind: 'registry-value', key, valueName, value: r.stdout.trim() };
+      disabled = true; notes.push(`removed registry value ${key} :: ${valueName} (value backed up)`);
+    } else if (/Scheduled task/.test(mechanism)) {
+      const taskName = location.split('\\').filter(Boolean).pop() || location;
+      const taskPath = location.slice(0, location.length - taskName.length) || '\\';
+      const ps = `Disable-ScheduledTask -TaskName '${taskName.replace(/'/g, "''")}' -TaskPath '${taskPath.replace(/'/g, "''")}' -ErrorAction Stop | Out-Null; 'disabled'`;
+      const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 30000 });
+      if (r.code !== 0) throw new Error(`scheduled task disable failed: ${(r.stderr || r.error).trim().slice(0, 300)}`);
+      backup = { kind: 'scheduled-task', taskPath, taskName, note: 'task disabled, not deleted; re-enable with Enable-ScheduledTask' };
+      disabled = true; notes.push(`disabled scheduled task ${location}`);
+    } else if (/Windows service/.test(mechanism) && location.startsWith('service:')) {
+      const name = location.slice('service:'.length);
+      const r = await run('sc.exe', ['config', name, 'start=', 'disabled'], { timeout: 30000 });
+      if (r.code !== 0) throw new Error(`service disable failed: ${(r.stdout + r.stderr).trim().slice(0, 300)}`);
+      await run('sc.exe', ['stop', name], { timeout: 30000 });
+      backup = { kind: 'windows-service', name, note: 'start mode set to disabled and stop requested; re-enable with sc.exe config <name> start= auto' };
+      disabled = true; notes.push(`disabled service ${name}`);
+    } else if (location && fs.existsSync(location) && fs.statSync(location).isFile()) {
+      const dest = path.join(backupDir, `${stamp}-${path.basename(location)}`);
+      fs.renameSync(location, dest);
+      backup = { kind: 'moved-file', from: location, to: dest };
+      disabled = true; notes.push(`moved ${location} to foothold backup`);
+    }
+  } else if (location && fs.existsSync(location) && fs.statSync(location).isFile()) {
+    if (/cron/.test(mechanism) && command) {
+      // Remove only the matching line; keep a full-file backup.
+      const original = readText(location) || '';
+      const lines = original.split('\n');
+      const kept = lines.filter((l) => l.trim() !== command.trim());
+      if (kept.length === lines.length)
+        throw new Error(`cron line not found verbatim in ${location}; refusing to guess`);
+      const dest = path.join(backupDir, `${stamp}-${path.basename(location)}.bak`);
+      fs.writeFileSync(dest, original, { mode: 0o600 });
+      fs.writeFileSync(location, kept.join('\n'));
+      backup = { kind: 'cron-file-backup', from: location, to: dest, removedLine: command };
+      disabled = true; notes.push(`removed cron line from ${location} (backup kept)`);
+    } else if (/ld\.so\.preload/.test(mechanism)) {
+      const dest = path.join(backupDir, `${stamp}-ld.so.preload.bak`);
+      fs.copyFileSync(location, dest);
+      fs.writeFileSync(location, '');
+      backup = { kind: 'moved-file', from: location, to: dest };
+      disabled = true; notes.push('cleared /etc/ld.so.preload (backup kept)');
+    } else {
+      // systemd unit / XDG autostart / launchd plist: move out of the
+      // autostart directory (reversible), then tell the service manager.
+      const dest = path.join(backupDir, `${stamp}-${path.basename(location)}`);
+      try { fs.renameSync(location, dest); }
+      catch { fs.copyFileSync(location, dest); fs.unlinkSync(location); }
+      backup = { kind: 'moved-file', from: location, to: dest };
+      disabled = true; notes.push(`moved ${location} to foothold backup`);
+      if (/systemd/.test(mechanism) && which('systemctl')) {
+        await run('systemctl', ['daemon-reload'], { timeout: 15000 });
+        const unit = path.basename(location);
+        await run('systemctl', ['stop', unit], { timeout: 15000 });
+        notes.push(`systemctl daemon-reload + stop ${unit} requested`);
+      }
+      if (/launchd/.test(mechanism) && which('launchctl')) {
+        const label = path.basename(location).replace(/\.plist$/, '');
+        const domain = location.includes('LaunchDaemons') ? 'system' : `gui/${process.getuid ? process.getuid() : 501}`;
+        await run('launchctl', ['bootout', `${domain}/${label}`], { timeout: 15000 });
+        notes.push(`launchctl bootout ${domain}/${label} requested`);
+      }
+    }
+  }
+  if (backup) writeJson(path.join(backupDir, `${stamp}.json`),
+    { at: new Date().toISOString(), location, mechanism, command, executablePath: exe, backup });
+
+  let quarantined = null;
+  let quarantineSkipped = '';
+  if (!exe) quarantineSkipped = 'no executable path recorded';
+  else if (isSystemBinary(exe)) quarantineSkipped = `system binary not quarantined: ${exe} (persistence entry disabled only)`;
+  else if (!fs.existsSync(exe) || !fs.statSync(exe).isFile()) quarantineSkipped = `executable not present on disk: ${exe}`;
+  else if (path.resolve(exe) === path.resolve(location) && disabled && backup?.kind === 'moved-file')
+    quarantineSkipped = 'persistence file itself already moved to backup';
+  else quarantined = await quarantineFile(cfg, exe, `foothold quarantine: ${mechanism} at ${location}`);
+  if (!disabled && !quarantined)
+    throw new Error(`foothold quarantine did nothing: persistence entry not disabled (${location || 'no location'}) and ${quarantineSkipped}`);
+  return { footholdId: p.footholdId || p.id || '', location, mechanism,
+    executablePath: exe, disabled, backup, quarantined,
+    quarantineSkipped: quarantineSkipped || null, notes,
+    quarantinedAt: new Date().toISOString() };
+}
+
+// ---------------------------------------------------------------------------
+// Live query: an honest osquery-style subset, expanded in phase 3.
+// Tables: processes, packages, services, listening_ports,
+//   network_connections (alias process_open_sockets), users, system_info,
+//   interfaces, routes, mounts, logged_in_users, persistence
+//   (alias startup_items), scheduled_tasks, quarantine, fim_status,
+//   fim_events, hash + file (require WHERE path = '...'), shadow_copies
+//   (Windows VSS; explicit unsupported elsewhere), dns_cache (Windows).
+// Grammar: SELECT cols|*|COUNT(*) FROM table
+//   [WHERE col op value [AND col op value ...]]
+//   [ORDER BY col [ASC|DESC]] [LIMIT n] [OFFSET n]
+//   op: = != <> > >= < <= LIKE IN (...)   (LIKE: % and _ wildcards)
+// Unknown tables/columns/operators return explicit unsupported errors.
+// ---------------------------------------------------------------------------
+const LIVE_QUERY_TABLES = ['processes', 'packages', 'services', 'listening_ports',
+  'network_connections', 'process_open_sockets', 'users', 'system_info',
+  'interfaces', 'routes', 'mounts', 'logged_in_users', 'persistence',
+  'startup_items', 'scheduled_tasks', 'quarantine', 'fim_status', 'fim_events',
+  'hash', 'file', 'shadow_copies', 'dns_cache'];
+async function collectNetworkConnections(limit = 1000) {
+  const rows = [];
+  if (IS_WIN) {
+    const r = await run('powershell', ['-NoProfile', '-Command',
+      'Get-NetTCPConnection | Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess | ConvertTo-Json -Compress'],
+      { timeout: 30000 });
+    try {
+      const parsed = JSON.parse(r.stdout || '[]');
+      for (const c of Array.isArray(parsed) ? parsed : [parsed])
+        rows.push({ protocol: 'tcp', local_address: c.LocalAddress, local_port: c.LocalPort,
+          remote_address: c.RemoteAddress, remote_port: c.RemotePort,
+          state: String(c.State), pid: c.OwningProcess });
+    } catch { /* honest empty */ }
+  } else if (which('ss')) {
+    const r = await run('ss', ['-tunap'], { timeout: 30000 });
+    for (const l of r.stdout.split('\n').slice(1)) {
+      const parts = l.trim().split(/\s+/);
+      if (parts.length < 6) continue;
+      const splitAddr = (a) => {
+        const i = a.lastIndexOf(':');
+        return i > 0 ? [a.slice(0, i).replace(/^\[|\]$/g, ''), Number(a.slice(i + 1)) || a.slice(i + 1)] : [a, ''];
+      };
+      const [la, lp] = splitAddr(parts[4]); const [ra, rp] = splitAddr(parts[5]);
+      const pidM = /pid=(\d+)/.exec(parts.slice(6).join(' '));
+      rows.push({ protocol: parts[0], state: parts[1], local_address: la, local_port: lp,
+        remote_address: ra, remote_port: rp, pid: pidM ? Number(pidM[1]) : '',
+        process: (parts[6] || '').slice(0, 120) });
+      if (rows.length >= limit) break;
+    }
+  } else if (IS_MAC && which('netstat')) {
+    const r = await run('netstat', ['-anv', '-p', 'tcp'], { timeout: 30000 });
+    for (const l of r.stdout.split('\n')) {
+      const parts = l.trim().split(/\s+/);
+      if (!/^tcp/.test(parts[0] || '') || parts.length < 6) continue;
+      rows.push({ protocol: parts[0], local_address: parts[3], remote_address: parts[4],
+        state: parts[5], pid: parts[8] ? Number(parts[8]) || '' : '' });
+      if (rows.length >= limit) break;
+    }
+  }
+  return rows.slice(0, limit);
+}
+async function liveQuery(query, cfg) {
   const sql = String(query || '').trim().replace(/;+\s*$/, '');
-  const m = /^SELECT\s+(.+?)\s+FROM\s+(\w+)(?:\s+WHERE\s+(.+?))?(?:\s+LIMIT\s+(\d+))?$/i.exec(sql);
-  if (!m) throw new Error('unsupported query: expected SELECT <cols> FROM <table> [WHERE col = value | col IN (...)] [LIMIT n]');
-  const [, colsRaw, table, whereRaw, limitRaw] = m;
+  const m = /^SELECT\s+(.+?)\s+FROM\s+(\w+)(?:\s+WHERE\s+(.+?))?(?:\s+ORDER\s+BY\s+(\w+)(?:\s+(ASC|DESC))?)?(?:\s+LIMIT\s+(\d+))?(?:\s+OFFSET\s+(\d+))?$/i.exec(sql);
+  if (!m) throw new Error('unsupported query: expected SELECT <cols|*|COUNT(*)> FROM <table> [WHERE col op value [AND ...]] [ORDER BY col] [LIMIT n] [OFFSET n]');
+  const [, colsRaw, tableRaw, whereRaw, orderCol, orderDir, limitRaw, offsetRaw] = m;
+  const table = tableRaw.toLowerCase();
+  // WHERE is parsed first: hash/file need the path before collecting.
+  const conditions = [];
+  if (whereRaw) {
+    for (const part of whereRaw.split(/\s+AND\s+/i)) {
+      const wm = /^(\w+)\s+(IN|LIKE|!=|<>|>=|<=|=|>|<)\s+(.+)$/i.exec(part.trim());
+      if (!wm) throw new Error(`unsupported WHERE condition: ${part.trim()} (supported: =, !=, <>, >, >=, <, <=, LIKE, IN (...), joined by AND)`);
+      conditions.push({ col: wm[1], op: wm[2].toUpperCase(), valRaw: wm[3].trim() });
+    }
+  }
+  const unquote = (s) => s.trim().replace(/^['"]|['"]$/g, '');
+  const pathCond = conditions.find((c) => c.col === 'path' && c.op === '=');
   let rows;
-  switch (table.toLowerCase()) {
+  let note = '';
+  switch (table) {
     case 'processes': rows = await collectProcesses(1000); break;
     case 'packages': rows = await collectPackages(5000); break;
     case 'services': rows = await collectServices(1000); break;
     case 'listening_ports': rows = await collectListeningPorts(1000); break;
+    case 'network_connections': case 'process_open_sockets':
+      rows = await collectNetworkConnections(1000); break;
     case 'users': {
       rows = [];
       if (!IS_WIN && fs.existsSync('/etc/passwd')) {
@@ -1029,35 +1582,227 @@ async function liveQuery(query) {
           const parsed = JSON.parse(r.stdout || '[]');
           rows = (Array.isArray(parsed) ? parsed : [parsed]).map((u) => ({ name: u.Name, enabled: !!u.Enabled, lastLogon: u.LastLogon || '' }));
         } catch { rows = []; }
+      } else if (IS_MAC && which('dscl')) {
+        const r = await run('dscl', ['.', '-list', '/Users'], { timeout: 30000 });
+        rows = r.stdout.split('\n').filter(Boolean).map((name) => ({ name: name.trim() }));
       }
       break;
     }
     case 'system_info':
       rows = [{ hostname: os.hostname(), os: osPretty(), arch: os.arch(), agent_version: AGENT_VERSION,
         uptime_sec: Math.round(os.uptime()), ip: primaryIp(), cpu_cores: os.cpus().length,
-        total_mem_gb: Number((os.totalmem() / 1073741824).toFixed(1)) }];
+        total_mem_gb: Number((os.totalmem() / 1073741824).toFixed(1)),
+        platform: process.platform, node_version: process.versions.node }];
       break;
-    default:
-      throw new Error(`unsupported table '${table}'; supported: processes, packages, services, listening_ports, users, system_info`);
-  }
-  if (whereRaw) {
-    const wm = /^(\w+)\s+(IN|=|!=|<>)\s+(.+)$/i.exec(whereRaw.trim());
-    if (!wm) throw new Error(`unsupported WHERE clause: ${whereRaw}`);
-    const [, col, op, valRaw] = wm;
-    const unquote = (s) => s.trim().replace(/^['"]|['"]$/g, '');
-    if (/^IN$/i.test(op)) {
-      const vals = valRaw.replace(/^\(|\)$/g, '').split(',').map(unquote);
-      rows = rows.filter((r) => vals.includes(String(r[col] ?? '')));
-    } else {
-      const v = unquote(valRaw);
-      rows = rows.filter((r) => op === '=' ? String(r[col] ?? '') === v : String(r[col] ?? '') !== v);
+    case 'interfaces': {
+      rows = [];
+      for (const [name, ifaces] of Object.entries(os.networkInterfaces()))
+        for (const i of ifaces || [])
+          rows.push({ interface: name, family: i.family, address: i.address,
+            netmask: i.netmask, mac: i.mac, internal: !!i.internal, cidr: i.cidr || '' });
+      break;
     }
+    case 'routes': {
+      rows = [];
+      if (process.platform === 'linux' && which('ip')) {
+        const r = await run('ip', ['route', 'show'], { timeout: 15000 });
+        rows = r.stdout.split('\n').filter(Boolean).map((line) => ({ route: line.trim() }));
+      } else if (IS_MAC && which('netstat')) {
+        const r = await run('netstat', ['-rn'], { timeout: 15000 });
+        rows = r.stdout.split('\n').slice(4).filter((l) => l.trim())
+          .map((line) => ({ route: line.trim() }));
+      } else if (IS_WIN) {
+        const r = await run('powershell', ['-NoProfile', '-Command',
+          'Get-NetRoute | Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric | ConvertTo-Json -Compress'],
+          { timeout: 30000 });
+        try {
+          const parsed = JSON.parse(r.stdout || '[]');
+          rows = (Array.isArray(parsed) ? parsed : [parsed]).map((x) => ({
+            route: `${x.DestinationPrefix} via ${x.NextHop} dev ${x.InterfaceAlias} metric ${x.RouteMetric}` }));
+        } catch { rows = []; }
+      } else note = 'no route tooling found on this host (ip/netstat/Get-NetRoute)';
+      break;
+    }
+    case 'mounts': {
+      rows = [];
+      if (!IS_WIN && fs.existsSync('/proc/mounts')) {
+        for (const l of fs.readFileSync('/proc/mounts', 'utf8').split('\n')) {
+          const [device, mountpoint, fstype, options] = l.split(/\s+/);
+          if (device) rows.push({ device, mountpoint, fstype, options: (options || '').slice(0, 200) });
+        }
+      } else if (IS_MAC && which('mount')) {
+        const r = await run('mount', [], { timeout: 15000 });
+        rows = r.stdout.split('\n').filter(Boolean).map((line) => ({ mount: line.trim() }));
+      } else if (IS_WIN) {
+        const r = await run('powershell', ['-NoProfile', '-Command',
+          'Get-PSDrive -PSProvider FileSystem | Select-Object Name,Root,Used,Free | ConvertTo-Json -Compress'],
+          { timeout: 30000 });
+        try {
+          const parsed = JSON.parse(r.stdout || '[]');
+          rows = (Array.isArray(parsed) ? parsed : [parsed]).map((d) => ({
+            device: d.Name, mountpoint: d.Root, used_bytes: d.Used ?? '', free_bytes: d.Free ?? '' }));
+        } catch { rows = []; }
+      }
+      break;
+    }
+    case 'logged_in_users': {
+      rows = [];
+      if (!IS_WIN && which('who')) {
+        const r = await run('who', [], { timeout: 15000 });
+        rows = r.stdout.split('\n').filter(Boolean).map((line) => {
+          const parts = line.trim().split(/\s+/);
+          return { user: parts[0] || '', tty: parts[1] || '', since: `${parts[2] || ''} ${parts[3] || ''}`.trim(), raw: line.trim() };
+        });
+      } else if (IS_WIN) {
+        const r = await run('quser', [], { timeout: 15000 });
+        rows = r.stdout.split('\n').slice(1).filter((l) => l.trim())
+          .map((line) => ({ raw: line.trim() }));
+        if (r.code !== 0) note = `quser unavailable: ${(r.stderr || r.error).trim().slice(0, 160)}`;
+      }
+      break;
+    }
+    case 'persistence': case 'startup_items': {
+      const res = await collectPersistence(cfg);
+      rows = res.footholds.map((f) => ({ mechanism: f.mechanism, location: f.location,
+        command: f.command, executable_path: f.executablePath, threat_score: f.threatScore,
+        status: f.status, reasons: f.reasons.join('; ') }));
+      break;
+    }
+    case 'scheduled_tasks': {
+      if (IS_WIN) {
+        const r = await run('powershell', ['-NoProfile', '-Command',
+          'Get-ScheduledTask | ForEach-Object { $t=$_; foreach($a in $t.Actions){ @{name=$t.TaskName;path=$t.TaskPath;state=[string]$t.State;execute=$a.Execute;arguments=$a.Arguments} } } | ConvertTo-Json -Compress'],
+          { timeout: 60000 });
+        try {
+          const parsed = JSON.parse(r.stdout || '[]');
+          rows = Array.isArray(parsed) ? parsed : [parsed];
+        } catch { rows = []; }
+      } else {
+        const res = await collectPersistence(cfg);
+        rows = res.footholds.filter((f) => /cron|launchd|systemd/.test(f.mechanism))
+          .map((f) => ({ name: path.basename(f.location), path: f.location,
+            mechanism: f.mechanism, execute: f.command, threat_score: f.threatScore }));
+        note = 'non-Windows: cron + launchd/systemd autostart entries (no Task Scheduler equivalent)';
+      }
+      break;
+    }
+    case 'quarantine':
+      rows = cfg ? vaultList(cfg).map((q) => ({ id: q.id, original_path: q.originalPath,
+        sha256: q.sha256, reason: q.reason, quarantined_at: q.quarantinedAt })) : [];
+      break;
+    case 'fim_status':
+      rows = cfg ? [fimStatus(cfg)].map((s) => ({ baseline_at: s.baselineAt || '',
+        baseline_files: s.baselineFiles, last_check_at: s.lastCheckAt || '',
+        last_event_count: s.lastEventCount ?? '', interval_sec: s.intervalSec,
+        configured_paths: s.configuredPaths.join('; '), missing: s.missing.join('; ') })) : [];
+      break;
+    case 'fim_events': {
+      const last = cfg ? readJson(stateFile(cfg, 'last-fim-check.json'), null) : null;
+      rows = (last?.events || []).map((e) => ({ timestamp: e.timestamp, type: e.type,
+        path: e.path, before_sha256: e.beforeSha256, after_sha256: e.afterSha256 }));
+      note = 'events from the most recent FIM check on this agent; full history is in the console FIM view';
+      break;
+    }
+    case 'hash': case 'file': {
+      if (!pathCond) throw new Error(`${table} table requires WHERE path = '<absolute path>'`);
+      const file = unquote(pathCond.valRaw);
+      const st = fs.statSync(file); // throws honestly when missing
+      rows = [{ path: path.resolve(file), size: st.size,
+        mode: IS_WIN ? '' : '0' + (st.mode & 0o7777).toString(8),
+        mtime: st.mtime.toISOString(), is_file: st.isFile(),
+        sha256: st.isFile() && st.size <= 512 * 1024 * 1024 ? await hashFile(file) : '' }];
+      break;
+    }
+    case 'shadow_copies': {
+      if (!IS_WIN) throw new Error('shadow_copies is Windows VSS only; this host has no Volume Shadow Copy service');
+      const r = await run('vssadmin', ['list', 'shadows'], { timeout: 60000 });
+      if (r.code !== 0) throw new Error(`vssadmin list shadows failed (needs Administrator): ${(r.stdout + r.stderr).trim().slice(0, 300)}`);
+      rows = [];
+      let cur = null;
+      for (const line of r.stdout.split('\n')) {
+        const idM = /Shadow Copy ID:\s*(\{[^}]+\})/.exec(line);
+        if (idM) { cur = { shadow_copy_id: idM[1] }; rows.push(cur); continue; }
+        if (!cur) continue;
+        const volM = /Original Volume:\s*(.+)/.exec(line);
+        if (volM) cur.original_volume = volM[1].trim();
+        const timeM = /creation time:\s*(.+)/i.exec(line);
+        if (timeM) cur.creation_time = timeM[1].trim();
+      }
+      break;
+    }
+    case 'dns_cache': {
+      if (!IS_WIN) throw new Error('dns_cache is implemented via Get-DnsClientCache on Windows only; no equivalent cache API is read on this OS');
+      const r = await run('powershell', ['-NoProfile', '-Command',
+        'Get-DnsClientCache | Select-Object Entry,RecordName,RecordType,Data,TimeToLive | ConvertTo-Json -Compress'],
+        { timeout: 30000 });
+      try {
+        const parsed = JSON.parse(r.stdout || '[]');
+        rows = (Array.isArray(parsed) ? parsed : [parsed]).map((d) => ({
+          entry: d.Entry, record_name: d.RecordName, record_type: d.RecordType,
+          data: d.Data, ttl: d.TimeToLive }));
+      } catch { rows = []; }
+      break;
+    }
+    default:
+      throw new Error(`unsupported table '${table}'; supported: ${LIVE_QUERY_TABLES.join(', ')}`);
   }
-  const cols = colsRaw.trim() === '*' ? null : colsRaw.split(',').map((c) => c.trim().split(/\s+/)[0]);
-  if (cols) rows = rows.map((r) => Object.fromEntries(cols.map((c) => [c, r[c] ?? ''])));
+  const likeToRegExp = (pattern) => new RegExp('^' + pattern
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$', 'i');
+  for (const { col, op, valRaw } of conditions) {
+    if (rows.length && !(col in rows[0]) && !rows.some((r) => col in r))
+      throw new Error(`unknown column '${col}' for table ${table}; available: ${Object.keys(rows[0]).join(', ')}`);
+    rows = rows.filter((r) => {
+      const cell = r[col] ?? '';
+      if (op === 'IN') {
+        const vals = valRaw.replace(/^\(|\)$/g, '').split(',').map(unquote);
+        return vals.includes(String(cell));
+      }
+      const v = unquote(valRaw);
+      if (op === 'LIKE') return likeToRegExp(v).test(String(cell));
+      const numCell = Number(cell); const numVal = Number(v);
+      const numeric = cell !== '' && v !== '' && Number.isFinite(numCell) && Number.isFinite(numVal);
+      const a = numeric ? numCell : String(cell); const b = numeric ? numVal : v;
+      switch (op) {
+        case '=': return String(cell) === v;
+        case '!=': case '<>': return String(cell) !== v;
+        case '>': return a > b;
+        case '>=': return a >= b;
+        case '<': return a < b;
+        case '<=': return a <= b;
+        default: return false;
+      }
+    });
+  }
+  if (orderCol) {
+    if (rows.length && !rows.some((r) => orderCol in r))
+      throw new Error(`unknown ORDER BY column '${orderCol}' for table ${table}; available: ${Object.keys(rows[0]).join(', ')}`);
+    const dir = /^DESC$/i.test(orderDir || '') ? -1 : 1;
+    rows = [...rows].sort((x, y) => {
+      const a = x[orderCol] ?? ''; const b = y[orderCol] ?? '';
+      const na = Number(a); const nb = Number(b);
+      const cmp = Number.isFinite(na) && Number.isFinite(nb) && a !== '' && b !== ''
+        ? na - nb : String(a).localeCompare(String(b));
+      return cmp * dir;
+    });
+  }
+  const totalRows = rows.length;
+  const offset = Math.min(Number(offsetRaw || 0), 100000);
   const limit = Math.min(Number(limitRaw || 500), 5000);
-  return { table: table.toLowerCase(), rows: rows.slice(0, limit), totalRows: rows.length };
+  if (/^COUNT\(\*\)$/i.test(colsRaw.trim()))
+    return { table, rows: [{ count: totalRows }], totalRows, ...(note ? { note } : {}) };
+  const cols = colsRaw.trim() === '*' ? null
+    : colsRaw.split(',').map((c) => c.trim().split(/\s+/)[0]);
+  if (cols && rows.length) {
+    for (const c of cols)
+      if (!rows.some((r) => c in r))
+        throw new Error(`unknown column '${c}' for table ${table}; available: ${Object.keys(rows[0]).join(', ')}`);
+  }
+  const page = rows.slice(offset, offset + limit);
+  return { table,
+    rows: cols ? page.map((r) => Object.fromEntries(cols.map((c) => [c, r[c] ?? '']))) : page,
+    totalRows, ...(note ? { note } : {}) };
 }
+
 
 // ---------------------------------------------------------------------------
 // SCA / CIS-style hardening assessment (evidence-based, honest NOT_ASSESSED)
@@ -1735,11 +2480,33 @@ async function performUninstall(cfg) {
     const r = await run('launchctl', ['bootout', 'system/com.eyeofhorus.agent'], { timeout: 30000 });
     notes.push(`launchctl bootout: exit ${r.code}`);
     try { fs.unlinkSync('/Library/LaunchDaemons/com.eyeofhorus.agent.plist'); } catch { /* not installed */ }
+    // Tray/status presence + pf anchors created by the agent.
+    const uid = process.getuid ? process.getuid() : 501;
+    await run('launchctl', ['bootout', `gui/${uid}/com.eyeofhorus.agent.tray`], { timeout: 15000 });
+    for (const f of ['/Library/LaunchAgents/com.eyeofhorus.agent.tray.plist',
+      '/etc/pf.anchors/eyeofhorus', '/etc/pf.anchors/eyeofhorus-block']) {
+      try { fs.unlinkSync(f); notes.push(`removed ${f}`); } catch { /* not installed */ }
+    }
+    try { fs.rmSync('/Applications/EyeOfHorus Status.app', { recursive: true, force: true }); } catch { /* not installed */ }
+    if (which('pfctl')) {
+      await run('pfctl', ['-a', 'eyeofhorus', '-F', 'all'], { timeout: 15000 });
+      await run('pfctl', ['-a', 'eyeofhorus-block', '-F', 'all'], { timeout: 15000 });
+    }
   }
   if (IS_WIN) {
     await run('sc.exe', ['stop', 'EyeOfHorusAgent'], { timeout: 30000 });
     const r = await run('sc.exe', ['delete', 'EyeOfHorusAgent'], { timeout: 30000 });
     notes.push(`sc delete: exit ${r.code}`);
+    // Tray autostart + shortcuts + firewall rules created by the agent.
+    const ps = [
+      "Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'EyeOfHorusAgentTray' -ErrorAction SilentlyContinue",
+      'Remove-Item -Force -ErrorAction SilentlyContinue "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\EyeOfHorus Agent Status.lnk"',
+      'Remove-Item -Force -ErrorAction SilentlyContinue "$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\EyeOfHorus Agent Status.lnk"',
+      "Get-NetFirewallRule -DisplayName 'EyeOfHorus-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue",
+      "'cleaned'",
+    ].join('; ');
+    const c = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 30000 });
+    notes.push(`tray/firewall cleanup: exit ${c.code}`);
   }
   // Release isolation/block rules the agent created, if any.
   try { await isolateHost(cfg, false); } catch { /* none active */ }
@@ -2022,7 +2789,19 @@ async function executeCommand(cfg, cmd) {
     case 'dns_block': return dnsBlock(cfg, p.domain, p.category);
     case 'dns_unblock': return dnsUnblock(cfg, p.domain, p.category);
     case 'dns_status': return dnsStatus(cfg);
-    case 'live_query': return liveQuery(p.query);
+    case 'live_query': return liveQuery(p.query, cfg);
+    case 'unblock_ip': return unblockIp(cfg, p.ip || p.target);
+    case 'fim_baseline': return fimBaseline(cfg, Array.isArray(p.paths) && p.paths.length ? p.paths : undefined);
+    case 'fim_check': return fimCheck(cfg, { report: true });
+    case 'fim_status': return fimStatus(cfg);
+    case 'persistence_scan': {
+      const result = await collectPersistence(cfg);
+      if (cfg.agentId && cfg.key)
+        await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+          { kind: 'persistence', persistence: result }).catch((e) => log(`persistence ship failed: ${e.message}`));
+      return result;
+    }
+    case 'foothold_quarantine': return footholdQuarantine(cfg, p);
     case 'collect_inventory': {
       const inventory = await collectInventory();
       await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/inventory`, { inventory });
@@ -2263,6 +3042,8 @@ function startStatusServer(cfg) {
 <li>Isolated: ${t.protection.isolated ? 'YES' : 'no'}</li></ul>${stale}
 <h2>Last scan</h2><p>${t.lastScan ? `${t.lastScan.finishedAt} — ${t.lastScan.filesScanned} files, ${t.lastScan.detections} detection(s)` : 'No scan has run yet.'}</p>
 <p>Quarantined files: ${t.quarantineCount}</p>
+<p>File integrity: ${t.fim.baselineFiles} file(s) baselined${t.fim.baselineAt ? ` since ${t.fim.baselineAt}` : ' (no baseline yet)'}; last check ${t.fim.lastCheckAt || 'never'}${t.fim.lastEventCount ? ` — ${t.fim.lastEventCount} change event(s)` : ''}.</p>
+<p>Persistence inventory: ${t.persistence ? `${t.persistence.footholds} autostart entr(ies), ${t.persistence.suspicious} suspicious (scanned ${t.persistence.scannedAt})` : 'not scanned yet'}.</p>
 <button onclick="fetch('/api/scan',{method:'POST'}).then(()=>alert('Scan started; results go to the console.'))">Scan now</button>
 </body></html>`);
     }
@@ -2315,6 +3096,18 @@ async function runDaemon(cfg) {
   flushDnsEvents(cfg).catch(() => {});
   let lastHeartbeat = Date.now(), lastInventory = Date.now(), lastCanaryCheck = 0, lastUpdateCheck = Date.now();
   let lastDnsSync = Date.now();
+  let lastFimCheck = 0, lastPersistence = 0;
+  // FIM baseline on first run (silent), then periodic checks; persistence
+  // inventory at startup so footholds appear without waiting for a command.
+  fimCheck(cfg, { report: true })
+    .then((r) => log(`FIM initial: ${r.filesChecked ?? r.baselined ?? 0} file(s), ${r.events?.length || 0} event(s)`))
+    .catch((e) => log(`FIM initial failed: ${e.message}`));
+  flushFimQueue(cfg).catch(() => {});
+  collectPersistence(cfg)
+    .then((r) => api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+      { kind: 'persistence', persistence: r }))
+    .then(() => log('persistence inventory shipped'))
+    .catch((e) => log(`persistence inventory failed: ${e.message}`));
   const scaState = readJson(stateFile(cfg, 'last-sca.json'), null);
   let lastSca = scaState?.finishedAt ? Date.parse(scaState.finishedAt) || Date.now() : 0;
   let lastSigUpdate = Date.now(), lastScan = Date.now();
@@ -2356,6 +3149,20 @@ async function runDaemon(cfg) {
       lastDnsSync = now;
       syncDnsBlocklist(cfg).catch((e) => log(`DNS blocklist sync failed: ${e.message}`));
       flushDnsEvents(cfg).catch(() => {});
+    }
+    if (cfg.fimIntervalSec > 0 && now - lastFimCheck >= cfg.fimIntervalSec * 1000) {
+      lastFimCheck = now;
+      fimCheck(cfg, { report: true })
+        .then((r) => { if (r.events?.length) log(`FIM: ${r.events.length} change event(s) shipped`); })
+        .catch((e) => log(`FIM check failed: ${e.message}`));
+      flushFimQueue(cfg).catch(() => {});
+    }
+    if (cfg.persistenceIntervalHours > 0 && now - lastPersistence >= cfg.persistenceIntervalHours * 3600 * 1000) {
+      lastPersistence = now;
+      collectPersistence(cfg)
+        .then((r) => api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+          { kind: 'persistence', persistence: r }))
+        .catch((e) => log(`persistence inventory failed: ${e.message}`));
     }
     if (cfg.scaIntervalHours > 0 && now - lastSca >= cfg.scaIntervalHours * 3600 * 1000) {
       lastSca = now;
@@ -2418,6 +3225,31 @@ async function main() {
       console.log(JSON.stringify(await dnsUnblock(cfg, args._[1], 'Unblocked domain (agent CLI)'), null, 2));
       return;
     }
+    case 'fim-baseline': {
+      console.log(JSON.stringify(await fimBaseline(cfg, args._.slice(1).length ? args._.slice(1) : undefined), null, 2));
+      return;
+    }
+    case 'fim-check': {
+      const result = await fimCheck(cfg, { report: true });
+      console.log(JSON.stringify(result, null, 2));
+      process.exit(result.events.length ? 1 : 0);
+      return;
+    }
+    case 'fim-status':
+      console.log(JSON.stringify(fimStatus(cfg), null, 2));
+      return;
+    case 'persistence': {
+      const result = await collectPersistence(cfg);
+      console.log(JSON.stringify(result, null, 2));
+      if (cfg.agentId && cfg.key)
+        await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+          { kind: 'persistence', persistence: result }).catch(() => {});
+      return;
+    }
+    case 'live-query': {
+      console.log(JSON.stringify(await liveQuery(args._.slice(1).join(' '), cfg), null, 2));
+      return;
+    }
     case 'dns-status': {
       console.log(JSON.stringify(await dnsStatus(cfg), null, 2));
       return;
@@ -2470,7 +3302,7 @@ async function main() {
       return;
     }
     default:
-      console.error(`unknown command: ${command} (run|enroll|status|scan|sca|dns-block|dns-unblock|dns-status|update-signatures|check-update|rollback-update|uninstall|stop)`);
+      console.error(`unknown command: ${command} (run|enroll|status|scan|sca|fim-baseline|fim-check|fim-status|persistence|live-query|dns-block|dns-unblock|dns-status|update-signatures|check-update|rollback-update|uninstall|stop)`);
       process.exit(2);
   }
 }

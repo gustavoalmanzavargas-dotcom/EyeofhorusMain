@@ -26,6 +26,7 @@ else
 fi
 mkdir -p "$INSTALL_DIR/yara" "$CONFIG_DIR/state"
 cp eyeofhorus-agent.mjs "$INSTALL_DIR/"; cp yara/eyeofhorus.yar "$INSTALL_DIR/yara/"
+if [ -f eyeofhorus-tray.sh ]; then cp eyeofhorus-tray.sh "$INSTALL_DIR/"; chmod 755 "$INSTALL_DIR/eyeofhorus-tray.sh"; fi
 if [ -d "./runtime" ]; then
   rm -rf "$INSTALL_DIR/runtime"
   cp -R ./runtime "$INSTALL_DIR/runtime"
@@ -64,5 +65,22 @@ EOF
 else
   nohup "$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" run --config "$CONFIG_DIR/config.json" >>"$CONFIG_DIR/agent.log" 2>&1 &
   echo "agent started in background (pid $!)"
+fi
+# Tray/status notifier LaunchAgent (user session; status only).
+if [ -f "$INSTALL_DIR/eyeofhorus-tray.sh" ]; then
+  if [ "$(id -u)" = "0" ]; then TRAY_DIR="/Library/LaunchAgents"; else TRAY_DIR="$HOME/Library/LaunchAgents"; fi
+  mkdir -p "$TRAY_DIR"
+  cat > "$TRAY_DIR/com.eyeofhorus.agent.tray.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.eyeofhorus.agent.tray</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string><string>$INSTALL_DIR/eyeofhorus-tray.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+  echo "macOS status notifier LaunchAgent installed (starts at user login)"
 fi
 echo "Status UI: http://127.0.0.1:8917 — uninstall only from the web console (tamper lock)"

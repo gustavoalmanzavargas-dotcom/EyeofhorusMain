@@ -30,6 +30,9 @@ Var RegKey
 Section "Agent"
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\eyeofhorus-agent.mjs"
+  File "${STAGE_DIR}\eyeofhorus-tray.ps1"
+  ; Tray icon at every user logon (status only; cannot stop/uninstall).
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "EyeOfHorusAgentTray" 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"'
   File "${STAGE_DIR}\VERSION"
   SetOutPath "$INSTDIR\yara"
   File "${STAGE_DIR}\yara\eyeofhorus.yar"

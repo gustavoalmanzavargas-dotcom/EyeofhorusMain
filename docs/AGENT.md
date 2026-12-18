@@ -37,8 +37,15 @@ Offline packages (all self-contained, bundled Node):
 is available).
 
 Local status UI (tray/desktop presence): `http://127.0.0.1:8917` —
-protection state, signature freshness, last scan, **Scan now**. Linux
-ships a `.desktop` launcher; Windows/macOS open the same loopback page.
+protection state, signature freshness, last scan, FIM + persistence
+state, **Scan now**. Linux ships a `.desktop` launcher. Windows ships a
+tray icon (`eyeofhorus-tray.ps1`, registered under HKLM Run at install:
+protection state, balloon alerts on isolation/stale signatures, status
+page + Scan now; it cannot stop/uninstall the agent). macOS ships a
+status notifier (`eyeofhorus-tray.sh`, user-session LaunchAgent
+`com.eyeofhorus.agent.tray`: Notification Center alerts on
+isolation/stale signatures). Tray/notifier are built/inspected on Linux
+and **not live-tested on real Windows/Mac**; unsigned/un-notarized.
 
 ## What the agent does
 
@@ -51,7 +58,9 @@ ships a `.desktop` launcher; Windows/macOS open the same loopback page.
   `quarantine_list`, `kill_process`, `isolate` / `release_isolation`,
   `block_ip`, `flush_dns`, `live_query`, `collect_inventory`,
   `update_signatures`, `sca_scan`, `dns_block` / `dns_unblock` /
-  `dns_status`, `uninstall` (console-initiated only).
+  `dns_status`, `fim_baseline` / `fim_check` / `fim_status`,
+  `persistence_scan`, `foothold_quarantine`, `unblock_ip`,
+  `uninstall` (console-initiated only).
   Console endpoints: `POST /api/agents/:id/scan|isolate|xdr-action`,
   `POST /api/live-query/execute`, `POST /api/agents/:id/commands`,
   `GET /api/agents/:id/commands[/:commandId]`,
@@ -63,9 +72,41 @@ ships a `.desktop` launcher; Windows/macOS open the same loopback page.
   endpoint so the operator can release it. If the host does not permit
   firewall changes, the command **fails honestly** with the OS error.
 - Live query is an honest osquery-style subset — tables `processes`,
-  `packages`, `services`, `listening_ports`, `users`, `system_info`;
-  `SELECT … WHERE col = 'x' | col IN (…) LIMIT n`. Anything else returns
-  an explicit unsupported error.
+  `packages`, `services`, `listening_ports`, `network_connections`,
+  `process_open_sockets`, `users`, `system_info`, `interfaces`,
+  `routes`, `mounts`, `logged_in_users`, `persistence` (alias
+  `startup_items`), `scheduled_tasks`, `quarantine`, `fim_status`,
+  `fim_events`, `hash` + `file` (require `WHERE path = '…'`; file
+  contents are never returned, metadata + SHA-256 only),
+  `shadow_copies`, `dns_cache`. Grammar: `SELECT cols|*|COUNT(*) FROM
+  table [WHERE col op value [AND …]] [ORDER BY col] [LIMIT n]
+  [OFFSET n]`, op `= != <> > >= < <= LIKE IN (…)`. Anything else
+  returns an explicit unsupported error. Built-in packs:
+  `GET /api/live-query/packs`; table catalog:
+  `GET /api/live-query/tables`.
+- **File integrity monitoring (FIM):** the agent baselines critical
+  paths (SHA-256, mode, owner; defaults per OS, configurable
+  `fimPaths`) and re-checks every `fimIntervalSec` (default 300s).
+  Changes (modified/added/removed) are reported to the console
+  (`GET /api/fim`) with SOC alerts, queued offline if needed, and the
+  baseline entry is updated after reporting so each change alerts once.
+  Console: `POST /api/agents/:id/fim/baseline` (admin),
+  `/fim/check`, `/fim/status` (operator). Polling-based, not kernel
+  real-time — a change made and reverted between checks is missed.
+- **Persistence / footholds:** the agent inventories autostart entries
+  (systemd units, cron, shell profiles, XDG autostart on Linux;
+  Run/RunOnce keys, scheduled tasks, services, Startup folder on
+  Windows; LaunchAgents/Daemons, cron, login items on macOS) every
+  `persistenceIntervalHours` (default 24) and on console scan
+  (`POST /api/huntress/footholds/scan`). Entries get a heuristic threat
+  score; suspicious ones raise alerts + a case and appear in
+  `GET /api/huntress/footholds`. **Quarantine**
+  (`POST /api/huntress/footholds/:id/quarantine`, admin) runs on the
+  endpoint: it disables/removes the persistence entry (backup kept in
+  the agent state dir) and quarantines the executable when it is not a
+  system binary; the record flips to Quarantined only on agent
+  confirmation, and a foothold that reappears re-alerts. The agent
+  refuses to quarantine its own persistence.
 
 ## AV scanner and signatures
 

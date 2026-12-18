@@ -16,6 +16,7 @@ OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 STAGE="$(mktemp -d "$OUT/.stage.XXXXXX")"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/yara"
 cp agent/eyeofhorus-agent.mjs "$STAGE/"
+cp agent/packaging/eyeofhorus-tray.ps1 "$STAGE/"
 cp agent/yara/eyeofhorus.yar "$STAGE/yara/"
 stage_node_runtime "win-x64" "$STAGE"
 cat > "$STAGE/VERSION" <<EOF

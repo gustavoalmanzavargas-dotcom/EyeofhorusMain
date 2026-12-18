@@ -37,6 +37,10 @@ export interface AgentChannelContext {
   onAgentTelemetry?: (agent: any, body: any) => void;
   onCommandResult?: (agent: any, cmd: any) => void;
   getScaIntervalHours?: () => number;
+  // Phase-3: agent FIM events + persistence/foothold records live in
+  // server.ts collections (persisted via snapshotState).
+  getFimEvents?: () => any[];
+  getFootholds?: () => any[];
 }
 
 const OFFLINE_AFTER_MS = Math.max(15, Number(process.env.AGENT_OFFLINE_AFTER_SEC || 90)) * 1000;
@@ -48,7 +52,46 @@ export const COMMAND_TYPES = [
   'canary_deploy', 'canary_check', 'snapshot_create', 'rollback_restore', 'patch_package',
   'check_update', 'apply_update', 'rollback_update',
   'sca_scan', 'dns_block', 'dns_unblock', 'dns_status',
+  'fim_baseline', 'fim_check', 'fim_status', 'persistence_scan',
+  'foothold_quarantine', 'unblock_ip',
 ] as const;
+
+// Built-in live-query packs: a catalog of real queries the agent can run
+// (not telemetry, not results). Every query uses supported tables only.
+export const LIVE_QUERY_PACKS = [
+  { id: 'pack-persistence-hunt', name: 'Persistence / Foothold Hunt',
+    description: 'Autostart entries (systemd/cron/Run keys/tasks/launchd) with heuristic threat scores, highest first.',
+    targetCategory: 'Incident Forensics', defaultIntervalSeconds: 3600,
+    sqlQuery: 'SELECT mechanism, location, command, executable_path, threat_score, status FROM persistence ORDER BY threat_score DESC LIMIT 100' },
+  { id: 'pack-listening-ports', name: 'Listening Ports',
+    description: 'Every listening socket with its owning process, for exposed-service review.',
+    targetCategory: 'Lateral Movement', defaultIntervalSeconds: 900,
+    sqlQuery: 'SELECT protocol, state, local, process FROM listening_ports LIMIT 200' },
+  { id: 'pack-outbound-connections', name: 'Established Outbound Connections',
+    description: 'Established TCP connections with remote endpoints and owning pid (C2 hunting).',
+    targetCategory: 'Lateral Movement', defaultIntervalSeconds: 900,
+    sqlQuery: "SELECT protocol, local_address, local_port, remote_address, remote_port, state, pid FROM network_connections WHERE state = 'ESTAB' LIMIT 200" },
+  { id: 'pack-suspicious-processes', name: 'Suspicious Interpreter Processes',
+    description: 'Shells and LOLBins currently running (PowerShell, cmd, vssadmin, rundll32, bash, curl, wget).',
+    targetCategory: 'Ransomware Triage', defaultIntervalSeconds: 600,
+    sqlQuery: 'SELECT pid, name, path, cmdline, uid FROM processes WHERE name IN ("powershell.exe", "cmd.exe", "vssadmin.exe", "rundll32.exe", "bash", "curl", "wget") LIMIT 100' },
+  { id: 'pack-fim-status', name: 'File Integrity Status',
+    description: 'FIM baseline size, last check, and change count per agent.',
+    targetCategory: 'Compliance & Baseline', defaultIntervalSeconds: 3600,
+    sqlQuery: 'SELECT baseline_at, baseline_files, last_check_at, last_event_count, missing FROM fim_status' },
+  { id: 'pack-scheduled-tasks', name: 'Scheduled Tasks / Cron',
+    description: 'Scheduled tasks (Windows) or cron + launchd/systemd autostart entries (Linux/macOS).',
+    targetCategory: 'Incident Forensics', defaultIntervalSeconds: 3600,
+    sqlQuery: 'SELECT * FROM scheduled_tasks LIMIT 200' },
+  { id: 'pack-quarantine', name: 'Quarantine Vault Contents',
+    description: 'Files currently held in each agent quarantine vault, with hashes.',
+    targetCategory: 'Ransomware Triage', defaultIntervalSeconds: 3600,
+    sqlQuery: 'SELECT id, original_path, sha256, reason, quarantined_at FROM quarantine LIMIT 100' },
+  { id: 'pack-system-baseline', name: 'System Baseline',
+    description: 'Hostname, OS, agent version, uptime and memory per endpoint.',
+    targetCategory: 'Compliance & Baseline', defaultIntervalSeconds: 86400,
+    sqlQuery: 'SELECT hostname, os, arch, agent_version, uptime_sec, ip, cpu_cores, total_mem_gb FROM system_info' },
+];
 
 let commands: any[] = [];
 let unlockTokens: any[] = [];
@@ -170,6 +213,8 @@ function applyTelemetry(agent: any, t: any) {
   if (typeof t.quarantineCount === 'number') agent.quarantineCount = t.quarantineCount;
   if (t.update && typeof t.update === 'object') agent.updateStatus = { ...(agent.updateStatus || {}), ...t.update };
   if (t.sca) agent.sca = t.sca;
+  if (t.fim && typeof t.fim === 'object') agent.fim = t.fim;
+  if (t.persistence && typeof t.persistence === 'object') agent.persistence = t.persistence;
   if (Array.isArray(t.dnsBlocklist)) agent.dnsBlocklist = t.dnsBlocklist;
   agent.telemetry = {
     uptimeSec: t.uptimeSec ?? agent.telemetry?.uptimeSec ?? null,
@@ -209,6 +254,107 @@ function applyScanResult(ctx: AgentChannelContext, agent: any, scan: any) {
     agent.quarantineCount = agent.quarantine.length;
   }
   return handleDetections(ctx, agent, scan.detections || [], 'agent scan');
+}
+
+// Agent FIM events -> console FIM collection + SOC alerts. Deduped by the
+// agent-generated event id so queue replays cannot double-alert.
+export function ingestFimEvents(ctx: AgentChannelContext, agent: any, events: any[]) {
+  const store = ctx.getFimEvents?.();
+  let created = 0;
+  for (const e of (events || []).slice(0, 500)) {
+    if (!e?.path || !e?.type) continue;
+    const record = {
+      id: String(e.id || `fim-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`),
+      timestamp: String(e.timestamp || nowIso().replace('T', ' ').substring(0, 19)),
+      agent: agent.name, agentId: agent.id,
+      type: String(e.type).slice(0, 50), path: String(e.path).slice(0, 1000),
+      beforeSha256: String(e.beforeSha256 || ''), afterSha256: String(e.afterSha256 || ''),
+      beforeSize: e.beforeSize ?? null, afterSize: e.afterSize ?? null,
+      beforeMode: String(e.beforeMode || ''), afterMode: String(e.afterMode || ''),
+      source: 'agent-fim', instanceId: agent.instanceId || 'default',
+    };
+    if (store?.some((x: any) => x.id === record.id)) continue;
+    store?.unshift(record);
+    created++;
+    pushAlert(ctx, {
+      agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
+      tactic: 'Defense Evasion', technique: 'T1565 Data Manipulation',
+      description: `File integrity ${record.type} on "${agent.name}": ${record.path}` +
+        (record.afterSha256 ? ` sha256 ${record.beforeSha256 || '(new)'} -> ${record.afterSha256}` : ''),
+      level: record.type === 'Deleted' ? 12 : 10,
+      ruleId: '90400', rule: `FIM ${record.type}`, filePath: record.path,
+      sha256: record.afterSha256 || record.beforeSha256,
+    });
+  }
+  if (store && store.length > 5000) store.length = 5000;
+  return created;
+}
+// Agent persistence inventory -> foothold records, upserted by
+// agent+location+mechanism+command. A foothold that reappears after
+// quarantine is re-flagged (the quarantine did not stick); one that
+// disappears from a fresh scan is marked Audited/gone, never deleted
+// silently. Suspicious (score >= 50, matching the agent) raises an
+// alert + case once per scan appearance.
+export function ingestPersistence(ctx: AgentChannelContext, agent: any, result: any) {
+  const store = ctx.getFootholds?.();
+  const footholds = Array.isArray(result?.footholds) ? result.footholds.slice(0, 1000) : [];
+  agent.persistence = { scannedAt: result?.scannedAt || nowIso(),
+    footholds: footholds.length,
+    suspicious: footholds.filter((f: any) => f.status === 'Suspicious').length };
+  if (!store) return { upserted: 0, suspicious: agent.persistence.suspicious };
+  const seenKeys = new Set<string>();
+  let alerts = 0;
+  for (const f of footholds) {
+    const key = `${agent.id}|${f.location}|${f.mechanism}|${f.command || ''}`;
+    seenKeys.add(key);
+    const existing = store.find((x: any) =>
+      `${x.agentId}|${x.location}|${x.mechanism}|${x.command || ''}` === key);
+    const record = {
+      id: existing?.id || String(f.id || `fh-${crypto.randomBytes(8).toString('hex')}`),
+      agentId: agent.id, agentName: agent.name,
+      location: String(f.location || '').slice(0, 500),
+      mechanism: String(f.mechanism || '').slice(0, 200),
+      command: String(f.command || '').slice(0, 1000),
+      executablePath: String(f.executablePath || '').slice(0, 1000),
+      threatScore: Math.max(0, Math.min(100, Number(f.threatScore) || 0)),
+      reasons: Array.isArray(f.reasons) ? f.reasons.slice(0, 10).map(String) : [],
+      mitreTechnique: String(f.mitreTechnique || 'T1547 Boot or Logon Autostart Execution'),
+      instanceId: agent.instanceId || 'default',
+      firstSeenAt: existing?.firstSeenAt || nowIso(),
+      lastSeenAt: nowIso(), present: true,
+      status: f.status === 'Suspicious' ? 'Suspicious' : 'Audited',
+      ...(existing?.status === 'Quarantined'
+        ? { reappearedAfterQuarantineAt: nowIso() } : {}),
+      quarantine: existing?.quarantine || null,
+    };
+    if (existing) Object.assign(existing, record);
+    else store.unshift(record);
+    if (record.status === 'Suspicious' && existing?.status !== 'Suspicious') {
+      alerts++;
+      pushAlert(ctx, {
+        agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
+        tactic: 'Persistence', technique: 'T1547 Boot or Logon Autostart Execution',
+        description: `Suspicious persistence foothold on "${agent.name}" (score ${record.threatScore}: ` +
+          `${record.reasons.join('; ')}): ${record.mechanism} at ${record.location} -> ${record.executablePath}`,
+        level: 12, ruleId: '90500', rule: 'Suspicious Persistence Foothold',
+        filePath: record.executablePath,
+      });
+      pushCase(ctx, `Suspicious persistence foothold on ${agent.name}`,
+        `${record.mechanism} at ${record.location}: ${record.command} (score ${record.threatScore})`,
+        agent, 'High');
+    }
+  }
+  for (const x of store) {
+    if (x.agentId !== agent.id) continue;
+    const key = `${x.agentId}|${x.location}|${x.mechanism}|${x.command || ''}`;
+    if (!seenKeys.has(key) && x.present !== false) {
+      x.present = false;
+      if (x.status !== 'Quarantined') x.status = 'Audited';
+      x.lastSeenAt = x.lastSeenAt || nowIso();
+    }
+  }
+  if (store.length > 5000) store.length = 5000;
+  return { upserted: footholds.length, suspicious: agent.persistence.suspicious, alerts };
 }
 
 export function queueCommand(ctx: AgentChannelContext, agent: any, type: string, params: any, createdBy = '') {
@@ -311,6 +457,8 @@ export function agentBundleDir(): string | null {
 const BUNDLE_FILES: Record<string, string> = {
   'eyeofhorus-agent.mjs': 'eyeofhorus-agent.mjs',
   'yara/eyeofhorus.yar': path.join('yara', 'eyeofhorus.yar'),
+  'packaging/eyeofhorus-tray.ps1': path.join('packaging', 'eyeofhorus-tray.ps1'),
+  'packaging/eyeofhorus-tray.sh': path.join('packaging', 'eyeofhorus-tray.sh'),
 };
 function installerSh(): string {
   return `#!/usr/bin/env bash
@@ -390,6 +538,27 @@ echo "[+] Downloading agent daemon from $SERVER_URL"
 curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/eyeofhorus-agent.mjs" -o "$INSTALL_DIR/eyeofhorus-agent.mjs"
 curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/yara/eyeofhorus.yar" -o "$INSTALL_DIR/yara/eyeofhorus.yar" || true
 chmod 755 "$INSTALL_DIR/eyeofhorus-agent.mjs"
+# macOS tray/status notifier (user-session LaunchAgent; status only,
+# cannot stop/uninstall the agent). Linux uses the loopback status page.
+if [ "$OS_NAME" = "Darwin" ]; then
+  if curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/packaging/eyeofhorus-tray.sh" -o "$INSTALL_DIR/eyeofhorus-tray.sh"; then
+    chmod 755 "$INSTALL_DIR/eyeofhorus-tray.sh"
+    if [ "$(id -u)" = "0" ]; then TRAY_DIR="/Library/LaunchAgents"; else TRAY_DIR="$HOME/Library/LaunchAgents"; fi
+    mkdir -p "$TRAY_DIR"
+    cat > "$TRAY_DIR/com.eyeofhorus.agent.tray.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.eyeofhorus.agent.tray</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string><string>$INSTALL_DIR/eyeofhorus-tray.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+PLIST
+    echo "[+] macOS status notifier LaunchAgent installed (starts at user login; untested on real Mac)"
+  fi
+fi
 
 # AV engine: install ClamAV + YARA when a package manager is available.
 if [ "\${EOH_SKIP_AV_INSTALL:-}" != "1" ] && ! command -v clamscan >/dev/null 2>&1; then
@@ -526,6 +695,14 @@ if (-not (Test-Path $node)) { throw "Node.js runtime unavailable; install Node.j
 Write-Host "[+] Downloading agent daemon from $Server"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/eyeofhorus-agent.mjs" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-agent.mjs"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/yara/eyeofhorus.yar" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\yara\\eyeofhorus.yar"
+# Tray icon (user session, status only; cannot stop/uninstall the agent):
+# download it and register it under HKLM Run so it starts at every logon.
+try {
+    Invoke-WebRequest -Uri "$Server/api/agent-bundle/packaging/eyeofhorus-tray.ps1" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-tray.ps1"
+    $trayCmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $installDir + '\\eyeofhorus-tray.ps1"'
+    New-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "EyeOfHorusAgentTray" -Value $trayCmd -PropertyType String -Force | Out-Null
+    Write-Host "[OK] Tray icon registered (starts at logon; status only)"
+} catch { Write-Warning "Tray icon install failed; agent service is unaffected. Status UI: http://127.0.0.1:8917" }
 # AV engine: ClamAV for Windows via winget when available (honest warning otherwise).
 if (-not (Get-Command clamscan -ErrorAction SilentlyContinue)) {
     Write-Host "[+] ClamAV not found; attempting winget install (Cisco.ClamAV)"
@@ -1003,7 +1180,8 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     if (!(COMMAND_TYPES as readonly string[]).includes(type))
       return res.status(400).json({ error: `unsupported command type '${type}'; supported: ${COMMAND_TYPES.join(', ')}` });
     if (['uninstall', 'kill_process', 'quarantine_delete', 'rollback_restore',
-      'apply_update', 'rollback_update', 'patch_package'].includes(type) &&
+      'apply_update', 'rollback_update', 'patch_package', 'foothold_quarantine',
+      'fim_baseline'].includes(type) &&
       !requireAdmin(req, res)) return;
     const cmd = await queueAndWait(ctx, agent, type, sanitizeValue(req.body?.params || {}, 0), req.body?.waitSec ?? 0, req.auth?.email || '');
     return commandResponse(ctx, res, cmd, { agent: enrichAgent(ctx, agent) });
@@ -1065,6 +1243,41 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
         agent.quarantine = (agent.quarantine || []).filter((q: any) => q.id !== cmd.result.id);
         agent.quarantineCount = agent.quarantine.length;
       }
+      if (cmd.type === 'fim_check' && Array.isArray(cmd.result?.events))
+        ingestFimEvents(ctx, agent, sanitizeValue(cmd.result.events, 0));
+      if ((cmd.type === 'fim_baseline' || cmd.type === 'fim_check') && cmd.result)
+        agent.fim = { ...(agent.fim || {}), lastCheckAt: cmd.result.checkedAt || nowIso(),
+          baselineFiles: cmd.result.filesChecked ?? cmd.result.baselined ?? agent.fim?.baselineFiles ?? 0,
+          lastEventCount: cmd.result.events?.length ?? 0,
+          missing: cmd.result.missing || [], errors: (cmd.result.errors || []).slice(0, 20) };
+      if (cmd.type === 'persistence_scan' && cmd.result)
+        ingestPersistence(ctx, agent, sanitizeValue(cmd.result, 0));
+      if (cmd.type === 'foothold_quarantine' && cmd.result) {
+        const store = ctx.getFootholds?.() || [];
+        const fh = store.find((x: any) => x.id === (cmd.params?.footholdId || cmd.result.footholdId));
+        if (fh) {
+          fh.status = 'Quarantined'; fh.present = false;
+          fh.quarantine = { at: cmd.result.quarantinedAt || nowIso(),
+            disabled: !!cmd.result.disabled, backup: cmd.result.backup || null,
+            quarantinedFile: cmd.result.quarantined || null,
+            quarantineSkipped: cmd.result.quarantineSkipped || null,
+            notes: cmd.result.notes || [] };
+        }
+        if (cmd.result.quarantined?.id) {
+          agent.quarantine = [cmd.result.quarantined,
+            ...(agent.quarantine || []).filter((q: any) => q.id !== cmd.result.quarantined.id)];
+          agent.quarantineCount = agent.quarantine.length;
+        }
+        pushAlert(ctx, {
+          agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
+          tactic: 'Persistence', technique: 'T1547 Boot or Logon Autostart Execution',
+          description: `Foothold quarantined on "${agent.name}": ${cmd.params?.mechanism || ''} at ` +
+            `${cmd.params?.location || ''} (persistence disabled: ${!!cmd.result.disabled}` +
+            `${cmd.result.quarantineSkipped ? `; ${cmd.result.quarantineSkipped}` : ''}).`,
+          level: 12, ruleId: '90510', rule: 'Persistence Foothold Quarantined',
+          filePath: cmd.params?.executablePath || '',
+        });
+      }
       if (cmd.type === 'quarantine_list' && Array.isArray(cmd.result?.entries)) {
         agent.quarantine = cmd.result.entries;
         agent.quarantineCount = cmd.result.entries.length;
@@ -1089,14 +1302,20 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     if (!requireAgentSelf(req, res, agent)) return;
     let detectionsCreated = 0;
+    let fimCreated = 0;
+    let persistenceResult: any = null;
     if (req.body?.kind === 'scan' && req.body.scan) detectionsCreated = applyScanResult(ctx, agent, sanitizeValue(req.body.scan, 0));
+    else if (req.body?.kind === 'fim' && Array.isArray(req.body.events))
+      fimCreated = ingestFimEvents(ctx, agent, sanitizeValue(req.body.events.slice(0, 500), 0));
+    else if (req.body?.kind === 'persistence' && req.body.persistence)
+      persistenceResult = ingestPersistence(ctx, agent, sanitizeValue(req.body.persistence, 0));
     else if ((req.body?.kind === 'sca' || req.body?.kind === 'dns') && ctx.onAgentTelemetry) {
       try { ctx.onAgentTelemetry(agent, req.body); } catch (e) { console.error('[Eyeofhorus] sca/dns telemetry hook:', e); }
     }
     else applyTelemetry(agent, sanitizeValue(req.body || {}, 0));
     agent.lastSeen = nowIso();
     ctx.saveState();
-    return res.json({ success: true, detectionsCreated });
+    return res.json({ success: true, detectionsCreated, fimCreated, persistence: persistenceResult });
   });
   app.post('/api/agents/:id/tamper-event', (req: any, res: any) => {
     const agent = findAgent(ctx, req.params.id);
@@ -1184,6 +1403,85 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       return commandResponse(ctx, res, cmd, { agent: enrichAgent(ctx, agent) });
     });
   }
+
+  // --- Phase 3: FIM + footholds + live-query packs ---
+  app.get('/api/live-query/packs', (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    return res.json(LIVE_QUERY_PACKS);
+  });
+  app.get('/api/live-query/tables', (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    return res.json({ tables: ['processes', 'packages', 'services', 'listening_ports',
+      'network_connections', 'process_open_sockets', 'users', 'system_info', 'interfaces',
+      'routes', 'mounts', 'logged_in_users', 'persistence', 'startup_items',
+      'scheduled_tasks', 'quarantine', 'fim_status', 'fim_events', 'hash', 'file',
+      'shadow_copies', 'dns_cache'],
+      grammar: 'SELECT cols|*|COUNT(*) FROM table [WHERE col op value [AND ...]] [ORDER BY col [ASC|DESC]] [LIMIT n] [OFFSET n]; op: = != <> > >= < <= LIKE IN (...)' });
+  });
+  for (const action of ['baseline', 'check', 'status'] as const) {
+    app.post(`/api/agents/:id/fim/${action}`, async (req: any, res: any) => {
+      if (action === 'baseline' ? !requireAdmin(req, res) : !requireOperator(req, res)) return;
+      const agent = findAgentScoped(ctx, req, req.params.id);
+      if (!agent) return res.status(404).json({ error: 'Agent not found' });
+      const cmd = await queueAndWait(ctx, agent, `fim_${action}`,
+        action === 'baseline' && Array.isArray(req.body?.paths) ? { paths: req.body.paths.slice(0, 100) } : {},
+        req.body?.waitSec ?? 30, req.auth?.email || '');
+      return commandResponse(ctx, res, cmd, { agent: enrichAgent(ctx, agent) });
+    });
+  }
+  app.post('/api/huntress/footholds/scan', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const targets: string[] = Array.isArray(req.body?.targetAgents)
+      ? req.body.targetAgents.slice(0, 50).map(String) : [];
+    const agents = targets.length
+      ? targets.map((t) => findAgentScoped(ctx, req, t)).filter(Boolean)
+      : ctx.getAgents().filter((a) => isAgentOnline(a) && (!ctx.inScope || ctx.inScope(req, a)));
+    if (!agents.length)
+      return res.status(409).json({ success: false,
+        error: targets.length ? 'None of the target agents exist.' : 'No online agents to scan for footholds. Deploy an agent first.' });
+    const perAgent: any[] = [];
+    for (const agent of agents) {
+      const cmd = await queueAndWait(ctx, agent, 'persistence_scan', {},
+        req.body?.waitSec ?? 45, req.auth?.email || '');
+      perAgent.push({ agentId: agent.id, agentName: agent.name, status: cmd.status,
+        footholds: cmd.result?.footholds?.length ?? null,
+        suspicious: cmd.result?.footholds?.filter((f: any) => f.status === 'Suspicious').length ?? null,
+        ...(cmd.error ? { error: cmd.error } : {}) });
+    }
+    const completed = perAgent.filter((x) => x.status === 'completed').length;
+    return res.json({ success: completed > 0, perAgent,
+      footholds: (ctx.getFootholds?.() || [])
+        .filter((f: any) => !ctx.inScope || ctx.inScope(req, f)) });
+  });
+  // Real foothold quarantine (was 501): admin-only, runs on the agent via
+  // the command channel; the record flips to Quarantined only when the
+  // agent confirms it disabled the persistence entry / quarantined the file.
+  app.post('/api/huntress/footholds/:id/quarantine', async (req: any, res: any) => {
+    if (!requireAdmin(req, res)) return;
+    const store = ctx.getFootholds?.() || [];
+    const fh = store.find((x: any) => x.id === req.params.id &&
+      (!ctx.inScope || ctx.inScope(req, x)));
+    if (!fh) return res.status(404).json({ error: 'Foothold not found' });
+    if (fh.status === 'Quarantined' && fh.present === false)
+      return res.status(409).json({ error: 'Foothold is already quarantined and no longer present on the agent.' });
+    const agent = findAgentScoped(ctx, req, fh.agentId);
+    if (!agent) return res.status(404).json({ error: 'Agent for this foothold no longer exists' });
+    if (!isAgentOnline(agent))
+      return res.status(409).json({ success: false, offline: true,
+        error: `Agent "${agent.name}" is offline; foothold quarantine runs on the endpoint and cannot be faked server-side. Reconnect the agent and retry.` });
+    const cmd = await queueAndWait(ctx, agent, 'foothold_quarantine', {
+      footholdId: fh.id, location: fh.location, mechanism: fh.mechanism,
+      command: fh.command, executablePath: fh.executablePath,
+    }, req.body?.waitSec ?? 45, req.auth?.email || '');
+    if (cmd.status === 'failed')
+      return res.status(502).json({ success: false, command: cmd, foothold: fh,
+        error: cmd.error || 'agent foothold quarantine failed' });
+    if (cmd.status !== 'completed')
+      return res.status(202).json({ success: true, queued: true, command: cmd, foothold: fh,
+        message: 'Foothold quarantine queued; record updates when the agent acks.' });
+    const alert = ctx.getAlerts().find((a: any) => a.ruleId === '90510' && a.agentId === agent.id);
+    return res.json({ success: true, command: cmd, foothold: fh, alert: alert || null });
+  });
 
   return {
     enroll, heartbeat, createAgent, scan, isolate, xdrAction, liveQuery,
