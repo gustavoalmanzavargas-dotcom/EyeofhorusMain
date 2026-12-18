@@ -30,6 +30,13 @@
 //     console-ordered foothold quarantine (disable the persistence entry
 //     reversibly + quarantine the executable when it is not a system
 //     binary);
+//   - behavioral prevention (NGAV depth): process spawn/exec polling
+//     with parent-child lineage (Linux /proc; Windows CIM / macOS ps
+//     implemented, untested on real machines), shell-by-non-shell,
+//     download-pipe-to-shell, credential-access and mass-rename/entropy
+//     heuristics, exploit-mitigation posture (ASLR/NX/RELRO via SCA),
+//     and policy-gated kill-tree/quarantine actions (monitor+dry-run
+//     by default; severity 1-6 AI-handled, 7+ escalates in console);
 //   - local status UI on http://127.0.0.1:<statusPort> (protection state,
 //     signature freshness, last scan, scan-now). Windows ships a tray
 //     (NotifyIcon) script + Start Menu shortcut, macOS a status app +
@@ -116,6 +123,7 @@ function loadConfig(args) {
     updateServerUrl: (args['update-server'] || cfg.updateServerUrl || process.env.EOH_UPDATE_SERVER || '').replace(/\/+$/, ''),
     updateChannel: cfg.updateChannel || 'stable',
     updatePublicKeyPem: cfg.updatePublicKeyPem || process.env.EOH_UPDATE_PUBLIC_KEY_PEM || '',
+    updateToken: cfg.updateToken || process.env.EOH_UPDATE_TOKEN || '',
     updateCheckHours: Number(cfg.updateCheckHours ?? 6),
     configPath: cfg.configPath || configPath,
   };
@@ -374,6 +382,7 @@ function telemetry(cfg) {
       return r ? { scannedAt: r.finishedAt, passCount: r.passCount, failCount: r.failCount,
         notAssessedCount: r.notAssessedCount } : null; })(),
     dnsBlocklist: dnsState(cfg).domains,
+    prevention: preventionStatus(cfg),
     update: (() => { const u = readJson(stateFile(cfg, 'update.json'), null);
       return { version: AGENT_VERSION, channel: cfg.updateChannel,
         updateServerConfigured: !!cfg.updateServerUrl,
@@ -2231,6 +2240,23 @@ async function scaScan(cfg) {
       'Configuration assessment needs platform-specific checks.', 'Use a supported agent platform (Linux/Windows/macOS).');
   }
 
+  // Exploit-mitigation posture (ASLR/NX/RELRO/PIE/canary on Linux,
+  // Get-Mitigation on Windows, SIP/Gatekeeper on macOS) via SCA.
+  try {
+    const posture = await exploitPosture();
+    for (const c of posture.checks) {
+      if (checks.some((x) => x.id === c.id)) continue; // e.g. sysctl-aslr already covered
+      add(c.id, 'CIS 1.5', c.title, c.result, c.evidence,
+        'Exploit mitigations raise the cost of memory-corruption exploitation.',
+        'Enable ASLR/NX and build/run PIE + full RELRO + stack-canary binaries; see docs/AGENT.md.',
+        c.result === 'FAILED' ? 'high' : 'medium');
+    }
+  } catch (e) {
+    na('exploit-posture', 'CIS 1.5', 'Exploit-mitigation posture',
+      `posture check failed: ${e.message}`, 'Exploit mitigations raise exploitation cost.',
+      'Re-run SCA; investigate agent permissions.', 'high');
+  }
+
   const finishedAt = new Date().toISOString();
   const result = {
     scanId: `sca-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
@@ -2759,6 +2785,599 @@ async function patchPackage(params = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Behavioral prevention (NGAV depth, Phase 4A)
+// Userland process-behavior monitoring: poll the process table (Linux
+// /proc live; Windows CIM / macOS ps implemented, untested on real
+// machines, unsigned), track parent-child lineage, evaluate transparent
+// heuristics, and -- only when console policy says mode=prevent,
+// dryRun=false and the action toggle is on -- kill the process tree
+// and/or quarantine the executable. Default policy is monitor+dry-run.
+// Every detection/action is audit-logged locally and reported to the
+// console SOC pipeline (severity 1-6 AI-handled, 7+ escalates).
+// Honest limit: polling is not a kernel driver/minifilter/ESF client;
+// short-lived processes between polls can be missed.
+// ---------------------------------------------------------------------------
+const PREVENTION_DEFAULT_POLICY = {
+  enabled: true, mode: 'monitor', dryRun: true, killTree: false,
+  quarantineExe: false, minSeverityToAct: 7, pollSec: 5,
+  rules: { shellSpawn: true, downloadPipeShell: true, credentialAccess: true, massRenameEntropy: true },
+  allowlist: [], watchDirs: [], massThreshold: 20,
+};
+function preventionPolicy(cfg) {
+  const saved = readJson(stateFile(cfg, 'prevention-policy.json'), null);
+  const p = { ...PREVENTION_DEFAULT_POLICY, ...(saved || {}),
+    rules: { ...PREVENTION_DEFAULT_POLICY.rules, ...(saved?.rules || {}) } };
+  p.pollSec = Math.min(300, Math.max(2, Number(p.pollSec) || 5));
+  p.minSeverityToAct = Math.min(10, Math.max(1, Number(p.minSeverityToAct) || 7));
+  p.massThreshold = Math.min(1000, Math.max(3, Number(p.massThreshold) || 20));
+  if (!Array.isArray(p.allowlist)) p.allowlist = [];
+  if (!Array.isArray(p.watchDirs)) p.watchDirs = [];
+  return p;
+}
+function savePreventionPolicy(cfg, policy) {
+  const p = { ...PREVENTION_DEFAULT_POLICY, ...(policy || {}),
+    rules: { ...PREVENTION_DEFAULT_POLICY.rules, ...(policy?.rules || {}) } };
+  writeJson(stateFile(cfg, 'prevention-policy.json'), p);
+  return preventionPolicy(cfg);
+}
+async function syncPreventionPolicy(cfg) {
+  if (!cfg.agentId || !cfg.key) return preventionPolicy(cfg);
+  const res = await api(cfg, 'GET', `/api/agents/${encodeURIComponent(cfg.agentId)}/prevention-policy`);
+  if (res?.policy) return savePreventionPolicy(cfg, res.policy);
+  return preventionPolicy(cfg);
+}
+function preventionAudit(cfg, entry) {
+  const logFile = stateFile(cfg, 'prevention-audit.json');
+  const entries = readJson(logFile, []);
+  entries.push({ at: new Date().toISOString(), ...entry });
+  writeJson(logFile, entries.slice(-500));
+}
+const SHELL_NAMES = new Set(['bash', 'sh', 'zsh', 'dash', 'ash', 'fish', 'ksh', 'csh', 'tcsh',
+  'powershell.exe', 'powershell', 'pwsh.exe', 'pwsh', 'cmd.exe', 'cmd', 'wscript.exe', 'cscript.exe', 'mshta.exe']);
+const SHELL_PARENT_OK = new Set([...SHELL_NAMES, 'systemd', 'init', 'launchd', 'sshd', 'login', 'su', 'sudo',
+  'tmux', 'screen', 'gnome-terminal', 'gnome-terminal-server', 'konsole', 'xterm', 'alacritty', 'kitty',
+  'wezterm', 'terminal', 'iterm2', 'explorer.exe', 'services.exe', 'svchost.exe', 'winlogon.exe',
+  'cron', 'crond', 'atd', 'make', 'gmake', 'npm', 'npx', 'yarn', 'pnpm', 'code', 'code.exe',
+  'windowsterminal.exe', 'conhost.exe', 'openconsole.exe', 'sshd.exe',
+  'freshclam', 'clamscan', 'clamdscan', 'systemctl', 'dpkg', 'apt-get', 'apt', 'dnf', 'yum', 'rpm', 'apk', 'brew']);
+const RISKY_PARENTS = new Set(['winword.exe', 'excel.exe', 'powerpnt.exe', 'outlook.exe', 'msaccess.exe',
+  'chrome.exe', 'chrome', 'chromium', 'firefox.exe', 'firefox', 'msedge.exe', 'safari', 'curl', 'curl.exe',
+  'wget', 'wget.exe', 'python', 'python3', 'python.exe', 'perl', 'ruby', 'php', 'java', 'javaw.exe',
+  'node', 'node.exe', 'deno', 'osascript', 'regsvr32.exe', 'rundll32.exe', 'wmiprvse.exe', 'spoolsv.exe']);
+const CREDENTIAL_CMD = [
+  { re: /mimikatz|sekurlsa|lsadump|logonpasswords/i, sev: 10, label: 'credential-dumping tool signature (mimikatz/sekurlsa)' },
+  { re: /(procdump|gcore|comsvcs\.dll[^\n]*minidump|rundll32[^\n]*lsass)/i, sev: 9, label: 'LSASS memory dump pattern' },
+  { re: /\blsass(\.exe)?\b/i, sev: 8, label: 'reference to LSASS process' },
+  { re: /reg(\.exe)?\s+save[^\n]*(sam|system|security)/i, sev: 9, label: 'registry hive export (SAM/SYSTEM/SECURITY)' },
+  { re: /ntds\.dit|vssadmin[^\n]*shadow|wbadmin[^\n]*systemstatebackup/i, sev: 9, label: 'AD database / shadow-copy credential access' },
+  { re: /\/etc\/(shadow|gshadow)\b/, sev: 8, label: 'access to /etc/shadow (password hashes)' },
+  { re: /\/etc\/master\.passwd|security\s+dump-keychain|login\.keychain/i, sev: 8, label: 'macOS credential store access' },
+  { re: /\.ssh\/(id_rsa|id_ed25519|id_ecdsa|id_dsa)\b/, sev: 7, label: 'SSH private key access' },
+  { re: /\/proc\/\d+\/(mem|maps)\b/, sev: 7, label: 'other-process memory access via /proc' },
+  { re: /(unshadow|john|hashcat)[^\n]*shadow/i, sev: 8, label: 'password-hash cracking pattern' },
+];
+const CREDENTIAL_OK_NAMES = new Set(['sshd', 'login', 'sudo', 'su', 'unix_chkpwd', 'passwd', 'useradd',
+  'usermod', 'groupadd', 'chpasswd', 'systemd', 'init', 'launchd', 'lsass.exe', 'csrss.exe', 'winlogon.exe',
+  'eyeofhorus-agent']);
+const DOWNLOAD_PIPE = [
+  { re: /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|da|fi)?sh\b/i, sev: 9, label: 'curl/wget piped directly to a shell' },
+  { re: /\b(curl|wget)\b[^\n]*\|\s*(python3?|perl|ruby|node)\b/i, sev: 9, label: 'download piped to an interpreter' },
+  { re: /(base64\s+(-d|--decode)|openssl\s+enc\s+-d)[^\n|]*\|\s*(ba|z|da)?sh\b/i, sev: 9, label: 'decoded payload piped to a shell' },
+  { re: /(invoke-expression|iex\s*\(|downloadstring|downloadfile|invoke-webrequest|iwr\s|net\.webclient)/i, sev: 9, label: 'PowerShell download-and-execute pattern' },
+  { re: /powershell(\.exe)?[^\n]*(-enc(odedcommand)?\s+[A-Za-z0-9+/=]{40,}|-e\s+[A-Za-z0-9+/=]{40,})/i, sev: 8, label: 'encoded PowerShell command' },
+  { re: /certutil(\.exe)?[^\n]*(-urlcache|-decode)/i, sev: 8, label: 'certutil download/decode (LOLBin)' },
+  { re: /bitsadmin(\.exe)?[^\n]*\/transfer/i, sev: 8, label: 'BITS transfer download (LOLBin)' },
+  { re: /\beval\s*["']?\$\(\s*(curl|wget)/i, sev: 9, label: 'eval of downloaded content' },
+  { re: /\b(curl|wget)\b[^\n]*(-o|--output|-O)\s+\S+\.(sh|ps1|bat|exe|dll|elf|bin)\b[^\n]*(&&|;)\s*(chmod\s+\+x|\.\/|sh\s|bash\s)/i, sev: 8, label: 'download then execute chain' },
+];
+function procBaseName(p) {
+  return path.basename(String(p?.exe || p?.name || '')).toLowerCase();
+}
+// Versioned interpreters (python3.12, perl5.36, ruby3.2) classify as
+// their base interpreter for parent-risk / allowlist checks.
+function procClassName(p) {
+  return procBaseName(p).replace(/\.exe$/, '').replace(/(\d+\.)*\d+$/, '');
+}
+function isAllowlisted(policy, proc) {
+  const name = procBaseName(proc);
+  return (policy.allowlist || []).some((a) => {
+    const v = String(a).toLowerCase();
+    return v === name || v === String(proc.exe || '').toLowerCase() || v === String(proc.name || '').toLowerCase();
+  });
+}
+function isAgentProcess(proc) {
+  return proc.pid === process.pid || /eyeofhorus-agent/.test(String(proc.cmdline || ''));
+}
+async function snapshotProcesses() {
+  const rows = [];
+  if (process.platform === 'linux') {
+    let pids = [];
+    try { pids = fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)); } catch { return rows; }
+    for (const d of pids) {
+      const pid = Number(d);
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const close = stat.lastIndexOf(')');
+        const comm = stat.slice(stat.indexOf('(') + 1, close);
+        const rest = stat.slice(close + 2).split(' ');
+        const ppid = Number(rest[1]);
+        const startTime = rest[19] || '';
+        let cmdline = '';
+        try { cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' '); } catch { /* kernel thread */ }
+        let exe = '';
+        try { exe = fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, ''); } catch { /* no perm */ }
+        let uid = null;
+        try {
+          const m = /^Uid:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+          if (m) uid = Number(m[1]);
+        } catch { /* raced exit */ }
+        rows.push({ pid, ppid, name: comm, exe, cmdline: cmdline || comm, uid, user: '', startKey: `${pid}:${startTime}` });
+      } catch { /* raced exit */ }
+    }
+    return rows;
+  }
+  if (IS_WIN) {
+    // Implemented for Windows; untested on a real Windows machine.
+    const r = await run('powershell', ['-NoProfile', '-Command',
+      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate | ConvertTo-Json -Compress'],
+      { timeout: 30000 });
+    try {
+      const parsed = JSON.parse(r.stdout || '[]');
+      for (const p of Array.isArray(parsed) ? parsed : [parsed])
+        rows.push({ pid: Number(p.ProcessId), ppid: Number(p.ParentProcessId), name: p.Name || '',
+          exe: p.ExecutablePath || '', cmdline: p.CommandLine || p.Name || '', uid: null, user: '',
+          startKey: `${p.ProcessId}:${p.CreationDate || ''}` });
+    } catch { /* honest empty */ }
+    return rows;
+  }
+  if (IS_MAC) {
+    // Implemented for macOS; untested on a real Mac.
+    const r = await run('ps', ['-axo', 'pid=,ppid=,uid=,comm=,args='], { timeout: 30000 });
+    for (const line of r.stdout.split('\n')) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+      if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), uid: Number(m[3]),
+        name: path.basename(m[4]), exe: m[4], cmdline: m[5] || m[4], user: '',
+        startKey: `${m[1]}:${crypto.createHash('sha256').update(m[5] || m[4]).digest('hex').slice(0, 12)}` });
+    }
+    return rows;
+  }
+  return rows;
+}
+function lineageOf(proc, byPid) {
+  const chain = [];
+  let cur = proc;
+  const seen = new Set();
+  while (cur && !seen.has(cur.pid) && chain.length < 12) {
+    seen.add(cur.pid);
+    chain.unshift({ pid: cur.pid, ppid: cur.ppid, name: procBaseName(cur) || cur.name, exe: cur.exe || '' });
+    cur = byPid.get(cur.ppid);
+  }
+  return chain;
+}
+function credentialFdTargets(pid) {
+  // Linux only: open file descriptors pointing at credential stores.
+  if (process.platform !== 'linux') return [];
+  const targets = [];
+  try {
+    for (const fd of fs.readdirSync(`/proc/${pid}/fd`)) {
+      try {
+        const t = fs.readlinkSync(`/proc/${pid}/fd/${fd}`).replace(/ \(deleted\)$/, '');
+        if (/^\/etc\/(shadow|gshadow)$/.test(t) || /\.ssh\/(id_rsa|id_ed25519|id_ecdsa|id_dsa)$/.test(t))
+          targets.push(t);
+      } catch { /* raced */ }
+    }
+  } catch { /* no perm / raced exit */ }
+  return targets;
+}
+function evaluateBehavior(cfg, policy, procs, candidates) {
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const events = [];
+  const push = (kind, severity, proc, detail) => {
+    const parent = byPid.get(proc.ppid) || null;
+    events.push({
+      kind, severity, detail, at: new Date().toISOString(),
+      process: { pid: proc.pid, ppid: proc.ppid, name: procBaseName(proc) || proc.name,
+        exe: proc.exe || '', cmdline: String(proc.cmdline || '').slice(0, 500),
+        uid: proc.uid, user: proc.user || '' },
+      parent: parent ? { pid: parent.pid, name: procBaseName(parent) || parent.name,
+        exe: parent.exe || '', cmdline: String(parent.cmdline || '').slice(0, 500) } : null,
+      lineage: lineageOf(proc, byPid),
+    });
+  };
+  for (const proc of candidates) {
+    if (isAgentProcess(proc) || isAllowlisted(policy, proc)) continue;
+    const name = procBaseName(proc);
+    const parent = byPid.get(proc.ppid);
+    const parentName = parent ? procClassName(parent) : '';
+    const cmd = String(proc.cmdline || '');
+    if (policy.rules.downloadPipeShell) {
+      for (const rule of DOWNLOAD_PIPE) {
+        if (rule.re.test(cmd)) {
+          push('download-pipe-shell', rule.sev, proc,
+            `${name} (pid ${proc.pid}) matches ${rule.label}: ${cmd.slice(0, 240)}`);
+          break;
+        }
+      }
+    }
+    if (policy.rules.credentialAccess && !CREDENTIAL_OK_NAMES.has(name)) {
+      let fired = false;
+      for (const rule of CREDENTIAL_CMD) {
+        if (rule.re.test(cmd)) {
+          push('credential-access', rule.sev, proc,
+            `${name} (pid ${proc.pid}) matches ${rule.label}: ${cmd.slice(0, 240)}`);
+          fired = true;
+          break;
+        }
+      }
+      if (!fired) {
+        const fds = credentialFdTargets(proc.pid);
+        if (fds.length)
+          push('credential-access', 9, proc,
+            `${name} (pid ${proc.pid}) holds open file descriptor(s) to credential store(s): ${fds.join(', ')}`);
+      }
+    }
+    if (policy.rules.shellSpawn && SHELL_NAMES.has(name) && parent && !SHELL_PARENT_OK.has(parentName)
+        && !isAgentProcess(parent)) {
+      const risky = RISKY_PARENTS.has(parentName) || RISKY_PARENTS.has(`${parentName}.exe`);
+      const parentTmp = /^\/(tmp|var\/tmp|dev\/shm)\//.test(String(parent.exe || '')) ||
+        /\\(temp|appdata|downloads)\\/i.test(String(parent.exe || ''));
+      const suspiciousCmd = /(curl|wget|base64|chmod\s+\+x|\/dev\/tcp|nc\s|ncat|Invoke-|DownloadString|shadow|lsass)/i.test(cmd);
+      const severity = risky || parentTmp ? 8 : suspiciousCmd ? 7 : 4;
+      push('shell-spawned-by-nonshell', severity, proc,
+        `shell ${name} (pid ${proc.pid}) spawned by non-shell ${parentName || 'unknown'} (pid ${parent.pid})` +
+        `${risky ? ' [high-risk parent class]' : ''}${parentTmp ? ' [parent exe in temp dir]' : ''}: ${cmd.slice(0, 240)}`);
+    }
+  }
+  return events;
+}
+function preventionWatchDirs(cfg, policy) {
+  const dirs = [...(policy.watchDirs || [])];
+  const canary = canaryState(cfg);
+  for (const d of canary?.dirs || []) if (!dirs.includes(d)) dirs.push(d);
+  return dirs.filter((d) => { try { return fs.statSync(d).isDirectory(); } catch { return false; } });
+}
+function massRenameCheck(cfg, policy, procs) {
+  if (!policy.rules.massRenameEntropy) return [];
+  const dirs = preventionWatchDirs(cfg, policy);
+  if (!dirs.length) return [];
+  const statePath = stateFile(cfg, 'prevention-files.json');
+  const prev = readJson(statePath, null);
+  const current = {};
+  const changed = [], suspiciousFiles = [];
+  let added = 0, removed = 0, modified = 0;
+  for (const dir of dirs) {
+    current[dir] = {};
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }).slice(0, 5000); } catch { continue; }
+    for (const e of entries) {
+      if (!e.isFile()) continue;
+      const full = path.join(dir, e.name);
+      try {
+        const st = fs.statSync(full);
+        current[dir][e.name] = { size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+        const before = prev?.[dir]?.[e.name];
+        if (prev && !before) { added++; changed.push(full); }
+        else if (before && (before.size !== st.size || before.mtimeMs !== Math.round(st.mtimeMs))) {
+          modified++; changed.push(full);
+        }
+        if (prev && changed[changed.length - 1] === full &&
+            (RANSOM_EXT.test(e.name) || (st.size > 1024 && fileEntropy(full) > 7.5)))
+          suspiciousFiles.push(full);
+      } catch { /* vanished */ }
+    }
+    if (prev?.[dir]) for (const name of Object.keys(prev[dir]))
+      if (!current[dir][name]) removed++;
+  }
+  writeJson(statePath, current);
+  if (!prev) return []; // first run baselines; never alert on baseline
+  const threshold = policy.massThreshold;
+  const burst = added + removed + modified;
+  const massSuspicious = suspiciousFiles.length >= threshold;
+  const massRename = burst >= threshold && suspiciousFiles.length >= Math.max(3, Math.ceil(threshold / 4));
+  if (!massSuspicious && !massRename) return [];
+  // Best-effort attribution (Linux): processes holding open files in a
+  // watched dir. Honestly absent when polling cannot attribute.
+  let culprit = null;
+  if (process.platform === 'linux' && procs?.length) {
+    outer: for (const proc of procs) {
+      if (isAgentProcess(proc)) continue;
+      try {
+        for (const fd of fs.readdirSync(`/proc/${proc.pid}/fd`)) {
+          const t = fs.readlinkSync(`/proc/${proc.pid}/fd/${fd}`).replace(/ \(deleted\)$/, '');
+          if (dirs.some((d) => t.startsWith(d + path.sep))) { culprit = proc; break outer; }
+        }
+      } catch { /* no perm */ }
+    }
+  }
+  const byPid = new Map((procs || []).map((p) => [p.pid, p]));
+  return [{
+    kind: 'mass-rename-entropy', severity: massSuspicious ? 9 : 7,
+    detail: `${suspiciousFiles.length} high-entropy/ransomware-extension file(s) in a burst of ${burst} change(s) ` +
+      `(${added} added, ${removed} removed/renamed, ${modified} modified) across watched dir(s) ${dirs.join(', ')}` +
+      `${culprit ? `; candidate process holding files open there: ${procBaseName(culprit)} pid ${culprit.pid}` : '; no process attribution from polling'}`,
+    at: new Date().toISOString(),
+    process: culprit ? { pid: culprit.pid, ppid: culprit.ppid, name: procBaseName(culprit),
+      exe: culprit.exe || '', cmdline: String(culprit.cmdline || '').slice(0, 500), uid: culprit.uid, user: '' } : null,
+    parent: null,
+    lineage: culprit ? lineageOf(culprit, byPid) : [],
+    files: suspiciousFiles.slice(0, 50),
+  }];
+}
+function elfHardening(file) {
+  // Minimal ELF program-header parse: PIE / RELRO / NX stack / canary.
+  try {
+    const buf = fs.readFileSync(file);
+    if (buf.length < 64 || buf[0] !== 0x7f || buf.toString('latin1', 1, 4) !== 'ELF') return null;
+    const is64 = buf[4] === 2;
+    const le = buf[5] !== 2;
+    const u16 = (o) => (le ? buf.readUInt16LE(o) : buf.readUInt16BE(o));
+    const u32 = (o) => (le ? buf.readUInt32LE(o) : buf.readUInt32BE(o));
+    const eType = u16(16);
+    const phoff = is64 ? Number(le ? buf.readBigUInt64LE(32) : buf.readBigUInt64BE(32)) : u32(28);
+    const phentsize = u16(is64 ? 54 : 42);
+    const phnum = Math.min(u16(is64 ? 56 : 44), 128);
+    let relro = false, stackExec = null, bindNow = false;
+    for (let i = 0; i < phnum; i++) {
+      const o = phoff + i * phentsize;
+      if (o + phentsize > buf.length) break;
+      const pType = u32(o);
+      const pFlags = u32(o + (is64 ? 4 : 24));
+      if (pType === 0x6474e552) relro = true;               // PT_GNU_RELRO
+      if (pType === 0x6474e551) stackExec = !!(pFlags & 1); // PT_GNU_STACK
+      if (pType === 2) {                                     // PT_DYNAMIC
+        const pOffset = is64 ? Number(le ? buf.readBigUInt64LE(o + 8) : buf.readBigUInt64BE(o + 8)) : u32(o + 4);
+        const pFilesz = is64 ? Number(le ? buf.readBigUInt64LE(o + 32) : buf.readBigUInt64BE(o + 32)) : u32(o + 16);
+        const ent = is64 ? 16 : 8;
+        for (let d = pOffset; d + ent <= Math.min(buf.length, pOffset + pFilesz); d += ent) {
+          const tag = is64 ? Number(le ? buf.readBigInt64LE(d) : buf.readBigInt64BE(d)) : (le ? buf.readInt32LE(d) : buf.readInt32BE(d));
+          const val = is64 ? Number(le ? buf.readBigUInt64LE(d + 8) : buf.readBigUInt64BE(d + 8)) : u32(d + 4);
+          if (tag === 24) bindNow = true;                    // DT_BIND_NOW
+          if (tag === 30 && (val & 0x8)) bindNow = true;     // DT_FLAGS BIND_NOW
+          if (tag === 0x6ffffffb && (val & 0x1)) bindNow = true; // DT_FLAGS_1 NOW
+          if (tag === 0) break;
+        }
+      }
+    }
+    return {
+      file, pie: eType === 3,
+      relro: relro ? (bindNow ? 'full' : 'partial') : 'none',
+      nxStack: stackExec === null ? null : !stackExec,
+      stackCanary: buf.includes('__stack_chk_fail'),
+    };
+  } catch { return null; }
+}
+async function exploitPosture() {
+  const checks = [];
+  const add = (id, title, result, evidence) => checks.push({ id, title, result, evidence: String(evidence || '').slice(0, 400) });
+  if (process.platform === 'linux') {
+    const sysctl = (name) => {
+      const v = readText(`/proc/sys/${name.replace(/\./g, '/')}`);
+      return v === null ? null : v.trim();
+    };
+    const aslr = sysctl('kernel.randomize_va_space');
+    add('exploit-aslr', 'ASLR fully enabled', aslr === null ? 'NOT_ASSESSED' : aslr === '2' ? 'PASSED' : 'FAILED',
+      `kernel.randomize_va_space = ${aslr ?? 'unreadable'}`);
+    const cpuinfo = readText('/proc/cpuinfo') || '';
+    const nx = /\bnx\b/.test(cpuinfo);
+    add('exploit-nx', 'NX (no-execute) CPU support', cpuinfo ? (nx ? 'PASSED' : 'FAILED') : 'NOT_ASSESSED',
+      cpuinfo ? `CPU flags ${nx ? 'include' : 'do not include'} nx` : '/proc/cpuinfo unreadable');
+    const samples = [process.execPath, '/usr/sbin/sshd', '/usr/bin/ssh', '/bin/bash']
+      .filter((f, i, a) => f && a.indexOf(f) === i && fs.existsSync(f))
+      .map(elfHardening).filter(Boolean);
+    for (const s of samples) {
+      add(`exploit-elf-${path.basename(s.file)}`, `ELF hardening: ${s.file}`,
+        s.pie && s.relro === 'full' && s.nxStack && s.stackCanary ? 'PASSED' : 'FAILED',
+        `PIE=${s.pie} RELRO=${s.relro} NX-stack=${s.nxStack} stack-canary=${s.stackCanary}`);
+    }
+    if (!samples.length)
+      add('exploit-elf', 'ELF hardening (PIE/RELRO/NX/canary)', 'NOT_ASSESSED', 'no sample ELF binaries readable');
+    const postureSysctls = [
+      ['kernel.yama.ptrace_scope', (v) => Number(v) >= 1, 'ptrace scope restricted'],
+      ['kernel.kptr_restrict', (v) => Number(v) >= 1, 'kernel pointer restriction'],
+      ['kernel.dmesg_restrict', (v) => v === '1', 'dmesg restriction'],
+      ['kernel.unprivileged_bpf_disabled', (v) => Number(v) >= 1, 'unprivileged BPF disabled'],
+      ['kernel.perf_event_paranoid', (v) => Number(v) >= 2, 'perf event restriction'],
+    ];
+    for (const [name, ok, title] of postureSysctls) {
+      const v = sysctl(name);
+      add(`exploit-${name.split('.').pop()}`, title, v === null ? 'NOT_ASSESSED' : ok(v) ? 'PASSED' : 'FAILED',
+        `${name} = ${v ?? 'unreadable'}`);
+    }
+    const lockdown = readText('/sys/kernel/security/lockdown');
+    add('exploit-lockdown', 'Kernel lockdown mode',
+      lockdown === null ? 'NOT_ASSESSED' : /\[(integrity|confidentiality)\]/.test(lockdown) ? 'PASSED' : 'FAILED',
+      lockdown ? lockdown.trim() : '/sys/kernel/security/lockdown unreadable/absent');
+  } else if (IS_WIN) {
+    // Implemented for Windows; untested on a real Windows machine.
+    const r = await run('powershell', ['-NoProfile', '-Command',
+      'Get-Mitigation -System | ConvertTo-Json -Depth 4 -Compress'], { timeout: 30000 });
+    let parsed = null;
+    try { parsed = JSON.parse(r.stdout || 'null'); } catch { /* below */ }
+    if (!parsed) {
+      add('exploit-mitigation', 'Windows exploit mitigations (DEP/ASLR/CFG)', 'NOT_ASSESSED',
+        `Get-Mitigation failed: ${(r.stderr || r.error || r.stdout).trim().slice(0, 200)}`);
+    } else {
+      const dep = parsed.DEP?.Enable, aslr = parsed.ASLR?.ForceRelocateImages, cfgOn = parsed.CFG?.Enable;
+      add('exploit-dep', 'DEP enabled', dep === undefined ? 'NOT_ASSESSED' : /ON/i.test(String(dep)) ? 'PASSED' : 'FAILED', `DEP.Enable = ${dep}`);
+      add('exploit-aslr', 'ASLR force-relocate enabled', aslr === undefined ? 'NOT_ASSESSED' : /ON/i.test(String(aslr)) ? 'PASSED' : 'FAILED', `ASLR.ForceRelocateImages = ${aslr}`);
+      add('exploit-cfg', 'Control Flow Guard enabled', cfgOn === undefined ? 'NOT_ASSESSED' : /ON/i.test(String(cfgOn)) ? 'PASSED' : 'FAILED', `CFG.Enable = ${cfgOn}`);
+    }
+  } else if (IS_MAC) {
+    // Implemented for macOS; untested on a real Mac.
+    const sip = await run('csrutil', ['status'], { timeout: 15000 });
+    add('exploit-sip', 'System Integrity Protection', sip.stdout ? (/enabled/i.test(sip.stdout) ? 'PASSED' : 'FAILED') : 'NOT_ASSESSED',
+      (sip.stdout || sip.stderr || sip.error).trim().slice(0, 200));
+    const spctl = await run('spctl', ['--status'], { timeout: 15000 });
+    add('exploit-gatekeeper', 'Gatekeeper assessments enabled',
+      spctl.stdout ? (/enabled/i.test(spctl.stdout) ? 'PASSED' : 'FAILED') : 'NOT_ASSESSED',
+      (spctl.stdout || spctl.stderr || spctl.error).trim().slice(0, 200));
+    add('exploit-aslr', 'ASLR', 'NOT_ASSESSED',
+      'macOS ASLR is always-on for signed system binaries and not separately queryable from userland; not assessed rather than assumed');
+  } else {
+    add('exploit-platform', 'Exploit-mitigation posture', 'NOT_ASSESSED', `no posture checks for platform ${process.platform}`);
+  }
+  return {
+    platform: process.platform, hostname: os.hostname(), checkedAt: new Date().toISOString(), checks,
+    passCount: checks.filter((c) => c.result === 'PASSED').length,
+    failCount: checks.filter((c) => c.result === 'FAILED').length,
+    notAssessedCount: checks.filter((c) => c.result === 'NOT_ASSESSED').length,
+    limits: process.platform === 'linux'
+      ? 'Measured from /proc/sys, CPU flags and ELF program headers of sample binaries.'
+      : 'Implemented but untested on a real machine (unsigned agent).',
+  };
+}
+function descendantPids(rootPid, procs) {
+  const children = new Map();
+  for (const p of procs) {
+    if (!children.has(p.ppid)) children.set(p.ppid, []);
+    children.get(p.ppid).push(p.pid);
+  }
+  const out = [];
+  const walk = (pid, depth) => {
+    for (const c of children.get(pid) || []) { walk(c, depth + 1); out.push(c); }
+  };
+  walk(rootPid, 0);
+  return out; // deepest-first
+}
+async function preventionAction(cfg, params = {}) {
+  const pid = Number(params.pid);
+  const action = params.action || 'kill-tree';
+  const dryRun = params.dryRun !== false;
+  const reason = String(params.reason || 'prevention action').slice(0, 300);
+  if (!Number.isInteger(pid) || pid <= 1) throw new Error('pid (integer > 1) is required');
+  if (pid === process.pid) throw new Error('refusing to act on the Eyeofhorus agent itself');
+  const procs = await snapshotProcesses();
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const target = byPid.get(pid);
+  if (!target) throw new Error(`process ${pid} is not running (already exited?)`);
+  if (isAgentProcess(target)) throw new Error('refusing to act on the Eyeofhorus agent itself');
+  // Never kill an ancestor of the agent (would take the agent down).
+  let anc = byPid.get(process.pid);
+  const ancestors = new Set();
+  while (anc && anc.ppid > 1 && !ancestors.has(anc.ppid)) { ancestors.add(anc.ppid); anc = byPid.get(anc.ppid); }
+  if (ancestors.has(pid)) throw new Error('refusing to kill an ancestor of the agent');
+  const tree = [...descendantPids(pid, procs), pid]
+    .filter((p) => p !== process.pid && !ancestors.has(p));
+  const result = {
+    type: action, dryRun, executed: false, pid, tree,
+    process: { pid, name: procBaseName(target), exe: target.exe || '',
+      cmdline: String(target.cmdline || '').slice(0, 500) },
+    killed: [], quarantined: null, quarantineSkipped: null, detail: '', reason,
+  };
+  if (dryRun) {
+    result.detail = `dry-run: would ${action} pid ${pid} (${result.process.name}) tree [${tree.join(', ')}]` +
+      `${action.includes('quarantine') ? ` and quarantine ${target.exe || '(no exe path)'}` : ''}; nothing executed`;
+    preventionAudit(cfg, { ...result, by: params.by || 'policy' });
+    return result;
+  }
+  if (action.includes('kill')) {
+    if (IS_WIN) {
+      const r = await run('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 30000 });
+      if (r.code !== 0) throw new Error(`taskkill failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+      result.killed = tree;
+    } else {
+      for (const p of tree) { try { process.kill(p, 'SIGTERM'); result.killed.push(p); } catch { /* raced exit */ } }
+      await new Promise((r) => setTimeout(r, 400));
+      for (const p of tree) {
+        try { process.kill(p, 0); process.kill(p, 'SIGKILL'); } catch { /* gone */ }
+      }
+    }
+    result.executed = true;
+  }
+  if (action.includes('quarantine')) {
+    const exe = target.exe || '';
+    if (!exe) result.quarantineSkipped = 'no executable path known for target';
+    else if (isSystemBinary(exe)) result.quarantineSkipped = `system binary not quarantined: ${exe}`;
+    else if (!fs.existsSync(exe)) result.quarantineSkipped = `executable not present on disk: ${exe}`;
+    else {
+      result.quarantined = await quarantineFile(cfg, exe, `behavioral prevention: ${reason}`);
+      result.executed = true;
+    }
+  }
+  result.detail = `${action} executed on pid ${pid} (${result.process.name}); killed [${result.killed.join(', ')}]` +
+    `${result.quarantined ? `; quarantined ${result.quarantined.originalPath}` : ''}` +
+    `${result.quarantineSkipped ? `; quarantine skipped: ${result.quarantineSkipped}` : ''}`;
+  preventionAudit(cfg, { ...result, by: params.by || 'policy' });
+  return result;
+}
+let preventionPrevKeys = null; // Set of startKeys from the previous poll
+async function preventionScan(cfg, params = {}) {
+  if (params.policy) savePreventionPolicy(cfg, params.policy);
+  const policy = preventionPolicy(cfg);
+  if (!policy.enabled && !params.force)
+    return { enabled: false, events: [], note: 'behavioral prevention disabled by policy' };
+  const procs = await snapshotProcesses();
+  const keys = new Set(procs.map((p) => p.startKey));
+  let candidates;
+  if (params.includeExisting || preventionPrevKeys === null && params.baseline === false) {
+    candidates = procs;
+  } else if (preventionPrevKeys === null) {
+    candidates = []; // first poll baselines existing processes
+  } else {
+    candidates = procs.filter((p) => !preventionPrevKeys.has(p.startKey));
+  }
+  const newCount = preventionPrevKeys === null ? 0
+    : procs.filter((p) => !preventionPrevKeys.has(p.startKey)).length;
+  preventionPrevKeys = keys;
+  const events = evaluateBehavior(cfg, policy, procs, candidates);
+  events.push(...massRenameCheck(cfg, policy, procs));
+  // Policy-gated prevention actions, with dry-run audit.
+  for (const ev of events) {
+    const pid = ev.process?.pid;
+    if (!pid || ev.severity < policy.minSeverityToAct) continue;
+    if (!policy.killTree && !policy.quarantineExe && policy.mode !== 'prevent') continue;
+    const action = policy.killTree && policy.quarantineExe ? 'kill-tree-quarantine'
+      : policy.killTree ? 'kill-tree' : policy.quarantineExe ? 'quarantine' : 'kill-tree';
+    const dryRun = policy.mode !== 'prevent' || policy.dryRun || (!policy.killTree && !policy.quarantineExe);
+    try {
+      ev.action = await preventionAction(cfg, { pid, action, dryRun, by: 'policy',
+        reason: `${ev.kind} severity ${ev.severity}/10` });
+    } catch (e) {
+      ev.action = { type: action, dryRun, executed: false, pid, detail: `action failed: ${e.message}` };
+      preventionAudit(cfg, { ...ev.action, by: 'policy' });
+    }
+  }
+  const posture = params.posture === false ? null : await exploitPosture();
+  const result = {
+    enabled: true, mode: policy.mode, dryRun: policy.dryRun,
+    processCount: procs.length, newProcesses: newCount,
+    evaluated: candidates.length, events, posture,
+    policy: { mode: policy.mode, dryRun: policy.dryRun, killTree: policy.killTree,
+      quarantineExe: policy.quarantineExe, minSeverityToAct: policy.minSeverityToAct,
+      pollSec: policy.pollSec, rules: policy.rules },
+    limits: 'Userland polling (not a kernel driver); short-lived processes between polls can be missed. ' +
+      (process.platform === 'linux' ? 'Linux /proc path live-tested.'
+        : 'Windows/macOS paths implemented, untested on real machines, unsigned.'),
+    scannedAt: new Date().toISOString(),
+  };
+  writeJson(stateFile(cfg, 'last-prevention.json'), {
+    scannedAt: result.scannedAt, processCount: procs.length,
+    eventCount: events.length, posture,
+  });
+  if (params.report !== false && cfg.agentId && cfg.key && (events.length || posture)) {
+    try {
+      await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/prevention-event`,
+        { events, posture });
+    } catch (e) { log(`prevention event report failed: ${e.message}`); }
+  }
+  return result;
+}
+function preventionStatus(cfg) {
+  const policy = preventionPolicy(cfg);
+  const last = readJson(stateFile(cfg, 'last-prevention.json'), null);
+  const audit = readJson(stateFile(cfg, 'prevention-audit.json'), []);
+  return {
+    enabled: policy.enabled, mode: policy.mode, dryRun: policy.dryRun,
+    killTree: policy.killTree, quarantineExe: policy.quarantineExe,
+    pollSec: policy.pollSec, lastScanAt: last?.scannedAt || null,
+    lastEventCount: last?.eventCount ?? null,
+    actionsAudited: Array.isArray(audit) ? audit.length : 0,
+    posture: last?.posture ? { passCount: last.posture.passCount,
+      failCount: last.posture.failCount, notAssessedCount: last.posture.notAssessedCount } : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Command channel
 // ---------------------------------------------------------------------------
 async function executeCommand(cfg, cmd) {
@@ -2802,6 +3421,19 @@ async function executeCommand(cfg, cmd) {
       return result;
     }
     case 'foothold_quarantine': return footholdQuarantine(cfg, p);
+    case 'prevention_scan': return preventionScan(cfg, p);
+    case 'prevention_policy': return { policy: savePreventionPolicy(cfg, p.policy || p) };
+    case 'prevention_action': {
+      const action = await preventionAction(cfg, { ...p, by: 'console' });
+      const events = [{ kind: 'prevention-action', severity: action.executed ? 7 : 4,
+        detail: action.detail, at: new Date().toISOString(),
+        process: action.process, parent: null, lineage: [], action }];
+      if (cfg.agentId && cfg.key) {
+        try { await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/prevention-event`, { events }); }
+        catch (e) { log(`prevention action report failed: ${e.message}`); }
+      }
+      return { action, events };
+    }
     case 'collect_inventory': {
       const inventory = await collectInventory();
       await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/inventory`, { inventory });
@@ -2838,10 +3470,18 @@ function compareVersions(a, b) {
   }
   return 0;
 }
-// Canonical signed bytes; keep in sync with server/agentUpdates.ts.
+// Canonical signed bytes; keep in sync with server/agentUpdates.ts and
+// update-server/server.mjs. A signed rollback manifest adds rollback:true
+// to the signed bytes, so an unsigned/old manifest can never force a
+// downgrade (older agents fail verification on it — fail-closed).
 function canonicalManifest(m) {
-  return JSON.stringify({ version: m.version, channel: m.channel, url: m.url,
-    sha256: m.sha256, releasedAt: m.releasedAt });
+  const o = { version: m.version, channel: m.channel, url: m.url,
+    sha256: m.sha256, releasedAt: m.releasedAt };
+  if (m.rollback) o.rollback = true;
+  return JSON.stringify(o);
+}
+function updateHeaders(cfg) {
+  return cfg.updateToken ? { 'x-update-token': cfg.updateToken } : {};
 }
 function verifyManifest(manifest, publicKeyPem) {
   try {
@@ -2862,6 +3502,15 @@ async function reportUpdate(cfg, report) {
   if (cfg.agentId && cfg.key && !String(cfg.key).startsWith('eoh_bind_')) {
     await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/update-report`,
       { fromVersion: AGENT_VERSION, channel: cfg.updateChannel, ...report }).catch(() => {});
+  }
+  // Also report to the separate update server: its health gate auto-halts
+  // a rollout whose failure rate crosses the release threshold.
+  if (cfg.updateServerUrl) {
+    await fetch(`${cfg.updateServerUrl}/report`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...updateHeaders(cfg) },
+      body: JSON.stringify({ agentId: cfg.agentId || '', instanceId: cfg.instanceId || '',
+        fromVersion: AGENT_VERSION, channel: cfg.updateChannel, ...report }),
+      signal: AbortSignal.timeout(15000) }).catch(() => {});
   }
   return report;
 }
@@ -2899,7 +3548,7 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
   const qs = new URLSearchParams({ channel: cfg.updateChannel, currentVersion: AGENT_VERSION,
     agentId: cfg.agentId || '', instanceId: cfg.instanceId || '' });
   const res = await fetch(`${cfg.updateServerUrl}/manifest?${qs}`,
-    { signal: AbortSignal.timeout(30000) });
+    { headers: updateHeaders(cfg), signal: AbortSignal.timeout(30000) });
   if (res.status === 204 || res.status === 404)
     return reportUpdate(cfg, { state: 'up-to-date', detail: `No manifest on channel ${cfg.updateChannel}.` });
   if (!res.ok) throw new Error(`update server manifest HTTP ${res.status}`);
@@ -2909,7 +3558,11 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
     return reportUpdate(cfg, { state: 'refused', signatureValid: false,
       toVersion: manifest.version || null,
       detail: 'Manifest Ed25519 signature INVALID; update refused, nothing downloaded or applied.' });
-  const isRollbackTarget = forceVersion && manifest.version === forceVersion;
+  const isRollbackTarget = (forceVersion && manifest.version === forceVersion) ||
+    (manifest.rollback === true && compareVersions(manifest.version, AGENT_VERSION) < 0);
+  if (manifest.rollback === true && manifest.version === AGENT_VERSION)
+    return reportUpdate(cfg, { state: 'up-to-date', signatureValid: true,
+      toVersion: manifest.version, detail: `Already on rollback target ${manifest.version}.` });
   if (!isRollbackTarget && compareVersions(manifest.version, AGENT_VERSION) <= 0)
     return reportUpdate(cfg, { state: 'up-to-date', signatureValid: true,
       toVersion: manifest.version, detail: `Manifest ${manifest.version} is not newer than ${AGENT_VERSION}.` });
@@ -2918,7 +3571,8 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
       toVersion: manifest.version, detail: `Signed update ${manifest.version} available on ${manifest.channel}.` });
   // Download + hash-verify + syntax-check the staged build before touching SELF.
   const artifactUrl = new URL(manifest.url, `${cfg.updateServerUrl}/`).toString();
-  const dl = await fetch(artifactUrl, { signal: AbortSignal.timeout(120000) });
+  const dl = await fetch(artifactUrl,
+    { headers: updateHeaders(cfg), signal: AbortSignal.timeout(120000) });
   if (!dl.ok) throw new Error(`artifact download HTTP ${dl.status}`);
   const bytes = Buffer.from(await dl.arrayBuffer());
   const sha = crypto.createHash('sha256').update(bytes).digest('hex');
@@ -2940,9 +3594,10 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
   writeJson(path.join(backupDir, 'backup.json'),
     { version: AGENT_VERSION, backedUpAt: new Date().toISOString() });
   fs.copyFileSync(staged, SELF);
-  const report = await reportUpdate(cfg, { state: 'applied', signatureValid: true,
-    toVersion: manifest.version,
-    detail: `Updated ${AGENT_VERSION} -> ${manifest.version} (signed manifest + SHA-256 verified); previous build backed up for rollback.` });
+  const report = await reportUpdate(cfg, {
+    state: isRollbackTarget && manifest.rollback ? 'rolled-back' : 'applied',
+    signatureValid: true, toVersion: manifest.version,
+    detail: `${isRollbackTarget && manifest.rollback ? 'Rolled back' : 'Updated'} ${AGENT_VERSION} -> ${manifest.version} (signed manifest + SHA-256 verified); previous build backed up for rollback.` });
   scheduleRestart(cfg, `update to ${manifest.version}`);
   return report;
 }
@@ -3097,6 +3752,8 @@ async function runDaemon(cfg) {
   let lastHeartbeat = Date.now(), lastInventory = Date.now(), lastCanaryCheck = 0, lastUpdateCheck = Date.now();
   let lastDnsSync = Date.now();
   let lastFimCheck = 0, lastPersistence = 0;
+  let lastPrevention = 0, lastPreventionPolicy = 0, lastPreventionPosture = 0;
+  syncPreventionPolicy(cfg).catch((e) => log(`prevention policy sync failed: ${e.message}`));
   // FIM baseline on first run (silent), then periodic checks; persistence
   // inventory at startup so footholds appear without waiting for a command.
   fimCheck(cfg, { report: true })
@@ -3128,6 +3785,21 @@ async function runDaemon(cfg) {
     if (now - lastCanaryCheck >= 10000) {
       lastCanaryCheck = now;
       canaryCheck(cfg, true).catch((e) => log(`canary check failed: ${e.message}`));
+    }
+    {
+      const prevPolicy = preventionPolicy(cfg);
+      if (prevPolicy.enabled && now - lastPrevention >= prevPolicy.pollSec * 1000) {
+        lastPrevention = now;
+        const wantPosture = now - lastPreventionPosture > 3600000;
+        if (wantPosture) lastPreventionPosture = now;
+        preventionScan(cfg, { posture: wantPosture })
+          .then((r) => { if (r.events?.length) log(`prevention: ${r.events.length} behavioral event(s) reported`); })
+          .catch((e) => log(`prevention scan failed: ${e.message}`));
+      }
+      if (now - lastPreventionPolicy >= 60000) {
+        lastPreventionPolicy = now;
+        syncPreventionPolicy(cfg).catch(() => {});
+      }
     }
     if (now - lastHeartbeat >= cfg.heartbeatSec * 1000) {
       lastHeartbeat = now;
@@ -3250,6 +3922,16 @@ async function main() {
       console.log(JSON.stringify(await liveQuery(args._.slice(1).join(' '), cfg), null, 2));
       return;
     }
+    case 'prevention-scan': {
+      const result = await preventionScan(cfg, { includeExisting: !!args['include-existing'], report: true });
+      console.log(JSON.stringify(result, null, 2));
+      process.exit(result.events.length ? 1 : 0);
+      return;
+    }
+    case 'prevention-posture': {
+      console.log(JSON.stringify(await exploitPosture(), null, 2));
+      return;
+    }
     case 'dns-status': {
       console.log(JSON.stringify(await dnsStatus(cfg), null, 2));
       return;
@@ -3302,7 +3984,7 @@ async function main() {
       return;
     }
     default:
-      console.error(`unknown command: ${command} (run|enroll|status|scan|sca|fim-baseline|fim-check|fim-status|persistence|live-query|dns-block|dns-unblock|dns-status|update-signatures|check-update|rollback-update|uninstall|stop)`);
+      console.error(`unknown command: ${command} (run|enroll|status|scan|sca|fim-baseline|fim-check|fim-status|persistence|live-query|prevention-scan|prevention-posture|dns-block|dns-unblock|dns-status|update-signatures|check-update|rollback-update|uninstall|stop)`);
       process.exit(2);
   }
 }

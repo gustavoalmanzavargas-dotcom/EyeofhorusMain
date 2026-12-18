@@ -155,15 +155,30 @@ export interface UsageReport {
   generatedAt: string;
 }
 
-export async function computeUsage(ctx: SuitesContext): Promise<UsageReport> {
+/**
+ * Instance ids a request may see usage for; null = every instance
+ * (admin viewing 'all'). Non-admins are confined to assigned instances
+ * so one client never sees another client's endpoint counts.
+ */
+export function usageScopeIds(req: any): string[] | null {
+  if (req?.auth?.role === 'admin')
+    return req.instanceId === 'all' ? null : [req.instanceId || 'default'];
+  const allowed: string[] = req?.auth?.instanceIds?.length ? req.auth.instanceIds : ['default'];
+  return req?.instanceId && req.instanceId !== 'all' ? [req.instanceId] : allowed;
+}
+
+export async function computeUsage(
+  ctx: SuitesContext, instanceIds?: string[] | null,
+): Promise<UsageReport> {
   const license = await licenseStore.load();
   const suite = suiteById(license.suiteId);
-  const agents = ctx.getAgents() || [];
+  const agents = (ctx.getAgents() || []).filter((a) =>
+    !instanceIds || instanceIds.includes(String(a?.instanceId || 'default')));
   // Billable = endpoints that actually enrolled/reported. A pre-registered
   // agent that has never connected is listed separately and not billed.
   const agentsEnrolled = agents.filter((a) => a && a.status !== 'Never connected' && a.lastSeen).length;
   const agentsPreRegistered = agents.length - agentsEnrolled;
-  const mdmDevices = await ctx.getMdmDeviceCount();
+  const mdmDevices = await ctx.getMdmDeviceCount(instanceIds);
   const billable = agentsEnrolled + mdmDevices;
   const included = suite ? suite.includedEndpoints : null;
   const overage = suite ? Math.max(0, billable - suite.includedEndpoints) : 0;
@@ -179,7 +194,7 @@ export async function computeUsage(ctx: SuitesContext): Promise<UsageReport> {
   };
 }
 
-function licenseView(license: LicenseState, usage: UsageReport) {
+function licenseView(license: LicenseState, usage: UsageReport, admin = true) {
   return {
     instanceId: license.instanceId,
     tenantName: license.tenantName,
@@ -187,11 +202,13 @@ function licenseView(license: LicenseState, usage: UsageReport) {
     suite: usage.suite,
     status: usage.licenseStatus,
     assignedAt: license.assignedAt,
-    assignedBy: license.assignedBy,
+    // Assignment provenance/notes are operator-internal; client users
+    // see their suite, term and usage only.
+    assignedBy: admin ? license.assignedBy : null,
     termStart: license.termStart,
     termEnd: license.termEnd,
-    notes: license.notes,
-    history: license.history.slice(-50),
+    notes: admin ? license.notes : '',
+    history: admin ? license.history.slice(-50) : [],
     usage,
     billing: {
       paymentProcessing: 'not_configured',
@@ -205,13 +222,14 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
     res.json({ suites: SUITE_CATALOG });
   });
 
-  app.get('/api/suites/license', asyncRoute(async (_req, res) => {
+  app.get('/api/suites/license', asyncRoute(async (req, res) => {
     const license = await licenseStore.load();
-    res.json(licenseView(license, await computeUsage(ctx)));
+    res.json(licenseView(license, await computeUsage(ctx, usageScopeIds(req)),
+      (req as any).auth?.role === 'admin'));
   }));
 
-  app.get('/api/suites/usage', asyncRoute(async (_req, res) => {
-    res.json(await computeUsage(ctx));
+  app.get('/api/suites/usage', asyncRoute(async (req, res) => {
+    res.json(await computeUsage(ctx, usageScopeIds(req)));
   }));
 
   // Assign / change / clear the suite for this instance (admin only).
@@ -245,13 +263,13 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
       });
       return state;
     });
-    res.json(licenseView(license, await computeUsage(ctx)));
+    res.json(licenseView(license, await computeUsage(ctx, usageScopeIds(req))));
   }));
 
   // Billing export for invoicing (JSON or CSV). No payment processing.
   app.get('/api/suites/billing-export', asyncRoute(async (req, res) => {
     const license = await licenseStore.load();
-    const usage = await computeUsage(ctx);
+    const usage = await computeUsage(ctx, usageScopeIds(req));
     const period = cleanStr(req.query.period as string, 20) || nowIso().slice(0, 7);
     const lines = usage.suite ? [
       {

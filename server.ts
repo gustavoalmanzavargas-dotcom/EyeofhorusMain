@@ -73,6 +73,7 @@ import {
   clearComplianceState, getPasswordMinLength,
 } from './server/compliance';
 import { registerSuitesModules } from './server/suitesRegister';
+import { registerClientSocRoutes } from './server/clientSoc';
 import { registerCyveraxNovaIntegrations } from './server/integrations';
 import {
   registerAdditionsRoutes, canaryListHandler, canaryTriggerTestHandler,
@@ -92,6 +93,9 @@ import { registerMasterRoutes, verifyBindingTokenSync } from './server/masterLic
 import {
   registerScaDnsPackRoutes, persistScaResult, appendDnsLogs,
 } from './server/scaDnsPacks';
+import {
+  registerPreventionRoutes, handlePreventionTelemetry, handlePreventionCommandResult,
+} from './server/prevention';
 import {
   agentKeyMatches, hashAgentKeyInPlace, stripProtected, sanitizeValue,
   createInstanceId, xmlEscape, regexSafetyError, MAX_BATCH,
@@ -1242,6 +1246,8 @@ async function startServer() {
   app.use('/api', async (req: any, res: any, next: any) => {
     if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready' || req.path === '/branding')) return next();
     if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
+    // Client invite accept: the hash-stored invite token is the credential.
+    if (req.method === 'POST' && req.path === '/client/invites/accept') return next();
     // MDM device endpoints and the email-archive journaling webhook carry
     // their own token/secret authentication inside their modules.
     if (req.path.startsWith('/mdm/device/') || req.path === '/archive/ingest/webhook') return next();
@@ -1267,14 +1273,14 @@ async function startServer() {
     const isInstallerRoute = req.method === 'GET' &&
       (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1' ||
        req.path.startsWith('/agent-bundle/'));
-    const selfMatch = /^\/agents\/([^/]+)\/(heartbeat|inventory|commands|telemetry|tamper-event|canary-event|unlock\/verify|update-report|dns-blocklist)(?:\/(.+))?$/.exec(req.path);
+    const selfMatch = /^\/agents\/([^/]+)\/(heartbeat|inventory|commands|telemetry|tamper-event|canary-event|prevention-event|prevention-policy|unlock\/verify|update-report|dns-blocklist)(?:\/(.+))?$/.exec(req.path);
     const isAgentSelfRoute = !!selfMatch && (
       (selfMatch[2] === 'heartbeat' && req.method === 'POST') ||
       (selfMatch[2] === 'inventory' && req.method === 'POST') ||
       (selfMatch[2] === 'commands' && ((req.method === 'GET' && !selfMatch[3]) ||
         (req.method === 'POST' && /^[^/]+\/result$/.test(selfMatch[3] || '')))) ||
-      (['telemetry', 'tamper-event', 'canary-event', 'unlock/verify', 'update-report'].includes(selfMatch[2]) && req.method === 'POST') ||
-      (selfMatch[2] === 'dns-blocklist' && req.method === 'GET'));
+      (['telemetry', 'tamper-event', 'canary-event', 'prevention-event', 'unlock/verify', 'update-report'].includes(selfMatch[2]) && req.method === 'POST') ||
+      ((selfMatch[2] === 'dns-blocklist' || selfMatch[2] === 'prevention-policy') && req.method === 'GET'));
     if (isAgentSelfRoute) {
       const idOrName = decodeURIComponent(selfMatch[1]);
       const candidates = agents.filter((a) => a.id === idOrName || a.name === idOrName);
@@ -1385,7 +1391,7 @@ async function startServer() {
         return res.status(403).json({ error: 'Forbidden: viewer role is read-only' });
       if (role === 'viewer' && (
         path.startsWith('/archive/messages') || path === '/compliance/export.csv' ||
-        path.startsWith('/compliance/docs/') || /^\/additions\/reports\/[^/]+\.(html|md|json|csv)$/.test(path) ||
+        path.startsWith('/compliance/docs/') ||
         path === '/suites/billing-export' || path.startsWith('/master/licenses')))
         return res.status(403).json({ error: 'Forbidden: viewer role cannot export sensitive records' });
       if (role !== 'admin') {
@@ -1504,9 +1510,11 @@ async function startServer() {
     onAgentTelemetry: (agent: any, body: any) => {
       if (body?.kind === 'sca' && body.sca) persistScaResult(scaDnsPacksCtx, agent, body.sca, 'scheduled');
       if (body?.kind === 'dns' && Array.isArray(body.events)) appendDnsLogs(scaDnsPacksCtx, agent, body.events);
+      handlePreventionTelemetry(agent, body);
     },
     onCommandResult: (agent: any, cmd: any) => {
       if (cmd.type === 'sca_scan') persistScaResult(scaDnsPacksCtx, agent, cmd.result, 'on-demand');
+      handlePreventionCommandResult(agent, cmd);
       if ((cmd.type === 'dns_block' || cmd.type === 'dns_unblock') && cmd.result?.dnsEvent)
         appendDnsLogs(scaDnsPacksCtx, agent, [cmd.result.dnsEvent]);
     },
@@ -3422,6 +3430,16 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     audit,
   });
 
+  // Behavioral prevention (NGAV depth): agent process-behavior events,
+  // per-instance policy (monitor+dry-run default), exploit posture.
+  // Events flow through createAlertFromEvent (neural severity routing
+  // 1-6 AI-handled / 7+ escalates, auto-case at level>=12).
+  registerPreventionRoutes(app, {
+    ...agentChannelCtx,
+    audit,
+    createAlert: createAlertFromEvent,
+  });
+
   // Master licensing (Gustavo's main instance), client-bound agent
   // distribution, auto-isolate policy, agent health, and the agent
   // update-framework connection (server/masterLicensing.ts +
@@ -3432,6 +3450,25 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     saveState,
     queueCommand: (agent, type, params, createdBy) =>
       queueCommand(agentChannelCtx, agent, type, params, createdBy),
+  });
+
+  // Client self-service portal + SOC operations depth (server/clientSoc.ts):
+  // tenant-scoped portal summary, client invites/roles, handover notes,
+  // case templates + evidence, SLA escalation automation, workload
+  // metrics, MITRE coverage from the actual rule library.
+  registerClientSocRoutes(app, {
+    getAgents: () => agents,
+    getAlerts: () => securityAlerts,
+    getCases: () => cases,
+    getVulns: () => vulnerabilities,
+    getInstances: () => instances,
+    getRules: () => rules,
+    getDetectionRules: () => detectionRules as any[],
+    saveState, audit,
+    getSystemConfig: () => systemConfig,
+    getIntegrationsConfig: () => integrationsConfig,
+    addDirectoryUser: (account, role) => ensureDirectoryUser(account, roleToRoleId(role)),
+    allowedUserEmails: ALLOWED_USER_EMAILS,
   });
 
   // Unknown API routes get a JSON 404, not the SPA shell.

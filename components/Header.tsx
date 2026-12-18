@@ -31,7 +31,21 @@ export const Header: React.FC<HeaderProps> = ({
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [instances, setInstances] = useState<any[]>([]);
   const [instanceId, setInstanceId] = useState(() => localStorage.getItem('eoh-instance-id') || 'default');
-  useEffect(() => { api.getInstances().then((list) => setInstances(Array.isArray(list) ? list : [])).catch(() => {}); }, []);
+  useEffect(() => {
+    api.getInstances().then((list) => {
+      const visible = Array.isArray(list) ? list : [];
+      setInstances(visible);
+      // Tenant correctness: a stored instance selection from a previous
+      // account/session must not stick when this user cannot access it
+      // (every request would 403 / show another client's scope label).
+      const stored = localStorage.getItem('eoh-instance-id') || 'default';
+      if (visible.length && stored !== 'all' && !visible.some((i: any) => i.id === stored)) {
+        localStorage.setItem('eoh-instance-id', visible[0].id);
+        setInstanceId(visible[0].id);
+        window.location.reload();
+      }
+    }).catch(() => {});
+  }, []);
   const [alertsList, setAlertsList] = useState<any[]>([]);
   const language = useLanguage();
   
@@ -326,6 +340,7 @@ export const Header: React.FC<HeaderProps> = ({
             <select value={instanceId} title={t('Instance')} aria-label={t('Instance')}
               onChange={(e) => { setInstanceId(e.target.value); localStorage.setItem('eoh-instance-id', e.target.value); window.location.reload(); }}
               className="bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-2 py-2 text-xs font-bold text-slate-700 dark:text-gray-300">
+              <option value="all">{t('All instances')}</option>
               {instances.map((i: any) => <option key={i.id} value={i.id}>{i.name}</option>)}
             </select>
           )}

@@ -60,6 +60,7 @@ and **not live-tested on real Windows/Mac**; unsigned/un-notarized.
   `update_signatures`, `sca_scan`, `dns_block` / `dns_unblock` /
   `dns_status`, `fim_baseline` / `fim_check` / `fim_status`,
   `persistence_scan`, `foothold_quarantine`, `unblock_ip`,
+  `prevention_scan`, `prevention_action`, `prevention_policy`,
   `uninstall` (console-initiated only).
   Console endpoints: `POST /api/agents/:id/scan|isolate|xdr-action`,
   `POST /api/live-query/execute`, `POST /api/agents/:id/commands`,
@@ -107,6 +108,36 @@ and **not live-tested on real Windows/Mac**; unsigned/un-notarized.
   system binary; the record flips to Quarantined only on agent
   confirmation, and a foothold that reappears re-alerts. The agent
   refuses to quarantine its own persistence.
+
+- **Behavioral prevention (NGAV):** the agent polls the process table
+  every policy `pollSec` (default 5s; Linux `/proc` with pid/ppid/exe/
+  cmdline/uid/start-time, Windows `Win32_Process` CIM, macOS `ps` —
+  Windows/macOS implemented + syntax-validated, untested on real
+  machines, unsigned), tracks parent-child lineage, and evaluates:
+  shell spawned by a non-shell, download-pipe-to-shell chains
+  (curl|sh, encoded PowerShell, certutil/BITS LOLBins), credential
+  access (cmdline patterns + Linux open-fd checks for `/etc/shadow`,
+  SSH keys; LSASS/mimikatz/SAM/ntds patterns on Windows), and
+  mass-rename/high-entropy bursts in canary + policy watch dirs.
+  Exploit-mitigation posture (ASLR, NX, ELF PIE/RELRO/stack-canary on
+  Linux; `Get-Mitigation` DEP/ASLR/CFG on Windows; SIP/Gatekeeper on
+  macOS) is reported hourly and included in SCA checks. Policy is
+  per-instance (`GET|PUT /api/prevention/policy`, console: Advanced
+  Protection Additions → Behavioral Prevention) and **defaults to
+  monitor + dry-run**: detections alert through the SOC pipeline
+  (severity 1–6 AI-handled, 7+ escalates + auto-case) and would-be
+  actions are audit-logged, but nothing is killed/quarantined until
+  an operator sets `mode=prevent`, `dryRun=false` and enables
+  kill-tree and/or quarantine-executable (severity floor applies;
+  system binaries and the agent/its ancestors are never acted on).
+  Manual actions: `POST /api/prevention/action` (dry-run unless the
+  request and policy both allow live), scan now:
+  `POST /api/prevention/scan`, events/posture:
+  `GET /api/prevention/events|posture|status`. Agent CLI:
+  `prevention-scan [--include-existing]`, `prevention-posture`.
+  Honest limit: userland polling, not a kernel driver/minifilter/ESF
+  client — short-lived processes between polls can be missed and a
+  local admin/root can tamper with the agent.
 
 ## AV scanner and signatures
 
