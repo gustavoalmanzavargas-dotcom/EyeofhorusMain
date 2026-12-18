@@ -518,9 +518,10 @@ function applyState(snapshot: StateSnapshot) {
   // scaPolicies/dnsQueryLogs/securityContentPacks now have real producers
   // (agent SCA scans, agent DNS enforcement/logs, content-pack installs)
   // and must survive restarts.
-  for (const key of ['mitreItems', 'persistentFootholds',
-    'ransomwareCanaries', 'threatIntelHashes',
-    'liveQueryPacks']) {
+  // persistentFootholds (agent persistence scans), ransomwareCanaries
+  // (agent canaries) and threatIntelHashes (threat-feed IOCs) now have
+  // real producers and must survive restarts.
+  for (const key of ['mitreItems', 'liveQueryPacks']) {
     if (Array.isArray(c[key])) c[key] = [];
   }
   if (Array.isArray(c.agents)) { agents = c.agents; for (const a of agents) hashAgentKeyInPlace(a); }
@@ -1328,7 +1329,8 @@ async function startServer() {
       if (role !== 'admin') {
         const bodyType = String(req.body?.type || req.body?.action || '');
         const destructiveCommand = ['uninstall', 'kill_process', 'quarantine_delete',
-          'rollback_restore', 'apply_update', 'rollback_update', 'patch_package'].includes(bodyType);
+          'rollback_restore', 'apply_update', 'rollback_update', 'patch_package',
+          'foothold_quarantine', 'fim_baseline'].includes(bodyType);
         const adminOnly =
           path === '/reset-data' || path === '/audit-log' ||
           path.startsWith('/users') || path.startsWith('/roles') || path.startsWith('/policies') ||
@@ -1348,6 +1350,8 @@ async function startServer() {
           (method === 'POST' && path === '/agents') ||
           /^\/agents\/[^/]+\/(uninstall|unlock-token)$/.test(path) ||
           /^\/agents\/[^/]+\/quarantine\/[^/]+\/(restore|delete)$/.test(path) ||
+          /^\/agents\/[^/]+\/fim\/baseline$/.test(path) ||
+          /^\/huntress\/footholds\/[^/]+\/quarantine$/.test(path) ||
           (method === 'POST' && /^\/agents\/[^/]+\/commands$/.test(path) && destructiveCommand) ||
           (method === 'POST' && /^\/agents\/[^/]+\/xdr-action$/.test(path) &&
             ['kill_process', 'quarantine_file', 'block_ip'].includes(bodyType)) ||
@@ -1432,6 +1436,8 @@ async function startServer() {
     sanitizeAgent,
     generateSecret,
     getScaIntervalHours: () => Number((systemConfig as any).scaIntervalHours ?? 24),
+    getFimEvents: () => fimEvents,
+    getFootholds: () => persistentFootholds,
     onAgentTelemetry: (agent: any, body: any) => {
       if (body?.kind === 'sca' && body.sca) persistScaResult(scaDnsPacksCtx, agent, body.sca, 'scheduled');
       if (body?.kind === 'dns' && Array.isArray(body.events)) appendDnsLogs(scaDnsPacksCtx, agent, body.events);
@@ -1990,9 +1996,8 @@ async function startServer() {
     res.json(scoped(req, persistentFootholds));
   });
 
-  app.post('/api/huntress/footholds/:id/quarantine', (req, res) => {
-    return notImplemented(res, 'Huntress foothold quarantine');
-  });
+  // POST /api/huntress/footholds/:id/quarantine + /scan are real agent
+  // commands registered in server/agentChannel.ts (phase 3).
 
   app.get('/api/huntress/canaries', canaryListHandler);
 
@@ -2875,7 +2880,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   // =========================================================================
   // 64. HORUS LIVE QUERY (OSQUERY ENDPOINT INTERROGATION)
   // =========================================================================
-  app.get('/api/live-query/packs', (req, res) => res.json(liveQueryPacks));
+  // GET /api/live-query/packs + /tables: built-in catalog in server/agentChannel.ts.
 
   app.post('/api/live-query/execute', agentChannel.liveQuery);
 

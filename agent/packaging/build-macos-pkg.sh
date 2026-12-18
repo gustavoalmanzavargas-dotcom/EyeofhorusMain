@@ -27,6 +27,7 @@ for ARCH in $ARCHES; do
   cp agent/eyeofhorus-agent.mjs agent/README.md "$STAGE/tar/eyeofhorus-agent/"
   cp agent/yara/eyeofhorus.yar "$STAGE/tar/eyeofhorus-agent/yara/"
   cp agent/packaging/install-macos.sh "$STAGE/tar/eyeofhorus-agent/install.sh"
+  cp agent/packaging/eyeofhorus-tray.sh "$STAGE/tar/eyeofhorus-agent/"
   chmod +x "$STAGE/tar/eyeofhorus-agent/install.sh" \
            "$STAGE/tar/eyeofhorus-agent/eyeofhorus-agent.mjs"
   stage_node_runtime "darwin-$ARCH" "$STAGE/tar/eyeofhorus-agent"
@@ -48,9 +49,22 @@ EOF
 
   # .pkg payload (final system layout) + scripts.
   PAYLOAD="$STAGE/payload"
-  mkdir -p "$PAYLOAD/opt/eyeofhorus-agent/yara" "$PAYLOAD/Library/LaunchDaemons" \
+  mkdir -p "$PAYLOAD/opt/eyeofhorus-agent/yara" "$PAYLOAD/Library/LaunchDaemons" "$PAYLOAD/Library/LaunchAgents" \
            "$STAGE/scripts"
   cp agent/eyeofhorus-agent.mjs "$PAYLOAD/opt/eyeofhorus-agent/"
+  cp agent/packaging/eyeofhorus-tray.sh "$PAYLOAD/opt/eyeofhorus-agent/"
+  chmod 755 "$PAYLOAD/opt/eyeofhorus-agent/eyeofhorus-tray.sh"
+  cat > "$PAYLOAD/Library/LaunchAgents/com.eyeofhorus.agent.tray.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.eyeofhorus.agent.tray</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string><string>/opt/eyeofhorus-agent/eyeofhorus-tray.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+EOF
   cp agent/yara/eyeofhorus.yar "$PAYLOAD/opt/eyeofhorus-agent/yara/"
   cp "$STAGE/tar/eyeofhorus-agent/VERSION" "$PAYLOAD/opt/eyeofhorus-agent/"
   cp -R "$STAGE/tar/eyeofhorus-agent/runtime" "$PAYLOAD/opt/eyeofhorus-agent/runtime"

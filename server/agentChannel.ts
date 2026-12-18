@@ -293,7 +293,8 @@ export function ingestFimEvents(ctx: AgentChannelContext, agent: any, events: an
 // agent+location+mechanism+command. A foothold that reappears after
 // quarantine is re-flagged (the quarantine did not stick); one that
 // disappears from a fresh scan is marked Audited/gone, never deleted
-// silently. Suspicious (>=70) raises an alert once per scan appearance.
+// silently. Suspicious (score >= 50, matching the agent) raises an
+// alert + case once per scan appearance.
 export function ingestPersistence(ctx: AgentChannelContext, agent: any, result: any) {
   const store = ctx.getFootholds?.();
   const footholds = Array.isArray(result?.footholds) ? result.footholds.slice(0, 1000) : [];
@@ -328,7 +329,7 @@ export function ingestPersistence(ctx: AgentChannelContext, agent: any, result: 
     };
     if (existing) Object.assign(existing, record);
     else store.unshift(record);
-    if (record.threatScore >= 70 && existing?.status !== 'Suspicious') {
+    if (record.status === 'Suspicious' && existing?.status !== 'Suspicious') {
       alerts++;
       pushAlert(ctx, {
         agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
@@ -456,6 +457,8 @@ export function agentBundleDir(): string | null {
 const BUNDLE_FILES: Record<string, string> = {
   'eyeofhorus-agent.mjs': 'eyeofhorus-agent.mjs',
   'yara/eyeofhorus.yar': path.join('yara', 'eyeofhorus.yar'),
+  'packaging/eyeofhorus-tray.ps1': path.join('packaging', 'eyeofhorus-tray.ps1'),
+  'packaging/eyeofhorus-tray.sh': path.join('packaging', 'eyeofhorus-tray.sh'),
 };
 function installerSh(): string {
   return `#!/usr/bin/env bash
@@ -535,6 +538,27 @@ echo "[+] Downloading agent daemon from $SERVER_URL"
 curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/eyeofhorus-agent.mjs" -o "$INSTALL_DIR/eyeofhorus-agent.mjs"
 curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/yara/eyeofhorus.yar" -o "$INSTALL_DIR/yara/eyeofhorus.yar" || true
 chmod 755 "$INSTALL_DIR/eyeofhorus-agent.mjs"
+# macOS tray/status notifier (user-session LaunchAgent; status only,
+# cannot stop/uninstall the agent). Linux uses the loopback status page.
+if [ "$OS_NAME" = "Darwin" ]; then
+  if curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/packaging/eyeofhorus-tray.sh" -o "$INSTALL_DIR/eyeofhorus-tray.sh"; then
+    chmod 755 "$INSTALL_DIR/eyeofhorus-tray.sh"
+    if [ "$(id -u)" = "0" ]; then TRAY_DIR="/Library/LaunchAgents"; else TRAY_DIR="$HOME/Library/LaunchAgents"; fi
+    mkdir -p "$TRAY_DIR"
+    cat > "$TRAY_DIR/com.eyeofhorus.agent.tray.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.eyeofhorus.agent.tray</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string><string>$INSTALL_DIR/eyeofhorus-tray.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+PLIST
+    echo "[+] macOS status notifier LaunchAgent installed (starts at user login; untested on real Mac)"
+  fi
+fi
 
 # AV engine: install ClamAV + YARA when a package manager is available.
 if [ "\${EOH_SKIP_AV_INSTALL:-}" != "1" ] && ! command -v clamscan >/dev/null 2>&1; then
@@ -671,6 +695,14 @@ if (-not (Test-Path $node)) { throw "Node.js runtime unavailable; install Node.j
 Write-Host "[+] Downloading agent daemon from $Server"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/eyeofhorus-agent.mjs" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-agent.mjs"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/yara/eyeofhorus.yar" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\yara\\eyeofhorus.yar"
+# Tray icon (user session, status only; cannot stop/uninstall the agent):
+# download it and register it under HKLM Run so it starts at every logon.
+try {
+    Invoke-WebRequest -Uri "$Server/api/agent-bundle/packaging/eyeofhorus-tray.ps1" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-tray.ps1"
+    $trayCmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $installDir + '\\eyeofhorus-tray.ps1"'
+    New-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "EyeOfHorusAgentTray" -Value $trayCmd -PropertyType String -Force | Out-Null
+    Write-Host "[OK] Tray icon registered (starts at logon; status only)"
+} catch { Write-Warning "Tray icon install failed; agent service is unaffected. Status UI: http://127.0.0.1:8917" }
 # AV engine: ClamAV for Windows via winget when available (honest warning otherwise).
 if (-not (Get-Command clamscan -ErrorAction SilentlyContinue)) {
     Write-Host "[+] ClamAV not found; attempting winget install (Cisco.ClamAV)"
