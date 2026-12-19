@@ -4,12 +4,14 @@
 // returns severity 1-10; 1-6 is auto-handled by the AI, 7+ escalates to
 // Gustavo with full context. Operator JWT or an ingestion API key
 // (scope 'ingest'/'neural') may call the scoring/triage endpoints.
+import crypto from 'crypto';
 import {
   initNeural, neuralStatus, trainAll, trainAnomaly, scoreEvent, scoreFile,
   escalate, addFeedback, feedbackForAlert, anomalyScan, complianceSuggestion,
   getNeuralState, logAction, harvestRealSamples, datasetSummary, driftReport,
   rollbackModel, modelVersions, evaluationProbes, driftCheck,
-  severityCalibration, type NeuralContext,
+  severityCalibration, parseDispositionLabel, listFeedback,
+  resolveFeedbackConflict, retractFeedback, type NeuralContext,
 } from './engine';
 import { extractFileFeatures, extractEventFeatures } from './features';
 import { CHECK_BY_ID } from '../complianceCatalog';
@@ -135,7 +137,8 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
     for (const [i, s] of samples.entries()) {
       try {
         const kind = s.kind === 'malware' ? 'malware' : 'triage';
-        const y = (s.label === 1 || /malicious|true|escalat|positive/i.test(String(s.label))) ? 1 : 0;
+        const y = parseDispositionLabel(s.label);
+        if (y === null) { errors.push(`sample ${i}: unrecognized label ${JSON.stringify(s.label)}`); continue; }
         let x: number[] | null = null;
         if (Array.isArray(s.features)) x = s.features.map(Number);
         else if (kind === 'malware') {
@@ -143,7 +146,10 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
           if (buf) x = extractFileFeatures(buf, s.filename || '').vector;
         } else if (s.event || s.record) x = extractEventFeatures(s.event || s.record).vector;
         if (!x || x.some((v: number) => !Number.isFinite(v))) { errors.push(`sample ${i}: no usable features`); continue; }
-        addFeedback(kind, x, y as 0 | 1, source, s.ref || '', s.note || '', { deferRetrain: true });
+        const ref = String(s.ref || crypto.createHash('sha256')
+          .update(JSON.stringify(x)).digest('hex'));
+        addFeedback(kind, x, y, source, ref, s.note || '',
+          { deferRetrain: true, by: req.auth?.email || '' });
         imported++;
       } catch (e: any) { errors.push(`sample ${i}: ${e?.message || e}`); }
     }
@@ -223,32 +229,68 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   });
 
   // --- Analyst feedback loop -------------------------------------------------
+  // Strict labels only: an unrecognized disposition is refused (400) and
+  // records nothing, instead of silently training as negative. Repeats
+  // of the same alert/file/record update one sample; a second analyst
+  // disagreeing quarantines it from training until an admin resolves.
   app.post('/api/neural/feedback', (req: any, res: any) => {
     const { alertId, disposition, note, kind, label, filename } = req.body || {};
-    if (!disposition && label === undefined)
-      return res.status(400).json({ error: 'disposition (true_positive|false_positive) or label is required' });
+    const y = parseDispositionLabel(label !== undefined ? label : disposition);
+    if (y === null)
+      return res.status(400).json({ error: 'disposition must be true_positive or false_positive (or label 1/0); nothing was recorded' });
+    const by = req.auth?.email || req.auth?.apiKeyName || '';
+    const reply = (kindName: string, r: any) => res.status(201).json({
+      recorded: r.sample.id, kind: kindName, label: r.sample.y,
+      updated: !!r.updated, quarantined: !!r.quarantined,
+      ...(r.quarantined ? { note: 'Conflicting analyst labels: sample quarantined from training until an admin resolves it.' } : {}),
+      retrained: r.retrained?.map((c: any) => c.version) || null });
     if (alertId) {
       const alert = ctx.getAlerts().find((a) => a.id === alertId && inScope(req, a));
       if (!alert) return res.status(404).json({ error: 'Alert not found' });
-      const { sample, retrained } = feedbackForAlert(alert, String(disposition || label), note || '');
-      alert.neuralFeedback = { disposition: disposition || label, by: req.auth?.email || '', at: new Date().toISOString() };
-      return res.status(201).json({ recorded: sample.id, kind: 'triage', retrained: retrained?.map((c) => c.version) || null });
+      const r = feedbackForAlert(alert, String(label !== undefined ? label : disposition), note || '', by);
+      if (!r) return res.status(400).json({ error: 'Unrecognized disposition; nothing was recorded' });
+      if (!r.quarantined)
+        alert.neuralFeedback = { disposition: disposition || label, by, at: new Date().toISOString() };
+      return reply('triage', r);
     }
     if (kind === 'malware') {
       const buf = decodeFile(req.body || {});
       if (!buf) return res.status(400).json({ error: 'contentBase64 or content is required for file feedback' });
-      const y = (label === 1 || /malicious|true/i.test(String(disposition || label))) ? 1 : 0;
-      const { sample, retrained } = addFeedback('malware',
-        extractFileFeatures(buf, filename || '').vector, y as 0 | 1,
-        'analyst-feedback', '', note || String(disposition || ''));
-      return res.status(201).json({ recorded: sample.id, kind: 'malware', retrained: retrained?.map((c) => c.version) || null });
+      const ref = crypto.createHash('sha256').update(buf).digest('hex');
+      return reply('malware', addFeedback('malware',
+        extractFileFeatures(buf, filename || '').vector, y,
+        'analyst-feedback', ref, note || String(disposition || ''), { by }));
     }
     const record = req.body?.record || req.body?.event;
     if (!record) return res.status(400).json({ error: 'alertId, or kind=malware with file content, or record/event is required' });
-    const y = (label === 1 || /true|escalat|malicious/i.test(String(disposition || label))) ? 1 : 0;
-    const { sample, retrained } = addFeedback('triage',
-      extractEventFeatures(record).vector, y as 0 | 1, 'analyst-feedback', '', note || String(disposition || ''));
-    return res.status(201).json({ recorded: sample.id, kind: 'triage', retrained: retrained?.map((c) => c.version) || null });
+    const ref = crypto.createHash('sha256')
+      .update(JSON.stringify(record)).digest('hex');
+    return reply('triage', addFeedback('triage',
+      extractEventFeatures(record).vector, y, 'analyst-feedback', ref,
+      note || String(disposition || ''), { by }));
+  });
+  app.get('/api/neural/feedback', (req: any, res: any) => {
+    res.json(listFeedback({
+      kind: ['malware', 'triage'].includes(String(req.query.kind)) ? String(req.query.kind) : undefined,
+      quarantined: req.query.quarantined === undefined ? undefined
+        : String(req.query.quarantined) === '1',
+      limit: Number(req.query.limit) || undefined,
+    }));
+  });
+  app.post('/api/neural/feedback/:id/resolve', (req: any, res: any) => {
+    if (!requireAdmin(req, res)) return;
+    const y = parseDispositionLabel(req.body?.label !== undefined ? req.body.label : req.body?.disposition);
+    if (y === null) return res.status(400).json({ error: 'label 1/0 or disposition true_positive|false_positive is required' });
+    const s = resolveFeedbackConflict(String(req.params.id), y, req.auth?.email || '');
+    if (!s) return res.status(404).json({ error: 'Feedback sample not found' });
+    const { x: _x, ...view } = s as any;
+    res.json({ resolved: view });
+  });
+  app.delete('/api/neural/feedback/:id', (req: any, res: any) => {
+    if (!requireAdmin(req, res)) return;
+    const removed = retractFeedback(String(req.params.id), req.auth?.email || '');
+    if (!removed) return res.status(404).json({ error: 'Feedback sample not found' });
+    res.json({ success: true, retracted: removed.id, kind: removed.kind });
   });
 
   // --- Auditability: every AI action, suppressed items searchable -----------

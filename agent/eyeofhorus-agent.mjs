@@ -78,6 +78,91 @@ const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
 const SELF = fileURLToPath(import.meta.url);
 
+// --- Update boot shim (phase 11): earliest possible health gate -----
+// A new build can crash before runDaemon() is ever reached (module
+// load, top-level init). This self-contained shim runs before any
+// other agent code on `run`: it counts boots of an unconfirmed build
+// and, past the budget, restores the backed-up previous build and
+// restarts into it. Keep it dependency-free (fs/path/crypto/spawn).
+(function updateBootShim() {
+  try {
+    if (process.argv[2] !== 'run') return;
+    if (!process.argv[1] || path.resolve(process.argv[1]) !== SELF) return;
+    const args = process.argv.slice(3);
+    let configPath = process.env.EOH_AGENT_CONFIG || '';
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--config' && args[i + 1]) configPath = args[i + 1];
+      if (args[i].startsWith('--config=')) configPath = args[i].slice(9);
+    }
+    if (!configPath) {
+      configPath = IS_WIN
+        ? path.join(process.env.ProgramData || 'C:\\ProgramData', 'EyeOfHorusAgent', 'config.json')
+        : IS_MAC ? '/Library/Application Support/EyeOfHorusAgent/config.json'
+        : '/etc/eyeofhorus-agent/config.json';
+    }
+    let cfg = {};
+    try { cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch { return; }
+    const stateDir = cfg.stateDir || path.join(path.dirname(configPath), 'state');
+    const pendingPath = path.join(stateDir, 'update-pending.json');
+    let pending = null;
+    try { pending = JSON.parse(fs.readFileSync(pendingPath, 'utf8')); } catch { return; }
+    if (!pending?.toVersion || pending.kind === 'auto-rollback') return;
+    if (pending.toVersion !== AGENT_VERSION) return; // runDaemon clears it
+    const maxAttempts = Math.max(1, Number(process.env.EOH_UPDATE_MAX_BOOT_ATTEMPTS) || 3);
+    pending.attempts = (Number(pending.attempts) || 0) + 1;
+    pending.lastBootAt = new Date().toISOString();
+    pending.lastBootPid = process.pid;
+    const writeJsonSync = (file, value) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    };
+    if (pending.attempts <= maxAttempts) { writeJsonSync(pendingPath, pending); return; }
+    const backupDir = path.join(stateDir, 'updates', 'backup');
+    const backupFile = path.join(backupDir, 'eyeofhorus-agent.mjs');
+    let meta = null;
+    try { meta = JSON.parse(fs.readFileSync(path.join(backupDir, 'backup.json'), 'utf8')); } catch {}
+    if (!meta?.version || !fs.existsSync(backupFile)) return;
+    const backupBytes = fs.readFileSync(backupFile);
+    const sha = crypto.createHash('sha256').update(backupBytes).digest('hex');
+    if (meta.sha256 && meta.sha256 !== sha) return;
+    const vm = /AGENT_VERSION\s*=\s*'([^']+)'/.exec(backupBytes.toString('utf8'));
+    if (!vm || vm[1] !== meta.version) return;
+    if (spawnSync(process.execPath, ['--check', backupFile], { timeout: 30000 }).status !== 0) return;
+    // Preserve the failed build, restore the previous one atomically.
+    try {
+      const failedDir = path.join(stateDir, 'updates', `failed-${pending.toVersion}`);
+      fs.mkdirSync(failedDir, { recursive: true });
+      fs.copyFileSync(SELF, path.join(failedDir, 'eyeofhorus-agent.mjs'));
+      writeJsonSync(path.join(failedDir, 'failed.json'), {
+        version: pending.toVersion, fromVersion: pending.fromVersion,
+        attempts: pending.attempts, appliedAt: pending.appliedAt,
+        autoRolledBackAt: new Date().toISOString(),
+      });
+    } catch { /* forensics best-effort */ }
+    const tmpSelf = `${SELF}.tmp-${process.pid}`;
+    fs.writeFileSync(tmpSelf, backupBytes, { mode: 0o755 });
+    fs.renameSync(tmpSelf, SELF);
+    writeJsonSync(pendingPath, {
+      kind: 'auto-rollback', fromVersion: pending.toVersion,
+      toVersion: meta.version, failedVersion: pending.toVersion,
+      attempts: pending.attempts, appliedAt: new Date().toISOString(),
+    });
+    try {
+      writeJsonSync(path.join(stateDir, 'authorized-shutdown.json'),
+        { at: new Date().toISOString(), reason: `auto-rollback to ${meta.version}` });
+    } catch {}
+    console.log(`[eyeofhorus-agent] auto-rollback: ${pending.toVersion} never confirmed after ${pending.attempts} boots; restored ${meta.version}`);
+    if (process.env.EOH_UPDATE_NO_RESTART !== '1') {
+      const child = spawn(process.execPath, [SELF, 'run', '--config', configPath],
+        { detached: true, stdio: 'ignore' });
+      child.unref();
+    }
+    process.exit(0);
+  } catch { /* shim must never break a healthy boot */ }
+})();
+
 // ---------------------------------------------------------------------------
 // Config / state
 // ---------------------------------------------------------------------------
@@ -449,6 +534,7 @@ function telemetry(cfg) {
   const vault = readJson(stateFile(cfg, 'quarantine.json'), []);
   return {
     version: AGENT_VERSION,
+    updatePending: readPendingUpdate(cfg),
     hostname: os.hostname(),
     ip: primaryIp(),
     os: osPretty(),
@@ -4614,6 +4700,74 @@ function recordUpdate(cfg, patch) {
   writeJson(stateFile(cfg, 'update.json'), next);
   return next;
 }
+// --- Health-gated apply/rollback (phase 11) --------------------------------
+// An update is NOT "applied" when the file is swapped: it is pending
+// confirmation until a daemon running the new build enrolls and
+// heartbeats successfully. If the new build crash-loops before ever
+// confirming (boot attempts exceed the budget), the agent restores the
+// backed-up previous build by itself and reports the auto-rollback
+// after it is back. The console therefore never marks a dead build as
+// the agent's version.
+const UPDATE_MAX_BOOT_ATTEMPTS = Math.max(1,
+  Number(process.env.EOH_UPDATE_MAX_BOOT_ATTEMPTS) || 3);
+const UPDATE_MAX_ARTIFACT_BYTES = 32 * 1024 * 1024;
+function pendingUpdateFile(cfg) { return stateFile(cfg, 'update-pending.json'); }
+function readPendingUpdate(cfg) {
+  const p = readJson(pendingUpdateFile(cfg), null);
+  return p && p.toVersion ? p : null;
+}
+function writePendingUpdate(cfg, pending) {
+  writeJson(pendingUpdateFile(cfg), pending);
+}
+function clearPendingUpdate(cfg) {
+  try { fs.unlinkSync(pendingUpdateFile(cfg)); } catch { /* already gone */ }
+}
+/** Atomic durable copy: temp file in the destination dir + fsync +
+ *  rename, so a crash mid-swap leaves the old or the new complete
+ *  build, never a torn agent. */
+function atomicCopySync(src, dest) {
+  const dir = path.dirname(dest);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir,
+    `.${path.basename(dest)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  let mode = 0o755;
+  try { mode = fs.statSync(dest).mode; } catch { /* new file */ }
+  const data = fs.readFileSync(src);
+  const fd = fs.openSync(tmp, 'w', mode);
+  try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, dest);
+  if (!IS_WIN) {
+    try { const dfd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); } }
+    catch { /* directory fsync unsupported on some filesystems */ }
+  }
+  return data;
+}
+function agentVersionOfFile(file) {
+  try {
+    const m = /AGENT_VERSION\s*=\s*'([^']+)'/.exec(fs.readFileSync(file, 'utf8'));
+    return m ? m[1] : null;
+  } catch { return null; }
+}
+function backupBuild(cfg) {
+  const backupDir = path.join(cfg.stateDir, 'updates', 'backup');
+  const backupFile = path.join(backupDir, 'eyeofhorus-agent.mjs');
+  const meta = readJson(path.join(backupDir, 'backup.json'), null);
+  if (!fs.existsSync(backupFile) || !meta?.version) return null;
+  const sha = crypto.createHash('sha256')
+    .update(fs.readFileSync(backupFile)).digest('hex');
+  return { backupDir, backupFile, meta, sha,
+    hashOk: !meta.sha256 || meta.sha256 === sha,
+    versionOk: agentVersionOfFile(backupFile) === meta.version };
+}
+function saveBackupOfSelf(cfg) {
+  const backupDir = path.join(cfg.stateDir, 'updates', 'backup');
+  fs.mkdirSync(backupDir, { recursive: true });
+  const data = atomicCopySync(SELF, path.join(backupDir, 'eyeofhorus-agent.mjs'));
+  writeJson(path.join(backupDir, 'backup.json'), {
+    version: AGENT_VERSION, backedUpAt: new Date().toISOString(),
+    sha256: crypto.createHash('sha256').update(data).digest('hex'),
+  });
+}
 async function reportUpdate(cfg, report) {
   recordUpdate(cfg, { state: report.state, toVersion: report.toVersion || null,
     detail: report.detail || '', lastCheckAt: new Date().toISOString() });
@@ -4631,6 +4785,91 @@ async function reportUpdate(cfg, report) {
       signal: AbortSignal.timeout(15000) }).catch(() => {});
   }
   return report;
+}
+/** Called at daemon start. Counts boot attempts of an unconfirmed
+ *  build; on exceeding the budget, restores the previous build,
+ *  preserves the failed build for forensics, and restarts into it.
+ *  Returns true when an auto-rollback restart was scheduled (caller
+ *  must stop starting this build). */
+function updateBootGate(cfg) {
+  const pending = readPendingUpdate(cfg);
+  if (!pending) return false;
+  if (pending.kind === 'auto-rollback') return false; // confirm after enroll
+  if (pending.toVersion !== AGENT_VERSION) {
+    // Running some other build than the pending one (manual restore,
+    // reinstall): the pending update is moot, say so in the log.
+    log(`pending update to ${pending.toVersion} superseded: running ${AGENT_VERSION}; clearing pending marker`);
+    clearPendingUpdate(cfg);
+    return false;
+  }
+  // The top-of-file boot shim already counted this boot.
+  if (pending.lastBootPid !== process.pid) {
+    pending.attempts = (Number(pending.attempts) || 0) + 1;
+    pending.lastBootAt = new Date().toISOString();
+    pending.lastBootPid = process.pid;
+    writePendingUpdate(cfg, pending);
+  }
+  if (pending.attempts <= UPDATE_MAX_BOOT_ATTEMPTS) {
+    log(`update to ${pending.toVersion} pending confirmation (boot attempt ${pending.attempts}/${UPDATE_MAX_BOOT_ATTEMPTS})`);
+    return false;
+  }
+  const backup = backupBuild(cfg);
+  if (!backup || !backup.hashOk || !backup.versionOk) {
+    log(`update to ${pending.toVersion} never confirmed after ${pending.attempts} boots, but no valid backed-up build to auto-roll-back to; staying on ${AGENT_VERSION}`);
+    return false;
+  }
+  const check = spawnSync(process.execPath, ['--check', backup.backupFile],
+    { encoding: 'utf8', timeout: 30000 });
+  if (check.status !== 0) {
+    log('auto-rollback refused: backed-up build failed syntax check');
+    return false;
+  }
+  const failedDir = path.join(cfg.stateDir, 'updates', `failed-${pending.toVersion}`);
+  try {
+    fs.mkdirSync(failedDir, { recursive: true });
+    atomicCopySync(SELF, path.join(failedDir, 'eyeofhorus-agent.mjs'));
+    writeJson(path.join(failedDir, 'failed.json'), {
+      version: pending.toVersion, fromVersion: pending.fromVersion,
+      attempts: pending.attempts, appliedAt: pending.appliedAt,
+      autoRolledBackAt: new Date().toISOString(),
+    });
+  } catch { /* forensics best-effort; rollback still proceeds */ }
+  atomicCopySync(backup.backupFile, SELF);
+  writePendingUpdate(cfg, {
+    kind: 'auto-rollback', fromVersion: pending.toVersion,
+    toVersion: backup.meta.version, failedVersion: pending.toVersion,
+    attempts: pending.attempts, appliedAt: new Date().toISOString(),
+  });
+  recordUpdate(cfg, { state: 'auto-rolled-back', toVersion: backup.meta.version,
+    detail: `Update to ${pending.toVersion} never confirmed after ${pending.attempts} boot attempts; auto-rolled back to ${backup.meta.version}.` });
+  log(`auto-rollback: ${pending.toVersion} never confirmed; restored ${backup.meta.version}, restarting`);
+  scheduleRestart(cfg, `auto-rollback to ${backup.meta.version}`);
+  return true;
+}
+/** Mark the running build locally healthy (enrolled): a console
+ *  outage after this point must not count toward crash-loop rollback. */
+function markUpdateBootHealthy(cfg) {
+  const pending = readPendingUpdate(cfg);
+  if (pending && pending.toVersion === AGENT_VERSION && !pending.healthyAt) {
+    pending.healthyAt = new Date().toISOString();
+    pending.attempts = 0;
+    writePendingUpdate(cfg, pending);
+  }
+}
+/** Confirm a pending update/rollback/auto-rollback after a successful
+ *  heartbeat on the new build. Only now is it reported applied. */
+async function confirmPendingUpdate(cfg) {
+  const pending = readPendingUpdate(cfg);
+  if (!pending || pending.toVersion !== AGENT_VERSION) return null;
+  clearPendingUpdate(cfg);
+  const state = pending.kind === 'auto-rollback' ? 'auto-rolled-back'
+    : pending.kind === 'rollback' ? 'rolled-back' : 'applied';
+  const detail = pending.kind === 'auto-rollback'
+    ? `Update to ${pending.failedVersion} never confirmed after ${pending.attempts} boot attempts; auto-rolled back to ${pending.toVersion} and confirmed healthy (enroll + heartbeat). Failed build preserved under updates/failed-${pending.failedVersion}.`
+    : `${pending.kind === 'rollback' ? 'Rollback' : 'Update'} ${pending.fromVersion} -> ${pending.toVersion} confirmed healthy (enroll + heartbeat on the new build).`;
+  log(detail);
+  return reportUpdate(cfg, { state, signatureValid: true,
+    toVersion: pending.toVersion, detail });
 }
 function applyUpdateDirective(cfg, directive) {
   if (!directive?.configured) return;
@@ -4671,6 +4910,12 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
     return reportUpdate(cfg, { state: 'up-to-date', detail: `No manifest on channel ${cfg.updateChannel}.` });
   if (!res.ok) throw new Error(`update server manifest HTTP ${res.status}`);
   const manifest = await res.json();
+  if (!/^\d+\.\d+\.\d+$/.test(String(manifest.version || '')) ||
+      !/^[0-9a-f]{64}$/i.test(String(manifest.sha256 || '')) ||
+      !manifest.url || Number.isNaN(Date.parse(manifest.releasedAt || '')))
+    return reportUpdate(cfg, { state: 'refused', signatureValid: false,
+      toVersion: manifest.version || null,
+      detail: 'Manifest fields invalid (version/sha256/url/releasedAt); update refused.' });
   const signatureValid = verifyManifest(manifest, cfg.updatePublicKeyPem);
   if (!signatureValid)
     return reportUpdate(cfg, { state: 'refused', signatureValid: false,
@@ -4687,12 +4932,30 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
   if (!apply)
     return reportUpdate(cfg, { state: 'update-available', signatureValid: true,
       toVersion: manifest.version, detail: `Signed update ${manifest.version} available on ${manifest.channel}.` });
-  // Download + hash-verify + syntax-check the staged build before touching SELF.
+  const pending = readPendingUpdate(cfg);
+  if (pending && pending.toVersion !== manifest.version)
+    return reportUpdate(cfg, { state: 'refused', signatureValid: true,
+      toVersion: manifest.version,
+      detail: `Update to ${pending.toVersion} is still pending confirmation; refusing to stack another update (${manifest.version}) on top.` });
+  // Download (size-capped, streamed) + hash-verify + syntax-check +
+  // version-probe the staged build before touching SELF.
   const artifactUrl = new URL(manifest.url, `${cfg.updateServerUrl}/`).toString();
   const dl = await fetch(artifactUrl,
     { headers: updateHeaders(cfg), signal: AbortSignal.timeout(120000) });
   if (!dl.ok) throw new Error(`artifact download HTTP ${dl.status}`);
-  const bytes = Buffer.from(await dl.arrayBuffer());
+  const declared = Number(dl.headers.get('content-length') || 0);
+  if (declared > UPDATE_MAX_ARTIFACT_BYTES)
+    return reportUpdate(cfg, { state: 'refused', signatureValid: true, toVersion: manifest.version,
+      detail: `Artifact declares ${declared} bytes, over the ${UPDATE_MAX_ARTIFACT_BYTES}-byte cap; update refused.` });
+  const chunks = []; let total = 0;
+  for await (const chunk of dl.body) {
+    total += chunk.length;
+    if (total > UPDATE_MAX_ARTIFACT_BYTES)
+      return reportUpdate(cfg, { state: 'refused', signatureValid: true, toVersion: manifest.version,
+        detail: `Artifact exceeds the ${UPDATE_MAX_ARTIFACT_BYTES}-byte cap; update refused.` });
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks);
   const sha = crypto.createHash('sha256').update(bytes).digest('hex');
   if (sha !== String(manifest.sha256 || '').toLowerCase())
     return reportUpdate(cfg, { state: 'refused', signatureValid: true, toVersion: manifest.version,
@@ -4705,34 +4968,52 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
   if (check.status !== 0)
     return reportUpdate(cfg, { state: 'refused', signatureValid: true, toVersion: manifest.version,
       detail: `Staged build failed syntax check; update refused. ${(check.stderr || '').slice(0, 200)}` });
-  // Back up the running build for rollback, then swap.
-  const backupDir = path.join(cfg.stateDir, 'updates', 'backup');
-  fs.mkdirSync(backupDir, { recursive: true });
-  fs.copyFileSync(SELF, path.join(backupDir, 'eyeofhorus-agent.mjs'));
-  writeJson(path.join(backupDir, 'backup.json'),
-    { version: AGENT_VERSION, backedUpAt: new Date().toISOString() });
-  fs.copyFileSync(staged, SELF);
+  const stagedVersion = agentVersionOfFile(staged);
+  if (stagedVersion !== manifest.version)
+    return reportUpdate(cfg, { state: 'refused', signatureValid: true, toVersion: manifest.version,
+      detail: `Staged build reports AGENT_VERSION ${stagedVersion || '(none)'}, manifest says ${manifest.version}; update refused (mis-published artifact).` });
+  // Back up the running build (hash-recorded), write the pending
+  // marker, then atomically swap. The update counts as applied only
+  // after the new build confirms enroll + heartbeat.
+  saveBackupOfSelf(cfg);
+  const isRollback = !!(isRollbackTarget && manifest.rollback);
+  writePendingUpdate(cfg, {
+    kind: isRollback ? 'rollback' : 'update',
+    fromVersion: AGENT_VERSION, toVersion: manifest.version,
+    attempts: 0, appliedAt: new Date().toISOString(),
+  });
+  atomicCopySync(staged, SELF);
   const report = await reportUpdate(cfg, {
-    state: isRollbackTarget && manifest.rollback ? 'rolled-back' : 'applied',
+    state: isRollback ? 'rollback-pending-confirmation' : 'applied-pending-confirmation',
     signatureValid: true, toVersion: manifest.version,
-    detail: `${isRollbackTarget && manifest.rollback ? 'Rolled back' : 'Updated'} ${AGENT_VERSION} -> ${manifest.version} (signed manifest + SHA-256 verified); previous build backed up for rollback.` });
+    detail: `${isRollback ? 'Rollback' : 'Update'} ${AGENT_VERSION} -> ${manifest.version} staged and swapped (signed manifest + SHA-256 + version verified); pending confirmation from the new build's first enroll + heartbeat. Previous build backed up; auto-rollback after ${UPDATE_MAX_BOOT_ATTEMPTS} unconfirmed boots.` });
   scheduleRestart(cfg, `update to ${manifest.version}`);
   return report;
 }
 async function rollbackUpdate(cfg) {
-  const backupDir = path.join(cfg.stateDir, 'updates', 'backup');
-  const backupFile = path.join(backupDir, 'eyeofhorus-agent.mjs');
-  const meta = readJson(path.join(backupDir, 'backup.json'), null);
-  if (!fs.existsSync(backupFile) || !meta?.version)
+  const backup = backupBuild(cfg);
+  if (!backup)
     return reportUpdate(cfg, { state: 'rollback-unavailable',
       detail: 'No backed-up previous build on this host; nothing to roll back to.' });
-  const check = spawnSync(process.execPath, ['--check', backupFile], { encoding: 'utf8', timeout: 30000 });
+  if (!backup.hashOk)
+    return reportUpdate(cfg, { state: 'refused', toVersion: backup.meta.version,
+      detail: 'Backed-up build hash does not match backup.json; rollback refused (tampered or torn backup).' });
+  if (!backup.versionOk)
+    return reportUpdate(cfg, { state: 'refused', toVersion: backup.meta.version,
+      detail: `Backed-up build version does not match backup.json (${backup.meta.version}); rollback refused.` });
+  const check = spawnSync(process.execPath, ['--check', backup.backupFile], { encoding: 'utf8', timeout: 30000 });
   if (check.status !== 0)
     return reportUpdate(cfg, { state: 'refused', detail: 'Backed-up build failed syntax check; rollback refused.' });
-  fs.copyFileSync(backupFile, SELF);
-  const report = await reportUpdate(cfg, { state: 'rolled-back', toVersion: meta.version,
-    detail: `Rolled back ${AGENT_VERSION} -> ${meta.version} from local backup.` });
-  scheduleRestart(cfg, `rollback to ${meta.version}`);
+  writePendingUpdate(cfg, {
+    kind: 'rollback', fromVersion: AGENT_VERSION,
+    toVersion: backup.meta.version, attempts: 0,
+    appliedAt: new Date().toISOString(),
+  });
+  atomicCopySync(backup.backupFile, SELF);
+  const report = await reportUpdate(cfg, {
+    state: 'rollback-pending-confirmation', toVersion: backup.meta.version,
+    detail: `Rollback ${AGENT_VERSION} -> ${backup.meta.version} swapped from local backup; pending confirmation from the restored build's first enroll + heartbeat.` });
+  scheduleRestart(cfg, `rollback to ${backup.meta.version}`);
   return report;
 }
 function scheduleRestart(cfg, reason) {
@@ -4767,6 +5048,9 @@ async function pollCommands(cfg) {
 async function heartbeat(cfg) {
   await flushTamperQueue(cfg).catch(() => {});
   const res = await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/heartbeat`, telemetry(cfg));
+  // A successful heartbeat on a pending build confirms the update;
+  // confirm before acting on any new directive.
+  await confirmPendingUpdate(cfg).catch((e) => log(`update confirm failed: ${e.message}`));
   applyUpdateDirective(cfg, res.updateDirective);
   if (typeof res.scaIntervalHours === 'number' && res.scaIntervalHours !== cfg.scaIntervalHours) {
     cfg.scaIntervalHours = res.scaIntervalHours;
@@ -4854,6 +5138,9 @@ async function acquireDaemonLock(cfg) {
 async function runDaemon(cfg) {
   cfg._daemon = true;
   fs.mkdirSync(cfg.stateDir, { recursive: true });
+  // Health gate first: an unconfirmed build that keeps dying before
+  // enroll+heartbeat auto-rolls-back instead of crash-looping forever.
+  if (updateBootGate(cfg)) return;
   await acquireDaemonLock(cfg);
   if (!cfg.key) throw new Error('no registration key: enroll first (eyeofhorus-agent enroll --server URL --key KEY)');
   // Tamper lock: a local stop signal without console authorization is
@@ -4876,6 +5163,7 @@ async function runDaemon(cfg) {
     try { await enroll(cfg); break; }
     catch (e) { log(`enroll failed (${e.message}); retrying in 30s`); await new Promise((r) => setTimeout(r, 30000)); }
   }
+  markUpdateBootHealthy(cfg);
   startStatusServer(cfg);
   writeWatchdogHeartbeat(cfg);
   // Independent heartbeat timer: a long scan/command must not look like

@@ -67,6 +67,18 @@ Sources, in order of authority:
    (`threat-feed-ioc-detection`); no features are fabricated for hash-only
    IOCs. EICAR is a known-answer evaluation probe (`GET /api/neural/evaluate`),
    deliberately not a training sample.
+   Feedback integrity (phase 11): labels are strict — only
+   `true_positive`/`false_positive` (or label 1/0 and documented synonyms)
+   are accepted; anything else (`unconfirmed`, free text) is refused with
+   400 and records nothing, and negative phrases win over the positive
+   substrings they contain (`not_malicious` is negative). Repeats of the
+   same alert/file/record update one sample (alert feedback and its
+   harvested disposition copy are one ground truth, not two). A second
+   admin disagreeing does not flip the label: the sample is quarantined
+   from training (`GET /api/neural/feedback?quarantined=1`, counted in
+   `GET /api/neural/datasets`) until an admin resolves it
+   (`POST /api/neural/feedback/:id/resolve`) or retracts it
+   (`DELETE /api/neural/feedback/:id`).
 2. **Imported labeled datasets** — `POST /api/neural/datasets/import`
    with feature vectors, labeled files, or labeled events (e.g. a public
    corpus converted offline; provenance string recorded per sample).
