@@ -5,6 +5,7 @@
 import crypto from 'crypto';
 import net from 'net';
 import { sendEmail } from './siem/alerting';
+import { renderReportPdf, normalizeAccentHex, BRANDING_ACCENT_HEX, type ReportBranding } from './reportPdf';
 import { getComplianceState } from './compliance';
 import {
   store, getCtx, pushAlert, uid, nowIso, cleanStr, cleanStrArray, esc, requireOperator,
@@ -373,27 +374,113 @@ function registerShadow(app: any) {
 }
 
 // ---------------------------------------------------------------------------
-// Monthly client value report (real data only)
+// Client value report (real data only) + scheduled reporting (Phase 10B
+// reporting depth: real PDF, per-client branding, data-completeness
+// honesty, delivery retry/history).
 // ---------------------------------------------------------------------------
-export async function generateReport(opts: { client?: string; instanceId?: string; periodDays?: number; generatedBy?: string }) {
+
+/** Console branding (systemConfig.branding) is the default report brand;
+ *  a schedule or a single generate request may override it per client.
+ *  The resolved branding is snapshotted onto the report record, so
+ *  re-downloading an old report never silently rebrands it. */
+function resolveReportBranding(override: any, source: string): ReportBranding {
+  const consoleBranding = getCtx().getConfig().systemConfig?.branding || {};
+  const o = override && typeof override === 'object' ? override : {};
+  const orgName = cleanStr(o.orgName ?? o.brandName, 80) || cleanStr(consoleBranding.orgName, 80);
+  const accentHex = normalizeAccentHex(o.accent ?? o.primaryColor)
+    || normalizeAccentHex(consoleBranding.primaryColor) || BRANDING_ACCENT_HEX.indigo;
+  const hidePoweredBy = o.hidePoweredBy !== undefined
+    ? o.hidePoweredBy === true : consoleBranding.hidePoweredBy === true;
+  const overridden = !!(cleanStr(o.orgName ?? o.brandName, 80)
+    || normalizeAccentHex(o.accent ?? o.primaryColor) || o.hidePoweredBy !== undefined);
+  return {
+    orgName, accentHex, hidePoweredBy,
+    source: overridden ? source : (orgName || consoleBranding.primaryColor ? 'console' : 'default'),
+  };
+}
+/** Branding fields persisted on a schedule (validated, may be empty). */
+function scheduleBrandingFields(body: any, base: any = {}) {
+  const src = body?.branding && typeof body.branding === 'object' ? body.branding : body;
+  const pick = (k: string, alt: string) => src?.[k] ?? src?.[alt] ?? base[k] ?? base[alt];
+  const accent = normalizeAccentHex(src?.brandAccent ?? src?.accent ?? src?.primaryColor ?? base.brandAccent);
+  return {
+    brandName: cleanStr(pick('brandName', 'orgName'), 80),
+    brandAccent: accent || '',
+    brandHidePoweredBy: (src?.hidePoweredBy ?? src?.brandHidePoweredBy ?? base.brandHidePoweredBy) === true,
+  };
+}
+const brandingOverrideOf = (sched: any) => ({
+  orgName: sched?.brandName || '', accent: sched?.brandAccent || '',
+  hidePoweredBy: sched?.brandHidePoweredBy === true ? true : undefined,
+});
+
+export async function generateReport(opts: {
+  client?: string; instanceId?: string; periodDays?: number; generatedBy?: string;
+  branding?: any; brandingSource?: string;
+}) {
   const ctx = getCtx();
   const days = Math.min(Math.max(Number(opts.periodDays || 30), 1), 366);
-  const since = Date.now() - days * 86400000;
-  const inPeriod = (iso: string) => iso && Date.parse(iso) >= since;
+  const nowMs = Date.now();
+  const since = nowMs - days * 86400000;
+  const inPeriod = (iso: string) => !!iso && Date.parse(iso) >= since && Date.parse(iso) <= nowMs + 60000;
   const inst = opts.instanceId || 'default';
+  const branding = resolveReportBranding(opts.branding, opts.brandingSource || 'request');
   const agents = ctx.getAgents().filter((a) => (a.instanceId || 'default') === inst);
   const alerts = ctx.getAlerts().filter((a) => (a.instanceId || 'default') === inst &&
     inPeriod(a.timestamp?.replace(' ', 'T') || a.createdAt || ''));
-  const cases = ctx.getCases().filter((c) => (c.instanceId || 'default') === inst && inPeriod(c.createdAt));
+  const allCases = ctx.getCases().filter((c) => (c.instanceId || 'default') === inst);
+  const cases = allCases.filter((c) => inPeriod(c.createdAt));
   const vulns = ctx.getVulns().filter((v) => recInstance(v) === inst);
   const compliance = getComplianceState();
   const lastScan = (compliance.scans || []).find((x: any) => recInstance(x) === inst) || null;
   const s = await store.load();
-  const online = agents.filter((a) => a.lastSeen && Date.now() - Date.parse(a.lastSeen) < 15 * 60000).length;
-  const data = {
+  const online = agents.filter((a) => a.lastSeen && nowMs - Date.parse(a.lastSeen) < 15 * 60000).length;
+  const stale24h = agents.filter((a) => !a.lastSeen || nowMs - Date.parse(a.lastSeen) >= 86400000).length;
+  const neverSeen = agents.filter((a) => !a.lastSeen).length;
+  const campaignsInPeriod = s.phishing.campaigns.filter((c) => recInstance(c) === inst && inPeriod(c.createdAt));
+  const shadowScans = s.shadow.scans.filter((x) => recInstance(x) === inst);
+  const vulnScans = s.vulnScans.filter((x) => recInstance(x) === inst);
+  const retentionDays = Number(ctx.getConfig().systemConfig?.logRetentionDays) || 0;
+  const lastScanAt = lastScan ? (lastScan.at || lastScan.finishedAt || null) : null;
+  const scanAgeDays = lastScanAt ? Math.floor((nowMs - Date.parse(lastScanAt)) / 86400000) : null;
+
+  // Data-completeness honesty: every section states whether it is backed
+  // by records, genuinely empty, stale, or not assessed at all -- an
+  // empty section is never presented as a clean bill of health.
+  const completeness: any[] = [
+    { section: 'endpoints', status: !agents.length ? 'empty' : stale24h ? 'partial' : 'ok',
+      detail: !agents.length
+        ? 'No endpoints are enrolled for this client; endpoint coverage is not assessed.'
+        : `${agents.length} enrolled, ${online} online now, ${stale24h} not seen in 24h (${neverSeen} never seen). Counts are current state at generation time.` },
+    { section: 'detections', status: retentionDays > 0 && days > retentionDays ? 'partial' : 'ok',
+      detail: retentionDays > 0 && days > retentionDays
+        ? `Report period (${days}d) exceeds log retention (${retentionDays}d); alerts older than retention may have been pruned, so early-period counts can understate activity.`
+        : `${alerts.length} alert(s) recorded in the period. Zero means no alerts were recorded, not proof nothing happened.` },
+    { section: 'cases', status: 'ok',
+      detail: `${cases.length} case(s) opened in the period; ${allCases.filter((c) => c.status === 'Open').length} open in total now (including earlier periods).` },
+    { section: 'vulnerabilities', status: !vulnScans.length && !vulns.length ? 'not-assessed' : 'ok',
+      detail: !vulnScans.length && !vulns.length
+        ? 'No vulnerability scan has run and no vulnerability records exist; exposure is not assessed.'
+        : `Current open/patched state at generation time (${vulnScans.length} scan record(s) on file), not a period delta.` },
+    { section: 'compliance', status: !lastScan ? 'not-assessed' : (scanAgeDays !== null && scanAgeDays > days ? 'partial' : 'ok'),
+      detail: !lastScan
+        ? 'No compliance scan has run; posture not assessed.'
+        : `Last scan ${lastScanAt}${scanAgeDays !== null && scanAgeDays > days ? ` (${scanAgeDays}d ago, before this report period -- treat as stale)` : ''}.` },
+    { section: 'people', status: !campaignsInPeriod.length && !s.phishing.completions.some((c) => recInstance(c) === inst && inPeriod(c.completedAt)) ? 'empty' : 'ok',
+      detail: `${campaignsInPeriod.length} phishing campaign(s) created in the period (${s.phishing.campaigns.filter((c) => recInstance(c) === inst).length} all-time; older campaigns are not counted here).` },
+    { section: 'shadow-it', status: !shadowScans.length ? 'not-assessed' : 'ok',
+      detail: !shadowScans.length
+        ? 'No shadow-IT/asset discovery scan has run; unmanaged-asset count is not assessed, not zero-risk.'
+        : `${shadowScans.length} discovery scan(s) on file, latest ${shadowScans[0].finishedAt || shadowScans[0].startedAt || 'unknown'}; asset count is current known state.` },
+  ];
+
+  const data: any = {
     client: opts.client || inst, instanceId: inst, periodDays: days,
+    periodFrom: new Date(since).toISOString(), periodTo: new Date(nowMs).toISOString(),
     generatedAt: nowIso(), generatedBy: opts.generatedBy || 'operator',
-    endpoints: { total: agents.length, onlineNow: online, isolated: agents.filter((a) => a.isolated).length },
+    branding,
+    endpoints: { total: agents.length, onlineNow: online, isolated: agents.filter((a) => a.isolated).length,
+      stale24h, neverSeen },
     detections: {
       total: alerts.length,
       critical: alerts.filter((a) => Number(a.level) >= 12).length,
@@ -402,54 +489,89 @@ export async function generateReport(opts: { client?: string; instanceId?: strin
       byRule: Object.entries(alerts.reduce((m: any, a: any) => { m[a.rule || 'other'] = (m[a.rule || 'other'] || 0) + 1; return m; }, {}))
         .sort((a: any, b: any) => b[1] - a[1]).slice(0, 10),
     },
-    cases: { opened: cases.length, open: cases.filter((c) => c.status === 'Open').length },
+    cases: { opened: cases.length, openFromPeriod: cases.filter((c) => c.status === 'Open').length,
+      open: allCases.filter((c) => c.status === 'Open').length },
     vulnerabilities: {
       open: vulns.filter((v) => !/^patched/i.test(v.status || '')).length,
       patchedVerified: vulns.filter((v) => /agent-verified/i.test(v.status || '')).length,
+      scansOnFile: vulnScans.length,
     },
     compliance: lastScan
-      ? { lastScanAt: lastScan.at || lastScan.finishedAt || null, summary: lastScan.summary || null }
+      ? { lastScanAt, summary: lastScan.summary || null, scanAgeDays }
       : { lastScanAt: null, note: 'No compliance scan has run; posture not assessed.' },
     canaryEvents: s.canaryEvents.filter((e) => recInstance(e) === inst && inPeriod(e.receivedAt)).length,
-    phishing: s.phishing.campaigns.filter((c) => recInstance(c) === inst).map((c) => ({ name: c.name, stats: campaignStats(c) })),
+    phishing: campaignsInPeriod.map((c) => ({ name: c.name, createdAt: c.createdAt, stats: campaignStats(c) })),
     trainingCompletions: s.phishing.completions.filter((c) => recInstance(c) === inst && inPeriod(c.completedAt)).length,
     unmanagedAssets: s.shadow.assets.filter((a) => recInstance(a) === inst && !a.managed).length,
+    shadowScans: shadowScans.length,
+    dataCompleteness: completeness,
+    deliveries: [] as any[],
   };
+  const complianceLines = data.compliance.lastScanAt
+    ? [`- Last scan: ${data.compliance.lastScanAt}`,
+       ...(data.compliance.summary && typeof data.compliance.summary === 'object'
+         ? Object.entries(data.compliance.summary).slice(0, 12)
+             .map(([k, v]) => `- ${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+         : data.compliance.summary ? [`- ${data.compliance.summary}`] : [])]
+    : [`- Not assessed (no compliance scan has run).`];
   const md = [
-    `# Monthly Security Value Report — ${data.client}`,
-    ``, `Period: last ${days} days · Generated ${data.generatedAt} · Source: Eyeofhorus live data (no estimates)`,
-    ``, `## Endpoints`, `- Managed endpoints: ${data.endpoints.total} (${data.endpoints.onlineNow} online now, ${data.endpoints.isolated} isolated)`,
+    `# Security Value Report — ${data.client}`,
+    ...(branding.orgName ? [`Prepared by ${branding.orgName}`] : []),
+    ``, `Period: ${data.periodFrom.slice(0, 10)} to ${data.periodTo.slice(0, 10)} (last ${days} days) · Generated ${data.generatedAt} · Source: Eyeofhorus live data (no estimates)`,
+    ``, `## Endpoints (current state)`, `- Managed endpoints: ${data.endpoints.total} (${data.endpoints.onlineNow} online now, ${data.endpoints.isolated} isolated, ${stale24h} not seen in 24h)`,
     ``, `## Detections`, `- Total alerts: ${data.detections.total} (${data.detections.critical} critical, ${data.detections.malware} malware/ransomware, ${data.detections.identity} identity)`,
     `- Ransomware canary events: ${data.canaryEvents}`,
-    ...data.detections.byRule.map(([r, n]) => `- ${r}: ${n}`),
-    ``, `## Cases`, `- Opened: ${data.cases.opened} · Still open: ${data.cases.open}`,
-    ``, `## Vulnerabilities`, `- Open: ${data.vulnerabilities.open} · Patched (agent-verified): ${data.vulnerabilities.patchedVerified}`,
-    ``, `## Compliance`, data.compliance.lastScanAt
-      ? `- Last scan: ${data.compliance.lastScanAt} — ${JSON.stringify(data.compliance.summary)}`
-      : `- Not assessed (no compliance scan has run).`,
-    ``, `## People`, `- Training completions: ${data.trainingCompletions}`,
-    ...data.phishing.map((p) => `- Phishing "${p.name}": ${p.stats.clicked}/${p.stats.targets} clicked, ${p.stats.reported} reported`),
+    ...data.detections.byRule.map(([r, n]: any) => `- ${r}: ${n}`),
+    ``, `## Cases`, `- Opened in period: ${data.cases.opened} · Still open from this period: ${data.cases.openFromPeriod} · Open in total now: ${data.cases.open}`,
+    ``, `## Vulnerabilities (current state)`, `- Open: ${data.vulnerabilities.open} · Patched (agent-verified): ${data.vulnerabilities.patchedVerified}`,
+    ``, `## Compliance`, ...complianceLines,
+    ``, `## People`, `- Training completions in period: ${data.trainingCompletions}`,
+    ...data.phishing.map((p: any) => `- Phishing "${p.name}": ${p.stats.clicked}/${p.stats.targets} clicked, ${p.stats.reported} reported`),
     ``, `## Shadow IT`, `- Unmanaged assets discovered: ${data.unmanagedAssets}`,
+    ``, `## Data completeness`,
+    ...completeness.map((c) => `- ${c.section} [${c.status}]: ${c.detail}`),
+    ...(branding.hidePoweredBy ? [] : [``, `Generated by Eyeofhorus.`]),
   ].join('\n');
-  const html = `<!doctype html><html><head><meta charset="utf-8"><title>${esc(data.client)} — Monthly Security Report</title>
-<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#0f172a}h1{font-size:22px}h2{font-size:16px;margin-top:28px}li{margin:4px 0}@media print{body{margin:0}}</style></head>
-<body>${md.split('\n').map((l) =>
+  const accent = branding.accentHex;
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>${esc(data.client)} — Security Value Report</title>
+<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#0f172a}h1{font-size:22px}h2{font-size:16px;margin-top:28px;color:${accent}}li{margin:4px 0}.brand{border-top:6px solid ${accent};padding-top:14px;font-weight:700;color:${accent}}@media print{body{margin:0}}</style></head>
+<body>${branding.orgName ? `<div class="brand">${esc(branding.orgName)}</div>` : ''}${md.split('\n').map((l) =>
     l.startsWith('# ') ? `<h1>${esc(l.slice(2))}</h1>`
     : l.startsWith('## ') ? `<h2>${esc(l.slice(3))}</h2>`
     : l.startsWith('- ') ? `<li>${esc(l.slice(2))}</li>`
     : l.trim() ? `<p>${esc(l)}</p>` : '').join('\n')}</body></html>`;
   const record = { id: uid('report'), ...data, markdown: md, html };
-  await store.mutate((st) => { st.reports.generated.unshift(record); st.reports.generated = st.reports.generated.slice(0, 50); });
+  await store.mutate((st) => {
+    st.reports.generated.unshift(record);
+    // Retention is per client instance (50 each, 500 total): one busy
+    // tenant can no longer evict every other client's report history.
+    const perInstance = new Map<string, number>();
+    st.reports.generated = st.reports.generated.filter((r) => {
+      const n = (perInstance.get(recInstance(r)) || 0) + 1;
+      perInstance.set(recInstance(r), n);
+      return n <= 50;
+    }).slice(0, 500);
+  });
   return record;
 }
 
 // Scheduled reporting: daily / weekly / monthly cadences (monthly was the
 // original; existing schedules without a cadence keep monthly behaviour).
 // The scheduler ticks hourly and runs each schedule at most once per
-// cadence period (UTC day / ISO week / calendar month). Delivery result
-// is recorded on the schedule, including honest not-configured failures.
+// cadence period (UTC day / ISO week / calendar month).
+//
+// Delivery reliability (Phase 10B): a configured-but-failing SMTP
+// delivery is retried in-run (3 attempts, short backoff) and, if it
+// still fails, the schedule keeps a pendingDelivery for the SAME report
+// record -- the hourly tick retries delivery with growing backoff
+// (max 5 rounds) instead of regenerating a new report or silently
+// marking the period done. Every attempt is recorded in the schedule's
+// deliveryHistory and on the report record. Not-configured SMTP is
+// recorded honestly and also stays pending (configuring SMTP later
+// lets the pending report go out), bounded by the same round cap.
 type ReportCadence = 'daily' | 'weekly' | 'monthly';
 const CADENCE_PERIOD_DAYS: Record<ReportCadence, number> = { daily: 1, weekly: 7, monthly: 30 };
+const MAX_DELIVERY_ROUNDS = 5;
 function normalizeCadence(v: any): ReportCadence {
   return v === 'daily' || v === 'weekly' ? v : 'monthly';
 }
@@ -481,7 +603,6 @@ function nextRunAt(sched: any, now = new Date()): string | null {
   const cadence = normalizeCadence(sched.cadence);
   const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
   for (let i = 0; i < 370; i++) {
-    const probe = { ...sched, lastRunKey: null, lastRunMonth: null };
     if (cadence === 'daily') return d.toISOString();
     if (cadence === 'weekly' && d.getUTCDay() === (Number(sched.dayOfWeek) || 1)) return d.toISOString();
     if (cadence === 'monthly' && d.getUTCDate() === (Number(sched.dayOfMonth) || 1)) return d.toISOString();
@@ -489,35 +610,151 @@ function nextRunAt(sched: any, now = new Date()): string | null {
   }
   return null;
 }
-async function runSchedule(sched: any, generatedBy: string) {
-  const cadence = normalizeCadence(sched.cadence);
-  const record = await generateReport({
-    client: sched.client, instanceId: sched.instanceId,
-    periodDays: sched.periodDays || CADENCE_PERIOD_DAYS[cadence], generatedBy,
-  });
+const deliveryRetryMs = () =>
+  Math.min(Math.max(Number(process.env.REPORT_DELIVERY_RETRY_MS) || 2000, 0), 60000);
+const deliveryRoundBaseMs = () =>
+  Math.min(Math.max(Number(process.env.REPORT_DELIVERY_ROUND_BASE_MS) || 3600000, 0), 86400000);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Email one stored report with in-run retries; records every attempt
+ *  on the report record. Returns the last delivery result + attempts. */
+async function deliverReportEmail(record: any, to: string, trigger: string) {
+  const attempts: any[] = [];
   let delivery: any = null;
-  if (sched.emailTo) delivery = await sendEmail(
-    smtpCfg(sched.emailTo, `Security Value Report — ${record.client}`, record.markdown),
-    { level: 0, rule: 'Scheduled report' });
-  const now = new Date();
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    delivery = await sendEmail(
+      smtpCfg(to, `Security Value Report — ${record.client}`, record.markdown),
+      { level: 0, rule: 'Scheduled report' });
+    attempts.push({ at: nowIso(), channel: 'email', to, trigger, attempt,
+      ok: !!delivery?.ok, configured: !!delivery?.configured,
+      error: delivery?.error || null, status: delivery?.status || null });
+    if (delivery?.ok || !delivery?.configured) break; // retrying unconfigured SMTP cannot help in-run
+    if (attempt < 3) await sleep(deliveryRetryMs() * attempt);
+  }
   await store.mutate((st) => {
-    const sc = st.reports.schedules.find((x) => x.id === sched.id);
-    if (sc) {
-      sc.lastRunKey = cadenceKey(cadence, now);
-      sc.lastRunMonth = cadenceKey('monthly', now);
-      sc.lastRunAt = nowIso();
-      sc.lastReportId = record.id;
-      sc.lastDelivery = delivery;
-    }
+    const r = st.reports.generated.find((x) => x.id === record.id);
+    if (r) { r.deliveries = [...(r.deliveries || []), ...attempts].slice(-30); }
   });
-  return { record, delivery };
+  return { delivery, attempts };
+}
+function appendDeliveryHistory(sc: any, entries: any[]) {
+  sc.deliveryHistory = [...(sc.deliveryHistory || []), ...entries].slice(-20);
+}
+/** After a delivery round: clear or (re)arm pendingDelivery. */
+function settlePendingDelivery(sc: any, record: any, to: string, delivery: any, trigger: string) {
+  if (delivery?.ok) {
+    sc.pendingDelivery = null;
+    sc.lastDeliveryAt = nowIso();
+    return null;
+  }
+  const rounds = (sc.pendingDelivery?.reportId === record.id ? sc.pendingDelivery.rounds : 0) + 1;
+  if (rounds >= MAX_DELIVERY_ROUNDS) {
+    sc.pendingDelivery = null;
+    sc.deliveryFailedAt = nowIso();
+    appendDeliveryHistory(sc, [{ at: nowIso(), channel: 'email', to, trigger,
+      ok: false, configured: !!delivery?.configured, gaveUp: true, rounds,
+      error: `Delivery gave up after ${rounds} rounds: ${delivery?.error || 'unknown error'}` }]);
+    return null;
+  }
+  sc.pendingDelivery = {
+    reportId: record.id, emailTo: to, rounds,
+    nextRetryAt: new Date(Date.now() + deliveryRoundBaseMs() * 2 ** (rounds - 1)).toISOString(),
+    lastError: delivery?.error || 'unknown error', configured: !!delivery?.configured,
+  };
+  return sc.pendingDelivery;
+}
+
+// One in-flight run per schedule: the hourly tick, run-now and a
+// delivery retry can never double-generate or double-send.
+const runningSchedules = new Set<string>();
+async function runSchedule(sched: any, generatedBy: string, trigger = 'schedule') {
+  if (runningSchedules.has(sched.id)) return null;
+  runningSchedules.add(sched.id);
+  try {
+    const cadence = normalizeCadence(sched.cadence);
+    const record = await generateReport({
+      client: sched.client, instanceId: sched.instanceId,
+      periodDays: sched.periodDays || CADENCE_PERIOD_DAYS[cadence], generatedBy,
+      branding: brandingOverrideOf(sched), brandingSource: 'schedule',
+    });
+    let delivery: any = null; let attempts: any[] = [];
+    if (sched.emailTo)
+      ({ delivery, attempts } = await deliverReportEmail(record, sched.emailTo, trigger));
+    const now = new Date();
+    let pendingDelivery: any = null;
+    await store.mutate((st) => {
+      const sc = st.reports.schedules.find((x) => x.id === sched.id);
+      if (sc) {
+        sc.lastRunKey = cadenceKey(cadence, now);
+        sc.lastRunMonth = cadenceKey('monthly', now);
+        sc.lastRunAt = nowIso();
+        sc.lastReportId = record.id;
+        sc.lastDelivery = delivery;
+        if (attempts.length) appendDeliveryHistory(sc, attempts);
+        if (sched.emailTo) pendingDelivery = settlePendingDelivery(sc, record, sched.emailTo, delivery, trigger);
+      }
+    });
+    getCtx().audit({ auth: { email: generatedBy || 'scheduler' }, instanceId: sched.instanceId || 'default' },
+      'reports.schedule-run',
+      `${sched.client || sched.instanceId} ${cadence} report ${record.id}` +
+      (sched.emailTo ? ` delivery ${delivery?.ok ? 'ok' : `failed (${delivery?.error || 'unknown'})`}` : ' (no email recipient)'));
+    return { record, delivery, attempts, pendingDelivery };
+  } finally {
+    runningSchedules.delete(sched.id);
+  }
+}
+/** Retry delivery of the pending report (never regenerates). */
+async function retryPendingDelivery(sched: any, trigger: string) {
+  if (!sched.pendingDelivery) return null;
+  if (runningSchedules.has(sched.id)) return null;
+  runningSchedules.add(sched.id);
+  try {
+    const s = await store.load();
+    const record = s.reports.generated.find((x) => x.id === sched.pendingDelivery.reportId);
+    const to = sched.pendingDelivery.emailTo || sched.emailTo;
+    if (!record || !to) {
+      const error = !record
+        ? 'Pending report record no longer exists (pruned); delivery abandoned.'
+        : 'Pending delivery has no recipient; delivery abandoned.';
+      await store.mutate((st) => {
+        const sc = st.reports.schedules.find((x) => x.id === sched.id);
+        if (sc) {
+          appendDeliveryHistory(sc, [{ at: nowIso(), channel: 'email', to: to || '', trigger,
+            ok: false, configured: false, gaveUp: true, error }]);
+          sc.pendingDelivery = null; sc.deliveryFailedAt = nowIso();
+        }
+      });
+      return { record: record || null, delivery: { channel: 'email', ok: false, configured: false, error },
+        attempts: [], pendingDelivery: null };
+    }
+    const { delivery, attempts } = await deliverReportEmail(record, to, trigger);
+    let pendingDelivery: any = null;
+    await store.mutate((st) => {
+      const sc = st.reports.schedules.find((x) => x.id === sched.id);
+      if (sc) {
+        sc.lastDelivery = delivery;
+        appendDeliveryHistory(sc, attempts);
+        pendingDelivery = settlePendingDelivery(sc, record, to, delivery, trigger);
+      }
+    });
+    getCtx().audit({ auth: { email: trigger === 'scheduler' ? 'scheduler' : trigger }, instanceId: sched.instanceId || 'default' },
+      'reports.delivery-retry',
+      `${sched.client || sched.instanceId} report ${record.id} delivery ${delivery?.ok ? 'ok' : `failed (${delivery?.error || 'unknown'})`}`);
+    return { record, delivery, attempts, pendingDelivery };
+  } finally {
+    runningSchedules.delete(sched.id);
+  }
 }
 function reportCsv(r: any): string {
   const rows: [string, any][] = [
     ['client', r.client], ['instanceId', r.instanceId], ['periodDays', r.periodDays],
+    ['periodFrom', r.periodFrom || ''], ['periodTo', r.periodTo || ''],
     ['generatedAt', r.generatedAt], ['generatedBy', r.generatedBy],
+    ['branding.orgName', r.branding?.orgName || ''], ['branding.accentHex', r.branding?.accentHex || ''],
+    ['branding.source', r.branding?.source || ''],
     ['endpoints.total', r.endpoints?.total], ['endpoints.onlineNow', r.endpoints?.onlineNow],
     ['endpoints.isolated', r.endpoints?.isolated],
+    ['endpoints.stale24h', r.endpoints?.stale24h ?? ''],
     ['detections.total', r.detections?.total], ['detections.critical', r.detections?.critical],
     ['detections.malware', r.detections?.malware], ['detections.identity', r.detections?.identity],
     ['cases.opened', r.cases?.opened], ['cases.open', r.cases?.open],
@@ -527,6 +764,7 @@ function reportCsv(r: any): string {
     ['canaryEvents', r.canaryEvents], ['trainingCompletions', r.trainingCompletions],
     ['unmanagedAssets', r.unmanagedAssets],
     ...(r.detections?.byRule || []).map(([rule, n]: any) => [`detections.byRule.${rule}`, n]),
+    ...(r.dataCompleteness || []).map((c: any) => [`completeness.${c.section}`, `${c.status}: ${c.detail}`]),
   ];
   const cell = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   return ['metric,value', ...rows.map(([k, v]) => `${cell(k)},${cell(v)}`)].join('\n') + '\n';
@@ -538,8 +776,10 @@ function registerReports(app: any) {
     res.json({
       schedules: scopedAdd(req, s.reports.schedules).map((sc: any) => ({
         ...sc, cadence: normalizeCadence(sc.cadence), nextRunAt: nextRunAt(sc),
+        deliveryHistory: sc.deliveryHistory || [], pendingDelivery: sc.pendingDelivery || null,
       })),
       generated: scopedAdd(req, s.reports.generated).map(({ html, markdown, ...r }) => r),
+      formats: ['pdf', 'html', 'md', 'json', 'csv'],
     });
   });
   app.post('/api/additions/reports/generate', async (req: any, res: any) => {
@@ -547,18 +787,33 @@ function registerReports(app: any) {
     const record = await generateReport({
       client: cleanStr(req.body?.client, 160), instanceId: createInstanceAdd(req, req.body?.instanceId),
       periodDays: req.body?.periodDays, generatedBy: req.auth?.email || '',
+      branding: req.body?.branding, brandingSource: 'request',
     });
-    let delivery: any = null;
+    let delivery: any = null; let attempts: any[] = [];
     const to = cleanStr(req.body?.emailTo, 200);
-    if (to) delivery = await sendEmail(
-      smtpCfg(to, `Monthly Security Value Report — ${record.client}`, record.markdown),
-      { level: 0, rule: 'Monthly report' });
-    res.status(201).json({ report: record, delivery });
+    if (to) ({ delivery, attempts } = await deliverReportEmail(record, to, 'manual'));
+    getCtx().audit(req, 'reports.generate',
+      `${record.client} report ${record.id} (${record.periodDays}d)` +
+      (to ? ` delivery ${delivery?.ok ? 'ok' : `failed (${delivery?.error || 'unknown'})`}` : ''));
+    res.status(201).json({ report: record, delivery, attempts });
   });
   const findReport = async (req: any) => {
     const s = await store.load();
     return s.reports.generated.find((x) => x.id === req.params.id && inScopeAdd(req, x));
   };
+  app.get('/api/additions/reports/:id.pdf', async (req: any, res: any) => {
+    const r = await findReport(req);
+    if (!r) return res.status(404).send('Report not found');
+    // Snapshot branding wins; legacy records (pre-10B, no snapshot) use
+    // current console branding, labelled as such in the JSON record.
+    const branding: ReportBranding = r.branding?.accentHex
+      ? r.branding : resolveReportBranding(null, 'console');
+    const pdf = renderReportPdf(r, branding);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="eyeofhorus-report-${r.id}.pdf"`);
+    res.setHeader('Content-Length', String(pdf.length));
+    res.send(pdf);
+  });
   app.get('/api/additions/reports/:id.html', async (req: any, res: any) => {
     const r = await findReport(req);
     if (!r) return res.status(404).send('Report not found');
@@ -593,6 +848,7 @@ function registerReports(app: any) {
       dayOfMonth: Math.min(Math.max(Number(body?.dayOfMonth ?? base.dayOfMonth ?? 1) || 1, 1), 28),
       dayOfWeek: Math.min(Math.max(Number(body?.dayOfWeek ?? base.dayOfWeek ?? 1) || 0, 0), 6),
       periodDays: Math.min(Math.max(Number(body?.periodDays ?? base.periodDays ?? CADENCE_PERIOD_DAYS[cadence]) || CADENCE_PERIOD_DAYS[cadence], 1), 366),
+      ...scheduleBrandingFields(body, base),
     };
   };
   app.post('/api/additions/reports/schedules', async (req: any, res: any) => {
@@ -604,8 +860,10 @@ function registerReports(app: any) {
       emailTo: cleanStr(req.body?.emailTo, 200), enabled: req.body?.enabled !== false,
       createdAt: nowIso(), lastRunMonth: null as string | null,
       lastRunKey: null as string | null, lastRunAt: null as string | null,
+      deliveryHistory: [] as any[], pendingDelivery: null as any,
     };
     await store.mutate((s) => { s.reports.schedules.unshift(sched); });
+    getCtx().audit(req, 'reports.schedule-create', `${sched.client || sched.instanceId} ${sched.cadence} -> ${sched.emailTo || '(no email)'}`);
     res.status(201).json({ ...sched, nextRunAt: nextRunAt(sched) });
   });
   app.patch('/api/additions/reports/schedules/:id', async (req: any, res: any) => {
@@ -628,8 +886,22 @@ function registerReports(app: any) {
     const s = await store.load();
     const sched = s.reports.schedules.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!sched) return res.status(404).json({ error: 'Schedule not found' });
-    const { record, delivery } = await runSchedule(sched, req.auth?.email || 'operator');
-    res.status(201).json({ report: record, delivery });
+    const result = await runSchedule(sched, req.auth?.email || 'operator', 'manual');
+    if (!result) return res.status(409).json({ error: 'Schedule is already running' });
+    res.status(201).json({ report: result.record, delivery: result.delivery,
+      attempts: result.attempts, pendingDelivery: result.pendingDelivery });
+  });
+  app.post('/api/additions/reports/schedules/:id/retry-delivery', async (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const s = await store.load();
+    const sched = s.reports.schedules.find((x) => x.id === req.params.id && inScopeAdd(req, x));
+    if (!sched) return res.status(404).json({ error: 'Schedule not found' });
+    if (!sched.pendingDelivery)
+      return res.status(409).json({ error: 'No pending delivery for this schedule' });
+    const result = await retryPendingDelivery(sched, req.auth?.email || 'operator');
+    if (!result) return res.status(409).json({ error: 'Schedule is already running' });
+    res.status(200).json({ reportId: result.record?.id || sched.pendingDelivery.reportId,
+      delivery: result.delivery, attempts: result.attempts, pendingDelivery: result.pendingDelivery });
   });
   app.delete('/api/additions/reports/schedules/:id', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
@@ -641,7 +913,12 @@ function registerReports(app: any) {
       const s = await store.load();
       const now = new Date();
       for (const sched of s.reports.schedules) {
-        if (scheduleDue(sched, now)) await runSchedule(sched, 'scheduler');
+        // Pending deliveries retry first (same report, no regeneration),
+        // then a due schedule generates its next period report.
+        if (sched.pendingDelivery && Date.parse(sched.pendingDelivery.nextRetryAt || '') <= now.getTime())
+          await retryPendingDelivery(sched, 'scheduler');
+        const fresh = (await store.load()).reports.schedules.find((x) => x.id === sched.id) || sched;
+        if (scheduleDue(fresh, now)) await runSchedule(fresh, 'scheduler');
       }
     } catch (e) { console.error('[Eyeofhorus] report scheduler:', e); }
   };

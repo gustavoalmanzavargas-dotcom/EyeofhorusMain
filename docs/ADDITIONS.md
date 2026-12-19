@@ -136,12 +136,44 @@ not-configured / NOT ASSESSED / failed state.
 - **Limits:** server-vantage scan only; not a full internal sweep
   unless the server is on that network.
 
-## 7. Monthly client value report
-- `POST /api/additions/reports/generate {client, instanceId, periodDays, emailTo?}`
-  from real alerts/cases/endpoints/vulns/compliance/phishing data;
-  PDF-ready HTML + Markdown (`/api/additions/reports/:id.html|.md`).
-- Schedules (`POST /api/additions/reports/schedules`) run monthly,
-  email via SMTP when configured, delivery result recorded honestly.
+## 7. Client value report + scheduled reporting
+- `POST /api/additions/reports/generate {client, instanceId, periodDays,
+  emailTo?, branding?}` from real alerts/cases/endpoints/vulns/
+  compliance/phishing/shadow-IT data, with an explicit period window.
+  Downloads: real server-side multi-page PDF (zero-dependency renderer,
+  `server/reportPdf.ts`) plus HTML/Markdown/JSON/CSV
+  (`/api/additions/reports/:id.pdf|.html|.md|.json|.csv`), all rendered
+  from the same stored record so formats never disagree. Legacy reports
+  gain PDF download too.
+- **Per-client branding:** console branding (org name/accent/hide
+  powered-by) is the default; a schedule (`brandName`, `brandAccent`
+  preset or `#rrggbb`, `brandHidePoweredBy`) or a single generate
+  request (`branding: {orgName, accent, hidePoweredBy}`) overrides it.
+  Resolved branding is snapshotted onto the report record, so later
+  console rebranding never changes an already-issued report.
+- **Data completeness:** every report carries a `dataCompleteness`
+  section (also in Markdown/PDF/CSV) marking each area ok / empty /
+  partial / not-assessed — e.g. no compliance or shadow-IT scan means
+  "not assessed", a period longer than log retention is "partial",
+  stale endpoints are counted. Current-state sections (endpoints,
+  vulnerabilities) are labelled as such; phishing campaigns count only
+  those created in the period.
+- Schedules (`/api/additions/reports/schedules`) run daily/weekly/
+  monthly and email via SMTP when configured. Delivery is retried
+  in-run (3 attempts) and, on failure, kept as a `pendingDelivery` for
+  the same report record: the hourly tick retries with growing backoff
+  (max 5 rounds, then recorded as gave-up), or an operator forces
+  `POST /api/additions/reports/schedules/:id/retry-delivery`. Every
+  attempt is kept in the schedule `deliveryHistory` and on the report's
+  `deliveries`; not-configured SMTP is reported honestly and stays
+  pending until configured. Concurrent run/retry of one schedule is
+  refused (409). Report retention is 50 per client instance (500
+  total), so one tenant cannot evict another's history.
+- Limits: email body is the Markdown report (PDF is a console download,
+  not an attachment); PDF text is WinAnsi/Helvetica (Spanish accents
+  render, other scripts transliterate or show `?`); delivery retry
+  state is in the additions store and survives restart, but the hourly
+  tick is in-process (single console process, like other schedulers).
 
 ## 8. Cyber-insurance readiness
 - `GET /api/additions/insurance` — evidence-based checks (MFA, EDR

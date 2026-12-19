@@ -31,7 +31,7 @@ persistence).
   `ALLOWED_USER_EMAILS` is set and excludes the invitee, creation
   returns a warning.
 - **Reports** (`/api/additions/reports*`): client users list and
-  download (HTML/MD/JSON/CSV) reports for their own instance —
+  download (PDF/HTML/MD/JSON/CSV) reports for their own instance —
   including read-only viewers; generation/schedules stay operator/admin.
 - **Support tickets** (`/api/support/tickets*`, Horus Support
   connection-ready API): create/comment/status/sync from the portal.
