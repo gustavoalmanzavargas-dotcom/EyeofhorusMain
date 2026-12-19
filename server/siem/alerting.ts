@@ -181,3 +181,81 @@ export async function testChannel(channel: string, systemConfig: any, integratio
     default: return { channel, ok: false, configured: false, error: `Unknown channel "${channel}"` };
   }
 }
+
+/** Oracle summary delivery (Phase 8B): scheduled/on-demand briefings and
+ *  handovers go out through the same configured alerting channels as
+ *  alerts -- webhook, email (SMTP), Slack, Teams. PagerDuty/Jira are
+ *  deliberately not summary channels (they page/file incidents; a
+ *  briefing is neither). Every requested channel reports its real
+ *  result; a channel that is not configured/enabled reports
+ *  configured:false instead of claiming delivery. Alert level
+ *  thresholds do not apply to summaries. */
+export const SUMMARY_CHANNELS = ['webhook', 'email', 'slack', 'teams'] as const;
+
+export function summaryChannelStatus(systemConfig: any, integrations: any) {
+  const chat = integrations?.chat || {};
+  const email = integrations?.email || {};
+  return {
+    webhook: { configured: !!(systemConfig?.webhookEnabled && systemConfig?.webhookUrl),
+      detail: systemConfig?.webhookUrl
+        ? (systemConfig?.webhookEnabled ? 'webhook URL set and enabled' : 'webhook URL set but webhookEnabled is off')
+        : 'webhook URL is not configured' },
+    email: { configured: !!(systemConfig?.emailNotifications &&
+        (email.host || process.env.SMTP_HOST) && (email.to || systemConfig?.adminEmail)),
+      detail: !systemConfig?.emailNotifications ? 'emailNotifications is off'
+        : !(email.host || process.env.SMTP_HOST) ? 'SMTP host is not configured'
+        : !(email.to || systemConfig?.adminEmail) ? 'email recipient (integrations email.to or adminEmail) is not configured'
+        : 'SMTP host and recipient configured' },
+    slack: { configured: !!(chat.enabled && chat.slackWebhook),
+      detail: chat.slackWebhook
+        ? (chat.enabled ? 'Slack webhook set and chat integrations enabled' : 'Slack webhook set but chat integrations are disabled')
+        : 'Slack webhook is not configured' },
+    teams: { configured: !!(chat.enabled && chat.teamsWebhook),
+      detail: chat.teamsWebhook
+        ? (chat.enabled ? 'Teams webhook set and chat integrations enabled' : 'Teams webhook set but chat integrations are disabled')
+        : 'Teams webhook is not configured' },
+  };
+}
+
+export async function dispatchSummary(summary: any, channels: string[],
+  systemConfig: any, integrations: any): Promise<DeliveryResult[]> {
+  const status = summaryChannelStatus(systemConfig, integrations);
+  const title = String(summary?.title || 'Eyeofhorus Oracle summary').slice(0, 300);
+  const text = String(summary?.text || '');
+  const jobs: Promise<DeliveryResult>[] = [];
+  for (const channel of [...new Set(channels || [])]) {
+    if (!(SUMMARY_CHANNELS as readonly string[]).includes(channel)) {
+      jobs.push(Promise.resolve({ channel, ok: false, configured: false,
+        error: `Unknown summary channel "${channel}" (supported: ${SUMMARY_CHANNELS.join(', ')})` }));
+      continue;
+    }
+    const st = (status as any)[channel];
+    if (!st.configured) {
+      jobs.push(Promise.resolve({ channel, ok: false, configured: false,
+        error: `Not delivered: ${st.detail}` }));
+      continue;
+    }
+    if (channel === 'webhook') jobs.push(postJson('webhook', systemConfig.webhookUrl, {
+      source: 'eyeofhorus', type: 'oracle-summary',
+      summary: { id: summary.id || null, kind: summary.kind, title,
+        generatedAt: summary.generatedAt, lang: summary.lang,
+        instanceId: summary.instanceId || 'default', empty: !!summary.empty,
+        facts: summary.facts || {}, citations: summary.citations || [], text },
+    }));
+    else if (channel === 'email') jobs.push(sendEmail({
+      ...(integrations?.email || {}), adminEmail: systemConfig.adminEmail,
+      subject: `[Eyeofhorus Oracle] ${title}`, body: text,
+    }, { level: 0, rule: title }));
+    else if (channel === 'slack') jobs.push(postJson('slack', integrations.chat.slackWebhook, {
+      text: `*${title}*\n${text.slice(0, 3500)}` +
+        (text.length > 3500 ? `\n… (truncated for Slack; full summary ${summary.id || ''} in Oracle history)` : ''),
+    }));
+    else if (channel === 'teams') jobs.push(postJson('teams', integrations.chat.teamsWebhook, {
+      '@type': 'MessageCard', '@context': 'https://schema.org/extensions',
+      summary: title, themeColor: '4F46E5', title: `Eyeofhorus Oracle: ${title}`,
+      text: text.slice(0, 3500) +
+        (text.length > 3500 ? `\n… (truncated for Teams; full summary ${summary.id || ''} in Oracle history)` : ''),
+    }));
+  }
+  return Promise.all(jobs);
+}

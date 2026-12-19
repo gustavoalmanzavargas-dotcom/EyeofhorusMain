@@ -360,7 +360,20 @@ const ENTITY_WEIGHTS: Record<string, number> = {
   case: 50, hash: 40, ioc: 40, domain: 30, dstip: 30, user: 25,
   host: 20, srcip: 20, process: 5, technique: 5,
 };
-export interface CorrelationOptions { windowHours?: number; limit?: number; minLevel?: number }
+export interface CorrelationOptions {
+  windowHours?: number; limit?: number; offset?: number; minLevel?: number;
+  clusterLimit?: number; clusterOffset?: number; nodeLimit?: number;
+}
+/** Phase 8B scale: correlation considers the most recent 5,000 alerts by
+ *  default (was 500) and up to 20,000 on request; `offset` pages into
+ *  older alerts. Candidate pairs come from an entity index (one bucket
+ *  per host/user/IP/domain/hash/IOC/case), chained consecutively in time
+ *  inside each bucket, so work grows with alerts x entities-per-alert --
+ *  never with alert pairs. Graph/story rendering is paginated separately
+ *  (clusterLimit/nodeLimit) so a 5k-alert consideration set cannot
+ *  produce an unbounded response. */
+export const CORRELATION_DEFAULT_LIMIT = 5000;
+export const CORRELATION_MAX_LIMIT = 20000;
 
 export function alertTimeMs(a: any): number {
   for (const v of [a?.eventTimestamp, a?.createdAt, a?.timestamp, a?.lastSeen]) {
@@ -402,15 +415,18 @@ export function alertEntities(a: any): Array<{ key: string; type: string; label:
 }
 
 export function correlateAlerts(alerts: any[], opts: CorrelationOptions = {}) {
+  const startedAt = performance.now();
   const windowHours = Math.min(720, Math.max(1, Number(opts.windowHours) || 24));
-  const limit = Math.min(1000, Math.max(1, Number(opts.limit) || 500));
+  const limit = Math.min(CORRELATION_MAX_LIMIT,
+    Math.max(1, Number(opts.limit) || CORRELATION_DEFAULT_LIMIT));
+  const offset = Math.max(0, Math.floor(Number(opts.offset) || 0));
   const minLevel = Number(opts.minLevel) || 0;
   const windowMs = windowHours * 3600e3;
   const eligible = (alerts || [])
     .filter((a) => a && a.id && (Number(a.level) || 0) >= minLevel)
     .map((a) => ({ a, t: alertTimeMs(a), entities: alertEntities(a) }))
     .sort((x, y) => (Number.isFinite(y.t) ? y.t : 0) - (Number.isFinite(x.t) ? x.t : 0));
-  const considered = eligible.slice(0, limit);
+  const considered = eligible.slice(offset, offset + limit);
   const byId = new Map(considered.map((c) => [c.a.id, c]));
 
   // Entity frequency drives a rarity factor: an entity present on most
@@ -433,10 +449,11 @@ export function correlateAlerts(alerts: any[], opts: CorrelationOptions = {}) {
     (byEntity.get(e.key) || byEntity.set(e.key, []).get(e.key)!).push(c);
   }
   for (const [key, list] of byEntity) {
-    const sorted = [...list].sort((x, y) => (x.t || 0) - (y.t || 0));
-    const label = sorted[0].entities.find((e) => e.key === key)!;
-    for (let i = 1; i < sorted.length; i++) {
-      const x = sorted[i - 1], y = sorted[i];
+    // Buckets inherit the newest-first order of `considered`; index from
+    // the end for oldest-first chaining without re-sorting each bucket.
+    const label = list[list.length - 1].entities.find((e) => e.key === key)!;
+    for (let i = list.length - 2; i >= 0; i--) {
+      const x = list[i + 1], y = list[i];
       if (x.a.id === y.a.id) continue;
       if (Number.isFinite(x.t) && Number.isFinite(y.t) && Math.abs(y.t - x.t) > windowMs) continue;
       const pk = [x.a.id, y.a.id].sort().join('|');
@@ -488,19 +505,37 @@ export function correlateAlerts(alerts: any[], opts: CorrelationOptions = {}) {
     const r = find(c.a.id);
     (groups.get(r) || groups.set(r, []).get(r)!).push(c);
   }
-  const clusters = [...groups.values()]
-    .filter((g) => g.length >= 2)
-    .map((g) => {
+  const edgesByRoot = new Map<string, any[]>();
+  for (const e of edges) {
+    const r = find(e.fromAlertId);
+    (edgesByRoot.get(r) || edgesByRoot.set(r, []).get(r)!).push(e);
+  }
+  const clusters = [...groups.entries()]
+    .filter(([, g]) => g.length >= 2)
+    .map(([root, g]) => {
       const sorted = [...g].sort((x, y) => (x.t || 0) - (y.t || 0));
-      const ids = new Set(sorted.map((c) => c.a.id));
-      const clusterEdges = edges.filter((e) => ids.has(e.fromAlertId) && ids.has(e.toAlertId));
-      return { alerts: sorted.map((c) => c.a), alertIds: sorted.map((c) => c.a.id), edges: clusterEdges };
+      const alertIds = sorted.map((c) => c.a.id);
+      return {
+        alerts: sorted.map((c) => c.a), alertIds,
+        edges: edgesByRoot.get(root) || [],
+        // Deterministic fingerprint of exact membership: identical
+        // membership recomputes to the same value; the persisted
+        // cluster registry (server.ts) keeps the ID stable when
+        // membership grows/shrinks by overlap matching.
+        fingerprint: `cluster-${crypto.createHash('sha256')
+          .update([...alertIds].sort().join('|')).digest('hex').slice(0, 12)}`,
+      };
     })
-    .sort((a, b) => b.alerts.length - a.alerts.length);
+    .sort((a, b) => b.alerts.length - a.alerts.length ||
+      a.fingerprint.localeCompare(b.fingerprint));
   return {
-    windowHours, limit, minLevel,
+    windowHours, limit, offset, minLevel,
     totalAlerts: eligible.length, consideredAlerts: considered.length,
-    truncated: eligible.length > considered.length,
+    truncated: offset + considered.length < eligible.length,
+    nextOffset: offset + considered.length < eligible.length
+      ? offset + considered.length : null,
+    entityBuckets: byEntity.size, candidatePairs: pairShared.size,
+    computeMs: Math.round((performance.now() - startedAt) * 10) / 10,
     clusters, edges,
     singletonAlerts: considered.length - clusters.reduce((n, c) => n + c.alerts.length, 0),
     method: 'deterministic correlation: shared host/user/IP/domain/hash/IOC/case within the time window; ' +
@@ -511,13 +546,37 @@ export function correlateAlerts(alerts: any[], opts: CorrelationOptions = {}) {
 export function incidentGraph(alerts: any[], opts: CorrelationOptions = {}) {
   const corr = correlateAlerts(alerts, opts);
   const inClusters = new Set(corr.clusters.flatMap((c) => c.alertIds));
-  // Graph shows every alert in a cluster plus the most recent singletons,
-  // so uncorrelated alerts stay visible and honestly labeled as such.
+  // Rendering is paginated independently of consideration: clusters are
+  // returned largest-first in clusterLimit/clusterOffset pages (default
+  // 50), and alert nodes are capped at nodeLimit (default 500) plus the
+  // 25 most recent singletons, so uncorrelated alerts stay visible and
+  // honestly labeled while a 5k-alert consideration set stays bounded.
+  const clusterLimit = Math.min(500, Math.max(1, Number(opts.clusterLimit) || 50));
+  const clusterOffset = Math.max(0, Math.floor(Number(opts.clusterOffset) || 0));
+  const nodeLimit = Math.min(5000, Math.max(1, Number(opts.nodeLimit) || 500));
+  const pageClusters = corr.clusters.slice(clusterOffset, clusterOffset + clusterLimit);
+  const shown: any[] = [];
+  const shownIds = new Set<string>();
+  for (const c of pageClusters) {
+    for (const a of c.alerts) {
+      if (shown.length >= nodeLimit) break;
+      if (!shownIds.has(a.id)) { shownIds.add(a.id); shown.push(a); }
+    }
+    if (shown.length >= nodeLimit) break;
+  }
+  const clusteredShown = shown.length;
+  // Most recent singletons in one pass over the consideration window
+  // (the previous filter+indexOf was O(n^2) at scale).
   const recent = [...(alerts || [])]
     .filter((a) => a && a.id && (Number(a.level) || 0) >= corr.minLevel)
-    .sort((x, y) => (alertTimeMs(y) || 0) - (alertTimeMs(x) || 0));
-  const shown = recent.filter((a) => inClusters.has(a.id) ||
-    recent.filter((r) => !inClusters.has(r.id)).indexOf(a) < 25);
+    .sort((x, y) => (alertTimeMs(y) || 0) - (alertTimeMs(x) || 0))
+    .slice(corr.offset, corr.offset + corr.limit);
+  let singletonsShown = 0;
+  for (const a of recent) {
+    if (singletonsShown >= 25) break;
+    if (inClusters.has(a.id) || shownIds.has(a.id)) continue;
+    shownIds.add(a.id); shown.push(a); singletonsShown += 1;
+  }
   const nodes = new Map<string, any>();
   const edges: any[] = [];
   const addNode = (id: string, node: any) => { if (!nodes.has(id)) nodes.set(id, node); };
@@ -536,19 +595,32 @@ export function incidentGraph(alerts: any[], opts: CorrelationOptions = {}) {
       edges.push({ from: aid, to: e.key, relation: e.type });
     }
   }
-  const shownIds = new Set(shown.map((a) => a.id));
   const correlated = corr.edges.filter((e) => shownIds.has(e.fromAlertId) && shownIds.has(e.toAlertId));
   return {
     nodes: [...nodes.values()], edges: [...edges, ...correlated],
     correlatedPairs: correlated.length,
-    clusters: corr.clusters.map((c, i) => ({
-      id: `cluster-${i + 1}`, alertIds: c.alertIds, alertCount: c.alerts.length,
-      maxLevel: Math.max(...c.alerts.map((a) => Number(a.level) || 0)),
+    totalCorrelatedPairs: corr.edges.length,
+    clusters: pageClusters.map((c) => ({
+      // Fingerprint ID until the server registry assigns/keeps the
+      // stable persisted ID (server.ts replaces this on the way out).
+      id: c.fingerprint, fingerprint: c.fingerprint,
+      alertIds: c.alertIds, alertCount: c.alerts.length,
+      maxLevel: c.alerts.reduce((m, a) => Math.max(m, Number(a.level) || 0), 0),
       edgeCount: c.edges.length,
-      strongestLinkScore: c.edges.length ? Math.max(...c.edges.map((e) => e.score)) : 0,
+      strongestLinkScore: c.edges.reduce((m, e) => Math.max(m, e.score), 0),
     })),
-    windowHours: corr.windowHours, totalAlerts: corr.totalAlerts,
+    clusterCount: corr.clusters.length, clusterLimit, clusterOffset,
+    nextClusterOffset: clusterOffset + pageClusters.length < corr.clusters.length
+      ? clusterOffset + pageClusters.length : null,
+    nodeLimit, clusteredAlertsShown: clusteredShown,
+    clusteredAlertsTotal: inClusters.size,
+    nodesTruncated: clusteredShown < pageClusters.reduce((n, c) => n + c.alerts.length, 0),
+    windowHours: corr.windowHours, limit: corr.limit, offset: corr.offset,
+    nextOffset: corr.nextOffset,
+    totalAlerts: corr.totalAlerts,
     consideredAlerts: corr.consideredAlerts, truncated: corr.truncated,
+    entityBuckets: corr.entityBuckets, candidatePairs: corr.candidatePairs,
+    computeMs: corr.computeMs,
     singletonAlerts: corr.singletonAlerts, method: corr.method,
     generatedAt: nowIso(),
   };
@@ -556,6 +628,14 @@ export function incidentGraph(alerts: any[], opts: CorrelationOptions = {}) {
 
 export function attackStories(alerts: any[], previous: any[] = [], opts: CorrelationOptions = {}) {
   const corr = correlateAlerts(alerts, opts);
+  const prevById = new Map<string, any>();
+  const prevByAlert = new Map<string, any>();
+  for (const s of previous || []) {
+    if (!s) continue;
+    if (s.id) prevById.set(s.id, s);
+    if (Array.isArray(s.alertIds)) for (const x of s.alertIds)
+      if (!prevByAlert.has(x)) prevByAlert.set(x, s);
+  }
   const stories: any[] = [];
   for (const cluster of corr.clusters) {
     const sorted = cluster.alerts; // time-ordered by correlateAlerts
@@ -576,9 +656,9 @@ export function attackStories(alerts: any[], previous: any[] = [], opts: Correla
       .update(`${sorted[0].id}|${primary ? `${primary.type}:${primary.label}` : ''}`)
       .digest('hex').slice(0, 8)}`;
     // A stored story keeps its status when the cluster grows: match by id
-    // or by any overlapping alert.
-    const prev = (previous || []).find((s) => s && (s.id === id ||
-      (Array.isArray(s.alertIds) && s.alertIds.some((x: string) => cluster.alertIds.includes(x)))));
+    // or by any overlapping alert (indexed, not a scan per cluster).
+    const prev = prevById.get(id) ||
+      cluster.alertIds.map((x) => prevByAlert.get(x)).find(Boolean);
     const tactics = [...new Set(sorted.map((a) => a.tactic).filter(Boolean))]
       .sort((a, b) => TACTIC_ORDER.indexOf(a) - TACTIC_ORDER.indexOf(b));
     const avgEdge = cluster.edges.length
@@ -618,7 +698,10 @@ export function attackStories(alerts: any[], previous: any[] = [], opts: Correla
         ips: [...new Set(ips)], domains: byType('domain'),
         hashes: byType('hash'), indicators: byType('ioc'),
       },
-      stages: sorted.map((a, i) => ({
+      clusterFingerprint: cluster.fingerprint,
+      totalStages: sorted.length,
+      stagesTruncated: sorted.length > 500,
+      stages: sorted.slice(0, 500).map((a, i) => ({
         stageNumber: i + 1, tactic: a.tactic || '', technique: a.technique || '',
         timestamp: a.eventTimestamp || a.createdAt || a.timestamp,
         description: a.description || a.rule || '',
