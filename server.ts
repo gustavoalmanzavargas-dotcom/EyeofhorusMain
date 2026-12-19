@@ -66,7 +66,7 @@ import {
 import { dispatchAlert, testChannel, sendWebhook, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS } from './server/siem/alerting';
 import {
   validateExceptionInput, expireSecurityExceptions, matchSecurityException,
-  recordExceptionSuppression, parseExceptionTime,
+  recordExceptionSuppression, parseExceptionTime, isSelfApproval,
 } from './server/securityExceptions';
 import { registerOidc } from './server/oidc';
 import { registerSaml } from './server/saml';
@@ -746,7 +746,7 @@ function audit(req: any, action: string, detail = '') {
   try { forwardAuditEntry(auditLog[0]); } catch { /* forwarding never breaks auditing */ }
 }
 
-// --- Security exceptions (Phase 7D-A): lifecycle, expiry, audit ---------
+// --- Security exceptions (Phase 7D-A + 8A): lifecycle, expiry, audit ----
 // Only Active, in-window exceptions suppress (server/securityExceptions.ts).
 // Suppression audit entries are throttled to one per exception per minute
 // (with the count since the last entry) so a noisy excepted source cannot
@@ -761,7 +761,7 @@ function auditExceptionSuppression(exc: any, event: any, ruleInfo?: any) {
   exc.lastSuppressionAuditAt = new Date().toISOString();
   audit({ auth: { email: 'system' }, instanceId: recordInstance(exc), method: '', path: '' },
     'exception.suppressed',
-    `${exc.title || exc.id}: suppressed ${count} event(s)${ruleInfo?.rule ? ` for rule ${ruleInfo.rule}` : ''} (latest event ${event?.id || ''} on ${event?.host?.name || event?.agentName || 'unknown host'}; total ${exc.suppressedCount || 0})`);
+    `${exc.title || exc.id}: suppressed ${count} event(s)${ruleInfo?.rule ? ` for rule ${ruleInfo.rule}` : ''} (latest ${event?.ingestionSource || 'ingest'} event ${event?.id || ''} on ${event?.host?.name || event?.agentName || 'unknown host'}; total ${exc.suppressedCount || 0})`);
 }
 /** Per-alert exception check: returns the matching exception or null, and
  *  records counter/audit/event annotation on a match. */
@@ -780,6 +780,49 @@ function exceptionSuppressingAlert(event: any, instanceId: string, ruleInfo: any
   }
   return null;
 }
+/** Phase 8A: exception check for alerts created outside the ingest
+ *  pipeline (agent channel pushAlert). Builds the same normalized event
+ *  shape ingest matching uses from the alert's real reported fields, so
+ *  host/user/IP/process/hash/path/domain/technique/rule conditions all
+ *  apply identically. Returns true when suppressed (counter + audit
+ *  already recorded); the caller must not store the alert or open a
+ *  case for it. */
+function exceptionSuppressingDirectAlert(alert: any): boolean {
+  const technique = String(alert?.technique || '').trim();
+  const event: any = {
+    id: alert?.id || `direct-${crypto.randomUUID()}`,
+    timestamp: new Date().toISOString(),
+    instanceId: recordInstance(alert),
+    ingestionSource: alert?.source || 'agent-channel',
+    message: alert?.description || '',
+    agentId: alert?.agentId || '',
+    agentName: alert?.agentName || alert?.agent || '',
+    host: (alert?.agentName || alert?.agent)
+      ? { name: alert.agentName || alert.agent } : undefined,
+    user: alert?.user
+      ? { name: typeof alert.user === 'string' ? alert.user : alert.user.name || '' }
+      : undefined,
+    source_ip: alert?.srcip || alert?.source_ip || '',
+    source: (alert?.srcip || alert?.source_ip)
+      ? { ip: alert.srcip || alert.source_ip } : undefined,
+    destination: (alert?.dstip || alert?.domain)
+      ? { ip: alert.dstip || '', domain: alert.domain || '' } : undefined,
+    process: (alert?.processName || alert?.process)
+      ? { name: alert.processName || alert.process?.name || alert.process || '' } : undefined,
+    file: (alert?.filePath || alert?.path || alert?.hash || alert?.sha256)
+      ? { path: alert.filePath || alert.path || '', hash: alert.hash || alert.sha256 || '' }
+      : undefined,
+    threat: {
+      // Agent alerts carry e.g. "T1547 Boot or Logon Autostart Execution";
+      // match on the technique code, as ingest events store it.
+      technique: /^T\d{4}(\.\d{3})?\b/.exec(technique)?.[0] || technique,
+      tactic: alert?.tactic || '',
+    },
+    rule: alert?.rule || '', ruleId: String(alert?.ruleId || ''),
+  };
+  return !!exceptionSuppressingAlert(event, recordInstance(alert),
+    { ruleId: event.ruleId, rule: event.rule });
+}
 /** Expiry sweep: Active/Pending past expiration -> Expired. Records that
  *  were Active (actually suppressing) raise one expiry alert + audit;
  *  pending requests expiring unapproved are audited only. Idempotent. */
@@ -787,21 +830,29 @@ function sweepExpiredExceptions(): { expired: any[]; alertsCreated: any[] } {
   const expired = expireSecurityExceptions(securityExceptions as any[]);
   const alertsCreated: any[] = [];
   for (const exc of expired) {
+    const legacy = exc.legacyMigration?.reason || null;
     (exc.auditTrail ||= []).push({
-      timestamp: exc.expiredAt, actor: 'system', action: 'expired',
-      detail: `was ${exc.expiredFromStatus}, expiration ${exc.expiration}`,
+      timestamp: exc.expiredAt, actor: 'system',
+      action: legacy ? 'legacy-expired' : 'expired',
+      detail: legacy
+        ? `was ${exc.expiredFromStatus}; legacy record expired by migration policy (${legacy}; expiration ${exc.expiration || 'none'}); renewal requires an edit with a valid expiration and approval by a different administrator`
+        : `was ${exc.expiredFromStatus}, expiration ${exc.expiration}`,
     });
     audit({ auth: { email: 'system' }, instanceId: recordInstance(exc), method: '', path: '' },
-      'exception.expire',
-      `${exc.title || exc.id}: ${exc.expiredFromStatus} -> Expired (expiration ${exc.expiration}, suppressed ${exc.suppressedCount || 0} event(s) while active)`);
+      legacy ? 'exception.legacy-expire' : 'exception.expire',
+      legacy
+        ? `${exc.title || exc.id}: ${exc.expiredFromStatus} -> Expired by legacy migration policy (${legacy}; expiration ${exc.expiration || 'none'}, suppressed ${exc.suppressedCount || 0} event(s) while active; no silent grandfathering)`
+        : `${exc.title || exc.id}: ${exc.expiredFromStatus} -> Expired (expiration ${exc.expiration}, suppressed ${exc.suppressedCount || 0} event(s) while active)`);
     if (!/^active$/i.test(exc.expiredFromStatus || '')) continue;
     const event: any = {
       id: `hsc-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
       instanceId: recordInstance(exc), ingestionSource: 'security-exceptions',
-      message: `Security exception "${exc.title || exc.id}" expired at ${exc.expiration} and no longer suppresses matching events (suppressed ${exc.suppressedCount || 0} event(s) while active; owner ${exc.owner || exc.requestedBy || 'unknown'}). Renewal requires a new approved request.`,
+      message: legacy
+        ? `Security exception "${exc.title || exc.id}" was a legacy record (${legacy}; expiration ${exc.expiration || 'none'}) and has been expired by the migration policy; it no longer suppresses matching events (suppressed ${exc.suppressedCount || 0} event(s) while active; owner ${exc.owner || exc.requestedBy || 'unknown'}). Renewal requires an edit with a valid expiration (max 366 days) and approval by a different administrator.`
+        : `Security exception "${exc.title || exc.id}" expired at ${exc.expiration} and no longer suppresses matching events (suppressed ${exc.suppressedCount || 0} event(s) while active; owner ${exc.owner || exc.requestedBy || 'unknown'}). Renewal requires a new approved request.`,
       level: 8, agentName: exc.owner || 'security-exceptions',
       host: { name: exc.owner || 'security-exceptions' },
-      user: undefined, source_ip: '',
+      user: undefined, source_ip: '', dedupeDiscriminator: exc.id,
       threat: { indicator: exc.id, technique: 'T1562', tactic: 'Defense Evasion' },
     };
     const { alert, deduped } = createAlertFromEvent(event, {
@@ -1227,7 +1278,11 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
   };
   if (!mitre.technique) Object.assign(mitre, inferMitre(`${event.message} ${ruleInfo.rule || ''}`));
   // Dedupe: same rule + host + user within 5 minutes increments the alert.
-  const dedupeKey = `${recordInstance(event)}|${ruleInfo.ruleId || ruleInfo.rule}|${event.host?.name || ''}|${event.user?.name || ''}`;
+  const dedupeKey = `${recordInstance(event)}|${ruleInfo.ruleId || ruleInfo.rule}|${event.host?.name || ''}|${event.user?.name || ''}` +
+    // Callers with per-record notices (exception expiry) set a
+    // discriminator so two records expiring in one sweep for the same
+    // owner do not dedupe into a single alert.
+    (event.dedupeDiscriminator ? `|${event.dedupeDiscriminator}` : '');
   const existing = securityAlerts.find((a) => a.dedupeKey === dedupeKey &&
     Date.now() - Date.parse(a.lastSeen || a.timestamp) < 5 * 60 * 1000 &&
     !/closed|resolved/i.test(a.status || ''));
@@ -1534,11 +1589,42 @@ async function executePlaybook(pb: any, context: {
         pb.executions = (pb.executions || []).slice(0, 100);
         return execution;
       } else if (action.type === 'create_alert') {
-        const r = ingestEvent({ message: action.message || `SOAR playbook "${pb.name}" executed`,
-          level: Number(action.level) || 10, rule: action.rule || pb.name,
-          agentName: action.agentName || context.agentName || alert?.agentName || '' },
-          { source: 'soar', instanceId, explicitAlert: true });
-        execution.results.push({ type: action.type, ok: true, alertId: r.alerts[0]?.id || null });
+        // Phase 8A: SOAR-created alerts go through the same exception
+        // enforcement as ingest, with the full matching context: fields
+        // the action states, else the originating alert's real fields
+        // (host/user/IPs/domain/process/hash/path/technique). The rule
+        // identity is the SOAR alert's own, so an exception scoped to
+        // the triggering rule does not silence a differently-ruled
+        // SOAR alert, and vice versa.
+        const r = ingestEvent({
+          message: action.message || `SOAR playbook "${pb.name}" executed`,
+          level: Number(action.level) || 10,
+          rule: action.rule || pb.name,
+          ruleId: action.ruleId || '',
+          agentId: action.agentId || alert?.agentId || '',
+          agentName: action.agentName || context.agentName || alert?.agentName || '',
+          user: action.user || alert?.user || '',
+          srcip: action.srcip || action.sourceIp || alert?.srcip || '',
+          dstip: action.dstip || action.destinationIp || alert?.dstip || '',
+          domainName: action.domain || alert?.domain || '',
+          processName: action.process || action.processName || alert?.processName || '',
+          hash: action.hash || alert?.hash || '',
+          filePath: action.filePath || action.path || alert?.filePath || '',
+          // Technique code only (alerts may carry "T1059 Command...");
+          // exception technique conditions match the code, as at ingest.
+          technique: (/^T\d{4}(\.\d{3})?\b/.exec(String(action.technique || alert?.technique || ''))?.[0]
+            || action.technique || alert?.technique || ''),
+          tactic: action.tactic || alert?.tactic || '',
+        }, { source: 'soar', instanceId, explicitAlert: true });
+        execution.results.push({ type: action.type, ok: true,
+          alertId: r.alerts[0]?.id || null,
+          suppressed: !!r.suppressed,
+          ...(r.suppressed ? {
+            suppressionReason: r.suppressionReason || '',
+            exceptionId: r.event?.exceptionId ||
+              r.event?.suppressedAlerts?.[0]?.exceptionId || null,
+            eventId: r.event?.id || null,
+          } : {}) });
       } else if (action.type === 'create_case') {
         const createdAt = new Date().toISOString();
         const c: any = { id: `CASE-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
@@ -1677,6 +1763,13 @@ function syslogMessageHandler(line: string, remoteIp: string, transport: 'udp' |
 }
 
 function startSiemBackgroundJobs() {
+  // Legacy-exception migration + expiry at boot: a pre-workflow Active
+  // record with no expiration must not suppress (or sit Active) until
+  // the first timer tick. Idempotent; alerts/audit via the sweep.
+  try {
+    const bootSweep = sweepExpiredExceptions();
+    if (bootSweep.expired.length) saveState();
+  } catch (e) { console.warn('[Eyeofhorus] Boot exception sweep failed:', e); }
   const syslogPort = Number(process.env.SYSLOG_PORT || systemConfig.syslogPort || 514);
   startSyslog(syslogPort, syslogMessageHandler)
     .catch((e) => console.warn('[Eyeofhorus] Syslog start failed:', e));
@@ -2093,6 +2186,7 @@ async function startServer() {
     getScaIntervalHours: () => Number((systemConfig as any).scaIntervalHours ?? 24),
     getFimEvents: () => fimEvents,
     getFootholds: () => persistentFootholds,
+    exceptionSuppressesAlert: exceptionSuppressingDirectAlert,
     onAgentTelemetry: (agent: any, body: any) => {
       if (body?.kind === 'sca' && body.sca) persistScaResult(scaDnsPacksCtx, agent, body.sca, 'scheduled');
       if (body?.kind === 'dns' && Array.isArray(body.events)) appendDnsLogs(scaDnsPacksCtx, agent, body.events);
@@ -4182,8 +4276,9 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       createdTime: now.split('T')[0], createdAt: now,
       validFrom: v.validFrom, expiration: v.expiration,
       status: 'Pending Approval',
-      requestedBy: req.auth?.email || '', requestedAt: now,
-      approvedBy: '', approvedAt: null, approvalNote: '',
+      requestedBy: req.auth?.email || '', requestedById: req.auth?.uid || '',
+      requestedAt: now,
+      approvedBy: '', approvedById: '', approvedAt: null, approvalNote: '',
       rejectedBy: '', rejectedAt: null, rejectionNote: '',
       revokedBy: '', revokedAt: null, revokeNote: '',
       expiredAt: null, suppressedCount: 0,
@@ -4206,7 +4301,9 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     audit(req, 'exception.expire-check',
       `${visible.length} expired, ${alertsCreated.length} expiry alert(s)`);
     res.json({
-      expired: visible.map((e) => ({ id: e.id, title: e.title, was: e.expiredFromStatus })),
+      expired: visible.map((e) => ({ id: e.id, title: e.title, was: e.expiredFromStatus,
+        reason: e.expiredReason || 'expiration-passed',
+        legacy: !!e.legacyMigration })),
       alertsCreated: alertsCreated.map((a) => a.id),
     });
   });
@@ -4218,11 +4315,22 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     if (!exc) return res.status(404).json({ error: 'Exception not found' });
     if (!/^pending approval$/i.test(exc.status || ''))
       return res.status(409).json({ error: `Exception is ${exc.status}; only Pending Approval requests can be approved.` });
+    // Separation of duties (Phase 8A): requester/last editor cannot
+    // approve their own exception; a different administrator must.
+    // The denied attempt is audited on the record and the operator log.
+    if (isSelfApproval(exc, req.auth?.email, req.auth?.uid)) {
+      exceptionTrail(exc, req, 'approve-denied-self',
+        'separation of duties: requester cannot approve their own exception');
+      audit(req, 'exception.approve-denied',
+        `${exc.title}: self-approval denied (requested by ${exc.requestedBy || 'unknown'}); a different administrator must approve`);
+      return res.status(403).json({ error: 'Forbidden: separation of duties -- the requester cannot approve their own security exception; a different administrator must approve it.' });
+    }
     const until = parseExceptionTime(exc.expiration, 'expiration');
     if (!Number.isFinite(until) || until <= Date.now())
       return res.status(400).json({ error: 'Expiration has passed; edit the request with a future expiration before approval.' });
     exc.status = 'Active';
     exc.approvedBy = req.auth?.email || '';
+    exc.approvedById = req.auth?.uid || '';
     exc.approvedAt = new Date().toISOString();
     exc.approvalNote = String(req.body?.note || '').slice(0, 1000);
     exceptionTrail(exc, req, 'approved', exc.approvalNote);
@@ -4283,9 +4391,11 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       owner: validated.value.owner || exc.owner,
       status: 'Pending Approval',
       requestedBy: req.auth?.email || exc.requestedBy || '',
+      requestedById: req.auth?.uid || exc.requestedById || '',
       requestedAt: new Date().toISOString(),
-      approvedBy: '', approvedAt: null, approvalNote: '',
+      approvedBy: '', approvedById: '', approvedAt: null, approvalNote: '',
       expiredAt: null, expiredFromStatus: undefined,
+      expiredReason: undefined, legacyMigration: undefined,
     });
     exceptionTrail(exc, req, 'edited',
       `${was} -> Pending Approval (re-approval required before enforcement)`);
@@ -5133,7 +5243,18 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   registerPreventionRoutes(app, {
     ...agentChannelCtx,
     audit,
-    createAlert: createAlertFromEvent,
+    // Agent behavioral-prevention alerts are exception-checked like
+    // ingest/agent-channel alerts (Phase 8A); a suppressed event keeps
+    // its prevention record and the exception counter/audit, no alert.
+    createAlert: (event: any, ruleInfo: any) => {
+      event.threat = { ...(event.threat || {}),
+        technique: /^T\d{4}(\.\d{3})?\b/.exec(String(ruleInfo?.technique || ''))?.[0]
+          || ruleInfo?.technique || '',
+        tactic: ruleInfo?.tactic || '' };
+      const exc = exceptionSuppressingAlert(event, recordInstance(event), ruleInfo);
+      if (exc) return { alert: null, deduped: false, suppressed: true, exceptionId: exc.id };
+      return createAlertFromEvent(event, ruleInfo);
+    },
   });
 
   // Master licensing (Gustavo's main instance), client-bound agent

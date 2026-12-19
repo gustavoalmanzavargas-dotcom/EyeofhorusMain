@@ -471,8 +471,10 @@ export interface SecurityException {
   expiration: string;
   status: 'Pending Approval' | 'Active' | 'Rejected' | 'Expired' | 'Revoked';
   requestedBy?: string;
+  requestedById?: string;
   requestedAt?: string;
   approvedBy?: string;
+  approvedById?: string;
   approvedAt?: string | null;
   approvalNote?: string;
   rejectedBy?: string;
@@ -482,6 +484,8 @@ export interface SecurityException {
   revokedAt?: string | null;
   revokeNote?: string;
   expiredAt?: string | null;
+  expiredReason?: string;
+  legacyMigration?: { reason: string; at: string };
   suppressedCount?: number;
   lastSuppressedAt?: string | null;
   lastSuppressedEventId?: string | null;
