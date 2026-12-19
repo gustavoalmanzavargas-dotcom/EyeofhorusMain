@@ -12,10 +12,10 @@ import {
   recInstance, inScopeAdd, scopedAdd, createInstanceAdd,
 } from './additionsShared';
 
-function smtpCfg(to: string, subject: string, body: string) {
+function smtpCfg(to: string, subject: string, body: string, attachments?: any[]) {
   const { integrationsConfig } = getCtx().getConfig();
   const email = integrationsConfig?.email || {};
-  return { ...email, to, subject, body };
+  return { ...email, to, subject, body, ...(attachments?.length ? { attachments } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -569,6 +569,11 @@ export async function generateReport(opts: {
 // deliveryHistory and on the report record. Not-configured SMTP is
 // recorded honestly and also stays pending (configuring SMTP later
 // lets the pending report go out), bounded by the same round cap.
+// Phase 11A: the email carries the real generated PDF as a MIME
+// attachment (same render/branding snapshot as the console download),
+// attempts are labelled delivered/failed/not_configured, and a
+// delivery that exhausts its rounds becomes a dead letter the
+// operator can redrive (retry-delivery) instead of a dead end.
 type ReportCadence = 'daily' | 'weekly' | 'monthly';
 const CADENCE_PERIOD_DAYS: Record<ReportCadence, number> = { daily: 1, weekly: 7, monthly: 30 };
 const MAX_DELIVERY_ROUNDS = 5;
@@ -616,21 +621,40 @@ const deliveryRoundBaseMs = () =>
   Math.min(Math.max(Number(process.env.REPORT_DELIVERY_ROUND_BASE_MS) || 3600000, 0), 86400000);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Email one stored report with in-run retries; records every attempt
- *  on the report record. Returns the last delivery result + attempts. */
+/** Render the report PDF exactly as the console download does:
+ *  snapshot branding wins, legacy records use current console branding. */
+function reportPdfAttachment(record: any) {
+  const branding: ReportBranding = record.branding?.accentHex
+    ? record.branding : resolveReportBranding(null, 'console');
+  const pdf = renderReportPdf(record, branding);
+  return { filename: `eyeofhorus-report-${record.id}.pdf`,
+    contentType: 'application/pdf', content: pdf, bytes: pdf.length };
+}
+
+/** Email one stored report (PDF attached) with in-run retries; records
+ *  every attempt on the report record. Returns last result + attempts. */
 async function deliverReportEmail(record: any, to: string, trigger: string) {
   const attempts: any[] = [];
   let delivery: any = null;
+  const attachment = reportPdfAttachment(record);
+  const body = `The Security Value Report for ${record.client} is attached ` +
+    `as ${attachment.filename} (PDF).\n\n${record.markdown}`;
   for (let attempt = 1; attempt <= 3; attempt++) {
     delivery = await sendEmail(
-      smtpCfg(to, `Security Value Report — ${record.client}`, record.markdown),
+      smtpCfg(to, `Security Value Report — ${record.client}`, body, [attachment]),
       { level: 0, rule: 'Scheduled report' });
     attempts.push({ at: nowIso(), channel: 'email', to, trigger, attempt,
       ok: !!delivery?.ok, configured: !!delivery?.configured,
+      statusLabel: delivery?.ok ? 'delivered'
+        : delivery?.configured ? 'failed' : 'not_configured',
+      attachment: { filename: attachment.filename,
+        contentType: attachment.contentType, bytes: attachment.bytes },
       error: delivery?.error || null, status: delivery?.status || null });
     if (delivery?.ok || !delivery?.configured) break; // retrying unconfigured SMTP cannot help in-run
     if (attempt < 3) await sleep(deliveryRetryMs() * attempt);
   }
+  if (delivery) delivery.attachment = { filename: attachment.filename,
+    contentType: attachment.contentType, bytes: attachment.bytes };
   await store.mutate((st) => {
     const r = st.reports.generated.find((x) => x.id === record.id);
     if (r) { r.deliveries = [...(r.deliveries || []), ...attempts].slice(-30); }
@@ -640,24 +664,41 @@ async function deliverReportEmail(record: any, to: string, trigger: string) {
 function appendDeliveryHistory(sc: any, entries: any[]) {
   sc.deliveryHistory = [...(sc.deliveryHistory || []), ...entries].slice(-20);
 }
-/** After a delivery round: clear or (re)arm pendingDelivery. */
+/** After a delivery round: clear, (re)arm pendingDelivery, or park the
+ *  delivery as a dead letter once rounds are exhausted. A dead letter
+ *  keeps the same report/recipient and can be redriven explicitly
+ *  (retry-delivery) after the cause is fixed; it never auto-retries. */
 function settlePendingDelivery(sc: any, record: any, to: string, delivery: any, trigger: string) {
   if (delivery?.ok) {
     sc.pendingDelivery = null;
+    sc.deadLetterDelivery = null;
     sc.lastDeliveryAt = nowIso();
     return null;
   }
-  const rounds = (sc.pendingDelivery?.reportId === record.id ? sc.pendingDelivery.rounds : 0) + 1;
+  // A redrive of a dead letter starts a fresh round budget; a pending
+  // retry continues its count. A new report always starts at round 1.
+  const priorRounds = sc.pendingDelivery?.reportId === record.id
+    ? sc.pendingDelivery.rounds : 0;
+  const rounds = priorRounds + 1;
   if (rounds >= MAX_DELIVERY_ROUNDS) {
     sc.pendingDelivery = null;
     sc.deliveryFailedAt = nowIso();
+    sc.deadLetterDelivery = {
+      reportId: record.id, emailTo: to, rounds, status: 'dead_letter',
+      failedAt: nowIso(), configured: !!delivery?.configured,
+      lastError: delivery?.error || 'unknown error',
+      attachment: delivery?.attachment || null,
+    };
     appendDeliveryHistory(sc, [{ at: nowIso(), channel: 'email', to, trigger,
       ok: false, configured: !!delivery?.configured, gaveUp: true, rounds,
-      error: `Delivery gave up after ${rounds} rounds: ${delivery?.error || 'unknown error'}` }]);
+      statusLabel: 'dead_letter',
+      error: `Delivery gave up after ${rounds} rounds and is parked as a dead letter: ${delivery?.error || 'unknown error'}` }]);
     return null;
   }
+  sc.deadLetterDelivery = null;
   sc.pendingDelivery = {
     reportId: record.id, emailTo: to, rounds,
+    status: delivery?.configured ? 'pending_retry' : 'not_configured',
     nextRetryAt: new Date(Date.now() + deliveryRoundBaseMs() * 2 ** (rounds - 1)).toISOString(),
     lastError: delivery?.error || 'unknown error', configured: !!delivery?.configured,
   };
@@ -681,7 +722,7 @@ async function runSchedule(sched: any, generatedBy: string, trigger = 'schedule'
     if (sched.emailTo)
       ({ delivery, attempts } = await deliverReportEmail(record, sched.emailTo, trigger));
     const now = new Date();
-    let pendingDelivery: any = null;
+    let pendingDelivery: any = null; let deadLetterDelivery: any = null;
     await store.mutate((st) => {
       const sc = st.reports.schedules.find((x) => x.id === sched.id);
       if (sc) {
@@ -692,26 +733,30 @@ async function runSchedule(sched: any, generatedBy: string, trigger = 'schedule'
         sc.lastDelivery = delivery;
         if (attempts.length) appendDeliveryHistory(sc, attempts);
         if (sched.emailTo) pendingDelivery = settlePendingDelivery(sc, record, sched.emailTo, delivery, trigger);
+        deadLetterDelivery = sc.deadLetterDelivery || null;
       }
     });
     getCtx().audit({ auth: { email: generatedBy || 'scheduler' }, instanceId: sched.instanceId || 'default' },
       'reports.schedule-run',
       `${sched.client || sched.instanceId} ${cadence} report ${record.id}` +
       (sched.emailTo ? ` delivery ${delivery?.ok ? 'ok' : `failed (${delivery?.error || 'unknown'})`}` : ' (no email recipient)'));
-    return { record, delivery, attempts, pendingDelivery };
+    return { record, delivery, attempts, pendingDelivery, deadLetterDelivery };
   } finally {
     runningSchedules.delete(sched.id);
   }
 }
-/** Retry delivery of the pending report (never regenerates). */
+/** Retry delivery of the pending report, or redrive its dead letter
+ *  (never regenerates; a redrive starts a fresh round budget). */
 async function retryPendingDelivery(sched: any, trigger: string) {
-  if (!sched.pendingDelivery) return null;
+  const parked = sched.pendingDelivery || sched.deadLetterDelivery;
+  if (!parked) return null;
+  const isRedrive = !sched.pendingDelivery && !!sched.deadLetterDelivery;
   if (runningSchedules.has(sched.id)) return null;
   runningSchedules.add(sched.id);
   try {
     const s = await store.load();
-    const record = s.reports.generated.find((x) => x.id === sched.pendingDelivery.reportId);
-    const to = sched.pendingDelivery.emailTo || sched.emailTo;
+    const record = s.reports.generated.find((x) => x.id === parked.reportId);
+    const to = parked.emailTo || sched.emailTo;
     if (!record || !to) {
       const error = !record
         ? 'Pending report record no longer exists (pruned); delivery abandoned.'
@@ -720,27 +765,30 @@ async function retryPendingDelivery(sched: any, trigger: string) {
         const sc = st.reports.schedules.find((x) => x.id === sched.id);
         if (sc) {
           appendDeliveryHistory(sc, [{ at: nowIso(), channel: 'email', to: to || '', trigger,
-            ok: false, configured: false, gaveUp: true, error }]);
-          sc.pendingDelivery = null; sc.deliveryFailedAt = nowIso();
+            ok: false, configured: false, gaveUp: true, statusLabel: 'dead_letter', error }]);
+          sc.pendingDelivery = null; sc.deadLetterDelivery = null;
+          sc.deliveryFailedAt = nowIso();
         }
       });
       return { record: record || null, delivery: { channel: 'email', ok: false, configured: false, error },
         attempts: [], pendingDelivery: null };
     }
     const { delivery, attempts } = await deliverReportEmail(record, to, trigger);
-    let pendingDelivery: any = null;
+    let pendingDelivery: any = null; let deadLetterDelivery: any = null;
     await store.mutate((st) => {
       const sc = st.reports.schedules.find((x) => x.id === sched.id);
       if (sc) {
         sc.lastDelivery = delivery;
         appendDeliveryHistory(sc, attempts);
-        pendingDelivery = settlePendingDelivery(sc, record, to, delivery, trigger);
+        pendingDelivery = settlePendingDelivery(sc, record, to, delivery,
+          isRedrive ? 'redrive' : trigger);
+        deadLetterDelivery = sc.deadLetterDelivery || null;
       }
     });
     getCtx().audit({ auth: { email: trigger === 'scheduler' ? 'scheduler' : trigger }, instanceId: sched.instanceId || 'default' },
       'reports.delivery-retry',
       `${sched.client || sched.instanceId} report ${record.id} delivery ${delivery?.ok ? 'ok' : `failed (${delivery?.error || 'unknown'})`}`);
-    return { record, delivery, attempts, pendingDelivery };
+    return { record, delivery, attempts, pendingDelivery, deadLetterDelivery };
   } finally {
     runningSchedules.delete(sched.id);
   }
@@ -777,6 +825,7 @@ function registerReports(app: any) {
       schedules: scopedAdd(req, s.reports.schedules).map((sc: any) => ({
         ...sc, cadence: normalizeCadence(sc.cadence), nextRunAt: nextRunAt(sc),
         deliveryHistory: sc.deliveryHistory || [], pendingDelivery: sc.pendingDelivery || null,
+        deadLetterDelivery: sc.deadLetterDelivery || null,
       })),
       generated: scopedAdd(req, s.reports.generated).map(({ html, markdown, ...r }) => r),
       formats: ['pdf', 'html', 'md', 'json', 'csv'],
@@ -804,11 +853,9 @@ function registerReports(app: any) {
   app.get('/api/additions/reports/:id.pdf', async (req: any, res: any) => {
     const r = await findReport(req);
     if (!r) return res.status(404).send('Report not found');
-    // Snapshot branding wins; legacy records (pre-10B, no snapshot) use
-    // current console branding, labelled as such in the JSON record.
-    const branding: ReportBranding = r.branding?.accentHex
-      ? r.branding : resolveReportBranding(null, 'console');
-    const pdf = renderReportPdf(r, branding);
+    // Same render the email attachment carries (snapshot branding wins;
+    // legacy records use current console branding).
+    const pdf = reportPdfAttachment(r).content;
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="eyeofhorus-report-${r.id}.pdf"`);
     res.setHeader('Content-Length', String(pdf.length));
@@ -861,6 +908,7 @@ function registerReports(app: any) {
       createdAt: nowIso(), lastRunMonth: null as string | null,
       lastRunKey: null as string | null, lastRunAt: null as string | null,
       deliveryHistory: [] as any[], pendingDelivery: null as any,
+      deadLetterDelivery: null as any,
     };
     await store.mutate((s) => { s.reports.schedules.unshift(sched); });
     getCtx().audit(req, 'reports.schedule-create', `${sched.client || sched.instanceId} ${sched.cadence} -> ${sched.emailTo || '(no email)'}`);
@@ -889,19 +937,23 @@ function registerReports(app: any) {
     const result = await runSchedule(sched, req.auth?.email || 'operator', 'manual');
     if (!result) return res.status(409).json({ error: 'Schedule is already running' });
     res.status(201).json({ report: result.record, delivery: result.delivery,
-      attempts: result.attempts, pendingDelivery: result.pendingDelivery });
+      attempts: result.attempts, pendingDelivery: result.pendingDelivery,
+      deadLetterDelivery: result.deadLetterDelivery || null });
   });
   app.post('/api/additions/reports/schedules/:id/retry-delivery', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
     const s = await store.load();
     const sched = s.reports.schedules.find((x) => x.id === req.params.id && inScopeAdd(req, x));
     if (!sched) return res.status(404).json({ error: 'Schedule not found' });
-    if (!sched.pendingDelivery)
-      return res.status(409).json({ error: 'No pending delivery for this schedule' });
+    const parked = sched.pendingDelivery || sched.deadLetterDelivery;
+    if (!parked)
+      return res.status(409).json({ error: 'No pending or dead-letter delivery for this schedule' });
     const result = await retryPendingDelivery(sched, req.auth?.email || 'operator');
     if (!result) return res.status(409).json({ error: 'Schedule is already running' });
-    res.status(200).json({ reportId: result.record?.id || sched.pendingDelivery.reportId,
-      delivery: result.delivery, attempts: result.attempts, pendingDelivery: result.pendingDelivery });
+    res.status(200).json({ reportId: result.record?.id || parked.reportId,
+      delivery: result.delivery, attempts: result.attempts,
+      pendingDelivery: result.pendingDelivery,
+      deadLetterDelivery: result.deadLetterDelivery || null });
   });
   app.delete('/api/additions/reports/schedules/:id', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;

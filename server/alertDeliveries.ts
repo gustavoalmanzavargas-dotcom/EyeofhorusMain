@@ -1,8 +1,9 @@
-// Persistent outbound alert-delivery history + dead-letter queue
-// (Phase 10C integrations reliability).
+// Persistent outbound delivery history + dead-letter queue
+// (Phase 10C integrations reliability; Oracle summaries Phase 11A).
 //
 // Every configured alert-channel dispatch (webhook / Slack / Teams /
-// PagerDuty / Jira / email) and every operator test-send is recorded
+// PagerDuty / Jira / email), every operator test-send, and every
+// configured Oracle briefing/handover dispatch is recorded
 // here with its real per-attempt results. A delivery that still fails
 // after its retries (or fails non-retryably, e.g. HTTP 400) becomes a
 // dead letter: it stays visible to admins and can be re-driven once the
@@ -29,8 +30,10 @@ export interface DeliveryAttempt {
 export interface AlertDeliveryRecord {
   id: string;
   channel: string;
-  kind: 'alert' | 'test';
+  kind: 'alert' | 'test' | 'oracle-summary';
   alertId: string | null;
+  /** Oracle summary id (kind oracle-summary only). */
+  summaryId?: string | null;
   instanceId: string;
   /** delivered | dead_letter */
   status: 'delivered' | 'dead_letter';
@@ -41,6 +44,9 @@ export interface AlertDeliveryRecord {
   lastStatus: number | null;
   /** Trimmed alert snapshot used to re-drive; never contains secrets. */
   alert: Record<string, any>;
+  /** Trimmed Oracle summary snapshot used to re-drive (kind
+   *  oracle-summary only); text is capped, truncation is flagged. */
+  summary?: Record<string, any> | null;
   createdAt: string;
   updatedAt: string;
   deliveredAt: string | null;
@@ -50,7 +56,10 @@ interface AlertDeliveriesState {
   deliveries: AlertDeliveryRecord[];
 }
 
-const MAX_RECORDS = 200;
+// Retention is per kind-group so Oracle briefings can never evict the
+// alert dead-letter queue (and vice versa).
+const MAX_RECORDS_PER_GROUP = 200;
+const recordGroup = (kind: string) => kind === 'oracle-summary' ? 'oracle' : 'alert';
 
 const store = new KvStore<AlertDeliveriesState>('alerting.deliveries.v1', () => ({
   deliveries: [],
@@ -77,10 +86,30 @@ export function alertSnapshot(alert: any): Record<string, any> {
   };
 }
 
+/** Keep only the fields the summary senders need to re-send. */
+export function summarySnapshot(summary: any): Record<string, any> {
+  const r = summary || {};
+  const text = String(r.text || '');
+  return {
+    id: r.id ?? null,
+    kind: String(r.kind || 'summary').slice(0, 80),
+    title: String(r.title || 'Eyeofhorus Oracle summary').slice(0, 300),
+    text: text.slice(0, 50000),
+    ...(text.length > 50000 ? { textTruncated: true } : {}),
+    generatedAt: r.generatedAt || null,
+    lang: r.lang || 'en',
+    instanceId: r.instanceId || 'default',
+    empty: !!r.empty,
+    facts: r.facts && typeof r.facts === 'object' ? r.facts : {},
+    citations: Array.isArray(r.citations) ? r.citations.slice(0, 200) : [],
+  };
+}
+
 export async function recordDelivery(input: {
   channel: string;
-  kind: 'alert' | 'test';
-  alert: any;
+  kind: 'alert' | 'test' | 'oracle-summary';
+  alert?: any;
+  summary?: any;
   ok: boolean;
   configured: boolean;
   status?: number;
@@ -102,38 +131,54 @@ export async function recordDelivery(input: {
     id: uid('dlv'),
     channel: input.channel,
     kind: input.kind,
-    alertId: input.alert?.id ? String(input.alert.id) : null,
-    instanceId: input.alert?.instanceId || 'default',
+    alertId: input.kind === 'oracle-summary' ? null
+      : input.alert?.id ? String(input.alert.id) : null,
+    summaryId: input.kind === 'oracle-summary'
+      ? (input.summary?.id ? String(input.summary.id) : null) : null,
+    instanceId: (input.kind === 'oracle-summary' ? input.summary : input.alert)
+      ?.instanceId || 'default',
     status: input.ok ? 'delivered' : 'dead_letter',
     configured: true,
     attempts,
     redriveCount: 0,
     lastError: input.ok ? '' : input.error || 'Delivery failed',
     lastStatus: input.status ?? null,
-    alert: alertSnapshot(input.alert),
+    alert: input.kind === 'oracle-summary' ? {} : alertSnapshot(input.alert),
+    summary: input.kind === 'oracle-summary' ? summarySnapshot(input.summary) : null,
     createdAt: now,
     updatedAt: now,
     deliveredAt: input.ok ? now : null,
   };
   await store.mutate((s) => {
     s.deliveries.unshift(record);
-    if (s.deliveries.length > MAX_RECORDS) s.deliveries.length = MAX_RECORDS;
+    const counts = new Map<string, number>();
+    s.deliveries = s.deliveries.filter((d) => {
+      const group = recordGroup(d.kind);
+      const n = (counts.get(group) || 0) + 1;
+      counts.set(group, n);
+      return n <= MAX_RECORDS_PER_GROUP;
+    });
   });
   return record;
 }
 
 export async function listDeliveries(filter: {
-  status?: string; channel?: string; limit?: number;
+  status?: string; channel?: string; kind?: string;
+  instanceId?: string; summaryId?: string; limit?: number;
 } = {}): Promise<{ deliveries: AlertDeliveryRecord[]; summary: Record<string, number> }> {
   const state = await loadState();
-  const all = state.deliveries;
+  const scoped = state.deliveries
+    .filter((d) => !filter.kind || d.kind === filter.kind)
+    .filter((d) => !filter.instanceId || d.instanceId === filter.instanceId)
+    .filter((d) => !filter.summaryId || d.summaryId === filter.summaryId);
   const summary = {
-    total: all.length,
-    delivered: all.filter((d) => d.status === 'delivered').length,
-    deadLetter: all.filter((d) => d.status === 'dead_letter').length,
+    total: scoped.length,
+    delivered: scoped.filter((d) => d.status === 'delivered').length,
+    deadLetter: scoped.filter((d) => d.status === 'dead_letter').length,
   };
-  const limit = Math.min(Math.max(Number(filter.limit) || 50, 1), MAX_RECORDS);
-  const deliveries = all
+  const limit = Math.min(Math.max(Number(filter.limit) || 50, 1),
+    MAX_RECORDS_PER_GROUP * 2);
+  const deliveries = scoped
     .filter((d) => !filter.status || d.status === filter.status)
     .filter((d) => !filter.channel || d.channel === filter.channel)
     .slice(0, limit);

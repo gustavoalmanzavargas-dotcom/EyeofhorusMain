@@ -159,18 +159,25 @@ not-configured / NOT ASSESSED / failed state.
   vulnerabilities) are labelled as such; phishing campaigns count only
   those created in the period.
 - Schedules (`/api/additions/reports/schedules`) run daily/weekly/
-  monthly and email via SMTP when configured. Delivery is retried
-  in-run (3 attempts) and, on failure, kept as a `pendingDelivery` for
-  the same report record: the hourly tick retries with growing backoff
-  (max 5 rounds, then recorded as gave-up), or an operator forces
-  `POST /api/additions/reports/schedules/:id/retry-delivery`. Every
-  attempt is kept in the schedule `deliveryHistory` and on the report's
-  `deliveries`; not-configured SMTP is reported honestly and stays
-  pending until configured. Concurrent run/retry of one schedule is
-  refused (409). Report retention is 50 per client instance (500
-  total), so one tenant cannot evict another's history.
-- Limits: email body is the Markdown report (PDF is a console download,
-  not an attachment); PDF text is WinAnsi/Helvetica (Spanish accents
+  monthly and email via SMTP when configured. The email carries the
+  real generated PDF as a MIME attachment (`eyeofhorus-report-<id>.pdf`,
+  same render/branding snapshot as the console download) with the
+  Markdown report as the text part. Delivery is retried in-run
+  (3 attempts) and, on failure, kept as a `pendingDelivery` for the
+  same report record: the hourly tick retries with growing backoff
+  (max 5 rounds), or an operator forces
+  `POST /api/additions/reports/schedules/:id/retry-delivery`. Rounds
+  exhausted parks the delivery as a `deadLetterDelivery` (never
+  auto-retried); the same retry-delivery endpoint redrives it with a
+  fresh round budget once SMTP is fixed. Every attempt is kept in the
+  schedule `deliveryHistory` and on the report's `deliveries`, labelled
+  `delivered` / `failed` / `not_configured` / `dead_letter` with the
+  attachment filename/size; not-configured SMTP is reported honestly
+  and stays pending until configured. Concurrent run/retry of one
+  schedule is refused (409). Report retention is 50 per client
+  instance (500 total), so one tenant cannot evict another's history.
+- Limits: real SMTP delivery needs operator SMTP credentials (mock-
+  verified in tests); PDF text is WinAnsi/Helvetica (Spanish accents
   render, other scripts transliterate or show `?`); delivery retry
   state is in the additions store and survives restart, but the hourly
   tick is in-process (single console process, like other schedulers).

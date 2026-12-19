@@ -1,4 +1,4 @@
-# Horus Oracle — extractive summarization (Phase 7D-B, history/schedules 8B)
+# Horus Oracle — extractive summarization (Phase 7D-B, history/schedules 8B, delivery history/dead-letter 11A)
 
 Oracle summarizes the console's **own stored records**. Structured
 summaries are always deterministic and extractive — with or without a
@@ -24,6 +24,9 @@ with its triggering citations); Oracle itself takes no action.
 | `GET /api/oracle/history?kind=&lang=&q=&from=&to=&limit=&offset=` | Persisted summary history (tenant-scoped): list + full-text search over title/text/citations/facts |
 | `GET /api/oracle/history/:id` | Retrieve one persisted summary (full grounded text + citations + delivery record) |
 | `POST /api/oracle/history/:id/deliver {channels}` | Re-deliver a stored summary via webhook/email/Slack/Teams (operator+) |
+| `GET /api/oracle/deliveries?status=&channel=&summaryId=&limit=` | Persisted delivery history for briefings/handovers (tenant-scoped; viewer may read) |
+| `GET /api/oracle/deliveries/:id` | One delivery record with attempts + summary snapshot |
+| `POST /api/oracle/deliveries/:id/redrive` | Redrive a dead letter against current channel config (operator+; delivered = 409, not configured = 501, nothing sent) |
 | `DELETE /api/oracle/history/:id` | Delete a stored summary (admin) |
 | `GET/POST /api/oracle/schedules`, `PUT/DELETE /api/oracle/schedules/:id` | Scheduled daily briefing / shift handover CRUD (viewer reads; operator writes; delete admin) |
 | `POST /api/oracle/schedules/:id/run-now` | Generate + persist + deliver now (operator+) |
@@ -113,6 +116,27 @@ an unconfigured channel sends nothing and says so. Empty `channels`
 means persist-to-history only, stated on the record. Slack/Teams
 messages truncate at 3,500 chars with a pointer to the history record;
 webhook/email carry the full text and citations.
+
+## Delivery history + dead letters (Phase 11A)
+
+Every *configured* briefing/handover dispatch (scheduled, run-now, or
+re-deliver) is recorded in the same persistent delivery store as alert
+dispatches, as kind `oracle-summary`, with per-attempt results and a
+trimmed summary snapshot for re-sending (destination secrets are never
+stored; redrive always uses the channel's current configuration and
+honors its enabled/configured toggles). A final failure after retries
+is a **dead letter** (`statusLabel: dead_letter` on the dispatch
+result), visible at `GET /api/oracle/deliveries` (tenant-scoped,
+viewer-readable) and in the admin history
+(`GET /api/alerting/deliveries?kind=oracle-summary`). Redrive via
+`POST /api/oracle/deliveries/:id/redrive` (operator+) or the admin
+route appends its outcome to the same record and mirrors the attempt
+onto the summary's `deliveryAttempts`; re-driving a delivered record
+is refused (409), and a channel that is no longer configured sends
+nothing and says so (501). Unconfigured channels are never recorded as
+attempted — they report `not_configured` on the summary/schedule
+instead of inventing history. Retention is 200 records per kind-group,
+so Oracle briefings cannot evict the alert dead-letter queue.
 
 ## Console
 

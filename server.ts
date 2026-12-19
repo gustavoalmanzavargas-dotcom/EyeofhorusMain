@@ -69,7 +69,8 @@ import {
   incidentGraph, attackStories, statisticalAnomalies, entityAnalytics,
   slaFields, parseDurationMs, getField,
 } from './server/siem/engine';
-import { dispatchAlert, testChannel, sendWebhook, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS, registerAlertDeliveryRoutes } from './server/siem/alerting';
+import { dispatchAlert, testChannel, sendWebhook, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS, registerAlertDeliveryRoutes, redriveDelivery } from './server/siem/alerting';
+import { listDeliveries, getDelivery } from './server/alertDeliveries';
 import {
   validateExceptionInput, expireSecurityExceptions, matchSecurityException,
   recordExceptionSuppression, parseExceptionTime, isSelfApproval,
@@ -1018,6 +1019,34 @@ const oracleSummaryMeta = (r: any) => ({
   snippet: String(r.text || '').slice(0, 280),
 });
 
+/** Mirror a dead-letter redrive onto the Oracle summary record (when it
+ *  still exists) so history shows the full delivery story. The
+ *  persistent delivery record is the source of truth either way. */
+function mirrorOracleRedrive(deliveryRecord: any, result: any,
+  requestedBy: string) {
+  if (deliveryRecord?.kind !== 'oracle-summary') return;
+  const rec = oracleSummaries.find((r) => r.id === deliveryRecord.summaryId);
+  if (!rec) return;
+  const attempt = { attemptedAt: new Date().toISOString(),
+    channels: [deliveryRecord.channel], results: [result],
+    requestedBy, redriveOf: deliveryRecord.id };
+  rec.delivery = attempt;
+  (rec.deliveryAttempts ||= []).push(attempt);
+}
+/** Delivery-history view without the full summary text (list-safe). */
+const oracleDeliveryMeta = (d: any) => ({
+  id: d.id, channel: d.channel, kind: d.kind, summaryId: d.summaryId || null,
+  instanceId: d.instanceId, status: d.status,
+  statusLabel: d.status === 'delivered' ? 'delivered' : 'dead_letter',
+  attempts: d.attempts, redriveCount: d.redriveCount,
+  lastError: d.lastError, lastStatus: d.lastStatus,
+  summary: d.summary ? { id: d.summary.id, kind: d.summary.kind,
+    title: d.summary.title, generatedAt: d.summary.generatedAt,
+    lang: d.summary.lang, empty: d.summary.empty,
+    snippet: String(d.summary.text || '').slice(0, 280) } : null,
+  createdAt: d.createdAt, updatedAt: d.updatedAt, deliveredAt: d.deliveredAt,
+});
+
 function validateOracleScheduleInput(body: any, existing: any = null):
   { error: string } | { fields: any } {
   const kind = body?.kind ?? existing?.kind;
@@ -1085,6 +1114,7 @@ async function generateScheduledOracleSummary(sch: any, trigger: string, created
     const results = await dispatchSummary(record, sch.channels,
       systemConfig, integrationsConfig);
     record.delivery = { attemptedAt, channels: [...sch.channels], results };
+    (record.deliveryAttempts ||= []).push(record.delivery);
   } else {
     record.delivery = { attemptedAt, channels: [], results: [],
       note: 'No delivery channels selected on this schedule; summary persisted to Oracle history only. Nothing was sent.' };
@@ -4023,7 +4053,8 @@ async function startServer() {
       capabilities: ['case-summary', 'alert-summary', 'shift-handover',
         'daily-briefing', 'entity-risk', 'chat', 'summary-history',
         'summary-search', 'scheduled-briefing', 'scheduled-handover',
-        'summary-delivery'],
+        'summary-delivery', 'delivery-history', 'delivery-dead-letter',
+        'delivery-redrive'],
       history: {
         stored: oracleSummaries.filter((r) => oracleVisible(req, r)).length,
         capPerInstance: ORACLE_HISTORY_CAP_PER_INSTANCE,
@@ -4046,6 +4077,9 @@ async function startServer() {
         history: 'GET /api/oracle/history?kind=&lang=&q=&from=&to=&limit=&offset=',
         historyItem: 'GET /api/oracle/history/:id',
         deliver: 'POST /api/oracle/history/:id/deliver {channels:[webhook|email|slack|teams]}',
+        deliveries: 'GET /api/oracle/deliveries?status=&channel=&summaryId=&limit=',
+        deliveryItem: 'GET /api/oracle/deliveries/:id',
+        deliveryRedrive: 'POST /api/oracle/deliveries/:id/redrive',
         schedules: 'GET|POST /api/oracle/schedules; PUT|DELETE /api/oracle/schedules/:id; POST /api/oracle/schedules/:id/run-now',
       } });
   });
@@ -4147,6 +4181,67 @@ async function startServer() {
     oracleSummaries.splice(idx, 1);
     audit(req, 'oracle.history.delete', req.params.id);
     res.json({ success: true, id: req.params.id });
+  });
+
+  // Oracle delivery history + dead-letter redrive (Phase 11A).
+  // Configured briefing/handover dispatches are recorded in the same
+  // persistent delivery store as alerts (kind oracle-summary); a final
+  // failure is a dead letter. These routes are tenant-scoped like
+  // summary history (out-of-scope = plain 404); viewer may read,
+  // redrive is operator+ (viewer POST is refused by RBAC middleware).
+  // Unconfigured channels are never recorded -- they report
+  // not_configured on the summary/schedule instead of fake history.
+  app.get('/api/oracle/deliveries', async (req: any, res) => {
+    const { deliveries } = await listDeliveries({
+      kind: 'oracle-summary',
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      channel: typeof req.query.channel === 'string' ? req.query.channel : undefined,
+      summaryId: typeof req.query.summaryId === 'string' ? req.query.summaryId : undefined,
+      limit: 200, // tenant filter first, then the caller's limit below
+    });
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+    const visible = deliveries.filter((d) => oracleVisible(req, d)).slice(0, limit);
+    res.json({ deliveries: visible.map(oracleDeliveryMeta),
+      summary: { total: visible.length,
+        delivered: visible.filter((d) => d.status === 'delivered').length,
+        deadLetter: visible.filter((d) => d.status === 'dead_letter').length } });
+  });
+  app.get('/api/oracle/deliveries/:id', async (req: any, res) => {
+    const record = await getDelivery(String(req.params.id));
+    if (!record || record.kind !== 'oracle-summary' ||
+        !oracleVisible(req, record))
+      return res.status(404).json({ error: 'Oracle delivery record not found in this scope' });
+    res.json({ ...oracleDeliveryMeta(record),
+      summary: record.summary || null });
+  });
+  app.post('/api/oracle/deliveries/:id/redrive', async (req: any, res) => {
+    const record = await getDelivery(String(req.params.id));
+    if (!record || record.kind !== 'oracle-summary' ||
+        !oracleVisible(req, record))
+      return res.status(404).json({ error: 'Oracle delivery record not found in this scope' });
+    if (record.status === 'delivered')
+      return res.status(409).json({
+        error: 'Delivery already succeeded; refusing to send a duplicate. ' +
+          'Use POST /api/oracle/history/:id/deliver to send it again deliberately.',
+        delivery: oracleDeliveryMeta(record) });
+    const { result, delivery } = await redriveDelivery(
+      record, systemConfig, integrationsConfig);
+    mirrorOracleRedrive(record, result, req.auth?.email || '');
+    audit(req, 'oracle.delivery.redrive',
+      `${record.channel} ${record.id} summary ${record.summaryId}: ` +
+      `${result.ok ? 'delivered' : result.configured
+        ? `failed (${result.error || result.status})`
+        : 'not configured, nothing sent'}`);
+    if (!result.configured)
+      return res.status(501).json({
+        error: result.error || `${record.channel} is not configured; nothing was sent.`,
+        status: 'not_configured', statusLabel: 'not_configured',
+        delivery: delivery ? oracleDeliveryMeta(delivery) : null });
+    res.status(result.ok ? 200 : 502).json({
+      ok: result.ok, channel: record.channel, attempts: result.attempts,
+      httpStatus: result.status ?? null, error: result.error,
+      statusLabel: result.statusLabel,
+      delivery: delivery ? oracleDeliveryMeta(delivery) : null });
   });
 
   // Scheduled daily briefing / shift handover (phase 8B). Delivery
@@ -5521,6 +5616,8 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getSystemConfig: () => systemConfig,
     getIntegrations: () => integrationsConfig,
     audit,
+    onRedrive: (record, result) =>
+      mirrorOracleRedrive(record, result, 'admin'),
   });
 
   // Neural engine + AI white-noise triage (server/neural/): inference,

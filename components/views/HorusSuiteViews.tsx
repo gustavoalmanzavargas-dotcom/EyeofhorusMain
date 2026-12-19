@@ -609,7 +609,8 @@ export const HorusOracleView: React.FC = () => {
         `- ${r.generatedAt} [${r.kind}] ${r.title} (${r.id})` +
         (r.delivery?.results?.length
           ? ` — ${r.delivery.results.map((d: any) =>
-              `${d.channel}: ${d.ok ? 'delivered' : d.configured ? 'failed' : 'not configured'}`).join(', ')}`
+              `${d.channel}: ${d.statusLabel === 'dead_letter' ? t('dead letter (redrive available)')
+                : d.ok ? t('delivered') : d.configured ? t('failed') : t('not configured')}`).join(', ')}`
           : ''));
       setChatLog(prev => [...prev, { sender: 'oracle',
         text: lines.length ? lines.join('\n') : t('No saved Oracle summaries yet.') }]);

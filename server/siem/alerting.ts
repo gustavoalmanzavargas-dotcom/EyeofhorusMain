@@ -10,10 +10,12 @@
 // a request whose response was lost can de-duplicate the retry. Jira
 // (issue create) and email (SMTP) are deliberately NOT auto-retried: a
 // retry there can file a duplicate ticket / send a duplicate mail, and
-// neither destination honors an idempotency key. Alert dispatches and
-// test-sends are recorded in the persistent delivery history
-// (server/alertDeliveries.ts); a final failure becomes a dead letter an
-// admin can re-drive against the channel's current configuration.
+// neither destination honors an idempotency key. Alert dispatches,
+// test-sends, and Oracle summary dispatches are recorded in the
+// persistent delivery history (server/alertDeliveries.ts); a final
+// failure becomes a dead letter that can be re-driven against the
+// channel's current configuration. Email supports real MIME
+// attachments (Phase 11A: scheduled-report PDF).
 import net from 'net';
 import tls from 'tls';
 import crypto from 'crypto';
@@ -31,10 +33,25 @@ export interface DeliveryResult {
   deliveryId?: string;
   attempts?: number;
   attemptHistory?: DeliveryAttempt[];
-  /** Persistent delivery-history record id (alert/test dispatches). */
+  /** Persistent delivery-history record id (recorded dispatches). */
   deliveryRecordId?: string;
   deadLetter?: boolean;
+  /** Honest one-word outcome: delivered | failed | not_configured |
+   *  dead_letter (configured, attempted, final failure recorded). */
+  statusLabel?: 'delivered' | 'failed' | 'not_configured' | 'dead_letter';
+  /** Attachment actually carried by an email delivery, if any. */
+  attachment?: { filename: string; contentType: string; bytes: number };
 }
+
+export interface EmailAttachment {
+  filename: string;
+  contentType?: string;
+  content: Buffer;
+}
+
+const statusLabelOf = (r: DeliveryResult): DeliveryResult['statusLabel'] =>
+  r.ok ? 'delivered' : !r.configured ? 'not_configured'
+    : r.deadLetter ? 'dead_letter' : 'failed';
 
 function retryMaxAttempts(): number {
   return Math.min(Math.max(Number(process.env.ALERT_DELIVERY_MAX_ATTEMPTS) || 3, 1), 5);
@@ -141,7 +158,57 @@ export async function sendJira(cfg: any, alert: any): Promise<DeliveryResult> {
   }, { Authorization: `Basic ${auth}` }, { retryable: false });
 }
 
-/** Minimal real SMTP client (plain / implicit TLS / STARTTLS + AUTH LOGIN). */
+/** Build the RFC 5322 message. Without attachments this is the plain
+ *  text message it always was; with attachments it is multipart/mixed
+ *  with a base64 text part and base64 attachment parts (76-char lines),
+ *  so binary payloads (report PDFs) survive byte-for-byte. */
+function buildEmailMessage(from: string, to: string, subject: string,
+  body: string, attachments: EmailAttachment[]): string {
+  const cleanHeader = (v: string) => String(v).replace(/[\r\n]+/g, ' ').slice(0, 500);
+  const base64Lines = (buf: Buffer) =>
+    buf.toString('base64').replace(/(.{76})/g, '$1\r\n');
+  const headers = [
+    `From: ${from}`, `To: ${to}`, `Subject: ${cleanHeader(subject)}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${crypto.randomUUID()}@eyeofhorus>`,
+    'MIME-Version: 1.0',
+  ];
+  if (!attachments.length) {
+    return [...headers, 'Content-Type: text/plain; charset=utf-8', '',
+      body.replace(/\r?\n/g, '\r\n')].join('\r\n');
+  }
+  const boundary = `eyeofhorus-${crypto.randomUUID()}`;
+  const parts = [
+    `--${boundary}`,
+    'Content-Type: text/plain; charset=utf-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    base64Lines(Buffer.from(body, 'utf8')),
+  ];
+  for (const att of attachments) {
+    const filename = String(att.filename || 'attachment')
+      .replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'attachment';
+    const contentType = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i
+      .test(att.contentType || '') ? att.contentType : 'application/octet-stream';
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: ${contentType}; name="${filename}"`,
+      'Content-Transfer-Encoding: base64',
+      `Content-Disposition: attachment; filename="${filename}"`,
+      '',
+      base64Lines(att.content),
+    );
+  }
+  parts.push(`--${boundary}--`, '');
+  return [...headers,
+    `Content-Type: multipart/mixed; boundary="${boundary}"`, '',
+    ...parts].join('\r\n');
+}
+
+/** Minimal real SMTP client (plain / implicit TLS / STARTTLS + AUTH LOGIN).
+ *  cfg.attachments: [{filename, contentType, content: Buffer}] are sent
+ *  as real MIME attachments. */
+
 export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
   const host = cfg?.host || process.env.SMTP_HOST || '';
   const to = String(cfg?.to || cfg?.adminEmail || '').replace(/[\r\n<>]/g, '');
@@ -155,14 +222,23 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
   const secure = cfg?.secure === true || port === 465;
   const username = cfg?.username || process.env.SMTP_USER || '';
   const password = cfg?.password || process.env.SMTP_PASSWORD || '';
-  const cleanHeader = (v: string) => String(v).replace(/[\r\n]+/g, ' ').slice(0, 500);
-  const subject = cleanHeader(cfg?.subject || `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`);
+  const subject = cfg?.subject || `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`;
   const body = cfg?.body || `${alertText(alert)}\r\n\r\n${JSON.stringify(alert, null, 2)}`;
+  const attachments: EmailAttachment[] = (Array.isArray(cfg?.attachments)
+    ? cfg.attachments : [])
+    .filter((a: any) => a && Buffer.isBuffer(a.content) && a.content.length)
+    .slice(0, 5);
+  const attachmentMeta = attachments.length ? {
+    filename: String(attachments[0].filename || 'attachment')
+      .replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120),
+    contentType: attachments[0].contentType || 'application/octet-stream',
+    bytes: attachments[0].content.length,
+  } : undefined;
   return new Promise((resolve) => {
     let socket: net.Socket | tls.TLSSocket;
     let buffer = ''; let step = 0; let done = false;
     const finish = (r: DeliveryResult) => { if (!done) { done = true; try { socket?.destroy(); } catch {} resolve(r); } };
-    const fail = (e: string) => finish({ channel: 'email', ok: false, configured: true, error: e });
+    const fail = (e: string) => finish({ channel: 'email', ok: false, configured: true, error: e, ...(attachmentMeta ? { attachment: attachmentMeta } : {}) });
     const send = (line: string) => socket.write(line + '\r\n');
     const onData = (data: Buffer) => {
       buffer += data.toString();
@@ -202,9 +278,13 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
         } else if (step === 7) {
           if (code !== 354) return fail(`SMTP DATA refused (${code})`);
           step = 8;
-          socket.write(`From: ${from}\r\nTo: ${to}\r\nSubject: ${subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body.replace(/\r?\n/g, '\r\n')}\r\n.\r\n`);
+          // SMTP transparency: a line starting with '.' is dot-stuffed
+          // so message content can never terminate DATA early.
+          const message = buildEmailMessage(from, to, subject, body, attachments)
+            .replace(/^\./gm, '..');
+          socket.write(`${message}\r\n.\r\n`);
         } else if (step === 8) {
-          if (code >= 200 && code < 300) { send('QUIT'); finish({ channel: 'email', ok: true, configured: true, status: code, detail: last }); }
+          if (code >= 200 && code < 300) { send('QUIT'); finish({ channel: 'email', ok: true, configured: true, status: code, detail: last, ...(attachmentMeta ? { attachment: attachmentMeta } : {}) }); }
           else fail(`SMTP message rejected (${code}: ${last})`);
         }
       } catch (e: any) { fail(`SMTP error: ${e.message}`); }
@@ -246,7 +326,7 @@ export function sendToChannel(channel: string, alert: any, systemConfig: any,
 async function recordResults(kind: 'alert' | 'test', alert: any,
   results: DeliveryResult[]): Promise<DeliveryResult[]> {
   for (const result of results) {
-    if (!result.configured) continue;
+    if (!result.configured) { result.statusLabel = 'not_configured'; continue; }
     try {
       const record = await recordDelivery({
         channel: result.channel, kind, alert, ok: result.ok,
@@ -260,6 +340,7 @@ async function recordResults(kind: 'alert' | 'test', alert: any,
     } catch (e: any) {
       console.error('[Eyeofhorus] delivery history record failed:', e?.message || e);
     }
+    result.statusLabel = statusLabelOf(result);
   }
   return results;
 }
@@ -300,6 +381,8 @@ export function registerAlertDeliveryRoutes(app: Express, ctx: {
   getSystemConfig: () => any;
   getIntegrations: () => any;
   audit?: (req: any, action: string, detail?: string) => void;
+  /** Lets server.ts mirror an Oracle redrive onto the summary record. */
+  onRedrive?: (record: any, result: DeliveryResult, updated: any) => void;
 }): void {
   const adminOnly = (req: any, res: any): boolean => {
     if (req.auth?.role === 'admin') return true;
@@ -311,6 +394,7 @@ export function registerAlertDeliveryRoutes(app: Express, ctx: {
     const { deliveries, summary } = await listDeliveries({
       status: typeof req.query.status === 'string' ? req.query.status : undefined,
       channel: typeof req.query.channel === 'string' ? req.query.channel : undefined,
+      kind: typeof req.query.kind === 'string' ? req.query.kind : undefined,
       limit: Number(req.query.limit) || undefined,
     });
     res.json({ deliveries, summary });
@@ -333,12 +417,9 @@ export function registerAlertDeliveryRoutes(app: Express, ctx: {
       });
       return;
     }
-    const result = await sendToChannel(
-      record.channel, record.alert, ctx.getSystemConfig(), ctx.getIntegrations());
-    const updated = await applyRedriveResult(record.id, {
-      ok: result.ok, configured: result.configured, status: result.status,
-      error: result.error, attempts: result.attemptHistory,
-    });
+    const { result, delivery: updated } = await redriveDelivery(
+      record, ctx.getSystemConfig(), ctx.getIntegrations());
+    ctx.onRedrive?.(record, result, updated);
     ctx.audit?.(req, 'alerting.delivery.redrive',
       `${record.channel} ${record.id}: ${result.ok ? 'delivered'
         : result.configured ? `failed (${result.error || result.status})`
@@ -353,7 +434,7 @@ export function registerAlertDeliveryRoutes(app: Express, ctx: {
     res.status(result.ok ? 200 : 502).json({
       ok: result.ok, channel: record.channel, attempts: result.attempts,
       httpStatus: result.status ?? null, error: result.error,
-      delivery: updated,
+      statusLabel: result.statusLabel, delivery: updated,
     });
   });
 }
@@ -365,7 +446,8 @@ export function registerAlertDeliveryRoutes(app: Express, ctx: {
  *  briefing is neither). Every requested channel reports its real
  *  result; a channel that is not configured/enabled reports
  *  configured:false instead of claiming delivery. Alert level
- *  thresholds do not apply to summaries. */
+ *  thresholds do not apply to summaries. Configured dispatches are
+ *  recorded in the delivery history (Phase 11A). */
 export const SUMMARY_CHANNELS = ['webhook', 'email', 'slack', 'teams'] as const;
 
 export function summaryChannelStatus(systemConfig: any, integrations: any) {
@@ -393,45 +475,88 @@ export function summaryChannelStatus(systemConfig: any, integrations: any) {
   };
 }
 
-export async function dispatchSummary(summary: any, channels: string[],
-  systemConfig: any, integrations: any): Promise<DeliveryResult[]> {
-  const status = summaryChannelStatus(systemConfig, integrations);
+/** Send one Oracle summary to one channel. Honest not-configured when
+ *  the channel is unknown or not configured/enabled; nothing is sent
+ *  in that case. Used by dispatchSummary and dead-letter redrive. */
+export async function sendSummaryToChannel(channel: string, summary: any,
+  systemConfig: any, integrations: any): Promise<DeliveryResult> {
+  if (!(SUMMARY_CHANNELS as readonly string[]).includes(channel))
+    return { channel, ok: false, configured: false, statusLabel: 'not_configured',
+      error: `Unknown summary channel "${channel}" (supported: ${SUMMARY_CHANNELS.join(', ')})` };
+  const st = (summaryChannelStatus(systemConfig, integrations) as any)[channel];
+  if (!st.configured)
+    return { channel, ok: false, configured: false, statusLabel: 'not_configured',
+      error: `Not delivered: ${st.detail}` };
   const title = String(summary?.title || 'Eyeofhorus Oracle summary').slice(0, 300);
   const text = String(summary?.text || '');
-  const jobs: Promise<DeliveryResult>[] = [];
-  for (const channel of [...new Set(channels || [])]) {
-    if (!(SUMMARY_CHANNELS as readonly string[]).includes(channel)) {
-      jobs.push(Promise.resolve({ channel, ok: false, configured: false,
-        error: `Unknown summary channel "${channel}" (supported: ${SUMMARY_CHANNELS.join(', ')})` }));
-      continue;
+  if (channel === 'webhook') return postJson('webhook', systemConfig.webhookUrl, {
+    source: 'eyeofhorus', type: 'oracle-summary',
+    summary: { id: summary.id || null, kind: summary.kind, title,
+      generatedAt: summary.generatedAt, lang: summary.lang,
+      instanceId: summary.instanceId || 'default', empty: !!summary.empty,
+      facts: summary.facts || {}, citations: summary.citations || [], text },
+  });
+  if (channel === 'email') return sendEmail({
+    ...(integrations?.email || {}), adminEmail: systemConfig.adminEmail,
+    subject: `[Eyeofhorus Oracle] ${title}`, body: text,
+  }, { level: 0, rule: title });
+  if (channel === 'slack') return postJson('slack', integrations.chat.slackWebhook, {
+    text: `*${title}*\n${text.slice(0, 3500)}` +
+      (text.length > 3500 ? `\n\u2026 (truncated for Slack; full summary ${summary.id || ''} in Oracle history)` : ''),
+  });
+  return postJson('teams', integrations.chat.teamsWebhook, {
+    '@type': 'MessageCard', '@context': 'https://schema.org/extensions',
+    summary: title, themeColor: '4F46E5', title: `Eyeofhorus Oracle: ${title}`,
+    text: text.slice(0, 3500) +
+      (text.length > 3500 ? `\n\u2026 (truncated for Teams; full summary ${summary.id || ''} in Oracle history)` : ''),
+  });
+}
+
+export async function dispatchSummary(summary: any, channels: string[],
+  systemConfig: any, integrations: any): Promise<DeliveryResult[]> {
+  const results = await Promise.all([...new Set(channels || [])].map((channel) =>
+    sendSummaryToChannel(channel, summary, systemConfig, integrations)));
+  // Phase 11A: configured Oracle dispatches join the persistent
+  // delivery history (kind oracle-summary); a final failure is a dead
+  // letter an operator/admin can redrive. Unconfigured channels were
+  // never attempted and are not recorded (same rule as alerts).
+  for (const result of results) {
+    if (!result.configured) { result.statusLabel = 'not_configured'; continue; }
+    try {
+      const record = await recordDelivery({
+        channel: result.channel, kind: 'oracle-summary', summary,
+        ok: result.ok, configured: result.configured, status: result.status,
+        error: result.error, attempts: result.attemptHistory,
+      });
+      if (record) {
+        result.deliveryRecordId = record.id;
+        result.deadLetter = record.status === 'dead_letter';
+      }
+    } catch (e: any) {
+      console.error('[Eyeofhorus] Oracle delivery history record failed:', e?.message || e);
     }
-    const st = (status as any)[channel];
-    if (!st.configured) {
-      jobs.push(Promise.resolve({ channel, ok: false, configured: false,
-        error: `Not delivered: ${st.detail}` }));
-      continue;
-    }
-    if (channel === 'webhook') jobs.push(postJson('webhook', systemConfig.webhookUrl, {
-      source: 'eyeofhorus', type: 'oracle-summary',
-      summary: { id: summary.id || null, kind: summary.kind, title,
-        generatedAt: summary.generatedAt, lang: summary.lang,
-        instanceId: summary.instanceId || 'default', empty: !!summary.empty,
-        facts: summary.facts || {}, citations: summary.citations || [], text },
-    }));
-    else if (channel === 'email') jobs.push(sendEmail({
-      ...(integrations?.email || {}), adminEmail: systemConfig.adminEmail,
-      subject: `[Eyeofhorus Oracle] ${title}`, body: text,
-    }, { level: 0, rule: title }));
-    else if (channel === 'slack') jobs.push(postJson('slack', integrations.chat.slackWebhook, {
-      text: `*${title}*\n${text.slice(0, 3500)}` +
-        (text.length > 3500 ? `\n… (truncated for Slack; full summary ${summary.id || ''} in Oracle history)` : ''),
-    }));
-    else if (channel === 'teams') jobs.push(postJson('teams', integrations.chat.teamsWebhook, {
-      '@type': 'MessageCard', '@context': 'https://schema.org/extensions',
-      summary: title, themeColor: '4F46E5', title: `Eyeofhorus Oracle: ${title}`,
-      text: text.slice(0, 3500) +
-        (text.length > 3500 ? `\n… (truncated for Teams; full summary ${summary.id || ''} in Oracle history)` : ''),
-    }));
+    result.statusLabel = statusLabelOf(result);
   }
-  return Promise.all(jobs);
+  return results;
+}
+
+/** Re-drive one dead letter against the channel's current
+ *  configuration. Oracle summaries re-send the stored summary snapshot
+ *  through the summary channel rules (enabled/configured toggles
+ *  honored); alerts re-send the stored alert snapshot. The outcome is
+ *  appended to the same history record. */
+export async function redriveDelivery(record: any, systemConfig: any,
+  integrations: any): Promise<{ result: DeliveryResult; delivery: any }> {
+  const result = record.kind === 'oracle-summary'
+    ? await sendSummaryToChannel(record.channel, record.summary || {},
+        systemConfig, integrations)
+    : await sendToChannel(record.channel, record.alert, systemConfig, integrations);
+  const delivery = await applyRedriveResult(record.id, {
+    ok: result.ok, configured: result.configured, status: result.status,
+    error: result.error, attempts: result.attemptHistory,
+  });
+  result.deliveryRecordId = record.id;
+  result.deadLetter = delivery?.status === 'dead_letter';
+  result.statusLabel = statusLabelOf(result);
+  return { result, delivery };
 }
