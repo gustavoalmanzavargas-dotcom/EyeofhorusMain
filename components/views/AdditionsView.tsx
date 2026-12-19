@@ -362,6 +362,22 @@ export const AdditionsView: React.FC = () => {
             <input className={inputCls} placeholder={t('Client name')} onChange={set('client')} aria-label={t('Client name')} />
             <input className={inputCls} placeholder={t('Email report to (optional, needs SMTP)')} onChange={set('reportEmail')} aria-label={t('Email report to (optional, needs SMTP)')} />
             <div className="flex flex-wrap gap-2 items-center">
+              <input className={inputCls + ' w-56'} placeholder={t('Report brand / organization (optional)')} onChange={set('brandName')} aria-label={t('Report brand / organization (optional)')} />
+              <select className={inputCls + ' w-auto'} value={form.brandAccent || ''} onChange={set('brandAccent')}
+                aria-label={t('Report accent color')}>
+                <option value="">{t('Console accent')}</option>
+                <option value="indigo">Indigo</option>
+                <option value="amber">Amber</option>
+                <option value="emerald">Emerald</option>
+                <option value="crimson">Crimson</option>
+              </select>
+              <label className="text-sm flex items-center gap-1">
+                <input type="checkbox" checked={form.brandHidePoweredBy === 'yes'}
+                  onChange={(e) => setForm({ ...form, brandHidePoweredBy: e.target.checked ? 'yes' : '' })} />
+                {t('Hide powered-by')}
+              </label>
+            </div>
+            <div className="flex flex-wrap gap-2 items-center">
               <label className="text-sm font-semibold" htmlFor="report-cadence">{t('Cadence')}</label>
               <select id="report-cadence" className={inputCls + ' w-auto'} value={form.cadence || 'monthly'}
                 onChange={set('cadence')}>
@@ -384,7 +400,9 @@ export const AdditionsView: React.FC = () => {
             </div>
             <div className="flex gap-2">
               <button className={btnCls} onClick={() => act('Generate report', () =>
-                post('/api/additions/reports/generate', { client: form.client, emailTo: form.reportEmail }))}>
+                post('/api/additions/reports/generate', { client: form.client, emailTo: form.reportEmail,
+                  branding: { orgName: form.brandName || '', accent: form.brandAccent || '',
+                    hidePoweredBy: form.brandHidePoweredBy === 'yes' ? true : undefined } }))}>
                 {t('Generate now')}</button>
               <button className={ghostCls} onClick={() => act('Schedule report', () =>
                 post('/api/additions/reports/schedules', {
@@ -392,6 +410,8 @@ export const AdditionsView: React.FC = () => {
                   cadence: form.cadence || 'monthly',
                   dayOfMonth: Number(form.dayOfMonth || 1),
                   dayOfWeek: Number(form.dayOfWeek || 1),
+                  brandName: form.brandName || '', brandAccent: form.brandAccent || '',
+                  brandHidePoweredBy: form.brandHidePoweredBy === 'yes',
                 }))}>
                 {t('Schedule report')}</button>
             </div>
@@ -399,7 +419,15 @@ export const AdditionsView: React.FC = () => {
               <div key={s.id} className="text-sm flex flex-wrap items-center gap-2">
                 <span>{s.client || s.instanceId}: {t(s.cadence || 'monthly')}, {s.enabled ? t('enabled') : t('disabled')},
                   {' '}{t('last run')} {s.lastRunAt || s.lastRunMonth || t('never')},
-                  {' '}{t('next')} {s.nextRunAt || '—'}</span>
+                  {' '}{t('next')} {s.nextRunAt || '—'}
+                  {s.brandName ? ` · ${s.brandName}` : ''}
+                  {s.lastDelivery ? ` · ${t('delivery')} ${s.lastDelivery.ok ? t('delivered') : `${t('failed')}: ${s.lastDelivery.error || ''}`}` : ''}
+                  {s.pendingDelivery ? ` · ${t('delivery pending, retry at')} ${s.pendingDelivery.nextRetryAt}` : ''}
+                  {(s.deliveryHistory || []).length ? ` · ${(s.deliveryHistory || []).length} ${t('delivery attempt(s) recorded')}` : ''}</span>
+                {s.pendingDelivery && (
+                  <button className={ghostCls} onClick={() => act('Retry report delivery', () =>
+                    post(`/api/additions/reports/schedules/${s.id}/retry-delivery`, {}))}>{t('Retry delivery')}</button>
+                )}
                 <button className={ghostCls} onClick={() => act('Run schedule now', () =>
                   post(`/api/additions/reports/schedules/${s.id}/run`, {}))}>{t('Run now')}</button>
                 <button className={ghostCls} onClick={() => act(s.enabled ? 'Disable schedule' : 'Enable schedule', () =>
@@ -414,12 +442,19 @@ export const AdditionsView: React.FC = () => {
             {(data.reports?.generated || []).map((r: any) => (
               <div key={r.id} className="text-sm">
                 {r.generatedAt} {r.client}: {r.detections?.total} alert(s), {r.endpoints?.total} endpoint(s),{' '}
-                {['html', 'md', 'json', 'csv'].map((ext) => (
+                {['pdf', 'html', 'md', 'json', 'csv'].map((ext) => (
                   <button key={ext} className="text-indigo-600 underline mr-2"
                     onClick={() => downloadReport(r.id, ext)}>
-                    {ext === 'html' ? 'HTML (PDF-ready)' : ext === 'md' ? 'Markdown' : ext.toUpperCase()}
+                    {ext === 'md' ? 'Markdown' : ext.toUpperCase()}
                   </button>
                 ))}
+                {(r.dataCompleteness || []).filter((c: any) => c.status !== 'ok').length > 0 && (
+                  <span className="text-slate-500">
+                    {' '}· {t('completeness')}: {(r.dataCompleteness || [])
+                      .filter((c: any) => c.status !== 'ok')
+                      .map((c: any) => `${c.section} ${c.status}`).join(', ')}
+                  </span>
+                )}
               </div>
             ))}
             {!(data.reports?.generated || []).length && <p className="text-sm text-slate-500">{t('No reports generated yet.')}</p>}
