@@ -715,6 +715,10 @@ export async function driftCheck(actor = 'operator') {
         `max feature shift ${r.maxFeatureShiftStd ?? 'n/a'} std, max PSI ${r.maxPsi ?? 'n/a'}, ` +
         `concept drift ${r.conceptDrift?.status}. ${r.recommendation || ''}`,
       level: 12, severity: 'high', status: 'New', count: 1,
+      // Governance/system notice (Phase 9B): never suppressible by a
+      // security exception -- drift of the triage model must not be
+      // silenced by the risk-acceptance system it reports into.
+      systemNotice: true,
       notes: [], auditTrail: [{ timestamp: nowIso(), actor, action: 'created', detail: 'drift check' }],
       deliveries: [],
     };

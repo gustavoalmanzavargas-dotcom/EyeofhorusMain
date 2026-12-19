@@ -155,6 +155,8 @@ function pushAlert(ctx: AgentChannelContext, alert: any): boolean {
     Mitre: alert.technique || alert.Mitre || '',
   };
   if (ctx.exceptionSuppressesAlert?.(candidate)) return false;
+  delete candidate.exceptionContext;
+  delete candidate.exceptionChecked;
   ctx.getAlerts().unshift(candidate);
   return true;
 }

@@ -3,9 +3,14 @@
 A security exception is a **time-bound, approved risk acceptance** that
 suppresses SIEM alerts for events matching **all** of its stated
 conditions. It is enforced in the ingestion pipeline, on agent-channel
-alerts, on behavioral-prevention alerts, and on SOAR-created alerts
-(`server/securityExceptions.ts`, wired in `server.ts`,
-`server/siem/engine.ts`, and `server/agentChannel.ts`), not just stored.
+alerts, on behavioral-prevention alerts, on SOAR-created alerts, and
+(Phase 9B) on the direct-alert paths that bypass ingest — identity,
+canary, dark-web, phishing, shadow-IT, SCA, DNS blocked queries,
+exposure SLA, compliance regressions, IOC retro-hunt, and manual
+IP-blacklist notices (`server/securityExceptions.ts`, wired in
+`server.ts`, `server/siem/engine.ts`, `server/agentChannel.ts`,
+`server/additions*.ts`, `server/scaDnsPacks.ts`, and
+`server/exposure.ts`), not just stored.
 
 ## Lifecycle
 
@@ -53,8 +58,9 @@ Every stated condition must match (AND):
   `Network Excluded` (source IP or IPv4 CIDR), `Path Excluded`
   (file path), `User` — or an explicit `field` + `targetValue`.
 - Optional `conditions`: `ruleId`, `rule`, `host`, `user`, `sourceIp`
-  (exact or CIDR), `destinationIp` (exact or CIDR), `process`, `hash`,
-  `path`, `domain`, `technique`.
+  (exact or CIDR, IPv4 or IPv6; exact addresses compare canonically, so
+  spelling variants and IPv4-mapped forms match), `destinationIp`
+  (exact or CIDR), `process`, `hash`, `path`, `domain`, `technique`.
 
 Enforcement points, in order:
 
@@ -87,6 +93,26 @@ Enforcement points, in order:
    an `alertId`; the suppressed event is stored in HSC as evidence.
    Other SOAR actions (notify/webhook/create_case/agent_command) are
    explicit playbook steps and are not exception-gated.
+5. **Direct alerts** (Phase 9B): identity, canary (deploy/trigger/
+   rollback), dark-web breach, phishing click, shadow-IT, SCA
+   new-failure, DNS blocked-query, exposure-SLA, compliance-regression,
+   IOC retro-hunt, and manual IP-blacklist alerts are checked with the
+   same matcher over **per-path normalized fields** — identity matches
+   on the true user/source IP/workstation (the username in the alert's
+   agent-name field never matches as a host), dark-web on the target
+   user/domain, phishing on the clicking user/domain/source IP,
+   shadow-IT per unmanaged asset IP (one excepted asset does not
+   silence the rest), SCA/DNS on host (+ domain/client IP for DNS),
+   exposure on host or target IP/domain, compliance on scanned host +
+   regression rule, IP-blacklist on the listed IP itself. A suppressed
+   direct alert opens no case and triggers no auto-action (a canary
+   trigger does not auto-isolate); the underlying record (identity
+   event, canary event, breach check, campaign click, shadow scan,
+   SCA policy, DNS log, exposure finding, compliance scan, blacklist
+   entry + fleet block) remains as evidence, annotated where the
+   record shape allows, and the suppression is counted and audited.
+   Operator verification events (DNS block/unblock checks) are not
+   detections and never alert.
 
 Exceptions are instance-scoped: an exception in one instance never
 suppresses another instance's events.
@@ -151,18 +177,24 @@ AV/FIM/persistence/tamper/prevention alerts with no case/auto-isolate
 side effects; SOAR suppression incl. originating-alert context; legacy
 no-expiration/far-future records seeded in the DB and expired by the
 migration sweep with audit + alert, then renewed).
+`npm run test:direct-exceptions` covers every Phase 9B direct-alert
+path suppressed vs non-matching still alerting (incl. identity
+user/host non-conflation, shadow-IT per-asset, DNS dedupe, IPv6
+CIDR/canonical-exact blacklist notices), evidence retention, counters,
+and system notices staying non-suppressible.
 
 ## Honest limits
 
-- Direct-alert paths outside ingest/agent-channel/prevention/SOAR
-  (additions identity/canary/dark-web/phishing/shadow-IT alerts,
-  SCA/DNS pack alerts, exposure/compliance-regression alerts, manual
-  IP-blacklist notices, and system notices such as exception-expiry
-  and dead-log-source alerts) are not exception-checked; their fields
-  are not normalized to the matcher shape (e.g. identity alerts carry
-  the user in the agent-name field), so blind matching would
-  mis-suppress. System/governance notices are deliberately not
-  suppressible by the exceptions they report on.
+- System/governance notices — exception-expiry, dead-log-source, and
+  neural-model-drift alerts — are deliberately not suppressible by the
+  exceptions they report on.
+- A rule-scoped exception silences only that rule: e.g. an identity
+  exception for rule `90500` does not silence a separate Identity Risk
+  Critical (`90510`) alert for the same user. Scope by user/host
+  without a rule condition to cover every rule for that subject.
+- Exposure SLA suppressions are recorded per finding+stage+due date
+  (like alerted ones), so an excepted finding does not re-alert for
+  that stage after the exception expires; the next stage or due date
+  re-evaluates. The finding remains in the exposure queue throughout.
 - Suppression audit entries remain throttled to one per exception per
   minute; counters and stored evidence are exact.
-- IPv4 CIDR only.

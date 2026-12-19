@@ -168,10 +168,19 @@ function registerPhishing(app: any) {
         ?.targets.find((x: any) => x.token === req.params.token);
       if (t && !t.clickedAt) t.clickedAt = nowIso();
     });
+    // Phase 9B: exception-checked on the clicking user (+ their mail
+    // domain and the observed click source IP); the campaign click
+    // record above remains as evidence when suppressed.
     pushAlert({
       instanceId: recInstance(hit.campaign), tactic: 'Phishing Simulation',
       description: `Phishing simulation "${hit.campaign.name}": ${hit.target.email} clicked the simulated link. Assign training; no credentials were collected.`,
       level: 8, ruleId: '90800', rule: 'Phishing Simulation Click',
+      user: hit.target.email,
+      domain: String(hit.target.email).split('@')[1] || '',
+      srcip: String(req.ip || '').replace(/^::ffff:/, ''),
+      exceptionContext: { source: 'phishing', user: hit.target.email,
+        domain: String(hit.target.email).split('@')[1] || '',
+        sourceIp: String(req.ip || '').replace(/^::ffff:/, '') },
     });
     getCtx().saveState();
     const s = await store.load();
@@ -303,15 +312,30 @@ function registerShadow(app: any) {
       }
     });
     const unmanaged = found.filter((f) => !f.managed);
-    if (unmanaged.length) {
+    // Phase 9B: checked per unmanaged asset (its IP, host only when a
+    // managed agent name is actually known) so an exception for one
+    // asset silences only that asset; the rest still alert together.
+    // Scan/asset records above remain as evidence either way.
+    const alertable = unmanaged.filter((u) => !getCtx().exceptionSuppressesAlert?.({
+      instanceId: scan.instanceId, tactic: 'Shadow IT Discovery',
+      description: `Shadow-IT unmanaged asset ${u.ip} with open ports ${u.openPorts.join(',')}`,
+      level: 10, ruleId: '90900', rule: 'Unmanaged Assets Discovered',
+      exceptionContext: { source: 'shadow-it', sourceIp: u.ip,
+        host: u.agentName || '' },
+    }));
+    const suppressedAssets = unmanaged.length - alertable.length;
+    if (alertable.length) {
       pushAlert({
         instanceId: scan.instanceId, tactic: 'Shadow IT Discovery',
-        description: `Shadow-IT scan found ${unmanaged.length} unmanaged asset(s) with open ports: ${unmanaged.map((u) => `${u.ip} (${u.openPorts.join(',')})`).join('; ').slice(0, 800)}`,
+        description: `Shadow-IT scan found ${alertable.length} unmanaged asset(s) with open ports: ${alertable.map((u) => `${u.ip} (${u.openPorts.join(',')})`).join('; ').slice(0, 800)}`,
         level: 10, ruleId: '90900', rule: 'Unmanaged Assets Discovered',
+        // Already checked per asset above; do not count the aggregate.
+        exceptionChecked: true,
       });
       getCtx().saveState();
-    }
-    res.json({ success: true, scan, assets: found });
+    } else if (suppressedAssets) getCtx().saveState();
+    res.json({ success: true, scan, assets: found,
+      alertSuppressedAssets: suppressedAssets });
   });
   app.post('/api/additions/shadow/saas-logs', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;

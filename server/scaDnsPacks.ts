@@ -40,6 +40,9 @@ export interface ScaDnsPacksContext {
   getSystemConfig: () => any;
   setSystemConfig: (patch: any) => void;
   saveState: () => Promise<void> | void;
+  // Phase 9B: SCA/DNS direct alerts are exception-checked like ingest
+  // (server.ts supplies the matcher; true = suppress, do not store).
+  exceptionSuppressesAlert?: (alert: any) => boolean;
   audit: (req: any, action: string, detail?: string) => void;
   scoped: (req: any, list: any[]) => any[];
   inScope: (req: any, r: any) => boolean;
@@ -106,17 +109,30 @@ export function persistScaResult(ctx: ScaDnsPacksContext, agent: any, result: an
   ctx.setScaScanHistory(history.slice(0, 200));
   agent.sca = { scannedAt: policy.scannedAt, passCount, failCount, notAssessedCount, scoreRatio: policy.scoreRatio };
   // Alert only on newly failing checks, so scheduled scans do not spam.
+  // Phase 9B: exception-checked on the scanned host; a suppressed alert
+  // leaves the policy/history/agent SCA record as evidence, annotated.
   const prevFailed = new Set((previous?.checks || []).filter((c: any) => c.result === 'FAILED').map((c: any) => c.id));
   const newFailures = checks.filter((c: any) => c.result === 'FAILED' && !prevFailed.has(c.id));
   if (newFailures.length && previous) {
-    ctx.getAlerts().unshift({
+    const candidate: any = {
       id: `al-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
       time: nowIso().slice(11, 19), timestamp: nowIso().replace('T', ' ').slice(0, 19),
       agentId: agent.id, agentName: agent.name, agent: agent.name,
       instanceId: policy.instanceId, tactic: 'SCA CIS Hardening', technique: '', Mitre: '',
       description: `SCA scan on "${agent.name}" found ${newFailures.length} newly failing CIS check(s): ${newFailures.map((c: any) => c.title).join('; ').slice(0, 500)}`,
       level: 8, ruleId: '90400', rule: 'SCA New Hardening Failures', status: 'New',
-    });
+      exceptionContext: { source: 'sca', host: agent.name },
+    };
+    if (ctx.exceptionSuppressesAlert?.(candidate)) {
+      (policy as any).alertSuppressedByExceptionId =
+        candidate.suppressedByExceptionId || null;
+      const hist = ctx.getScaScanHistory()[0];
+      if (hist && hist.scanId === (scanId || hist.scanId))
+        hist.alertSuppressedByExceptionId = candidate.suppressedByExceptionId || null;
+    } else {
+      delete candidate.exceptionContext;
+      ctx.getAlerts().unshift(candidate);
+    }
   }
   ctx.saveState();
   return policy;
@@ -130,7 +146,7 @@ export function appendDnsLogs(ctx: ScaDnsPacksContext, agent: any, events: any[]
   for (const e of events || []) {
     if (!e?.domain) continue;
     if (e.id && ctx.getDnsQueryLogs().some((l) => l.id === e.id)) continue;
-    ctx.getDnsQueryLogs().unshift({
+    const record: any = {
       id: e.id || `dns-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
       timestamp: e.timestamp || nowIso(),
       agentId: agent?.id || e.agentId || '',
@@ -143,8 +159,45 @@ export function appendDnsLogs(ctx: ScaDnsPacksContext, agent: any, events: any[]
       source: e.source || 'agent',
       detail: e.detail || '',
       enforcement: ENFORCEMENT_LABEL,
-    });
+    };
+    ctx.getDnsQueryLogs().unshift(record);
     added++;
+    // Phase 9B: a real blocked DNS query (resolver log) is a detection
+    // alert, exception-checked on host + domain + client IP; operator
+    // block/unblock verification events (source agent-verification) are
+    // not detections and never alert. Deduped per agent+domain for
+    // 5 minutes (repeat queries increment the open alert). The DNS log
+    // record above remains as evidence when suppressed, annotated.
+    if (/^BLOCKED/.test(record.action) && record.source === 'dnsmasq-log') {
+      const candidate: any = {
+        id: `al-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        time: nowIso().slice(11, 19), timestamp: nowIso().replace('T', ' ').slice(0, 19),
+        createdAt: nowIso(), lastSeen: nowIso(), count: 1,
+        agentId: record.agentId, agentName: record.agentName, agent: record.agentName,
+        instanceId: record.instanceId, tactic: 'DNS Blocking', technique: '', Mitre: '',
+        description: `Blocked DNS query for ${record.domain} on "${record.agentName || 'unknown agent'}"` +
+          `${record.clientIp ? ` from ${record.clientIp}` : ''} (category ${record.category}).`,
+        level: 8, ruleId: '90430', rule: 'Blocked DNS Query', status: 'New',
+        domain: record.domain, srcip: record.clientIp,
+        exceptionContext: { source: 'dns', host: record.agentName,
+          domain: record.domain, sourceIp: record.clientIp },
+      };
+      if (ctx.exceptionSuppressesAlert?.(candidate)) {
+        record.alertSuppressedByExceptionId =
+          candidate.suppressedByExceptionId || null;
+      } else {
+        delete candidate.exceptionContext;
+        const existing = ctx.getAlerts().find((a) => a.ruleId === '90430' &&
+          a.agentId === record.agentId && a.domain === record.domain &&
+          (a.instanceId || 'default') === record.instanceId &&
+          Date.now() - Date.parse(a.lastSeen || a.createdAt || a.timestamp) < 5 * 60 * 1000 &&
+          !/closed|resolved/i.test(a.status || ''));
+        if (existing) {
+          existing.count = (existing.count || 1) + 1;
+          existing.lastSeen = nowIso();
+        } else ctx.getAlerts().unshift(candidate);
+      }
+    }
   }
   if (added) {
     ctx.setDnsQueryLogs(ctx.getDnsQueryLogs().slice(0, 1000));

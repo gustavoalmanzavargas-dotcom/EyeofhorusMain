@@ -549,6 +549,7 @@ export async function runExposureSlaCheck(
     (i.sla.status === 'breached' || i.sla.status === 'at-risk') &&
     (!onlyInstanceId || i.instanceId === onlyInstanceId));
   const created: any[] = [];
+  const suppressed: any[] = [];
   let alreadyAlerted = 0;
   for (const item of due) {
     const stage = item.sla.status;
@@ -556,7 +557,12 @@ export async function runExposureSlaCheck(
     const state = await store.load();
     if (state.breachAlerts[key]) { alreadyAlerted++; continue; }
     const breached = stage === 'breached';
-    const { alert } = ctx.createAlert({
+    // Phase 9B: exception-checked (server.ts wrapper) on the true
+    // per-finding fields -- host only when an agent is known, the
+    // target as source IP or domain when it is one -- so an unmanaged
+    // asset's IP never masquerades as a hostname.
+    const target = String(item.target || '');
+    const { alert, suppressed: wasSuppressed, exceptionId } = ctx.createAlert({
       id: `exposure-sla-${item.id}-${stage}-${Date.parse(item.sla.dueAt || '')}`,
       instanceId: item.instanceId,
       agentId: item.agentId || '', agentName: item.agentName || item.target || '',
@@ -568,6 +574,9 @@ export async function runExposureSlaCheck(
         `${item.kev.status === 'known-exploited' ? '; CISA KEV known-exploited' : ''}). ` +
         `Work it from the HORUS EXPOSURE prioritized queue.`,
       level: breached ? 13 : 11,
+      exceptionContext: { source: 'exposure', host: item.agentName || '',
+        sourceIp: /^\d{1,3}(\.\d{1,3}){3}$/.test(target) || target.includes(':') ? target : '',
+        domain: /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(target) ? target.toLowerCase() : '' },
     }, {
       rule: `Exposure SLA ${stage}: ${item.cve || item.title}`.slice(0, 200),
       ruleId: breached ? '90620' : '90621',
@@ -579,6 +588,10 @@ export async function runExposureSlaCheck(
         findingId: item.id, kind: item.kind, instanceId: item.instanceId,
         stage, dueAt: item.sla.dueAt || '', alertedAt: nowIso(),
         alertId: alert?.id || '',
+        // Suppressed by an approved exception: recorded so hourly sweeps
+        // do not re-count the same suppression; the finding stays in
+        // the queue as evidence and a later stage/due date re-evaluates.
+        ...(wasSuppressed ? { suppressedByExceptionId: exceptionId || null } : {}),
       };
       const keys = Object.keys(s.breachAlerts);
       if (keys.length > 5000) {
@@ -586,11 +599,13 @@ export async function runExposureSlaCheck(
         for (const k of keys.slice(0, keys.length - 5000)) delete s.breachAlerts[k];
       }
     });
-    created.push({ findingId: item.id, kind: item.kind, stage,
+    if (wasSuppressed) suppressed.push({ findingId: item.id, kind: item.kind, stage,
+      instanceId: item.instanceId, exceptionId: exceptionId || null, title: item.title });
+    else created.push({ findingId: item.id, kind: item.kind, stage,
       instanceId: item.instanceId, alertId: alert?.id || '', title: item.title });
   }
-  if (created.length) ctx.saveState();
-  return { checked: items.length, due: due.length, created, alreadyAlerted, actor };
+  if (created.length || suppressed.length) ctx.saveState();
+  return { checked: items.length, due: due.length, created, suppressed, alreadyAlerted, actor };
 }
 
 // ---------------------------------------------------------------------------
