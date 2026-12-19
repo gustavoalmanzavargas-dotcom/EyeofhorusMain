@@ -98,15 +98,17 @@ export function validateProductionEnv(): void {
   if (!!adminEmail !== !!adminPassword) {
     problems.push(
       'ADMIN_EMAIL and ADMIN_PASSWORD must be set together (both seed the first admin on boot), ' +
-        'or neither (then create the admin with `npm run create-admin`).'
+        'or neither (then create the first admin in the web UI first-run setup, or with ' +
+        '`npm run create-admin`).'
     );
   } else if (adminPassword && adminPassword.length < 12) {
     warnings.push('ADMIN_PASSWORD is shorter than 12 characters; use a stronger admin password.');
   } else if (!adminEmail) {
     warnings.push(
-      'ADMIN_EMAIL/ADMIN_PASSWORD are not set. That is fine if an admin account already exists ' +
-        'in the database; on a fresh database nobody will be able to sign in until you set them ' +
-        'or run `npm run create-admin -- --email you@example.com --password \'...\'`.'
+      'ADMIN_EMAIL/ADMIN_PASSWORD are not set (the normal installer path). If no admin account ' +
+        'exists yet, open the web UI and create the first administrator in the first-run setup ' +
+        'screen; do that immediately and do not expose the console publicly before setup, ' +
+        'because whoever opens it first can claim that account.'
     );
   }
 

@@ -10,21 +10,29 @@
 #
 # Options:
 #   --prefix DIR        Install everything under DIR (data/config inside DIR)
-#   --port N            Web UI port (default 3000)
-#   --pg-port N         Bundled PostgreSQL port, localhost only (default 55432)
-#   --admin-email E     First admin email (or EYEOFHORUS_ADMIN_EMAIL)
-#   --non-interactive   Never prompt (admin password from
-#                       EYEOFHORUS_ADMIN_PASSWORD; generated if unset and
-#                       written to FIRST-RUN-ADMIN.txt, mode 600)
+#   --port N            Web UI port (default 3000; existing install's port
+#                       is kept on upgrade/repair unless --port is given)
+#   --pg-port N         Bundled PostgreSQL port, localhost only (default
+#                       55432; existing port kept on upgrade/repair)
+#   --non-interactive   Never prompt (the installer never prompts for an
+#                       admin account; see below)
 #   --no-start          Install files + database but do not start services
 #   --no-launchd        Do not install launchd daemons (system mode)
 #   --launch-agent      Prefix mode: also install per-user LaunchAgents
 #   --already-installed Internal: program files are already in place
 #                       (.pkg postinstall); only set up data/services.
-#   --from-pkg          Internal: run from .pkg postinstall (no terminal;
-#                       generated admin password goes to a 600 file only)
+#   --from-pkg          Internal: run from .pkg postinstall (no terminal)
 #
-# Re-running is safe: existing data and generated secrets are kept.
+# First account: the installer does NOT ask for or seed an admin. When the
+# install finishes, open the web UI and create the first administrator
+# account there (email + password, click create, you are in). That setup
+# screen exists only while no admin account exists and closes permanently
+# once the first admin is created. Because whoever opens an unconfigured
+# console first can claim that account, complete setup immediately after
+# installing and do not expose the console publicly before setup is done.
+#
+# Re-running is safe: it upgrades/repairs in place, keeping existing data,
+# config, secrets and ports, and restores missing/broken program files.
 #
 # HONEST STATUS: built and inspected on Linux; NOT yet run on a real Mac.
 # The bundle is unsigned and un-notarized (needs an Apple Developer ID
@@ -37,8 +45,8 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 PREFIX=""
 APP_PORT="${EYEOFHORUS_PORT:-3000}"
 PG_PORT="${EYEOFHORUS_PG_PORT:-55432}"
-ADMIN_EMAIL="${EYEOFHORUS_ADMIN_EMAIL:-${ADMIN_EMAIL:-}}"
-ADMIN_PASSWORD="${EYEOFHORUS_ADMIN_PASSWORD:-${ADMIN_PASSWORD:-}}"
+PORT_EXPLICIT=0; [ -n "${EYEOFHORUS_PORT:-}" ] && PORT_EXPLICIT=1
+PG_PORT_EXPLICIT=0; [ -n "${EYEOFHORUS_PG_PORT:-}" ] && PG_PORT_EXPLICIT=1
 NON_INTERACTIVE=0
 NO_START=0
 WANT_LAUNCHD=1
@@ -49,16 +57,19 @@ FROM_PKG=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) PREFIX="$2"; shift 2 ;;
-    --port) APP_PORT="$2"; shift 2 ;;
-    --pg-port) PG_PORT="$2"; shift 2 ;;
-    --admin-email) ADMIN_EMAIL="$2"; shift 2 ;;
+    --port) APP_PORT="$2"; PORT_EXPLICIT=1; shift 2 ;;
+    --pg-port) PG_PORT="$2"; PG_PORT_EXPLICIT=1; shift 2 ;;
+    --admin-email)
+      echo "Note: --admin-email is ignored. The installer does not seed an admin;" >&2
+      echo "      create the first account in the web UI after install." >&2
+      shift 2 ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     --no-start) NO_START=1; shift ;;
     --no-launchd) WANT_LAUNCHD=0; shift ;;
     --launch-agent) WANT_LAUNCH_AGENT=1; shift ;;
     --already-installed) ALREADY_INSTALLED=1; shift ;;
     --from-pkg) FROM_PKG=1; NON_INTERACTIVE=1; shift ;;
-    -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -122,6 +133,32 @@ PGDATA="$DATA_DIR/postgres"
 CONFIG_FILE="$CONFIG_DIR/eyeofhorus.env"
 NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
 PG_BIN="$INSTALL_DIR/runtime/postgres/bin"
+
+valid_port() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+valid_port "$APP_PORT" || { echo "Invalid --port: $APP_PORT" >&2; exit 2; }
+valid_port "$PG_PORT" || { echo "Invalid --pg-port: $PG_PORT" >&2; exit 2; }
+[ "$APP_PORT" != "$PG_PORT" ] || { echo "--port and --pg-port must differ." >&2; exit 2; }
+
+# Read one KEY=value from an existing .install.conf / env file without
+# sourcing it (values may be quoted; the file is data, not code).
+conf_get() { # file key
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | head -n 1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//"
+}
+
+# Upgrade/repair keeps the existing ports unless explicitly overridden, so
+# config, PostgreSQL and eyeofhorusctl never disagree after a re-run.
+if [ -f "$INSTALL_DIR/.install.conf" ] || [ -d "$PGDATA/base" ]; then
+  if [ "$PORT_EXPLICIT" = "0" ]; then
+    _p="$(conf_get "$INSTALL_DIR/.install.conf" APP_PORT)"
+    [ -n "$_p" ] || _p="$(conf_get "$CONFIG_FILE" PORT)"
+    if valid_port "${_p:-}"; then APP_PORT="$_p"; fi
+  fi
+  if [ "$PG_PORT_EXPLICIT" = "0" ]; then
+    _p="$(conf_get "$INSTALL_DIR/.install.conf" PG_PORT)"
+    if valid_port "${_p:-}"; then PG_PORT="$_p"; fi
+  fi
+fi
 
 echo "Installing Eyeofhorus ($MODE mode, macos-$BUNDLE_ARCH)"
 echo "  install : $INSTALL_DIR"
@@ -193,6 +230,10 @@ fi
 cat > "$INSTALL_DIR/bin/run-console.sh" <<EOF
 #!/bin/bash
 # Eyeofhorus console launcher (launchd/direct). Config holds secrets.
+# Unset any inherited admin-seed variables first: the installed console is
+# never seeded from the caller's environment. An operator who deliberately
+# puts ADMIN_* in the config file still gets them via the source below.
+unset ADMIN_EMAIL ADMIN_PASSWORD ADMIN_NAME
 set -a
 . "$CONFIG_FILE"
 set +a
@@ -223,11 +264,10 @@ APP_PORT=$APP_PORT
 PG_PORT=$PG_PORT
 SERVICE_USER=$SERVICE_USER
 USE_LAUNCHD=$USE_LAUNCHD
-ADMIN_EMAIL=$ADMIN_EMAIL
 EOF
 chmod 644 "$INSTALL_DIR/.install.conf"
 
-# --- Secrets + config (generated once, kept on re-run) -----------------------
+# --- Secrets + config (generated once, kept + repaired on re-run) ------------
 gen_secret() { # bytes -> base64
   if command -v openssl >/dev/null 2>&1; then
     openssl rand -base64 "$1" | tr -d '\n'
@@ -235,12 +275,64 @@ gen_secret() { # bytes -> base64
     head -c "$1" /dev/urandom | base64 | tr -d '\n'
   fi
 }
+config_set() { # key value -- replace or append in CONFIG_FILE
+  _tmp="$CONFIG_FILE.tmp.$$"
+  grep -v "^$1=" "$CONFIG_FILE" > "$_tmp" 2>/dev/null || true
+  printf '%s=%s\n' "$1" "$2" >> "$_tmp"
+  mv "$_tmp" "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE"
+}
 
+DB_PASSWORD=""
 if [ -f "$CONFIG_FILE" ]; then
   echo "Keeping existing config/secrets in $CONFIG_FILE"
-  DB_PASSWORD="$(sed -n 's|^DATABASE_URL=postgres://eyeofhorus:\([^@]*\)@.*|\1|p' "$CONFIG_FILE" | head -n 1)"
-  [ -n "$DB_PASSWORD" ] || DB_PASSWORD="$(gen_secret 24 | tr -dc 'A-Za-z0-9' | head -c 32)"
+  # The installer never seeds an admin: drop any stale seed lines left by
+  # an older installer or a manual edit. An existing admin account lives
+  # in the database and is unaffected; with no admin yet, the web UI
+  # first-run setup creates it.
+  if grep -q '^ADMIN_EMAIL=\|^ADMIN_PASSWORD=' "$CONFIG_FILE"; then
+    grep -v '^ADMIN_EMAIL=\|^ADMIN_PASSWORD=' "$CONFIG_FILE" > "$CONFIG_FILE.tmp.$$" || true
+    mv "$CONFIG_FILE.tmp.$$" "$CONFIG_FILE"
+    echo "Removed stale ADMIN_EMAIL/ADMIN_PASSWORD seed lines from config."
+  fi
+  chmod 600 "$CONFIG_FILE"
+  # Repair missing keys without touching operator values.
+  [ -n "$(conf_get "$CONFIG_FILE" NODE_ENV)" ] || config_set NODE_ENV production
+  if [ -z "$(conf_get "$CONFIG_FILE" JWT_SECRET)" ]; then
+    config_set JWT_SECRET "$(gen_secret 48)"
+    echo "Repaired config: generated missing JWT_SECRET."
+  fi
+  _url="$(conf_get "$CONFIG_FILE" DATABASE_URL)"
+  if [ -z "$_url" ]; then
+    if [ -d "$PGDATA/base" ]; then
+      echo "Config has no DATABASE_URL but a database cluster exists in $PGDATA." >&2
+      echo "The database password cannot be recovered from the cluster; restore" >&2
+      echo "eyeofhorus.env from a backup (eyeofhorusctl restore) and re-run." >&2
+      exit 1
+    fi
+    DB_PASSWORD="$(gen_secret 24 | tr -dc 'A-Za-z0-9' | head -c 32)"
+    config_set DATABASE_URL "postgres://eyeofhorus:$DB_PASSWORD@127.0.0.1:$PG_PORT/eyeofhorus"
+    echo "Repaired config: generated DATABASE_URL for a fresh cluster."
+  else
+    DB_PASSWORD="$(printf '%s' "$_url" | sed -n 's|^postgres://eyeofhorus:\([^@]*\)@.*|\1|p')"
+    # Keep DATABASE_URL's port in step with an explicit --pg-port change.
+    _url_port="$(printf '%s' "$_url" | sed -n 's|^postgres://[^@]*@127\.0\.0\.1:\([0-9]*\)/.*|\1|p')"
+    if [ -n "$_url_port" ] && [ "$_url_port" != "$PG_PORT" ]; then
+      config_set DATABASE_URL "$(printf '%s' "$_url" | sed "s|@127\.0\.0\.1:$_url_port/|@127.0.0.1:$PG_PORT/|")"
+      echo "Updated DATABASE_URL port $_url_port -> $PG_PORT."
+    fi
+  fi
+  if [ "$(conf_get "$CONFIG_FILE" PORT)" != "$APP_PORT" ]; then
+    config_set PORT "$APP_PORT"
+  fi
 else
+  if [ -d "$PGDATA/base" ]; then
+    echo "No config file, but a database cluster exists in $PGDATA." >&2
+    echo "Refusing to invent new secrets that would not match the existing" >&2
+    echo "database. Restore eyeofhorus.env from a backup, or uninstall with" >&2
+    echo "--remove-data and install fresh." >&2
+    exit 1
+  fi
   DB_PASSWORD="$(gen_secret 24 | tr -dc 'A-Za-z0-9' | head -c 32)"
   JWT_SECRET="$(gen_secret 48)"
   umask 077
@@ -253,48 +345,7 @@ EOF
   chmod 600 "$CONFIG_FILE"
   echo "Generated per-install DB password + JWT secret in $CONFIG_FILE (mode 600)"
 fi
-
-# --- First admin ---------------------------------------------------------------
-# Seeded by the app on first boot from ADMIN_EMAIL/ADMIN_PASSWORD, then the
-# installer removes both from the config file (the account lives in the DB).
-NEED_ADMIN_SEED=0
-[ -d "$PGDATA/base" ] || NEED_ADMIN_SEED=1
-GENERATED_ADMIN_PASSWORD=""
-if [ "$NEED_ADMIN_SEED" = "1" ]; then
-  if [ -z "$ADMIN_EMAIL" ]; then
-    if [ "$NON_INTERACTIVE" = "0" ] && [ -t 0 ]; then
-      printf "First admin email [admin@localhost]: "
-      read -r ADMIN_EMAIL || true
-      ADMIN_EMAIL="${ADMIN_EMAIL:-admin@localhost}"
-    else
-      ADMIN_EMAIL="admin@localhost"
-    fi
-  fi
-  if [ -z "$ADMIN_PASSWORD" ]; then
-    if [ "$NON_INTERACTIVE" = "0" ] && [ -t 0 ]; then
-      while true; do
-        printf "First admin password (min 12 chars): "
-        read -rs ADMIN_PASSWORD; echo
-        printf "Repeat password: "
-        read -rs ADMIN_PASSWORD2; echo
-        [ "$ADMIN_PASSWORD" = "$ADMIN_PASSWORD2" ] || { echo "Passwords do not match."; continue; }
-        [ "${#ADMIN_PASSWORD}" -ge 12 ] || { echo "Use at least 12 characters."; continue; }
-        break
-      done
-    else
-      ADMIN_PASSWORD="$(gen_secret 18 | tr -dc 'A-Za-z0-9' | head -c 20)"
-      GENERATED_ADMIN_PASSWORD="$ADMIN_PASSWORD"
-    fi
-  fi
-  grep -v '^ADMIN_EMAIL=\|^ADMIN_PASSWORD=' "$CONFIG_FILE" > "$CONFIG_FILE.tmp" || true
-  printf 'ADMIN_EMAIL=%s\nADMIN_PASSWORD=%s\n' "$ADMIN_EMAIL" "$ADMIN_PASSWORD" >> "$CONFIG_FILE.tmp"
-  mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
-  chmod 600 "$CONFIG_FILE"
-  grep -v '^ADMIN_EMAIL=' "$INSTALL_DIR/.install.conf" > "$INSTALL_DIR/.install.conf.tmp" || true
-  printf 'ADMIN_EMAIL=%s\n' "$ADMIN_EMAIL" >> "$INSTALL_DIR/.install.conf.tmp"
-  mv "$INSTALL_DIR/.install.conf.tmp" "$INSTALL_DIR/.install.conf"
-  chmod 644 "$INSTALL_DIR/.install.conf"
-fi
+[ -n "$DB_PASSWORD" ] || DB_PASSWORD="$(gen_secret 24 | tr -dc 'A-Za-z0-9' | head -c 32)"
 
 # --- Ownership ------------------------------------------------------------------
 if [ "$MODE" = "system" ]; then
@@ -304,8 +355,38 @@ if [ "$MODE" = "system" ]; then
 fi
 
 # --- PostgreSQL cluster -----------------------------------------------------------
+repair_pg_conf() {
+  # Idempotently enforce the managed settings; operator lines are kept,
+  # stale managed values are replaced (last value wins in postgresql.conf,
+  # so strip ours and re-append).
+  _conf="$PGDATA/postgresql.conf"
+  [ -f "$_conf" ] || : > "$_conf"
+  grep -v -E '^(port|listen_addresses|unix_socket_directories)[[:space:]]*=' "$_conf" \
+    | grep -v '^# --- Eyeofhorus bundled PostgreSQL' > "$_conf.tmp.$$" || true
+  cat >> "$_conf.tmp.$$" <<EOF
+
+# --- Eyeofhorus bundled PostgreSQL (localhost only) ---
+port = $PG_PORT
+listen_addresses = '127.0.0.1'
+unix_socket_directories = '$RUN_DIR'
+EOF
+  mv "$_conf.tmp.$$" "$_conf"
+  _hba="$PGDATA/pg_hba.conf"
+  [ -f "$_hba" ] || : > "$_hba"
+  grep -q '^local[[:space:]]' "$_hba" || \
+    echo "local   all             all                                     trust" >> "$_hba"
+  grep -q '127\.0\.0\.1/32' "$_hba" || \
+    echo "host    all             all             127.0.0.1/32            scram-sha-256" >> "$_hba"
+  grep -q '::1/128' "$_hba" || \
+    echo "host    all             all             ::1/128                 scram-sha-256" >> "$_hba"
+  if [ "$MODE" = "system" ]; then
+    chown "$SERVICE_USER:$SERVICE_USER" "$_conf" "$_hba"
+  fi
+}
+
 if [ -d "$PGDATA/base" ]; then
   echo "Keeping existing PostgreSQL data in $PGDATA"
+  repair_pg_conf
 else
   echo "Initialising bundled PostgreSQL cluster in $PGDATA ..."
   mkdir -p "$PGDATA"
@@ -323,21 +404,7 @@ else
     --auth-host=scram-sha-256 --auth-local=trust \
     --pwfile="$PWFILE" -E UTF8 --locale=C
   rm -f "$PWFILE"
-  cat >> "$PGDATA/postgresql.conf" <<EOF
-
-# --- Eyeofhorus bundled PostgreSQL (localhost only) ---
-port = $PG_PORT
-listen_addresses = '127.0.0.1'
-unix_socket_directories = '$RUN_DIR'
-EOF
-  cat > "$PGDATA/pg_hba.conf" <<EOF
-# Eyeofhorus bundled PostgreSQL: localhost only, password auth over TCP.
-local   all             all                                     trust
-host    all             all             127.0.0.1/32            scram-sha-256
-host    all             all             ::1/128                 scram-sha-256
-EOF
-  [ "$MODE" = "system" ] && chown "$SERVICE_USER:$SERVICE_USER" \
-    "$PGDATA/postgresql.conf" "$PGDATA/pg_hba.conf"
+  repair_pg_conf
 fi
 
 # --- launchd daemons/agents ---------------------------------------------------------
@@ -437,48 +504,54 @@ as_service_user "$NODE_BIN" -e '
 ' "$CONFIG_FILE" "$INSTALL_DIR/app"
 
 # --- Start + verify -------------------------------------------------------------------
+setup_required() { # prints true/false/unknown
+  "$NODE_BIN" -e '
+    fetch(`http://127.0.0.1:${process.argv[1]}/api/auth/setup-status`)
+      .then(async r => { const j = await r.json(); console.log(j.setupRequired ? "true" : "false"); })
+      .catch(() => console.log("unknown"));
+  ' "$APP_PORT" 2>/dev/null || echo unknown
+}
+
+print_next_steps() {
+  case "$(setup_required)" in
+    true)
+      echo "  Next   : open the web UI and create the first administrator"
+      echo "           account there (email + password, click create)."
+      echo "           Do this now: whoever opens the unconfigured console"
+      echo "           first can claim that account, so do not expose it"
+      echo "           publicly before setup is complete."
+      ;;
+    false)
+      echo "  Next   : sign in with your existing administrator account."
+      echo "           (First-run setup is closed; the account was kept.)"
+      ;;
+    *)
+      echo "  Next   : open the web UI; if no administrator exists yet it"
+      echo "           shows first-run setup to create the first account."
+      echo "           Complete that immediately and do not expose the"
+      echo "           console publicly before setup: whoever opens an"
+      echo "           unconfigured console first can claim the account."
+      ;;
+  esac
+}
+
 if [ "$NO_START" = "1" ]; then
   "$INSTALL_DIR/bin/eyeofhorusctl" stop >/dev/null 2>&1 || true
   echo "Installed (not started). Start with: $INSTALL_DIR/bin/eyeofhorusctl start"
+  echo "Then open http://localhost:$APP_PORT and create the first administrator"
+  echo "account in the web UI if none exists yet. Do not expose the console"
+  echo "publicly before that setup is complete: whoever opens an unconfigured"
+  echo "console first can claim that account."
   exit 0
 fi
 
 "$INSTALL_DIR/bin/eyeofhorusctl" start
 
-# First boot succeeded: admin is seeded in the DB. Remove the plaintext seed
-# credentials from the config file (both must go; app requires both or neither).
-if [ "$NEED_ADMIN_SEED" = "1" ]; then
-  grep -v '^ADMIN_EMAIL=\|^ADMIN_PASSWORD=' "$CONFIG_FILE" > "$CONFIG_FILE.tmp" || true
-  mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
-  chmod 600 "$CONFIG_FILE"
-  [ "$MODE" = "system" ] && chown "$SERVICE_USER:$SERVICE_USER" "$CONFIG_FILE"
-  echo "Admin account seeded; removed seed credentials from $CONFIG_FILE"
-fi
-
-# Generated admin password: always leave a 600 first-run file so .pkg
-# installs (no terminal) are usable; delete it after first sign-in.
-FIRST_RUN_FILE=""
-if [ -n "$GENERATED_ADMIN_PASSWORD" ]; then
-  FIRST_RUN_FILE="$CONFIG_DIR/FIRST-RUN-ADMIN.txt"
-  umask 077
-  cat > "$FIRST_RUN_FILE" <<EOF
-Eyeofhorus first admin (generated at install; delete this file after sign-in)
-Web UI:   http://localhost:$APP_PORT
-Email:    $ADMIN_EMAIL
-Password: $GENERATED_ADMIN_PASSWORD
-EOF
-  chmod 600 "$FIRST_RUN_FILE"
-fi
-
 echo
 echo "Eyeofhorus is installed and running."
 echo "  Web UI : http://localhost:$APP_PORT"
-[ -n "$ADMIN_EMAIL" ] && echo "  Admin  : $ADMIN_EMAIL"
-if [ -n "$GENERATED_ADMIN_PASSWORD" ] && [ "$FROM_PKG" = "0" ]; then
-  echo "  Admin password (generated, shown once): $GENERATED_ADMIN_PASSWORD"
-fi
-[ -n "$FIRST_RUN_FILE" ] && echo "  First-run admin file (mode 600, delete after sign-in): $FIRST_RUN_FILE"
-echo "  Control: $INSTALL_DIR/bin/eyeofhorusctl {start|stop|restart|status|logs}"
+print_next_steps
+echo "  Control: $INSTALL_DIR/bin/eyeofhorusctl {start|stop|restart|status|health|logs|backup|restore|doctor}"
 echo "  Remove : $INSTALL_DIR/uninstall.sh"
 if [ "$USE_LAUNCHD" = "none" ]; then
   echo "  Note   : no launchd service; Eyeofhorus will not auto-start on boot."

@@ -160,6 +160,7 @@ file "$STAGE/service/EyeofhorusService.exe"
 
 echo "== Installer scripts =="
 cp "$SCRIPT_DIR/scripts/setup.ps1" "$SCRIPT_DIR/scripts/run-app.ps1" \
+   "$SCRIPT_DIR/scripts/eyeofhorusctl.ps1" \
    "$SCRIPT_DIR/scripts/ensure-db.js" "$STAGE/scripts/"
 cp "$SCRIPT_DIR/README.md" "$STAGE/README-WINDOWS.md"
 cat > "$STAGE/VERSION" <<EOF

@@ -14,11 +14,16 @@
     scram-sha-256, localhost only) on first run.
   - Registers PostgreSQL (pg_ctl register) and the app (WinSW) as
     auto-start Windows services, starts them, waits for /api/health.
-  - On first run the admin account is seeded from the
-    EYEOFHORUS_ADMIN_EMAIL / EYEOFHORUS_ADMIN_PASSWORD environment
-    variables (set by the installer wizard, never on a command line);
-    after the first healthy boot those lines are stripped from the
-    config file and the app service is restarted once without them.
+  - No admin account is asked for or seeded, and there is no install
+    token: when setup finishes, the operator opens the web UI and
+    creates the first administrator in the first-run setup screen
+    (open only while no admin exists, then closed permanently).
+    Whoever opens an unconfigured console first can claim that
+    account, so setup must be completed immediately and the console
+    must not be exposed publicly before then. Stale ADMIN_EMAIL /
+    ADMIN_PASSWORD seed lines from an older installer are stripped.
+  - Upgrade/repair keeps existing data, secrets and ports (the ports
+    in the existing config win unless -AppPort/-PgPort are given).
 
   Exit code 0 on success, 1 on failure (details in logs\install.log).
 #>
@@ -155,6 +160,29 @@ function Stop-ServiceIfExists([string]$Name) {
   }
 }
 
+function Get-ConfigValue([string]$Key) {
+  if (-not (Test-Path -LiteralPath $ConfigFile)) { return $null }
+  $m = Select-String -LiteralPath $ConfigFile -Pattern "^$Key=(.*)$" |
+    Select-Object -First 1
+  if ($m) { return $m.Matches[0].Groups[1].Value }
+  return $null
+}
+function Set-ConfigValue([string]$Key, [string]$Value) {
+  $kept = @()
+  if (Test-Path -LiteralPath $ConfigFile) {
+    $kept = @(Get-Content -LiteralPath $ConfigFile |
+      Where-Object { $_ -notmatch "^$Key=" })
+  }
+  Set-Content -LiteralPath $ConfigFile -Value ($kept + @("$Key=$Value")) -Encoding ASCII
+  Set-RestrictedAcl $ConfigFile
+}
+function Get-SetupRequired {
+  try {
+    $r = Invoke-RestMethod -Uri "http://127.0.0.1:$AppPort/api/auth/setup-status" -TimeoutSec 5
+    return [bool]$r.setupRequired
+  } catch { return $null }
+}
+
 try {
   foreach ($p in @($NodeExe, (Join-Path $PgBin 'postgres.exe'),
                    (Join-Path $PgBin 'initdb.exe'), $WinSwExe)) {
@@ -162,6 +190,19 @@ try {
   }
   New-Item -ItemType Directory -Force -Path $ConfigDir, $LogDir,
     (Join-Path $DataRoot 'data') | Out-Null
+  # Upgrade/repair keeps the existing ports unless explicitly overridden,
+  # so config, PostgreSQL and eyeofhorusctl.ps1 never disagree.
+  if (Test-Path -LiteralPath $ConfigFile) {
+    if (-not $PSBoundParameters.ContainsKey('AppPort')) {
+      $existingPort = Get-ConfigValue 'PORT'
+      if ($existingPort -match '^\d+$') { $AppPort = [int]$existingPort }
+    }
+    if (-not $PSBoundParameters.ContainsKey('PgPort')) {
+      $existingUrl = Get-ConfigValue 'DATABASE_URL'
+      if ($existingUrl -match '@127\.0\.0\.1:(\d+)/') { $PgPort = [int]$Matches[1] }
+    }
+  }
+  if ($AppPort -eq $PgPort) { throw '-AppPort and -PgPort must differ.' }
   Log "Eyeofhorus setup: install=$InstallDir data=$DataRoot appPort=$AppPort pgPort=$PgPort"
 
   # --- Service account -------------------------------------------------------
@@ -193,17 +234,49 @@ try {
   Set-RestrictedAcl $LogDir -Directory
   Set-RestrictedAcl (Join-Path $DataRoot 'data') -Directory
 
-  # --- Config + secrets (generated once, kept on upgrade) --------------------
+  # --- Config + secrets (generated once, kept + repaired on upgrade) -------
   $freshCluster = -not (Test-Path -LiteralPath (Join-Path $PgData 'base'))
   $dbPassword = $null
   if (Test-Path -LiteralPath $ConfigFile) {
     Log "Keeping existing config/secrets in $ConfigFile"
-    $m = Select-String -LiteralPath $ConfigFile `
-      -Pattern '^DATABASE_URL=postgres://eyeofhorus:([^@]+)@' | Select-Object -First 1
-    if ($m) { $dbPassword = $m.Matches[0].Groups[1].Value }
-  }
-  if (-not $dbPassword) { $dbPassword = New-AlnumSecret 32 }
-  if (-not (Test-Path -LiteralPath $ConfigFile)) {
+    # The installer never seeds an admin: drop stale seed lines left by an
+    # older installer. An existing admin lives in the database and is
+    # unaffected; with no admin yet, web UI first-run setup creates it.
+    $raw = @(Get-Content -LiteralPath $ConfigFile)
+    $kept = @($raw | Where-Object { $_ -notmatch '^ADMIN_(EMAIL|PASSWORD)=' })
+    if ($kept.Count -ne $raw.Count) {
+      Set-Content -LiteralPath $ConfigFile -Value $kept -Encoding ASCII
+      Log 'Removed stale ADMIN_EMAIL/ADMIN_PASSWORD seed lines from config'
+    }
+    Set-RestrictedAcl $ConfigFile
+    # Repair missing keys without touching operator values.
+    if (-not (Get-ConfigValue 'NODE_ENV')) { Set-ConfigValue 'NODE_ENV' 'production' }
+    if (-not (Get-ConfigValue 'JWT_SECRET')) {
+      Set-ConfigValue 'JWT_SECRET' (New-Secret 48)
+      Log 'Repaired config: generated missing JWT_SECRET'
+    }
+    $url = Get-ConfigValue 'DATABASE_URL'
+    if (-not $url) {
+      if (-not $freshCluster) {
+        throw "Config has no DATABASE_URL but a database cluster exists in $PgData. The database password cannot be recovered from the cluster; restore eyeofhorus.env from a backup (eyeofhorusctl.ps1 restore) and re-run."
+      }
+      $dbPassword = New-AlnumSecret 32
+      Set-ConfigValue 'DATABASE_URL' "postgres://eyeofhorus:$dbPassword@127.0.0.1:$PgPort/eyeofhorus"
+      Log 'Repaired config: generated DATABASE_URL for a fresh cluster'
+    } else {
+      if ($url -match '^postgres://eyeofhorus:([^@]+)@') { $dbPassword = $Matches[1] }
+      # Keep DATABASE_URL's port in step with an explicit -PgPort change.
+      if ($url -match '@127\.0\.0\.1:(\d+)/' -and [int]$Matches[1] -ne $PgPort) {
+        Set-ConfigValue 'DATABASE_URL' ($url -replace '@127\.0\.0\.1:\d+/', "@127.0.0.1:$PgPort/")
+        Log "Updated DATABASE_URL port to $PgPort"
+      }
+    }
+    if ((Get-ConfigValue 'PORT') -ne "$AppPort") { Set-ConfigValue 'PORT' "$AppPort" }
+  } else {
+    if (-not $freshCluster) {
+      throw "No config file, but a database cluster exists in $PgData. Refusing to invent new secrets that would not match the existing database. Restore eyeofhorus.env from a backup, or uninstall removing data and install fresh."
+    }
+    $dbPassword = New-AlnumSecret 32
     $lines = @(
       'NODE_ENV=production'
       "PORT=$AppPort"
@@ -212,25 +285,9 @@ try {
     )
     Set-Content -LiteralPath $ConfigFile -Value $lines -Encoding ASCII
     Log "Generated per-install DB password + JWT secret in $ConfigFile"
-  }
-  Set-RestrictedAcl $ConfigFile
-
-  # --- First admin seed (first cluster only) ---------------------------------
-  $seedAdmin = $false
-  if ($freshCluster) {
-    $adminEmail = $env:EYEOFHORUS_ADMIN_EMAIL
-    $adminPassword = $env:EYEOFHORUS_ADMIN_PASSWORD
-    if (-not $adminEmail -or -not $adminPassword) {
-      throw 'First install needs EYEOFHORUS_ADMIN_EMAIL / EYEOFHORUS_ADMIN_PASSWORD (installer wizard).'
-    }
-    $kept = @(Get-Content -LiteralPath $ConfigFile |
-      Where-Object { $_ -notmatch '^ADMIN_(EMAIL|PASSWORD)=' })
-    Set-Content -LiteralPath $ConfigFile -Encoding ASCII -Value (
-      $kept + @("ADMIN_EMAIL=$adminEmail", "ADMIN_PASSWORD=$adminPassword"))
     Set-RestrictedAcl $ConfigFile
-    $seedAdmin = $true
-    Log "Admin seed credentials staged for $adminEmail (removed after first boot)"
   }
+  if (-not $dbPassword) { $dbPassword = New-AlnumSecret 32 }
 
   # --- PostgreSQL cluster ------------------------------------------------------
   if ($freshCluster) {
@@ -274,6 +331,33 @@ log_rotation_size = 10MB
     Log 'PostgreSQL cluster initialised'
   } else {
     Log "Keeping existing PostgreSQL data in $PgData"
+    # Repair managed settings (e.g. after an explicit -PgPort change);
+    # operator lines are kept, stale managed values replaced.
+    $pgConf = Join-Path $PgData 'postgresql.conf'
+    if (Test-Path -LiteralPath $pgConf) {
+      $keptConf = @(Get-Content -LiteralPath $pgConf | Where-Object {
+        $_ -notmatch '^(port|listen_addresses)\s*=' -and
+        $_ -notmatch '^# --- Eyeofhorus bundled PostgreSQL'
+      })
+      Set-Content -LiteralPath $pgConf -Encoding ASCII -Value ($keptConf + @(
+        ''
+        '# --- Eyeofhorus bundled PostgreSQL (localhost only) ---'
+        "port = $PgPort"
+        "listen_addresses = '127.0.0.1'"
+      ))
+    }
+    $pgHba = Join-Path $PgData 'pg_hba.conf'
+    if (Test-Path -LiteralPath $pgHba) {
+      $hba = Get-Content -LiteralPath $pgHba -Raw
+      if ($hba -notmatch '127\.0\.0\.1/32') {
+        Add-Content -LiteralPath $pgHba -Encoding ASCII `
+          -Value 'host    all             all             127.0.0.1/32            scram-sha-256'
+      }
+      if ($hba -notmatch '::1/128') {
+        Add-Content -LiteralPath $pgHba -Encoding ASCII `
+          -Value 'host    all             all             ::1/128                 scram-sha-256'
+      }
+    }
   }
 
   # --- Services ----------------------------------------------------------------
@@ -342,22 +426,16 @@ log_rotation_size = 10MB
   }
   Log 'Eyeofhorus is healthy'
 
-  # First boot seeded the admin in the DB: strip the plaintext seed
-  # credentials and restart once so the running service no longer holds them.
-  if ($seedAdmin) {
-    $kept = @(Get-Content -LiteralPath $ConfigFile |
-      Where-Object { $_ -notmatch '^ADMIN_(EMAIL|PASSWORD)=' })
-    Set-Content -LiteralPath $ConfigFile -Value $kept -Encoding ASCII
-    Set-RestrictedAcl $ConfigFile
-    Log 'Admin account seeded; removed seed credentials from config, restarting app'
-    Restart-Service -Name $AppService -Force
-    if (-not (Wait-Health 120)) {
-      throw "Eyeofhorus did not become healthy after seed-credential removal; see $LogDir\app.log"
-    }
-    Log 'Eyeofhorus healthy after restart without seed credentials'
-  }
-
+  $setupRequired = Get-SetupRequired
   Log "Setup complete. Web UI: http://localhost:$AppPort"
+  if ($setupRequired -eq $true) {
+    Log 'Next: open the web UI and create the first administrator account there (email + password, click create).'
+    Log 'Do this now: whoever opens the unconfigured console first can claim that account, so do not expose it publicly before setup is complete.'
+  } elseif ($setupRequired -eq $false) {
+    Log 'Sign in with your existing administrator account (first-run setup is closed; the account was kept).'
+  } else {
+    Log 'Open the web UI; if no administrator exists yet it shows first-run setup to create the first account. Complete that immediately and do not expose the console publicly before setup.'
+  }
   exit 0
 } catch {
   Log "ERROR: $($_.Exception.Message)"

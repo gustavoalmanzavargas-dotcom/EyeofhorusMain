@@ -29,17 +29,26 @@ User install (no root, everything under one directory):
 ./install.sh --prefix ~/eyeofhorus
 ```
 
-The installer asks for the first admin email/password (or take them from
-`EYEOFHORUS_ADMIN_EMAIL` / `EYEOFHORUS_ADMIN_PASSWORD`; with
-`--non-interactive` and no password set, one is generated and printed once).
-It generates a per-install database password and JWT secret, initialises the
-bundled PostgreSQL cluster, starts everything, and prints the web UI URL
-(default <http://localhost:3000>).
+The installer does **not** ask for or seed an admin account, and there is
+no install token. It generates a per-install database password and JWT
+secret, initialises the bundled PostgreSQL cluster, starts everything,
+and prints the web UI URL (default <http://localhost:3000>). **Then open
+the web UI and create the first administrator account there** (email +
+password, click create, you are in). That first-run setup screen exists
+only while no admin account exists and closes permanently once the first
+admin is created. Complete it immediately: whoever opens an unconfigured
+console first can claim that account, so do not expose the console
+publicly before setup is done.
 
 Options: `--port N` (web UI, default 3000), `--pg-port N` (bundled
 PostgreSQL, default 55432, binds 127.0.0.1 only), `--no-start`,
-`--no-systemd`. Re-running the installer upgrades in place and keeps existing
-data and secrets.
+`--no-systemd`, `--no-backup`. Re-running the installer upgrades/repairs
+in place: existing data, config, secrets, admin account and ports are
+kept (ports change only with explicit `--port`/`--pg-port`), a cold
+pre-upgrade backup of data+config is taken first, program files are
+staged and swapped, and a failed upgrade rolls back to the previous
+program files and config. Stale `ADMIN_EMAIL`/`ADMIN_PASSWORD` seed
+lines from an older installer are removed from the config.
 
 ## Layout
 
@@ -50,17 +59,30 @@ data and secrets.
 | Config + secrets | `/etc/eyeofhorus/eyeofhorus.env` (mode 600) | `DIR/etc/eyeofhorus.env` (mode 600) |
 | Logs | `/var/log/eyeofhorus` | `DIR/logs` |
 
-Admin seed credentials are removed from the config file after first boot; the
-admin account lives in the database (argon2-hashed).
+The admin account lives in the database (argon2-hashed); no admin
+credentials are ever written to the config file by the installer.
+Backups (pre-upgrade and `eyeofhorusctl backup`) are cold snapshots in
+`data/backups/` (mode 600; they contain secrets, store them safely).
 
 ## Control
 
 ```bash
 /opt/eyeofhorus/bin/eyeofhorusctl status   # or DIR/bin/eyeofhorusctl
+/opt/eyeofhorus/bin/eyeofhorusctl health
 /opt/eyeofhorus/bin/eyeofhorusctl restart
-/opt/eyeofhorus/bin/eyeofhorusctl logs
+/opt/eyeofhorus/bin/eyeofhorusctl logs [app|postgres|all] [lines] [--follow]
+/opt/eyeofhorus/bin/eyeofhorusctl backup [output.tar.gz]
+/opt/eyeofhorus/bin/eyeofhorusctl restore <backup.tar.gz> [--yes]
+/opt/eyeofhorus/bin/eyeofhorusctl upgrade <extracted-bundle-dir>
+/opt/eyeofhorus/bin/eyeofhorusctl doctor
+/opt/eyeofhorus/bin/eyeofhorusctl version
 # systemd installs also: systemctl status eyeofhorus eyeofhorus-postgres
 ```
+
+`status` also reports whether first-run setup is still required.
+Backup/restore stop the services for a consistent cold snapshot and
+restart them if they were running; restore validates the archive first
+and keeps the previous data beside it for rollback.
 
 Without systemd (containers, WSL, prefix installs) services run directly and
 do not auto-start on boot — start them with `eyeofhorusctl start`.

@@ -37,21 +37,27 @@ sudo ./install.sh            # system install + launchd daemons
 # or, without admin:  ./install.sh --prefix ~/eyeofhorus
 ```
 
-The installer asks for the first admin email/password (or take them from
-`EYEOFHORUS_ADMIN_EMAIL` / `EYEOFHORUS_ADMIN_PASSWORD`; with
-`--non-interactive` and no password set, one is generated, printed once,
-and written to `FIRST-RUN-ADMIN.txt` mode 600 — delete it after sign-in).
-It creates a hidden `_eyeofhorus` service user, generates a per-install
-database password and JWT secret, initialises the bundled PostgreSQL
-cluster, installs launchd daemons (`com.eyeofhorus.postgres`,
-`com.eyeofhorus.console`, auto-start on boot, restart on failure), starts
-everything, and prints the web UI URL (default <http://localhost:3000>).
+The installer does **not** ask for or seed an admin account, and there is
+no install token. It creates a hidden `_eyeofhorus` service user,
+generates a per-install database password and JWT secret, initialises
+the bundled PostgreSQL cluster, installs launchd daemons
+(`com.eyeofhorus.postgres`, `com.eyeofhorus.console`, auto-start on boot,
+restart on failure), starts everything, and prints the web UI URL
+(default <http://localhost:3000>). **Then open the web UI and create the
+first administrator account there** (email + password, click create, you
+are in). That first-run setup screen exists only while no admin account
+exists and closes permanently once the first admin is created. Complete
+it immediately: whoever opens an unconfigured console first can claim
+that account, so do not expose the console publicly before setup is done.
 
 Options: `--port N` (web UI, default 3000), `--pg-port N` (bundled
 PostgreSQL, default 55432, binds 127.0.0.1 only), `--no-start`,
 `--no-launchd` (system mode without daemons), `--launch-agent` (prefix
-mode with per-user LaunchAgents). Re-running upgrades in place and keeps
-existing data and secrets.
+mode with per-user LaunchAgents). Re-running upgrades/repairs in place:
+existing data, config, secrets, admin account and ports are kept (ports
+change only with explicit `--port`/`--pg-port`), and stale
+`ADMIN_EMAIL`/`ADMIN_PASSWORD` seed lines from an older installer are
+removed from the config.
 
 If Gatekeeper blocks the downloaded binaries before the installer can
 clear quarantine, run once from Terminal:
@@ -64,11 +70,11 @@ xattr -dr com.apple.quarantine eyeofhorus-<version>-macos-arm64
 
 On a Mac, `installer/macos/build.sh` also produces
 `eyeofhorus-<version>-macos-<arch>.pkg` (pkgbuild + productbuild): double-
-click, approve the administrator prompt, and finish. There is no terminal
-prompt in a `.pkg` install, so the first admin is `admin@localhost` with a
-generated password in
-`/Library/Application Support/Eyeofhorus/etc/FIRST-RUN-ADMIN.txt`
-(mode 600; read it with `sudo cat`, sign in, then delete the file).
+click, approve the administrator prompt, and finish. No admin account is
+created by the package: when it finishes, open <http://localhost:3000>
+and create the first administrator in the web UI first-run setup,
+immediately — whoever opens an unconfigured console first can claim
+that account, so do not expose it publicly before setup is complete.
 The tarball also carries the pkg scripts + `Distribution.xml` under `pkg/` for inspection.
 
 ## Layout
@@ -81,19 +87,30 @@ The tarball also carries the pkg scripts + `Distribution.xml` under `pkg/` for i
 | Logs | `/Library/Logs/Eyeofhorus` | `DIR/logs` |
 | Services | `/Library/LaunchDaemons/com.eyeofhorus.*.plist` | none (or `~/Library/LaunchAgents` with `--launch-agent`) |
 
-Admin seed credentials are removed from the config file after first boot;
-the admin account lives in the database (argon2-hashed). Secrets never go
-into the launchd plists (world-readable) — the console daemon runs a
-launcher script that sources the mode-600 config.
+The admin account lives in the database (argon2-hashed); no admin
+credentials are ever written to the config file by the installer.
+Secrets never go into the launchd plists (world-readable) — the console
+daemon runs a launcher script that sources the mode-600 config.
 
 ## Control
 
 ```bash
 sudo /Library/Eyeofhorus/bin/eyeofhorusctl status
+sudo /Library/Eyeofhorus/bin/eyeofhorusctl health
 sudo /Library/Eyeofhorus/bin/eyeofhorusctl restart
-sudo /Library/Eyeofhorus/bin/eyeofhorusctl logs
+sudo /Library/Eyeofhorus/bin/eyeofhorusctl logs [app|postgres|all] [lines] [--follow]
+sudo /Library/Eyeofhorus/bin/eyeofhorusctl backup [output.tar.gz]
+sudo /Library/Eyeofhorus/bin/eyeofhorusctl restore <backup.tar.gz> [--yes]
+sudo /Library/Eyeofhorus/bin/eyeofhorusctl upgrade <extracted-bundle-dir>
+sudo /Library/Eyeofhorus/bin/eyeofhorusctl doctor
+sudo /Library/Eyeofhorus/bin/eyeofhorusctl version
 # launchd directly: sudo launchctl print system/com.eyeofhorus.console
 ```
+
+`status` also reports whether first-run setup is still required.
+Backup/restore are cold snapshots (same archive format as Linux; mode
+600, contain secrets) that stop the services and restart them if they
+were running.
 
 Prefix installs: `DIR/bin/eyeofhorusctl …` (no sudo). Without launchd,
 services run directly and do not auto-start on boot.
