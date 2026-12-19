@@ -42,6 +42,10 @@ export interface AgentChannelContext {
   // server.ts collections (persisted via snapshotState).
   getFimEvents?: () => any[];
   getFootholds?: () => any[];
+  // Phase 8A: approved security exceptions apply to agent-channel alerts
+  // exactly as to ingest alerts. server.ts supplies the matcher (counter
+  // + audit recorded there); true = suppress this alert (do not store).
+  exceptionSuppressesAlert?: (alert: any) => boolean;
 }
 
 const OFFLINE_AFTER_MS = Math.max(15, Number(process.env.AGENT_OFFLINE_AFTER_SEC || 90)) * 1000;
@@ -128,15 +132,25 @@ export function enrichAgent(ctx: AgentChannelContext, agent: any): any {
     signatureStale: !sigUpdated || Date.now() - Date.parse(sigUpdated) > SIGNATURE_STALE_MS,
   };
 }
-function pushAlert(ctx: AgentChannelContext, alert: any) {
-  ctx.getAlerts().unshift({
+// Returns true when the alert was stored, false when an approved
+// security exception suppressed it (Phase 8A: agent-channel alerts are
+// exception-checked like ingest alerts; the suppression counter/audit
+// are recorded by the server.ts matcher). Callers that also open a case
+// or auto-isolate must key off this so a suppressed detection does not
+// still page a human through the side door.
+function pushAlert(ctx: AgentChannelContext, alert: any): boolean {
+  const candidate = {
     id: `al-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     ...alertStamp(),
     technique: '', tactic: '', level: 3, ruleId: '', rule: '',
     ...alert,
+    instanceId: alert.instanceId || 'default',
     agent: alert.agentName || alert.agent || '',
     Mitre: alert.technique || alert.Mitre || '',
-  });
+  };
+  if (ctx.exceptionSuppressesAlert?.(candidate)) return false;
+  ctx.getAlerts().unshift(candidate);
+  return true;
 }
 function pushCase(ctx: AgentChannelContext, title: string, description: string, agent: any, severity = 'High') {
   ctx.getCases().unshift({
@@ -149,11 +163,12 @@ function pushCase(ctx: AgentChannelContext, title: string, description: string, 
 }
 export function handleDetections(ctx: AgentChannelContext, agent: any, detections: any[], source: string) {
   let created = 0;
+  const alerted: any[] = [];
   for (const d of detections || []) {
     const dupe = ctx.getAlerts().some((a) =>
       a.agentId === agent.id && a.sha256 && d.sha256 && a.sha256 === d.sha256 && a.filePath === d.path);
     if (dupe) continue;
-    pushAlert(ctx, {
+    const stored = pushAlert(ctx, {
       agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
       tactic: 'Malware Detection',
       description: `Malware detected on "${agent.name}": ${d.signature} (${d.engine}) at ${d.path}${d.sha256 ? ` sha256=${d.sha256}` : ''}`,
@@ -162,6 +177,12 @@ export function handleDetections(ctx: AgentChannelContext, agent: any, detection
       filePath: d.path, sha256: d.sha256 || '', signature: d.signature, engine: d.engine,
       ...(Array.isArray(d.features) ? { features: d.features } : {}),
     });
+    // Excepted detection (approved trusted hash/path/host/...): no alert,
+    // no case, no auto-isolate, no malware training sample -- the scan
+    // result itself remains the record, and the exception counter/audit
+    // recorded the suppression.
+    if (!stored) continue;
+    alerted.push(d);
     // Real labeled training sample for the neural engine: measured file
     // features only (no file content). EICAR is a test file, never training.
     if (Array.isArray(d.features) && d.sha256 &&
@@ -181,7 +202,7 @@ export function handleDetections(ctx: AgentChannelContext, agent: any, detection
   // rules (no nft/pf/netsh, unprivileged), the command fails visibly and
   // the host is NOT marked isolated.
   const policy = getAutoIsolatePolicySync();
-  const qualifying = (detections || []).filter((d: any) =>
+  const qualifying = alerted.filter((d: any) =>
     d.severity === 'critical' || (policy.minSeverity === 'high' && d.severity === 'high'));
   if (created > 0 && policy.enabled && qualifying.length && !agent.isolated && !agent.autoIsolatePending) {
     const cmd = queueCommand(ctx, agent, 'isolate',
@@ -199,7 +220,7 @@ export function handleDetections(ctx: AgentChannelContext, agent: any, detection
   if (created > 0) {
     pushCase(ctx,
       `Malware detection on ${agent.name}`,
-      `${created} detection(s) via ${source}: ${(detections || []).map((d) => `${d.signature} at ${d.path}`).join('; ').slice(0, 1000)}`,
+      `${created} detection(s) via ${source}: ${alerted.map((d) => `${d.signature} at ${d.path}`).join('; ').slice(0, 1000)}`,
       agent, 'Critical');
   }
   return created;
@@ -334,8 +355,7 @@ export function ingestPersistence(ctx: AgentChannelContext, agent: any, result: 
     if (existing) Object.assign(existing, record);
     else store.unshift(record);
     if (record.status === 'Suspicious' && existing?.status !== 'Suspicious') {
-      alerts++;
-      pushAlert(ctx, {
+      const stored = pushAlert(ctx, {
         agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default',
         tactic: 'Persistence', technique: 'T1547 Boot or Logon Autostart Execution',
         description: `Suspicious persistence foothold on "${agent.name}" (score ${record.threatScore}: ` +
@@ -343,9 +363,14 @@ export function ingestPersistence(ctx: AgentChannelContext, agent: any, result: 
         level: 12, ruleId: '90500', rule: 'Suspicious Persistence Foothold',
         filePath: record.executablePath,
       });
-      pushCase(ctx, `Suspicious persistence foothold on ${agent.name}`,
-        `${record.mechanism} at ${record.location}: ${record.command} (score ${record.threatScore})`,
-        agent, 'High');
+      // Excepted foothold: record stays in the foothold inventory, but
+      // no alert/case (suppression counted + audited on the exception).
+      if (stored) {
+        alerts++;
+        pushCase(ctx, `Suspicious persistence foothold on ${agent.name}`,
+          `${record.mechanism} at ${record.location}: ${record.command} (score ${record.threatScore})`,
+          agent, 'High');
+      }
     }
   }
   for (const x of store) {
@@ -959,7 +984,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       { isolate: isolateIt }, req.body?.waitSec ?? 30, req.auth?.email || '');
     if (cmd.status === 'completed') {
       pushAlert(ctx, {
-        agentId: agent.id, agentName: agent.name, tactic: 'XDR Active Response',
+        agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'XDR Active Response',
         description: isolateIt
           ? `Endpoint "${agent.name}" isolated via agent firewall rules (${cmd.result?.via || 'agent'}); console channel kept open.`
           : `Isolation released on "${agent.name}".`,
@@ -988,7 +1013,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       }
       const cmd = await queueAndWait(ctx, agent, 'block_ip', { ip: target }, req.body?.waitSec ?? 20, req.auth?.email || '');
       pushAlert(ctx, {
-        agentId: agent.id, agentName: agent.name, tactic: 'XDR Active Response',
+        agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'XDR Active Response',
         description: cmd.status === 'completed'
           ? `IP '${target}' blocked on endpoint "${agent.name}" (${cmd.result?.via}) and added to the server blacklist.`
           : `IP '${target}' added to the server blacklist; endpoint block ${cmd.status}${cmd.error ? `: ${cmd.error}` : ''}.`,
@@ -1016,7 +1041,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const cmd = await queueAndWait(ctx, agent, type, params, req.body?.waitSec ?? 30, req.auth?.email || '');
     if (cmd.status === 'completed') {
       pushAlert(ctx, {
-        agentId: agent.id, agentName: agent.name, tactic: 'XDR Active Response',
+        agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'XDR Active Response',
         description: `XDR action ${action}${target ? ` on '${target}'` : ''} executed on "${agent.name}".`,
         level: 10, ruleId: '90310', rule: `XDR Action ${action}`,
       });
@@ -1074,7 +1099,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       agent.pendingRemoval = true;
       const cmd = queueCommand(ctx, agent, 'uninstall', {}, req.auth?.email || '');
       pushAlert(ctx, {
-        agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+        agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
         description: `Console-initiated uninstall sent to "${agent.name}"; device will be removed when the agent acks.`,
         level: 7, ruleId: '80120', rule: 'Console Device Removal Initiated',
       });
@@ -1093,7 +1118,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
     delete ctx.getInventories()[agent.id];
     pushAlert(ctx, {
-      agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+      agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
       description: `Device "${agent.name}" removed from the console${force ? ' (record-only force removal; daemon may still be on the host)' : ''}.`,
       level: 7, ruleId: '80121', rule: 'Console Device Removed',
     });
@@ -1290,7 +1315,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       }
       if (cmd.type === 'uninstall') {
         pushAlert(ctx, {
-          agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+          agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
           description: `Agent "${agent.name}" acked console uninstall and is removing itself; device removed from console.`,
           level: 7, ruleId: '80122', rule: 'Console Uninstall Completed',
         });
@@ -1327,12 +1352,12 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const agent = findAgent(ctx, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     if (!requireAgentSelf(req, res, agent)) return;
-    pushAlert(ctx, {
-      agentId: agent.id, agentName: agent.name, tactic: 'Tamper Protection',
+    const tamperAlertStored = pushAlert(ctx, {
+      agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Tamper Protection',
       description: `Tamper attempt on "${agent.name}": ${req.body?.kind || 'unknown'} — ${req.body?.detail || 'no detail'} (reported ${req.body?.at || nowIso()}).`,
       level: 14, ruleId: '80130', rule: 'Agent Tamper Attempt Blocked',
     });
-    pushCase(ctx, `Agent tamper attempt on ${agent.name}`,
+    if (tamperAlertStored) pushCase(ctx, `Agent tamper attempt on ${agent.name}`,
       `${req.body?.kind || 'tamper'}: ${req.body?.detail || ''}`, agent, 'Critical');
     ctx.saveState();
     return res.status(201).json({ success: true });
@@ -1353,7 +1378,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       used: false, issuedBy: req.auth?.email || '', issuedAt: nowIso(),
     });
     pushAlert(ctx, {
-      agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+      agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
       description: `One-time local-uninstall unlock token issued for "${agent.name}" by ${req.auth?.email || 'operator'} (expires in ${ttlMinutes} minutes).`,
       level: 7, ruleId: '80123', rule: 'Agent Unlock Token Issued',
     });
@@ -1373,7 +1398,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       return res.json({ valid: false });
     record.used = true;
     pushAlert(ctx, {
-      agentId: agent.id, agentName: agent.name, tactic: 'Agent Management',
+      agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
       description: `Unlock token redeemed for local uninstall of "${agent.name}".`,
       level: 7, ruleId: '80124', rule: 'Agent Unlock Token Redeemed',
     });

@@ -1,4 +1,4 @@
-// Security-exception enforcement (Phase 7D-A).
+// Security-exception enforcement (Phase 7D-A, completed Phase 8A).
 //
 // An exception is a time-bound, approved risk acceptance that suppresses
 // SIEM alerts for events matching ALL of its stated conditions. Lifecycle:
@@ -141,16 +141,58 @@ export function exceptionHasRuleCondition(exc: any): boolean {
 }
 
 /** True when the record is Active and `atMs` is inside its validity
- *  window. Legacy Active records without an expiration (created before
- *  the approval workflow) stay enforceable until revoked/edited; every
- *  new request must carry an expiration (enforced at validation). */
+ *  window. A parseable expiration is mandatory for enforcement. */
 export function exceptionActiveAt(exc: any, atMs: number): boolean {
   if (!/^active$/i.test(String(exc?.status || ''))) return false;
-  const from = parseExceptionTime(exc?.validFrom || exc?.startsAt, 'validFrom');
-  if (Number.isFinite(from) && atMs < from) return false;
+  // Phase 8A: no silent grandfathering. An Active record without a
+  // parseable expiration (legacy, pre-workflow) suppresses nothing, even
+  // before the migration sweep flips it to Expired; same for an
+  // unparseable validFrom. Every enforceable exception is time-bound.
   const until = parseExceptionTime(exc?.expiration, 'expiration');
-  if (Number.isFinite(until) && atMs > until) return false;
+  if (!Number.isFinite(until) || atMs > until) return false;
+  const fromRaw = exc?.validFrom || exc?.startsAt;
+  if (fromRaw) {
+    const from = parseExceptionTime(fromRaw, 'validFrom');
+    if (!Number.isFinite(from) || atMs < from) return false;
+  }
   return true;
+}
+
+/** Why an Active/Pending record is a legacy record the migration sweep
+ *  must expire instead of grandfathering, or null when it conforms to
+ *  the current governance rules (parseable expiration at most 366 days
+ *  out, parseable validFrom before expiration). New requests can never
+ *  produce these states (validateExceptionInput), so a hit here is a
+ *  pre-workflow or hand-edited record. */
+export function legacyExceptionReason(exc: any, nowMs = Date.now()): string | null {
+  if (!/^(active|pending approval)$/i.test(String(exc?.status || ''))) return null;
+  const until = parseExceptionTime(exc?.expiration, 'expiration');
+  if (!Number.isFinite(until))
+    return String(exc?.expiration || '').trim()
+      ? 'invalid-expiration' : 'no-expiration';
+  if (until - nowMs > MAX_DURATION_MS) return 'expiration-beyond-366-days';
+  const fromRaw = exc?.validFrom || exc?.startsAt;
+  if (fromRaw) {
+    const from = parseExceptionTime(fromRaw, 'validFrom');
+    if (!Number.isFinite(from)) return 'invalid-validFrom';
+    if (from >= until) return 'invalid-window';
+  }
+  return null;
+}
+
+/** Separation of duties (Phase 8A): the requester (or last editor, who
+ *  becomes the requester of the re-approval) cannot approve their own
+ *  exception. Compared by account id when recorded, else by email
+ *  (legacy records carry email only). A record with no recorded
+ *  requester cannot match, so a legacy Pending request with a valid
+ *  expiration can still be approved -- by an admin who is then recorded
+ *  as approver. */
+export function isSelfApproval(exc: any, approverEmail: any, approverId?: any): boolean {
+  if (approverId && exc?.requestedById &&
+      String(approverId) === String(exc.requestedById)) return true;
+  const approver = String(approverEmail || '').trim().toLowerCase();
+  const requester = String(exc?.requestedBy || '').trim().toLowerCase();
+  return !!approver && !!requester && approver === requester;
 }
 
 /** Does this exception suppress this event (optionally for a specific
@@ -262,11 +304,19 @@ export function expireSecurityExceptions(list: any[], nowMs = Date.now()): any[]
   const newly: any[] = [];
   for (const exc of list || []) {
     if (!/^(active|pending approval)$/i.test(String(exc?.status || ''))) continue;
+    // Legacy migration (Phase 8A): Active/Pending records that do not
+    // conform to current governance (no/invalid expiration, expiration
+    // more than 366 days out, invalid window) are expired by the sweep
+    // with the reason recorded -- never silently grandfathered. Renewal
+    // is an edit (full validation) plus approval by a different admin.
+    const legacy = legacyExceptionReason(exc, nowMs);
     const until = parseExceptionTime(exc?.expiration, 'expiration');
-    if (!Number.isFinite(until) || until > nowMs) continue;
+    if (!legacy && (!Number.isFinite(until) || until > nowMs)) continue;
     exc.expiredFromStatus = exc.status;
     exc.status = 'Expired';
     exc.expiredAt = new Date(nowMs).toISOString();
+    exc.expiredReason = legacy || 'expiration-passed';
+    if (legacy) exc.legacyMigration = { reason: legacy, at: exc.expiredAt };
     newly.push(exc);
   }
   return newly;

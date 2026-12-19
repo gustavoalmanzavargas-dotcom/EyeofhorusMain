@@ -79,7 +79,7 @@ export const HorusSuppressionView: React.FC = () => {
       });
       setIsAddModalOpen(false);
       setNewExc({ title: '', scope: 'Trusted Hash', targetValue: '', reason: '', expiration: defaultExpiration(), validFrom: '', host: '', user: '', sourceIp: '', ruleId: '' });
-      setNotification(t('Exception requested. It suppresses nothing until an administrator approves it; approved exceptions apply in the ingestion pipeline until expiration.'));
+      setNotification(t('Exception requested. It suppresses nothing until a different administrator approves it; approved exceptions apply to ingestion, agent and SOAR alerts until expiration.'));
       loadAll();
       setTimeout(() => setNotification(null), 5000);
     } catch (e: any) {
@@ -95,7 +95,7 @@ export const HorusSuppressionView: React.FC = () => {
       else if (action === 'revoke') await api.revokeSecurityException(exc.id);
       else await api.deleteSecurityException(exc.id);
       setNotification(action === 'approve'
-        ? t('Exception approved and now enforced in the ingestion pipeline until expiration.')
+        ? t('Exception approved and now enforced for ingestion, agent and SOAR alerts until expiration.')
         : action === 'reject' ? t('Exception request rejected. It was never enforced.')
         : action === 'revoke' ? t('Exception revoked. Matching events alert again.')
         : t('Exception deleted.'));
@@ -265,7 +265,8 @@ export const HorusSuppressionView: React.FC = () => {
                     </td>
                     <td className="py-3 px-4 font-mono text-[11px] text-amber-500">
                       {exc.validFrom && <div>{t('from')} {new Date(exc.validFrom).toLocaleString()}</div>}
-                      {exc.expiration ? new Date(exc.expiration).toLocaleString() : exc.expiration}
+                      {exc.expiration ? new Date(exc.expiration).toLocaleString() : t('No expiration (legacy)')}
+                      {(exc as any).legacyMigration && <div className="text-red-400">{t('Legacy record expired by migration policy')}</div>}
                     </td>
                     <td className="py-3 px-4">
                       <span className={`px-2.5 py-1 rounded-full font-bold text-[10px] ${
@@ -518,7 +519,7 @@ export const HorusSuppressionView: React.FC = () => {
             <div className="space-y-4 text-xs">
               {excError && <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-xl font-semibold text-red-800 dark:text-red-200">{excError}</div>}
               <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl font-semibold text-amber-800 dark:text-amber-200">
-                {t('Requests suppress nothing until an administrator approves them. Approved exceptions are enforced in the ingestion pipeline until expiration, then expire automatically with an alert.')}
+                {t('Requests suppress nothing until a different administrator approves them (separation of duties). Approved exceptions are enforced for ingestion, agent and SOAR alerts until expiration, then expire automatically with an alert. Legacy records without a valid expiration are expired by migration policy, never grandfathered.')}
               </div>
               <div>
                 <label className="block font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Exception Title')} *</label>

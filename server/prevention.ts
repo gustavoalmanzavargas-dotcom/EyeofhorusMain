@@ -291,6 +291,11 @@ export async function ingestPreventionEvents(agent: any, rawEvents: any[], postu
         id: ev.id, instanceId: ev.instanceId, agentId: ev.agentId,
         agentName: ev.agentName, host: { name: ev.agentName },
         user: { name: ev.process?.user || '' },
+        // Real reported process/file so security-exception conditions
+        // (process/path) match prevention alerts as they do ingest.
+        process: ev.process?.name ? { name: ev.process.name } : undefined,
+        file: ev.files?.[0] ? { path: ev.files[0], hash: '' } : undefined,
+        timestamp: ev.at || ev.receivedAt,
         message: `BEHAVIORAL PREVENTION [severity ${ev.severity}/10, ${ev.disposition}] on "${ev.agentName}": ${meta.rule}. ${ev.detail}` +
           `${lineage ? ` Lineage: ${lineage}.` : ''}${actionText}`,
         level: severityToSocLevel(ev.severity),
@@ -299,6 +304,7 @@ export async function ingestPreventionEvents(agent: any, rawEvents: any[], postu
            technique: meta.technique, tactic: meta.tactic });
       ev.alertId = out?.alert?.id || null;
       ev.caseId = out?.alert?.caseId || null;
+      ev.suppressedByExceptionId = out?.suppressed ? (out.exceptionId || null) : null;
     } catch (e: any) {
       ev.alertError = String(e?.message || e);
     }
@@ -488,6 +494,7 @@ export function registerPreventionRoutes(app: any, context: PreventionContext) {
     const out = await ingestPreventionEvents(agent, events, req.body?.posture);
     res.status(201).json({ success: true, recorded: out.recorded.length, deduped: out.deduped,
       events: out.recorded.map((e) => ({ id: e.id, kind: e.kind, severity: e.severity,
-        disposition: e.disposition, alertId: e.alertId || null, caseId: e.caseId || null })) });
+        disposition: e.disposition, alertId: e.alertId || null, caseId: e.caseId || null,
+        suppressedByExceptionId: e.suppressedByExceptionId || null })) });
   });
 }
