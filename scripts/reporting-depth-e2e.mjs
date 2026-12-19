@@ -225,9 +225,24 @@ function pdfText(buf) {
     retry.status === 200 && retry.json.delivery.ok === true && retry.json.pendingDelivery === null,
     retry.text.slice(0, 300));
   check('retry delivered same report id', retry.json.reportId === run1.json.report.id);
-  check('email actually received with report content',
-    smtp.messages.length === 1 && smtp.messages[0].includes('Scheduled Client')
-    && smtp.messages[0].includes('Data completeness'), smtp.messages[0]?.slice(0, 200));
+  // Phase 11A: the email is multipart/mixed -- decode the base64 text
+  // part for the markdown and verify the PDF attachment part exists.
+  const mimeBoundary = /boundary="([^"]+)"/.exec(smtp.messages[0] || '')?.[1];
+  const mimeParts = mimeBoundary
+    ? smtp.messages[0].split(`--${mimeBoundary}`).slice(1, -1) : [];
+  const textPart = mimeParts
+    .filter((part) => /Content-Type: text\/plain/.test(part))
+    .map((part) => Buffer.from(part.split('\n\n').slice(1).join('\n\n')
+      .replace(/\s+/g, ''), 'base64').toString('utf8')).join('\n');
+  const pdfPart = mimeParts.find((part) => /Content-Disposition: attachment/.test(part));
+  const pdfBytes = pdfPart ? Buffer.from(
+    pdfPart.split('\n\n').slice(1).join('\n\n').replace(/\s+/g, ''), 'base64') : null;
+  check('email actually received with report content + PDF attachment',
+    smtp.messages.length === 1 && textPart.includes('Scheduled Client')
+    && textPart.includes('Data completeness')
+    && pdfBytes?.toString('latin1').startsWith('%PDF-')
+    && /application\/pdf/.test(pdfPart || ''),
+    smtp.messages[0]?.slice(0, 200));
   const list2 = await req('GET', '/api/additions/reports', { token: admin });
   const sc2 = list2.json.schedules.find((x) => x.id === sid);
   check('pending cleared + history kept after success',
