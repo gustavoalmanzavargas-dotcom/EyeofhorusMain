@@ -294,7 +294,7 @@ export function installHardening(app: Express): void {
   // Credential endpoints get a much tighter budget than the general API
   // (the login handler additionally limits per IP+email).
   app.use(
-    ['/api/auth/login', '/api/auth/register'],
+    ['/api/auth/login', '/api/auth/register', '/api/auth/setup'],
     rateLimit({ windowMs, max: intEnv('RATE_LIMIT_AUTH_MAX', 30) })
   );
   app.use(

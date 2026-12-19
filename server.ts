@@ -49,6 +49,10 @@ import {
   issueToken,
   verifyToken,
   seedAdminFromEnv,
+  countAdmins,
+  createFirstAdmin,
+  validateSetupPassword,
+  setupPasswordMinLength,
   listAuthUsers,
   updateAuthUser,
   deleteAuthUser,
@@ -1958,6 +1962,11 @@ async function startServer() {
   app.use('/api', async (req: any, res: any, next: any) => {
     if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready' || req.path === '/branding')) return next();
     if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
+    // First-run setup: status + create-first-admin authenticate by the
+    // zero-admins gate itself (server/auth.ts createFirstAdmin); both
+    // close permanently once any admin exists.
+    if (req.method === 'GET' && req.path === '/auth/setup-status') return next();
+    if (req.method === 'POST' && req.path === '/auth/setup') return next();
     // OIDC SSO: status/start/callback/exchange authenticate via the IdP
     // flow itself (state+nonce+PKCE, JWKS-verified ID token) in server/oidc.ts.
     if (req.path.startsWith('/auth/oidc/')) return next();
@@ -2359,6 +2368,80 @@ async function startServer() {
     entry.count += 1;
     return entry.count > 20;
   }
+
+  // --- First-run setup (web console) ---
+  // When no admin exists yet (fresh install without installer seeding),
+  // the console shows a setup screen instead of sign-in. Setup creates
+  // the first admin and signs them straight in; the moment any admin
+  // exists the endpoint refuses and never reopens. Attempts are
+  // rate-limited per IP and every outcome is audit-logged.
+  const setupAttempts = new Map<string, { count: number; resetAt: number }>();
+  function setupRateLimited(ip: string): boolean {
+    const now = Date.now();
+    const entry = setupAttempts.get(ip);
+    if (!entry || entry.resetAt < now) {
+      setupAttempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+      return false;
+    }
+    entry.count += 1;
+    return entry.count > 10;
+  }
+
+  app.get('/api/auth/setup-status', async (req, res) => {
+    res.json({
+      setupRequired: (await countAdmins()) === 0,
+      passwordMinLength: setupPasswordMinLength(getPasswordMinLength()),
+    });
+  });
+
+  app.post('/api/auth/setup', async (req: any, res) => {
+    if (setupRateLimited(String(req.ip || 'unknown'))) {
+      return res.status(429).json({ error: 'Too many setup attempts. Please wait a moment and try again.' });
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const name = String(req.body?.name || '').trim().slice(0, 120);
+    if ((await countAdmins()) > 0) {
+      audit(req, 'auth.setup.refused', email || '(no email)');
+      return res.status(409).json({
+        error: 'Setup is already complete. Sign in with your administrator account.',
+        setupRequired: false,
+      });
+    }
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    // An operator allowlist, when configured, still applies: creating an
+    // admin who could never sign in would lock the console permanently.
+    if (ALLOWED_USER_EMAILS.length && !ALLOWED_USER_EMAILS.includes(email)) {
+      audit(req, 'auth.setup.refused', `${email} (not on operator allowlist)`);
+      return res.status(403).json({
+        error: 'This email is not on the operator allowlist (ALLOWED_USER_EMAILS). Use an allowlisted email for the first administrator.',
+      });
+    }
+    const passwordError = validateSetupPassword(email, password, getPasswordMinLength());
+    if (passwordError) {
+      return res.status(400).json({ error: passwordError });
+    }
+    const account = await createFirstAdmin({ email, password, name: name || undefined });
+    if (!account) {
+      // Lost a race with a concurrent setup, or the email already
+      // belongs to a non-admin account (setup never promotes one).
+      audit(req, 'auth.setup.refused', email);
+      return res.status(409).json({
+        error: 'Setup is already complete. Sign in with your administrator account.',
+        setupRequired: false,
+      });
+    }
+    ensureDirectoryUser(account, 'r1');
+    req.auth = { email: account.email, role: 'admin' };
+    audit(req, 'auth.setup.create-admin', account.email);
+    const token = await issueToken(account);
+    res.status(201).json({
+      token,
+      user: { email: account.email, name: account.name, uid: account.id, role: 'admin', instanceIds: account.instanceIds || ['default'], mfaEnabled: false },
+    });
+  });
 
   app.post('/api/auth/login', async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();

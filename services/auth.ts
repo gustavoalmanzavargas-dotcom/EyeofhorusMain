@@ -57,6 +57,31 @@ export async function login(email: string, password: string): Promise<OperatorUs
   return data.user;
 }
 
+/** First-run setup: required only while no admin account exists yet
+ *  (fresh install without installer seeding). Any failure means the
+ *  normal sign-in screen -- setup never blocks an existing console. */
+export async function fetchSetupStatus(): Promise<{ setupRequired: boolean; passwordMinLength: number }> {
+  try {
+    const res = await fetch('/api/auth/setup-status');
+    if (!res.ok) return { setupRequired: false, passwordMinLength: 12 };
+    const data = await res.json();
+    return {
+      setupRequired: !!data?.setupRequired,
+      passwordMinLength: Number(data?.passwordMinLength) || 12,
+    };
+  } catch {
+    return { setupRequired: false, passwordMinLength: 12 };
+  }
+}
+
+/** Create the first administrator and sign straight in. The server
+ *  refuses once any admin exists. */
+export async function setupFirstAdmin(email: string, password: string, name?: string): Promise<OperatorUser> {
+  const data = await authRequest('/api/auth/setup', { email, password, name });
+  storeSession(data.token, data.user);
+  return data.user;
+}
+
 export async function register(email: string, password: string, name?: string): Promise<OperatorUser> {
   const data = await authRequest('/api/auth/register', { email, password, name });
   storeSession(data.token, data.user);

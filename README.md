@@ -181,7 +181,17 @@ docker compose --profile mysql up -d mysql
 ### First-run admin
 
 Operator accounts are local (email + argon2-hashed password in the
-database). Create the first admin either way:
+database). Create the first admin any of these ways:
+
+**Option 0: web console (no secrets to prepare).** Start the server
+without `ADMIN_EMAIL`/`ADMIN_PASSWORD`, open the console, and it shows
+a first-run setup screen: enter the administrator email and a strong
+password (12+ characters, at least three of lowercase/uppercase/
+numbers/symbols), click **Create Administrator & Sign In**, and you are
+in. Setup is open only while no admin exists, is rate-limited and
+audit-logged, and closes permanently the moment the first admin is
+created. The installers seed an admin for you, so an installed console
+goes straight to sign-in and never shows this screen.
 
 ```bash
 # Option 1: seed from environment on boot
@@ -406,7 +416,7 @@ Scale/load numbers, the load harness, scheduled reporting
 | `JWT_SECRET` | **yes** (32+ chars) | Session signing secret (`AUTH_SECRET` alias) |
 | `DATABASE_URL` | **yes** (or `DB_CLIENT`+`DB_*`) | PostgreSQL/SQL Server/MySQL/SQLite connection |
 | `DB_SSL`, `DB_SSL_REJECT_UNAUTHORIZED`, `DB_TRUST_SERVER_CERTIFICATE`, `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` | no | Database TLS options |
-| `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | first boot (or `create-admin` CLI) | Seed the first admin |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | first boot (or `create-admin` CLI, or the web first-run setup screen) | Seed the first admin |
 | `ALLOW_PUBLIC_SIGNUP`, `ALLOWED_USER_EMAILS`, `ALLOWED_USER_UIDS` | no | Registration gate / operator allowlist |
 | `AUTH_TOKEN_TTL_HOURS` | no (12) | Session lifetime |
 | `AGENT_ENROLLMENT_KEY` | no | Shared agent enrollment key |

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor } from 'lucide-react';
+import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor, Check } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
-import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, fetchLdapStatus, loginLdap, exchangeSsoCode } from '../services/auth';
+import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, fetchLdapStatus, loginLdap, exchangeSsoCode, fetchSetupStatus, setupFirstAdmin } from '../services/auth';
 import { useBranding, BRANDING_ACCENTS } from '../services/branding';
 import { t, useLanguage, setLanguage, Language } from '../services/i18n';
 
@@ -29,8 +29,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   const [saml, setSaml] = useState<{ configured: boolean; providerName: string | null }>({ configured: false, providerName: null });
   const [ldap, setLdap] = useState<{ configured: boolean; providerName: string | null }>({ configured: false, providerName: null });
   const [ldapMode, setLdapMode] = useState(false);
+  // First-run setup: null while the status check is in flight. When the
+  // server reports no admin exists yet, this screen creates the first
+  // administrator instead of offering sign-in.
+  const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
+  const [setupMinLength, setSetupMinLength] = useState(12);
+  const [confirmPassword, setConfirmPassword] = useState('');
 
   useEffect(() => {
+    fetchSetupStatus().then((st) => {
+      setSetupRequired(st.setupRequired && !inviteToken);
+      setSetupMinLength(st.passwordMinLength);
+    }).catch(() => setSetupRequired(false));
     fetchOidcStatus().then(setOidc).catch(() => undefined);
     fetchSamlStatus().then(setSaml).catch(() => undefined);
     fetchLdapStatus().then(setLdap).catch(() => undefined);
@@ -83,12 +93,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       return;
     }
     const operatorName = displayName.trim() || operatorEmail.split('@')[0];
+    if (setupRequired && password !== confirmPassword) {
+      setError(t('Passwords do not match.'));
+      return;
+    }
 
     setLoading(true);
     try {
       // Sign-up only happens in Register mode; sign-in never creates an
       // account. Registration is gated server-side (off by default).
-      const user = isInvite
+      const user = setupRequired
+        ? await setupFirstAdmin(operatorEmail, password, displayName.trim() || undefined)
+        : isInvite
         ? await acceptInvite(inviteToken.trim(), password, displayName.trim() || undefined)
         : isSignUp
           ? await register(operatorEmail, password, operatorName)
@@ -106,6 +122,19 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       setLoading(false);
     }
   };
+
+  const setupChecks = [
+    { ok: password.length >= setupMinLength, label: `${setupMinLength}+ ${t('characters')}` },
+    {
+      ok: [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(password)).length >= 3,
+      label: t('Mix of uppercase, lowercase, numbers or symbols (at least three kinds)'),
+    },
+    {
+      ok: !(email.trim().split('@')[0].length >= 3 &&
+        password.toLowerCase().includes(email.trim().split('@')[0].toLowerCase())),
+      label: t('Does not contain your email name'),
+    },
+  ];
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white flex flex-col justify-center items-center p-4 relative overflow-hidden select-none transition-colors duration-300">
@@ -180,7 +209,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </div>
         </div>
 
+        {/* First-run setup heading (no admin exists yet) */}
+        {setupRequired && (
+          <div className="text-center space-y-1">
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">{t('Create your administrator account')}</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {t('No administrator exists yet. Create the first one to finish setting up this console. This screen closes permanently once the account is created.')}
+            </p>
+          </div>
+        )}
+
         {/* Tab Selector */}
+        {!setupRequired && setupRequired !== null && (
         <div className="flex bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
           <button
             type="button"
@@ -204,6 +244,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             {t('Accept Invite')}
           </button>
         </div>
+        )}
 
         {/* Error Alert */}
         {error && (
@@ -215,7 +256,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
 
         {/* Auth Form */}
         <form onSubmit={handleSubmit} className="space-y-4">
-          {(isSignUp || isInvite) && (
+          {(setupRequired || isSignUp || isInvite) && (
             <div>
               <label htmlFor="login-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Full Name / Operator ID')}</label>
               <div className="relative">
@@ -224,7 +265,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
                   id="login-name"
                   type="text"
                   autoComplete="name"
-                  required
+                  required={!setupRequired}
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder={t('e.g. SOC Analyst')}
@@ -273,7 +314,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <input
                 id="login-password"
                 type="password"
-                autoComplete={(isSignUp || isInvite) ? 'new-password' : 'current-password'}
+                autoComplete={(setupRequired || isSignUp || isInvite) ? 'new-password' : 'current-password'}
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -282,6 +323,35 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               />
             </div>
           </div>
+
+          {setupRequired && (
+            <>
+              <div>
+                <label htmlFor="login-confirm-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Confirm Password')}</label>
+                <div className="relative">
+                  <Lock size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
+                  <input
+                    id="login-confirm-password"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                  />
+                </div>
+              </div>
+              <ul className="space-y-1 text-xs">
+                {setupChecks.map((c) => (
+                  <li key={c.label} className={`flex items-center gap-1.5 ${c.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                    <Check size={13} className={c.ok ? '' : 'opacity-30'} />
+                    <span>{c.label}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
 
           <button
             type="submit"
@@ -293,14 +363,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <Loader2 size={18} className="animate-spin" />
             ) : (
               <>
-                <span>{isInvite ? t('Accept Invite & Sign In') : isSignUp ? t('Create Operator Account') : ldapMode ? `${t('Sign in with')} ${ldap.providerName || 'LDAP'}` : t('Authenticate & Access Horus Console')}</span>
+                <span>{setupRequired ? t('Create Administrator & Sign In') : isInvite ? t('Accept Invite & Sign In') : isSignUp ? t('Create Operator Account') : ldapMode ? `${t('Sign in with')} ${ldap.providerName || 'LDAP'}` : t('Authenticate & Access Horus Console')}</span>
                 <ArrowRight size={16} className="ml-2" />
               </>
             )}
           </button>
         </form>
 
-        {saml.configured && !isInvite && (
+        {saml.configured && !isInvite && !setupRequired && (
           <button
             type="button"
             disabled={loading}
@@ -312,7 +382,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </button>
         )}
 
-        {oidc.configured && !isInvite && (
+        {oidc.configured && !isInvite && !setupRequired && (
           <button
             type="button"
             disabled={loading}
@@ -324,7 +394,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </button>
         )}
 
-        {ldap.configured && !isInvite && !isSignUp && (
+        {ldap.configured && !isInvite && !isSignUp && !setupRequired && (
           <button
             type="button"
             disabled={loading}
