@@ -1,28 +1,102 @@
 // Outbound alert senders. Every sender performs a real network delivery
 // and reports the destination's actual response; unconfigured channels
 // report configured:false instead of claiming success.
+//
+// Reliability (Phase 10C): webhook-family channels (generic webhook,
+// Slack, Teams, PagerDuty -- PagerDuty carries a dedup_key) retry
+// transient failures (network error, HTTP 408/429/5xx) with exponential
+// backoff + jitter, honoring a capped Retry-After. Every attempt of one
+// delivery carries the same Idempotency-Key so a receiver that processed
+// a request whose response was lost can de-duplicate the retry. Jira
+// (issue create) and email (SMTP) are deliberately NOT auto-retried: a
+// retry there can file a duplicate ticket / send a duplicate mail, and
+// neither destination honors an idempotency key. Alert dispatches and
+// test-sends are recorded in the persistent delivery history
+// (server/alertDeliveries.ts); a final failure becomes a dead letter an
+// admin can re-drive against the channel's current configuration.
 import net from 'net';
 import tls from 'tls';
+import crypto from 'crypto';
+import type { Express } from 'express';
 import { safeFetch, readBodyCapped } from '../security';
+import {
+  recordDelivery, listDeliveries, getDelivery, applyRedriveResult,
+  type DeliveryAttempt,
+} from '../alertDeliveries';
 
 export interface DeliveryResult {
   channel: string; ok: boolean; configured: boolean;
   status?: number; error?: string; detail?: string;
+  /** Stable across retries of one delivery; sent as Idempotency-Key. */
+  deliveryId?: string;
+  attempts?: number;
+  attemptHistory?: DeliveryAttempt[];
+  /** Persistent delivery-history record id (alert/test dispatches). */
+  deliveryRecordId?: string;
+  deadLetter?: boolean;
 }
 
-async function postJson(channel: string, url: string, body: any, headers: any = {}): Promise<DeliveryResult> {
+function retryMaxAttempts(): number {
+  return Math.min(Math.max(Number(process.env.ALERT_DELIVERY_MAX_ATTEMPTS) || 3, 1), 5);
+}
+function retryBaseMs(): number {
+  return Math.min(Math.max(Number(process.env.ALERT_DELIVERY_RETRY_BASE_MS) || 1000, 10), 30_000);
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function retryAfterMs(res: Response): number | null {
+  const raw = res.headers.get('retry-after');
+  if (!raw) return null;
+  const secs = Number(raw);
+  const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(raw) - Date.now();
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  return Math.min(ms, 30_000);
+}
+
+async function postJson(channel: string, url: string, body: any, headers: any = {},
+  opts: { retryable?: boolean } = {}): Promise<DeliveryResult> {
   if (!url) return { channel, ok: false, configured: false, error: `${channel} destination is not configured` };
-  try {
-    const res = await safeFetch(url, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
-    });
-    const text = (await readBodyCapped(res, 100_000).catch(() => '')).slice(0, 300);
-    return { channel, ok: res.ok, configured: true, status: res.status, detail: text || undefined,
-      error: res.ok ? undefined : `Destination returned HTTP ${res.status}` };
-  } catch (e: any) {
-    return { channel, ok: false, configured: true, error: `Delivery failed: ${e?.message || e}` };
+  const deliveryId = crypto.randomUUID();
+  const maxAttempts = opts.retryable === false ? 1 : retryMaxAttempts();
+  const attemptHistory: DeliveryAttempt[] = [];
+  let last: DeliveryResult = { channel, ok: false, configured: true, error: 'Delivery failed' };
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const at = new Date().toISOString();
+    let transient = false;
+    let serverDelayMs: number | null = null;
+    try {
+      const res = await safeFetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': deliveryId,
+          'X-Eyeofhorus-Delivery-Id': deliveryId,
+          ...headers,
+        },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+      });
+      const text = (await readBodyCapped(res, 100_000).catch(() => '')).slice(0, 300);
+      last = { channel, ok: res.ok, configured: true, status: res.status, detail: text || undefined,
+        error: res.ok ? undefined : `Destination returned HTTP ${res.status}` };
+      transient = res.status === 408 || res.status === 429 || res.status >= 500;
+      if (!res.ok && transient) serverDelayMs = retryAfterMs(res);
+    } catch (e: any) {
+      last = { channel, ok: false, configured: true, error: `Delivery failed: ${e?.message || e}` };
+      transient = true;
+    }
+    const entry: DeliveryAttempt = {
+      attempt, at, ok: last.ok,
+      ...(last.status !== undefined ? { status: last.status } : {}),
+      ...(last.error ? { error: last.error } : {}),
+    };
+    attemptHistory.push(entry);
+    if (last.ok || !transient || attempt === maxAttempts) break;
+    const backoff = retryBaseMs() * 2 ** (attempt - 1);
+    const delay = serverDelayMs ?? Math.round(backoff * (0.5 + Math.random() * 0.5));
+    entry.retryDelayMs = delay;
+    await sleep(delay);
   }
+  return { ...last, deliveryId, attempts: attemptHistory.length, attemptHistory };
 }
 
 export const alertText = (a: any) =>
@@ -64,7 +138,7 @@ export async function sendJira(cfg: any, alert: any): Promise<DeliveryResult> {
       description: { type: 'doc', version: 1, content: [{ type: 'paragraph',
         content: [{ type: 'text', text: alertText(alert) }] }] },
     },
-  }, { Authorization: `Basic ${auth}` });
+  }, { Authorization: `Basic ${auth}` }, { retryable: false });
 }
 
 /** Minimal real SMTP client (plain / implicit TLS / STARTTLS + AUTH LOGIN). */
@@ -148,6 +222,48 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
   });
 }
 
+/** Send one alert to one channel using the current configuration.
+ *  Used by test-sends and dead-letter redrives (explicit admin actions,
+ *  so destination presence is what matters, not auto-dispatch toggles
+ *  or level thresholds). */
+export function sendToChannel(channel: string, alert: any, systemConfig: any,
+  integrations: any): Promise<DeliveryResult> {
+  switch (channel) {
+    case 'webhook': return sendWebhook(systemConfig?.webhookUrl || '', alert);
+    case 'slack': return sendSlack(integrations?.chat?.slackWebhook || '', alert);
+    case 'teams': return sendTeams(integrations?.chat?.teamsWebhook || '', alert);
+    case 'pagerduty': return sendPagerDuty(integrations?.chat?.pagerdutyKey || '', alert);
+    case 'jira': return sendJira(integrations?.jira || {}, alert);
+    case 'email': return sendEmail(
+      { ...(integrations?.email || {}), adminEmail: systemConfig?.adminEmail }, alert);
+    default: return Promise.resolve(
+      { channel, ok: false, configured: false, error: `Unknown channel "${channel}"` });
+  }
+}
+
+/** Record configured dispatches in the persistent delivery history.
+ *  A recording failure never masks the real delivery result. */
+async function recordResults(kind: 'alert' | 'test', alert: any,
+  results: DeliveryResult[]): Promise<DeliveryResult[]> {
+  for (const result of results) {
+    if (!result.configured) continue;
+    try {
+      const record = await recordDelivery({
+        channel: result.channel, kind, alert, ok: result.ok,
+        configured: result.configured, status: result.status,
+        error: result.error, attempts: result.attemptHistory,
+      });
+      if (record) {
+        result.deliveryRecordId = record.id;
+        result.deadLetter = record.status === 'dead_letter';
+      }
+    } catch (e: any) {
+      console.error('[Eyeofhorus] delivery history record failed:', e?.message || e);
+    }
+  }
+  return results;
+}
+
 /** Dispatch to every configured+enabled channel whose threshold is met. */
 export async function dispatchAlert(alert: any, systemConfig: any, integrations: any): Promise<DeliveryResult[]> {
   const jobs: Promise<DeliveryResult>[] = [];
@@ -164,22 +280,82 @@ export async function dispatchAlert(alert: any, systemConfig: any, integrations:
   if (jira.autoTicket && level >= Number(jira.minAlertLevel || 12)) jobs.push(sendJira(jira, alert));
   if (systemConfig?.emailNotifications)
     jobs.push(sendEmail({ ...(integrations?.email || {}), adminEmail: systemConfig.adminEmail }, alert));
-  return Promise.all(jobs);
+  return recordResults('alert', alert, await Promise.all(jobs));
 }
 
 export async function testChannel(channel: string, systemConfig: any, integrations: any): Promise<DeliveryResult> {
   const alert = { id: 'test', level: 12, rule: 'Eyeofhorus test alert',
     description: 'Test delivery requested from the console. This is a test, not a real incident.',
     agentName: '', technique: '', timestamp: new Date().toISOString() };
-  switch (channel) {
-    case 'webhook': return sendWebhook(systemConfig?.webhookUrl || '', alert);
-    case 'slack': return sendSlack(integrations?.chat?.slackWebhook || '', alert);
-    case 'teams': return sendTeams(integrations?.chat?.teamsWebhook || '', alert);
-    case 'pagerduty': return sendPagerDuty(integrations?.chat?.pagerdutyKey || '', alert);
-    case 'jira': return sendJira(integrations?.jira || {}, alert);
-    case 'email': return sendEmail({ ...(integrations?.email || {}), adminEmail: systemConfig?.adminEmail }, alert);
-    default: return { channel, ok: false, configured: false, error: `Unknown channel "${channel}"` };
-  }
+  const [result] = await recordResults(
+    'test', alert, [await sendToChannel(channel, alert, systemConfig, integrations)]);
+  return result;
+}
+
+/** Admin delivery-history + dead-letter redrive routes. History can
+ *  span tenants, so every route is admin-only (enforced here, not just
+ *  by the server.ts RBAC table). A redrive always uses the channel's
+ *  current configuration -- destination secrets are never stored. */
+export function registerAlertDeliveryRoutes(app: Express, ctx: {
+  getSystemConfig: () => any;
+  getIntegrations: () => any;
+  audit?: (req: any, action: string, detail?: string) => void;
+}): void {
+  const adminOnly = (req: any, res: any): boolean => {
+    if (req.auth?.role === 'admin') return true;
+    res.status(403).json({ error: 'Forbidden: administrator role required' });
+    return false;
+  };
+  app.get('/api/alerting/deliveries', async (req: any, res: any) => {
+    if (!adminOnly(req, res)) return;
+    const { deliveries, summary } = await listDeliveries({
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      channel: typeof req.query.channel === 'string' ? req.query.channel : undefined,
+      limit: Number(req.query.limit) || undefined,
+    });
+    res.json({ deliveries, summary });
+  });
+  app.get('/api/alerting/deliveries/:id', async (req: any, res: any) => {
+    if (!adminOnly(req, res)) return;
+    const record = await getDelivery(String(req.params.id));
+    if (!record) { res.status(404).json({ error: 'Delivery record not found.' }); return; }
+    res.json(record);
+  });
+  app.post('/api/alerting/deliveries/:id/redrive', async (req: any, res: any) => {
+    if (!adminOnly(req, res)) return;
+    const record = await getDelivery(String(req.params.id));
+    if (!record) { res.status(404).json({ error: 'Delivery record not found.' }); return; }
+    if (record.status === 'delivered') {
+      res.status(409).json({
+        error: 'Delivery already succeeded; refusing to send a duplicate. ' +
+          'Use a test-send if you only want to verify the channel.',
+        delivery: record,
+      });
+      return;
+    }
+    const result = await sendToChannel(
+      record.channel, record.alert, ctx.getSystemConfig(), ctx.getIntegrations());
+    const updated = await applyRedriveResult(record.id, {
+      ok: result.ok, configured: result.configured, status: result.status,
+      error: result.error, attempts: result.attemptHistory,
+    });
+    ctx.audit?.(req, 'alerting.delivery.redrive',
+      `${record.channel} ${record.id}: ${result.ok ? 'delivered'
+        : result.configured ? `failed (${result.error || result.status})`
+        : 'not configured, nothing sent'}`);
+    if (!result.configured) {
+      res.status(501).json({
+        error: result.error || `${record.channel} is not configured; nothing was sent.`,
+        status: 'not_configured', delivery: updated,
+      });
+      return;
+    }
+    res.status(result.ok ? 200 : 502).json({
+      ok: result.ok, channel: record.channel, attempts: result.attempts,
+      httpStatus: result.status ?? null, error: result.error,
+      delivery: updated,
+    });
+  });
 }
 
 /** Oracle summary delivery (Phase 8B): scheduled/on-demand briefings and
