@@ -30,6 +30,16 @@ import { applyBackupS3Preset, testBackupS3Connection } from './backup';
 // "not_configured" and names what is missing; an unreachable or
 // auth-rejecting upstream is reported as such, never as success; tickets
 // created while Horus Support is unreachable stay visibly queued.
+// Reliability depth (Phase 10C): ticket sync dead-letters after a bounded
+// number of attempts (manual/forced sync or a new customer update
+// re-drives it) instead of retrying forever; creates carry an
+// Idempotency-Key; pending events are cleared by id so an update that
+// lands mid-sync is never dropped; the webhook receiver de-duplicates
+// comments, ignores stale (out-of-order) events, and never overwrites a
+// pending local status change. Idempotent connector GETs retry transient
+// failures; Nexus actions / NovaCloud provisioning accept a client
+// idempotencyKey so a double-submit cannot double-execute. Health checks
+// keep a capped history with consecutive-failure counts.
 // Secrets (API keys, webhook secret, S3 credentials) come from the
 // environment only and are never stored in the database or returned.
 // Non-secret config (URLs, paths, auth style) is admin-configurable via
@@ -80,13 +90,15 @@ interface SupportTicket {
   updatedAt: string;
   assignee: string | null;
   remoteId: string | null;
-  syncStatus: 'queued' | 'synced' | 'not_configured' | 'failed';
+  syncStatus: 'queued' | 'synced' | 'not_configured' | 'failed' | 'dead_letter';
   syncAttempts: number;
   lastSyncAttemptAt: string | null;
   lastSyncedAt: string | null;
   lastSyncError: string;
   nextRetryAt: string | null;
   pendingEvents: Array<Record<string, any>>;
+  /** Newest Horus Support event timestamp applied (stale-webhook guard). */
+  lastRemoteEventAt: string | null;
   comments: TicketComment[];
   history: Array<{ at: string; actor: string; action: string; detail: string }>;
 }
@@ -98,6 +110,7 @@ interface IntegrationsState {
   actionLog: Array<Record<string, any>>;
   deploymentLog: Array<Record<string, any>>;
   lastHealth: Partial<Record<ConnectorKey, Record<string, any>>>;
+  healthHistory: Partial<Record<ConnectorKey, Array<Record<string, any>>>>;
   lastSync: Partial<Record<ConnectorKey, Record<string, any>>>;
   lightnasBackupPreset: Record<string, any> | null;
 }
@@ -168,7 +181,7 @@ const store = new KvStore<IntegrationsState>('cyveraxNova.integrations.v1', () =
     novacloud: defaultConfig('novacloud'),
   },
   tickets: [], webhookEventIds: [], actionLog: [], deploymentLog: [],
-  lastHealth: {}, lastSync: {}, lightnasBackupPreset: null,
+  lastHealth: {}, healthHistory: {}, lastSync: {}, lightnasBackupPreset: null,
 }));
 
 /** Fill in any fields a stored state from an older shape might lack. */
@@ -186,7 +199,7 @@ async function loadState(): Promise<IntegrationsState> {
   }
   state.tickets ||= []; state.webhookEventIds ||= [];
   state.actionLog ||= []; state.deploymentLog ||= [];
-  state.lastHealth ||= {}; state.lastSync ||= {};
+  state.lastHealth ||= {}; state.healthHistory ||= {}; state.lastSync ||= {};
   return state;
 }
 
@@ -225,8 +238,34 @@ function connectorStatus(state: IntegrationsState, key: ConnectorKey) {
     paths: r.config.paths,
     authHeader: r.config.authHeader,
     lastHealth: state.lastHealth[key] || null,
+    health: healthSummary(state, key),
     lastSync: state.lastSync[key] || null,
     needsFromGustavo: r.configured ? [] : meta.needsFromGustavo,
+  };
+}
+
+function healthSummary(state: IntegrationsState, key: ConnectorKey) {
+  const history = state.healthHistory[key] || [];
+  // not_configured checks sent no request; they are not upstream
+  // failures and must not inflate the consecutive-failure count.
+  const probed = history.filter((h) => h.status !== 'not_configured');
+  let consecutiveFailures = 0;
+  for (let i = probed.length - 1; i >= 0; i--) {
+    if (probed[i].ok) break;
+    consecutiveFailures += 1;
+  }
+  const lastOk = [...probed].reverse().find((h) => h.ok);
+  const lastBad = [...probed].reverse().find((h) => !h.ok);
+  return {
+    checksRecorded: history.length,
+    consecutiveFailures,
+    lastSuccessAt: lastOk?.checkedAt || null,
+    lastFailureAt: lastBad?.checkedAt || null,
+    // A connector never health-checked says so; it does not imply health.
+    detail: history.length
+      ? `Last check ${history[history.length - 1].checkedAt}: ` +
+        `${history[history.length - 1].status}.`
+      : 'No health check has run yet for this connector.',
   };
 }
 
@@ -234,17 +273,19 @@ function connectorStatus(state: IntegrationsState, key: ConnectorKey) {
 
 interface ConnectorResult {
   ok: boolean; status: number | null; data: any; latencyMs: number;
+  attempts: number;
   errorKind: 'not_configured' | 'unreachable' | 'auth_failed' | 'http_error' |
     'invalid_response' | null;
   error: string;
 }
 
-async function connectorRequest(
+async function connectorRequestOnce(
   r: ResolvedConnector, method: string, pathSuffix: string, body?: any,
+  extraHeaders: Record<string, string> = {},
 ): Promise<ConnectorResult> {
   const started = Date.now();
   const done = (partial: Partial<ConnectorResult>): ConnectorResult => ({
-    ok: false, status: null, data: null, errorKind: null, error: '',
+    ok: false, status: null, data: null, errorKind: null, error: '', attempts: 1,
     ...partial, latencyMs: Date.now() - started,
   });
   if (!r.baseUrl) {
@@ -257,7 +298,7 @@ async function connectorRequest(
   } catch {
     return done({ errorKind: 'not_configured', error: `${r.label} base URL is not a valid http(s) URL.` });
   }
-  const headers: Record<string, string> = { accept: 'application/json' };
+  const headers: Record<string, string> = { accept: 'application/json', ...extraHeaders };
   if (r.apiKey) {
     if (r.config.authHeader === 'x-api-key') headers['x-api-key'] = r.apiKey;
     else headers.authorization = `Bearer ${r.apiKey}`;
@@ -299,28 +340,74 @@ async function connectorRequest(
   }
 }
 
+/**
+ * Connector request with bounded retry for idempotent reads only.
+ * GETs retry transient failures (unreachable, HTTP 408/429/5xx) with
+ * exponential backoff + jitter; writes (POST/PATCH) are never auto-
+ * retried here -- the ticket queue owns ticket retries, and Nexus
+ * actions / NovaCloud provisioning use client idempotency keys instead,
+ * so a lost response cannot silently double-execute upstream.
+ */
+async function connectorRequest(
+  r: ResolvedConnector, method: string, pathSuffix: string, body?: any,
+  extraHeaders: Record<string, string> = {},
+): Promise<ConnectorResult> {
+  const maxAttempts = method.toUpperCase() === 'GET'
+    ? Math.min(Math.max(Number(process.env.INTEGRATIONS_GET_MAX_ATTEMPTS) || 3, 1), 4)
+    : 1;
+  const baseMs = Math.min(
+    Math.max(Number(process.env.INTEGRATIONS_RETRY_BASE_MS) || 250, 10), 5000);
+  let result = await connectorRequestOnce(r, method, pathSuffix, body, extraHeaders);
+  let attempts = 1;
+  while (!result.ok && attempts < maxAttempts) {
+    const transient = result.errorKind === 'unreachable' ||
+      result.status === 408 || result.status === 429 ||
+      (result.status !== null && result.status >= 500);
+    if (!transient) break;
+    const delay = Math.round(baseMs * 2 ** (attempts - 1) * (0.5 + Math.random() * 0.5));
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, delay));
+    attempts += 1;
+    const next = await connectorRequestOnce(r, method, pathSuffix, body, extraHeaders);
+    result = { ...next, latencyMs: result.latencyMs + delay + next.latencyMs };
+  }
+  return { ...result, attempts };
+}
+
 async function healthCheck(state: IntegrationsState, key: ConnectorKey) {
   const r = resolve(state, key);
   let result: Record<string, any>;
   if (!r.baseUrl || !r.enabled) {
     result = {
       connector: key, ok: false, status: 'not_configured', missing: r.missing,
+      configured: false, attempts: 0,
       checkedAt: nowIso(), detail: `${r.label} is not configured; no request was sent.`,
     };
   } else {
     const res = await connectorRequest(r, 'GET', r.config.healthPath);
     result = {
       connector: key, ok: res.ok, checkedAt: nowIso(), httpStatus: res.status,
-      latencyMs: res.latencyMs,
+      latencyMs: res.latencyMs, attempts: res.attempts,
+      // A reachable health endpoint without an API key is not a fully
+      // configured connector; report both facts instead of conflating.
+      configured: r.configured, missing: r.missing,
       status: res.ok ? 'healthy' : res.errorKind || 'unreachable',
       detail: res.ok
-        ? `${r.label} answered its health endpoint (HTTP ${res.status}).`
+        ? `${r.label} answered its health endpoint (HTTP ${res.status})` +
+          (r.configured ? '.' : `, but the connector is still not fully ` +
+            `configured (missing: ${r.missing.join(', ')}).`)
         : res.error,
       upstream: res.ok ? res.data : undefined,
     };
   }
-  await store.mutate((s) => { s.lastHealth[key] = result; });
-  return result;
+  const history = await store.mutate((st) => {
+    st.lastHealth[key] = result;
+    const entries = [...(st.healthHistory[key] || []),
+      { ...result, upstream: undefined }].slice(-20);
+    st.healthHistory[key] = entries;
+    return entries;
+  });
+  const probe: IntegrationsState = { ...state, healthHistory: { [key]: history } };
+  return { ...result, health: healthSummary(probe, key) };
 }
 
 /** Send a proxy result honestly: 501 not-configured, 502 upstream failure. */
@@ -376,7 +463,20 @@ function ticketInScope(req: Request, t: SupportTicket): boolean {
 }
 
 function backoffMs(attempts: number): number {
-  return Math.min(30_000 * 2 ** Math.min(attempts, 6), 30 * 60_000);
+  const base = Math.min(
+    Math.max(Number(process.env.HORUS_SUPPORT_SYNC_RETRY_BASE_MS) || 30_000, 10),
+    30_000);
+  const capped = Math.min(base * 2 ** Math.min(attempts, 6), 30 * 60_000);
+  // Jitter (50-100% of the cap) so many queued tickets do not retry in
+  // lockstep against a recovering Horus Support.
+  return Math.round(capped * (0.5 + Math.random() * 0.5));
+}
+
+/** Bounded retries: after this many failed attempts a ticket dead-letters
+ *  (visible, manually re-drivable) instead of retrying forever. */
+function maxSyncAttempts(): number {
+  return Math.min(
+    Math.max(Number(process.env.HORUS_SUPPORT_SYNC_MAX_ATTEMPTS) || 8, 1), 50);
 }
 
 /**
@@ -396,6 +496,13 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
   }
   ticket.syncAttempts += 1;
   const ticketsPath = r.config.paths.tickets || '/api/tickets';
+  // Snapshot the events this attempt carries; only these are cleared on
+  // success, so an update landing mid-sync stays queued for the next one.
+  const sentEvents = new Set(ticket.pendingEvents);
+  const sentEventIds = new Set(ticket.pendingEvents.map((e) => e.id).filter(Boolean));
+  const clearSentEvents = () => {
+    ticket.pendingEvents = ticket.pendingEvents.filter((e) => !sentEvents.has(e));
+  };
   let result: ConnectorResult;
   if (!ticket.remoteId) {
     result = await connectorRequest(r, 'POST', ticketsPath, {
@@ -408,7 +515,7 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
       incidentId: ticket.incidentId, requester: ticket.createdBy,
       createdAt: ticket.createdAt,
       comments: ticket.comments,
-    });
+    }, { 'idempotency-key': ticket.id });
     if (result.ok) {
       const remoteId = result.data?.id || result.data?.ticket?.id || result.data?.remoteId;
       if (!remoteId) {
@@ -419,7 +526,7 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
         };
       } else {
         ticket.remoteId = String(remoteId);
-        ticket.pendingEvents = [];
+        clearSentEvents();
         const remoteStatus = normalizeTicketStatus(result.data?.status || result.data?.ticket?.status);
         if (remoteStatus) ticket.status = remoteStatus;
       }
@@ -428,16 +535,29 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
     result = await connectorRequest(r, 'PATCH', `${ticketsPath}/${encodeURIComponent(ticket.remoteId)}`, {
       externalId: ticket.id, status: ticket.status, events: ticket.pendingEvents,
       comments: ticket.pendingEvents.filter((e) => e.type === 'comment'),
+    }, {
+      'idempotency-key': `${ticket.id}:${[...sentEventIds].join(',') || 'status'}`,
     });
-    if (result.ok) ticket.pendingEvents = [];
+    if (result.ok) clearSentEvents();
   } else {
-    result = { ok: true, status: 200, data: null, latencyMs: 0, errorKind: null, error: '' };
+    result = { ok: true, status: 200, data: null, latencyMs: 0, attempts: 0, errorKind: null, error: '' };
   }
 
   if (!result.ok) {
-    ticket.syncStatus = 'queued';
     ticket.lastSyncError = result.error;
-    ticket.nextRetryAt = new Date(Date.now() + backoffMs(ticket.syncAttempts)).toISOString();
+    if (ticket.syncAttempts >= maxSyncAttempts()) {
+      ticket.syncStatus = 'dead_letter';
+      ticket.nextRetryAt = null;
+      ticket.history.push({
+        at: nowIso(), actor: 'system', action: 'sync-dead-letter',
+        detail: `Gave up after ${ticket.syncAttempts} attempts: ${result.error} ` +
+          'Re-drive with POST /api/support/tickets/:id/sync or a forced ' +
+          'POST /api/support/sync once Horus Support is reachable.',
+      });
+    } else {
+      ticket.syncStatus = 'queued';
+      ticket.nextRetryAt = new Date(Date.now() + backoffMs(ticket.syncAttempts)).toISOString();
+    }
     ticket.updatedAt = nowIso();
     return;
   }
@@ -450,7 +570,25 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
     if (pull.ok) {
       const remote = pull.data?.ticket || pull.data || {};
       const remoteStatus = normalizeTicketStatus(remote.status);
-      if (remoteStatus && remoteStatus !== ticket.status) {
+      const remoteUpdatedAt = cleanStr(remote.updatedAt || remote.occurredAt, 100);
+      if (remoteUpdatedAt && !Number.isNaN(Date.parse(remoteUpdatedAt)) &&
+          (!ticket.lastRemoteEventAt ||
+            Date.parse(remoteUpdatedAt) > Date.parse(ticket.lastRemoteEventAt))) {
+        ticket.lastRemoteEventAt = new Date(Date.parse(remoteUpdatedAt)).toISOString();
+      }
+      // A local status change queued while this sync was in flight wins
+      // over the pulled status; it pushes on the next sync instead of
+      // being silently overwritten here.
+      const pendingStatus = [...ticket.pendingEvents].reverse()
+        .find((e) => e.type === 'status');
+      if (remoteStatus && pendingStatus && pendingStatus.status !== remoteStatus) {
+        ticket.history.push({
+          at: nowIso(), actor: 'system', action: 'sync-conflict',
+          detail: `Horus Support reports ${remoteStatus} but a local change ` +
+            `to ${pendingStatus.status} is still pending; keeping the local ` +
+            'status and pushing it on the next sync.',
+        });
+      } else if (remoteStatus && remoteStatus !== ticket.status) {
         ticket.history.push({
           at: nowIso(), actor: 'horus-support', action: 'status',
           detail: `${ticket.status} -> ${remoteStatus} (polled from Horus Support)`,
@@ -473,10 +611,15 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
       ticket.lastSyncError = `Pushed to Horus Support; status pull failed: ${pull.error}`;
     }
   }
-  ticket.syncStatus = 'synced';
+  // syncAttempts counts *consecutive* failures: a successful push
+  // resets the dead-letter budget, so a ticket that recovered does not
+  // dead-letter on its next single failure.
+  ticket.syncAttempts = 0;
+  ticket.syncStatus = ticket.pendingEvents.length ? 'queued' : 'synced';
   if (!ticket.lastSyncError.startsWith('Pushed')) ticket.lastSyncError = '';
   ticket.lastSyncedAt = nowIso();
-  ticket.nextRetryAt = null;
+  ticket.nextRetryAt = ticket.pendingEvents.length
+    ? new Date(Date.now() + backoffMs(0)).toISOString() : null;
   ticket.updatedAt = nowIso();
 }
 
@@ -484,12 +627,21 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
 async function processTicketQueue(force: boolean) {
   const state = await loadState();
   const r = resolve(state, 'horusSupport');
-  const summary = { configured: r.configured, attempted: 0, synced: 0, queued: 0, skipped: 0 };
+  const summary = { configured: r.configured, attempted: 0, synced: 0, queued: 0,
+    skipped: 0, deadLetter: 0 };
   if (!r.configured) {
     summary.queued = state.tickets.filter((t) => t.syncStatus !== 'synced').length;
     return summary;
   }
   for (const ticket of state.tickets) {
+    // Dead letters stay put on the timer; only a forced (admin) sync or
+    // a manual per-ticket sync / new customer update re-drives them.
+    if (ticket.syncStatus === 'dead_letter') {
+      if (!force) { summary.deadLetter += 1; summary.skipped += 1; continue; }
+      ticket.syncAttempts = 0;
+      ticket.syncStatus = 'queued';
+      ticket.nextRetryAt = null;
+    }
     const needsPush = !ticket.remoteId || ticket.pendingEvents.length > 0;
     const due = force || !ticket.nextRetryAt || Date.parse(ticket.nextRetryAt) <= Date.now();
     const openSynced = ticket.remoteId && !['resolved', 'closed'].includes(ticket.status);
@@ -498,7 +650,10 @@ async function processTicketQueue(force: boolean) {
     }
     summary.attempted += 1;
     await syncTicket(state, ticket);
-    if (ticket.syncStatus === 'synced') summary.synced += 1; else summary.queued += 1;
+    const statusAfter: string = ticket.syncStatus;
+    if (statusAfter === 'synced') summary.synced += 1;
+    else if (statusAfter === 'dead_letter') summary.deadLetter += 1;
+    else summary.queued += 1;
   }
   await store.mutate((s) => {
     s.tickets = state.tickets;
@@ -594,6 +749,7 @@ export function registerCyveraxNovaIntegrations(
         queued: tickets.filter((t) => t.syncStatus === 'queued').length,
         notConfigured: tickets.filter((t) => t.syncStatus === 'not_configured').length,
         synced: tickets.filter((t) => t.syncStatus === 'synced').length,
+        deadLetter: tickets.filter((t) => t.syncStatus === 'dead_letter').length,
       },
       lightnasBackupPreset: state.lightnasBackupPreset,
       generatedAt: nowIso(),
@@ -719,7 +875,7 @@ export function registerCyveraxNovaIntegrations(
       createdBy: actorOf(req), createdAt: nowIso(), updatedAt: nowIso(),
       assignee: null, remoteId: null, syncStatus: 'queued', syncAttempts: 0,
       lastSyncAttemptAt: null, lastSyncedAt: null, lastSyncError: '',
-      nextRetryAt: null, pendingEvents: [], comments: [],
+      nextRetryAt: null, pendingEvents: [], lastRemoteEventAt: null, comments: [],
       history: [{ at: nowIso(), actor: actorOf(req), action: 'created',
         detail: `client=${instanceId}${deviceId ? ` device=${deviceId}` : ''}` +
           `${incidentId ? ` incident=${incidentId}` : ''}` }],
@@ -761,7 +917,7 @@ export function registerCyveraxNovaIntegrations(
         ticket.history.push({ at: nowIso(), actor: actorOf(req), action: 'status',
           detail: `${ticket.status} -> ${next}` });
         ticket.status = next;
-        ticket.pendingEvents.push({ type: 'status', status: next, at: nowIso(), by: actorOf(req) });
+        ticket.pendingEvents.push({ id: uid('evt'), type: 'status', status: next, at: nowIso(), by: actorOf(req) });
         changed = true;
       }
     }
@@ -772,7 +928,7 @@ export function registerCyveraxNovaIntegrations(
         body: commentBody, source: 'eyeofhorus',
       };
       ticket.comments.push(comment);
-      ticket.pendingEvents.push({ type: 'comment', ...comment });
+      ticket.pendingEvents.push({ id: uid('evt'), type: 'comment', ...comment });
       ticket.history.push({ at: nowIso(), actor: actorOf(req), action: 'comment', detail: '' });
       changed = true;
     }
@@ -781,7 +937,16 @@ export function registerCyveraxNovaIntegrations(
       return;
     }
     ticket.updatedAt = nowIso();
-    if (ticket.syncStatus === 'synced') ticket.syncStatus = 'queued';
+    if (ticket.syncStatus === 'dead_letter') {
+      // New customer information re-drives a dead letter with a fresh
+      // attempt budget instead of leaving it parked forever.
+      ticket.syncAttempts = 0;
+      ticket.history.push({ at: nowIso(), actor: actorOf(req),
+        action: 'sync-redrive', detail: 'Dead letter re-driven by a ticket update.' });
+    }
+    if (ticket.syncStatus === 'synced' || ticket.syncStatus === 'dead_letter') {
+      ticket.syncStatus = 'queued';
+    }
     await syncTicket(state, ticket);
     await store.mutate((s) => { s.tickets = state.tickets; });
     res.json(ticket);
@@ -795,6 +960,12 @@ export function registerCyveraxNovaIntegrations(
     const ticket = state.tickets.find((t) => t.id === req.params.id && ticketInScope(req, t));
     if (!ticket) { res.status(404).json({ error: 'Ticket not found.' }); return; }
     ticket.nextRetryAt = null;
+    if (ticket.syncStatus === 'dead_letter') {
+      ticket.syncAttempts = 0;
+      ticket.syncStatus = 'queued';
+      ticket.history.push({ at: nowIso(), actor: actorOf(req),
+        action: 'sync-redrive', detail: 'Dead letter manually re-driven.' });
+    }
     await syncTicket(state, ticket);
     await store.mutate((s) => { s.tickets = state.tickets; });
     res.json(ticket);
@@ -843,28 +1014,71 @@ export function registerCyveraxNovaIntegrations(
       res.status(400).json({ error: `Unknown ticket status: ${cleanStr(req.body.status, 50)}` });
       return;
     }
-    if (nextStatus && nextStatus !== ticket.status) {
+    // Stale / out-of-order guard: a delayed retry of an older Horus
+    // Support event must not roll the ticket back. Events without a
+    // timestamp keep the previous apply-in-arrival-order behavior.
+    const occurredRaw = cleanStr(
+      req.body?.occurredAt || req.body?.updatedAt || req.body?.at, 100);
+    const occurredMs = occurredRaw ? Date.parse(occurredRaw) : NaN;
+    if (!Number.isNaN(occurredMs) && ticket.lastRemoteEventAt &&
+        occurredMs <= Date.parse(ticket.lastRemoteEventAt)) {
+      if (eventId) {
+        state.webhookEventIds = [...state.webhookEventIds.slice(-999), eventId];
+        await store.mutate((st) => { st.webhookEventIds = state.webhookEventIds; });
+      }
+      res.json({ ok: true, stale: true, ticketId: ticket.id, status: ticket.status });
+      return;
+    }
+    // Conflict guard: a pending local status change (not yet pushed)
+    // is not silently overwritten by a webhook; it pushes on the next
+    // sync and the conflict is recorded in the ticket history.
+    const pendingStatus = [...ticket.pendingEvents].reverse()
+      .find((e) => e.type === 'status');
+    const conflict = !!(nextStatus && pendingStatus &&
+      pendingStatus.status !== nextStatus);
+    if (conflict) {
+      ticket.history.push({ at: nowIso(), actor: 'system', action: 'sync-conflict',
+        detail: `Horus Support webhook reports ${nextStatus} but a local ` +
+          `change to ${pendingStatus.status} is still pending; keeping the ` +
+          'local status and pushing it on the next sync.' });
+    } else if (nextStatus && nextStatus !== ticket.status) {
       ticket.history.push({ at: nowIso(), actor: 'horus-support', action: 'status',
         detail: `${ticket.status} -> ${nextStatus} (webhook)` });
       ticket.status = nextStatus;
     }
     if (req.body?.assignee !== undefined) ticket.assignee = req.body.assignee || null;
     const commentBody = cleanStr(req.body?.comment?.body || req.body?.comment, 5000);
-    if (commentBody) {
+    const commentId = cleanStr(req.body?.comment?.id, 200);
+    // Comment de-duplication by stable id, independent of eventId: a
+    // re-delivered webhook without an eventId must not double-post.
+    const duplicateComment = !!(commentBody && commentId &&
+      ticket.comments.some((c) => c.id === commentId));
+    if (commentBody && !duplicateComment) {
       ticket.comments.push({
-        id: cleanStr(req.body?.comment?.id, 200) || uid('cmt'), at: nowIso(),
+        id: commentId || uid('cmt'), at: nowIso(),
         author: cleanStr(req.body?.comment?.author, 200) || 'horus-support',
         body: commentBody, source: 'horus-support',
       });
     }
-    ticket.syncStatus = 'synced';
+    if (!Number.isNaN(occurredMs)) {
+      ticket.lastRemoteEventAt = new Date(occurredMs).toISOString();
+    }
+    // Pending local events still owe Horus Support a push; a webhook
+    // must not mark the ticket synced while they are outstanding.
+    if (!ticket.pendingEvents.length && ticket.syncStatus !== 'dead_letter') {
+      ticket.syncStatus = 'synced';
+    }
     ticket.lastSyncedAt = nowIso();
     ticket.updatedAt = nowIso();
     if (eventId) state.webhookEventIds = [...state.webhookEventIds.slice(-999), eventId];
-    await store.mutate((s) => {
-      s.tickets = state.tickets; s.webhookEventIds = state.webhookEventIds;
+    await store.mutate((st) => {
+      st.tickets = state.tickets; st.webhookEventIds = state.webhookEventIds;
     });
-    res.json({ ok: true, ticketId: ticket.id, status: ticket.status });
+    res.json({
+      ok: true, ticketId: ticket.id, status: ticket.status,
+      ...(conflict ? { conflict: true } : {}),
+      ...(duplicateComment ? { duplicateComment: true } : {}),
+    });
   }));
 
   // --- Nexus RMM connector surface ---
@@ -918,12 +1132,24 @@ export function registerCyveraxNovaIntegrations(
     const state = await loadState();
     const r = resolve(state, 'nexusRmm');
     if (!requireConfigured(res, r)) return;
+    // Client idempotency: a double-submit (or a retry after a lost
+    // response) with the same key returns the original successful
+    // action instead of executing it twice on the device. A prior
+    // *failed* attempt does not block a retry with the same key.
+    const idempotencyKey = cleanStr(req.body?.idempotencyKey, 200) || null;
+    if (idempotencyKey) {
+      const prior = [...state.actionLog].reverse().find((entry) =>
+        entry.idempotencyKey === idempotencyKey && entry.ok);
+      if (prior) { res.status(200).json({ ...prior, duplicate: true }); return; }
+    }
     const result = await connectorRequest(r, 'POST', r.config.paths.actions, {
       deviceId, action, params: req.body?.params || {},
       requestedBy: actorOf(req), source: 'eyeofhorus',
-    });
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    }, idempotencyKey ? { 'idempotency-key': idempotencyKey } : {});
     const log = {
       id: uid('rmm'), at: nowIso(), deviceId, action, by: actorOf(req),
+      idempotencyKey,
       ok: result.ok, httpStatus: result.status,
       error: result.ok ? '' : result.error, upstream: result.data,
     };
@@ -1014,6 +1240,14 @@ export function registerCyveraxNovaIntegrations(
       const state = await loadState();
       const r = resolve(state, 'novacloud');
       if (!requireConfigured(res, r)) return;
+      // Client idempotency: same key + prior success returns the
+      // original provisioning instead of creating a second instance.
+      const idempotencyKey = cleanStr(req.body?.idempotencyKey, 200) || null;
+      if (idempotencyKey) {
+        const prior = [...state.deploymentLog].reverse().find((entry) =>
+          entry.idempotencyKey === idempotencyKey && entry.ok);
+        if (prior) { res.status(200).json({ ...prior, duplicate: true }); return; }
+      }
       const payload = {
         name,
         plan: cleanStr(req.body?.plan, 100) || undefined,
@@ -1022,10 +1256,12 @@ export function registerCyveraxNovaIntegrations(
         manifest: NOVACLOUD_DEPLOY_MANIFEST.name,
         company: CYVERAX_NOVA_BRANDING.company, stack: CYVERAX_NOVA_BRANDING.stack,
         requestedBy: actorOf(req),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
       };
-      const result = await connectorRequest(r, 'POST', r.config.paths.instances, payload);
+      const result = await connectorRequest(r, 'POST', r.config.paths.instances, payload,
+        idempotencyKey ? { 'idempotency-key': idempotencyKey } : {});
       const log = {
-        id: uid('deploy'), at: nowIso(), name, by: actorOf(req),
+        id: uid('deploy'), at: nowIso(), name, by: actorOf(req), idempotencyKey,
         ok: result.ok, httpStatus: result.status,
         error: result.ok ? '' : result.error, upstream: result.data,
         manifest: NOVACLOUD_DEPLOY_MANIFEST.name,

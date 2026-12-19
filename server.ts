@@ -69,7 +69,7 @@ import {
   incidentGraph, attackStories, statisticalAnomalies, entityAnalytics,
   slaFields, parseDurationMs, getField,
 } from './server/siem/engine';
-import { dispatchAlert, testChannel, sendWebhook, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS } from './server/siem/alerting';
+import { dispatchAlert, testChannel, sendWebhook, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS, registerAlertDeliveryRoutes } from './server/siem/alerting';
 import {
   validateExceptionInput, expireSecurityExceptions, matchSecurityException,
   recordExceptionSuppression, parseExceptionTime, isSelfApproval,
@@ -5512,6 +5512,14 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getCases: () => cases,
     getAlerts: () => securityAlerts,
     getInstances: () => instances,
+  });
+
+  // Alert delivery history + dead-letter redrive (Phase 10C, admin-only
+  // routes in server/siem/alerting.ts; redrive uses current config).
+  registerAlertDeliveryRoutes(app, {
+    getSystemConfig: () => systemConfig,
+    getIntegrations: () => integrationsConfig,
+    audit,
   });
 
   // Neural engine + AI white-noise triage (server/neural/): inference,

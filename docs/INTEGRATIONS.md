@@ -56,7 +56,8 @@ tickets — scoping is enforced server-side on every route.
 
 Ticket fields include `instanceId` (the client), `deviceId`/`deviceName`,
 `incidentId` (case/alert), `remoteId` (Horus Support's id), `syncStatus`
-(`queued` | `synced` | `not_configured` | `failed`), `syncAttempts`,
+(`queued` | `synced` | `not_configured` | `dead_letter`), `syncAttempts`
+(consecutive failed attempts; reset by a successful sync),
 `lastSyncError`, `nextRetryAt`, comments, and a full history.
 
 ### Contract Horus Support must implement (Ceyeberkepp/HorusSupport)
@@ -151,6 +152,73 @@ first). See `deploy/novacloud/README.md` for the full runbook and
 payload spec (plans/regions/images, async job model), and the OVH
 bare-metal hosts. Until then: connection-ready, manifest-validated, not
 live-provisioned.
+
+## Reliability depth (Phase 10C)
+
+Outbound alerting channels and the Cyverax Nova connectors share one
+rule: transient failures retry with bounded backoff, permanent failures
+stay visible, and nothing is silently dropped or double-executed.
+
+- **Alert webhook/Slack/Teams/PagerDuty delivery** retries transient
+  failures (network error, HTTP 408/429/5xx) up to
+  `ALERT_DELIVERY_MAX_ATTEMPTS` (default 3) with exponential backoff +
+  jitter from `ALERT_DELIVERY_RETRY_BASE_MS` (default 1000), honoring a
+  capped `Retry-After`. Every attempt carries the same
+  `Idempotency-Key` / `X-Eyeofhorus-Delivery-Id`. HTTP 4xx (other than
+  408/429) is not retried. Jira issue-create and SMTP email are
+  deliberately not auto-retried (a retry can duplicate the ticket/mail
+  and neither honors an idempotency key).
+- **Delivery history + dead letters:** every configured alert dispatch
+  and test-send is recorded persistently with per-attempt results
+  (`GET /api/alerting/deliveries`, admin-only, `?status=&channel=&limit=`).
+  A final failure is a dead letter; `POST
+  /api/alerting/deliveries/:id/redrive` (admin) re-sends it against the
+  channel's *current* configuration (destination secrets are never
+  stored in the history). Re-driving an already-delivered record is
+  refused (409) so recovery cannot double-send; if the channel is no
+  longer configured the redrive sends nothing and says so (501).
+  Unconfigured channels are never recorded as attempted.
+- **Ticket sync dead-letter:** Horus Support ticket sync retries with
+  jittered exponential backoff (`HORUS_SUPPORT_SYNC_RETRY_BASE_MS`,
+  default 30s, capped 30m) and dead-letters after
+  `HORUS_SUPPORT_SYNC_MAX_ATTEMPTS` consecutive failures (default 8)
+  instead of retrying forever. The timer leaves dead letters parked; a
+  manual `POST /api/support/tickets/:id/sync`, a forced admin
+  `POST /api/support/sync`, or a new customer update re-drives one with
+  a fresh budget. Creates send `Idempotency-Key: <ticket id>` (plus
+  `externalId`); pending events carry ids and only the events an attempt
+  actually carried are cleared, so an update landing mid-sync is never
+  dropped.
+- **Webhook conflict/stale handling:** the Horus Support webhook
+  de-duplicates by `eventId` and by comment id, ignores stale
+  out-of-order events (`occurredAt`/`updatedAt` at or before the last
+  applied remote event), and never overwrites a pending local status
+  change or marks a ticket `synced` while local events are still owed
+  upstream; conflicts are recorded in the ticket history and reported
+  as `conflict: true`.
+- **Connector reads + health:** idempotent connector GETs (health,
+  devices, monitoring, inventory, instances, ticket status pull) retry
+  transient failures (`INTEGRATIONS_GET_MAX_ATTEMPTS`, default 3;
+  `INTEGRATIONS_RETRY_BASE_MS`, default 250). Writes are never
+  auto-retried. Health checks keep a capped history (20 per connector)
+  exposed as `health` on connector status: checks recorded,
+  consecutive failures (not-configured checks do not count), last
+  success/failure times. A reachable health endpoint without an API key
+  reports `healthy` *and* `configured: false` with what is missing.
+- **Action/provision idempotency:** `POST
+  /api/integrations/nexus-rmm/actions` and `POST
+  /api/integrations/novacloud/provision` accept a client
+  `idempotencyKey`; a repeat with the same key after a success returns
+  the original result (`duplicate: true`) without re-executing, and the
+  key is forwarded upstream as `Idempotency-Key`. A prior failure does
+  not block a retry with the same key.
+
+Verified by `scripts/integrations-reliability-e2e.mjs`
+(`npm run test:integrations-reliability`) against local mock receivers:
+flaky/dead/400 webhook receivers, dead-letter redrive, ticket
+dead-letter + redrive, webhook conflict/stale/dedupe, GET retry,
+health history, action/provision idempotency, restart persistence.
+
 
 ## What "verified" means here
 
