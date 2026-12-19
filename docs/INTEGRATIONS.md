@@ -168,9 +168,16 @@ stay visible, and nothing is silently dropped or double-executed.
   408/429) is not retried. Jira issue-create and SMTP email are
   deliberately not auto-retried (a retry can duplicate the ticket/mail
   and neither honors an idempotency key).
-- **Delivery history + dead letters:** every configured alert dispatch
-  and test-send is recorded persistently with per-attempt results
-  (`GET /api/alerting/deliveries`, admin-only, `?status=&channel=&limit=`).
+- **Delivery history + dead letters:** every configured alert dispatch,
+  test-send, and Oracle briefing/handover dispatch (kind
+  `oracle-summary`, Phase 11A) is recorded persistently with
+  per-attempt results (`GET /api/alerting/deliveries`, admin-only,
+  `?status=&channel=&kind=&limit=`; Oracle records are also
+  tenant-scoped at `GET /api/oracle/deliveries`). Retention is 200
+  records per kind-group. Scheduled-report email carries the generated
+  PDF as a real MIME attachment; report deliveries retry, park as a
+  schedule dead letter after 5 rounds, and redrive via the schedule
+  retry-delivery endpoint (see `docs/ADDITIONS.md`).
   A final failure is a dead letter; `POST
   /api/alerting/deliveries/:id/redrive` (admin) re-sends it against the
   channel's *current* configuration (destination secrets are never

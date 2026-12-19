@@ -423,10 +423,12 @@ export const AdditionsView: React.FC = () => {
                   {s.brandName ? ` · ${s.brandName}` : ''}
                   {s.lastDelivery ? ` · ${t('delivery')} ${s.lastDelivery.ok ? t('delivered') : `${t('failed')}: ${s.lastDelivery.error || ''}`}` : ''}
                   {s.pendingDelivery ? ` · ${t('delivery pending, retry at')} ${s.pendingDelivery.nextRetryAt}` : ''}
+                  {s.deadLetterDelivery ? ` · ${t('delivery dead-lettered after retries')}: ${s.deadLetterDelivery.lastError || ''}` : ''}
+                  {s.emailTo ? ` · ${t('report email carries the PDF as an attachment')}` : ''}
                   {(s.deliveryHistory || []).length ? ` · ${(s.deliveryHistory || []).length} ${t('delivery attempt(s) recorded')}` : ''}</span>
-                {s.pendingDelivery && (
+                {(s.pendingDelivery || s.deadLetterDelivery) && (
                   <button className={ghostCls} onClick={() => act('Retry report delivery', () =>
-                    post(`/api/additions/reports/schedules/${s.id}/retry-delivery`, {}))}>{t('Retry delivery')}</button>
+                    post(`/api/additions/reports/schedules/${s.id}/retry-delivery`, {}))}>{s.deadLetterDelivery && !s.pendingDelivery ? t('Redrive delivery') : t('Retry delivery')}</button>
                 )}
                 <button className={ghostCls} onClick={() => act('Run schedule now', () =>
                   post(`/api/additions/reports/schedules/${s.id}/run`, {}))}>{t('Run now')}</button>
