@@ -63,7 +63,7 @@ import {
   incidentGraph, attackStories, statisticalAnomalies, entityAnalytics,
   slaFields, parseDurationMs, getField,
 } from './server/siem/engine';
-import { dispatchAlert, testChannel, sendWebhook } from './server/siem/alerting';
+import { dispatchAlert, testChannel, sendWebhook, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS } from './server/siem/alerting';
 import {
   validateExceptionInput, expireSecurityExceptions, matchSecurityException,
   recordExceptionSuppression, parseExceptionTime,
@@ -312,6 +312,13 @@ let mitreItems: any[] = [];
 
 let cases: any[] = [];
 
+// Phase 8B: persisted Oracle summary history + schedules, and the
+// correlation incident-cluster registry (stable cluster IDs across
+// recomputes). All tenant-scoped by instanceId like other collections.
+let oracleSummaries: any[] = [];
+let oracleSchedules: any[] = [];
+let correlationClusters: any[] = [];
+
 let soarPlaybooks: any[] = [];
 
 let users: any[] = [];
@@ -510,6 +517,9 @@ function snapshotState(): StateSnapshot {
       eventFilters,
       liveQueryPacks,
       attackDiscoveryStories,
+      oracleSummaries,
+      oracleSchedules,
+      correlationClusters,
       mlAnomalies,
       logSourceHealth,
       dataLifecycles,
@@ -603,6 +613,9 @@ function applyState(snapshot: StateSnapshot) {
   replaceArrayContents(eventFilters, c.eventFilters);
   replaceArrayContents(liveQueryPacks, c.liveQueryPacks);
   replaceArrayContents(attackDiscoveryStories, c.attackDiscoveryStories);
+  if (Array.isArray(c.oracleSummaries)) oracleSummaries = c.oracleSummaries;
+  if (Array.isArray(c.oracleSchedules)) oracleSchedules = c.oracleSchedules;
+  if (Array.isArray(c.correlationClusters)) correlationClusters = c.correlationClusters;
   replaceArrayContents(mlAnomalies, c.mlAnomalies);
   replaceArrayContents(logSourceHealth, c.logSourceHealth);
   replaceArrayContents(dataLifecycles, c.dataLifecycles);
@@ -799,6 +812,285 @@ function sweepExpiredExceptions(): { expired: any[]; alertsCreated: any[] } {
   }
   if (expired.length) saveState();
   return { expired, alertsCreated };
+}
+
+// --- Oracle history + schedules + correlation cluster registry (8B) -----
+// Structured summaries are persisted as evidence records (tenant-scoped,
+// searchable, retrievable after restart); scheduled daily briefings and
+// shift handovers generate through the same extractive pipeline and
+// deliver via the configured alerting channels, with the real delivery
+// result recorded. Correlation clusters are registered with stable IDs:
+// a recomputed cluster that overlaps a registered one keeps its ID even
+// as membership grows/shrinks; merges keep the largest-overlap ID and
+// record mergedInto on the absorbed cluster.
+const ORACLE_HISTORY_CAP_PER_INSTANCE = 1000;
+const CORRELATION_REGISTRY_CAP_PER_INSTANCE = 2000;
+const oracleScopeId = (req: any) => req?.instanceId || 'default';
+const oracleVisible = (req: any, rec: any) =>
+  recordInstance(rec) === 'all'
+    ? oracleScopeId(req) === 'all'
+    : inScope(req, rec);
+function oracleDataForScope(scopeReq: any) {
+  return {
+    alerts: scoped(scopeReq, securityAlerts), agents: scoped(scopeReq, agents),
+    cases: scoped(scopeReq, cases), events: scoped(scopeReq, hscEvents),
+    compliance: { scans: scoped(scopeReq, getComplianceState()?.scans || []) },
+    neural: (() => { try { return neuralStatus(); } catch { return null; } })(),
+  };
+}
+function persistOracleSummary(summary: any, opts: {
+  instanceId: string; trigger: string; createdBy?: string;
+  scheduleId?: string | null; force?: boolean;
+}): { record: any; deduplicated: boolean } {
+  const contentHash = crypto.createHash('sha256')
+    .update(`${summary.kind}|${summary.lang}|${summary.title}|${summary.text}`)
+    .digest('hex');
+  if (!opts.force) {
+    const existing = oracleSummaries.find((r) =>
+      r.instanceId === opts.instanceId && r.contentHash === contentHash);
+    if (existing) return { record: existing, deduplicated: true };
+  }
+  const record: any = {
+    ...summary,
+    id: `oracle-${crypto.randomUUID()}`,
+    instanceId: opts.instanceId,
+    trigger: opts.trigger,
+    createdBy: opts.createdBy || '',
+    scheduleId: opts.scheduleId || null,
+    contentHash,
+    delivery: null,
+    persistedAt: new Date().toISOString(),
+  };
+  oracleSummaries.unshift(record);
+  // Bounded history per instance: oldest summaries of that instance are
+  // pruned past the cap (stated in docs/status, never silent growth).
+  let kept = 0;
+  oracleSummaries = oracleSummaries.filter((r) => {
+    if (r.instanceId !== opts.instanceId) return true;
+    kept += 1;
+    return kept <= ORACLE_HISTORY_CAP_PER_INSTANCE;
+  });
+  scheduleSaveState();
+  return { record, deduplicated: false };
+}
+const oracleSummaryMeta = (r: any) => ({
+  id: r.id, kind: r.kind, title: r.title, lang: r.lang,
+  generatedAt: r.generatedAt, persistedAt: r.persistedAt,
+  window: r.window, empty: r.empty, trigger: r.trigger,
+  createdBy: r.createdBy, scheduleId: r.scheduleId,
+  instanceId: r.instanceId, facts: r.facts,
+  citationCount: (r.citations || []).length,
+  citations: r.citations || [],
+  delivery: r.delivery || null,
+  snippet: String(r.text || '').slice(0, 280),
+});
+
+function validateOracleScheduleInput(body: any, existing: any = null):
+  { error: string } | { fields: any } {
+  const kind = body?.kind ?? existing?.kind;
+  if (!['daily-briefing', 'shift-handover'].includes(kind))
+    return { error: 'kind must be daily-briefing or shift-handover' };
+  const lang = oracleLang(body?.lang ?? existing?.lang ?? 'en');
+  if (body?.lang !== undefined && !['en', 'es'].includes(String(body.lang).toLowerCase()))
+    return { error: 'lang must be en or es' };
+  const channels = body?.channels ?? existing?.channels ?? [];
+  if (!Array.isArray(channels) ||
+      channels.some((c: any) => !(SUMMARY_CHANNELS as readonly string[]).includes(c)))
+    return { error: `channels must be a subset of ${SUMMARY_CHANNELS.join(', ')} (empty = persist to history only)` };
+  const fields: any = {
+    kind, lang, channels: [...new Set(channels)],
+    enabled: body?.enabled !== undefined ? body.enabled === true
+      : existing ? existing.enabled !== false : true,
+    name: String(body?.name ?? existing?.name ?? '').trim().slice(0, 160) ||
+      (kind === 'daily-briefing' ? 'Daily SOC briefing' : 'Shift handover'),
+  };
+  if (kind === 'daily-briefing') {
+    const timeUtc = String(body?.timeUtc ?? existing?.timeUtc ?? '06:00');
+    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(timeUtc);
+    if (!m) return { error: 'timeUtc must be HH:MM (UTC, 00:00-23:59)' };
+    fields.timeUtc = timeUtc;
+    fields.everyMinutes = null; fields.hours = null;
+  } else {
+    const everyMinutes = Number(body?.everyMinutes ?? existing?.everyMinutes ?? 720);
+    if (!Number.isInteger(everyMinutes) || everyMinutes < 1 || everyMinutes > 10080)
+      return { error: 'everyMinutes must be an integer between 1 and 10080 (shift interval; default 720 = 12h)' };
+    const hours = Number(body?.hours ?? existing?.hours ?? 12);
+    if (!Number.isFinite(hours) || hours < 1 || hours > 168)
+      return { error: 'hours must be between 1 and 168 (handover lookback window)' };
+    fields.everyMinutes = everyMinutes; fields.hours = hours;
+    fields.timeUtc = null;
+  }
+  return { fields };
+}
+function nextOracleRunAt(sch: any, fromMs = Date.now()): string | null {
+  if (sch.enabled === false) return null;
+  if (sch.kind === 'shift-handover')
+    return new Date(fromMs + (Number(sch.everyMinutes) || 720) * 60000).toISOString();
+  const [hh, mm] = String(sch.timeUtc || '06:00').split(':').map(Number);
+  const d = new Date(fromMs);
+  let next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hh, mm);
+  if (next <= fromMs) next += 86400e3;
+  return new Date(next).toISOString();
+}
+const oracleScheduleView = (sch: any) => ({
+  ...sch,
+  deliveryChannels: summaryChannelStatus(systemConfig, integrationsConfig),
+});
+
+async function generateScheduledOracleSummary(sch: any, trigger: string, createdBy = '') {
+  const data = oracleDataForScope({ instanceId: sch.instanceId });
+  const summary = sch.kind === 'daily-briefing'
+    ? dailyBriefing(data, undefined, oracleLang(sch.lang))
+    : shiftHandover(data, Number(sch.hours) || 12, oracleLang(sch.lang));
+  const { record } = persistOracleSummary(summary, {
+    instanceId: sch.instanceId, trigger,
+    createdBy: trigger === 'scheduled' ? 'system:scheduler' : createdBy,
+    scheduleId: sch.id, force: true,
+  });
+  const attemptedAt = new Date().toISOString();
+  if ((sch.channels || []).length) {
+    const results = await dispatchSummary(record, sch.channels,
+      systemConfig, integrationsConfig);
+    record.delivery = { attemptedAt, channels: [...sch.channels], results };
+  } else {
+    record.delivery = { attemptedAt, channels: [], results: [],
+      note: 'No delivery channels selected on this schedule; summary persisted to Oracle history only. Nothing was sent.' };
+  }
+  sch.lastRunAt = attemptedAt;
+  sch.lastRunKey = sch.kind === 'daily-briefing'
+    ? `daily:${attemptedAt.slice(0, 10)}` : `handover:${attemptedAt}`;
+  sch.lastSummaryId = record.id;
+  sch.lastDelivery = record.delivery;
+  sch.lastError = null;
+  sch.nextRunAt = nextOracleRunAt(sch, Date.parse(attemptedAt));
+  audit({ auth: { email: 'system' }, instanceId: sch.instanceId, method: '', path: '' },
+    'oracle.schedule.run',
+    `${sch.name} (${sch.kind}) -> ${record.id}; delivery: ` +
+    (record.delivery.results.length
+      ? record.delivery.results.map((r: any) =>
+          `${r.channel}=${r.ok ? 'delivered' : r.configured ? 'failed' : 'not-configured'}`).join(', ')
+      : 'history only'));
+  await saveState();
+  return record;
+}
+
+let oracleSchedulerRunning = false;
+async function runDueOracleSchedules(nowMs = Date.now()): Promise<any[]> {
+  if (oracleSchedulerRunning) return [];
+  oracleSchedulerRunning = true;
+  const ran: any[] = [];
+  try {
+    for (const sch of oracleSchedules) {
+      if (!sch || sch.enabled === false) continue;
+      let due = false;
+      if (sch.kind === 'daily-briefing') {
+        const today = new Date(nowMs).toISOString().slice(0, 10);
+        const [hh, mm] = String(sch.timeUtc || '06:00').split(':').map(Number);
+        const scheduledToday = Date.parse(`${today}T00:00:00Z`) + (hh * 60 + mm) * 60000;
+        // Catch-up: a schedule enabled (or a server started) after
+        // today's UTC time runs once for today, then daily.
+        due = nowMs >= scheduledToday && sch.lastRunKey !== `daily:${today}`;
+      } else {
+        due = !sch.lastRunAt ||
+          (sch.nextRunAt && nowMs >= Date.parse(sch.nextRunAt));
+      }
+      if (!due) continue;
+      try {
+        ran.push(await generateScheduledOracleSummary(sch, 'scheduled'));
+      } catch (e: any) {
+        sch.lastError = String(e?.message || e).slice(0, 500);
+        sch.lastRunAt = new Date().toISOString();
+        sch.nextRunAt = nextOracleRunAt(sch);
+        console.warn('[Eyeofhorus] Oracle schedule failed:', sch.id, sch.lastError);
+        scheduleSaveState();
+      }
+    }
+  } finally {
+    oracleSchedulerRunning = false;
+  }
+  return ran;
+}
+
+function registerCorrelationClusters(
+  clusters: Array<{ fingerprint: string; alertIds: string[]; storyId?: string }>,
+  instanceId: string, windowHours: number,
+): Map<string, any> {
+  const now = new Date().toISOString();
+  const existing = correlationClusters.filter((r) => r.instanceId === instanceId);
+  const byAlert = new Map<string, any[]>();
+  for (const r of existing) for (const id of r.alertIds || []) {
+    (byAlert.get(id) || byAlert.set(id, []).get(id)!).push(r);
+  }
+  const claimed = new Set<string>();
+  const out = new Map<string, any>();
+  let changed = false;
+  for (const cluster of clusters) {
+    const overlap = new Map<string, { rec: any; n: number }>();
+    for (const id of cluster.alertIds)
+      for (const rec of byAlert.get(id) || []) {
+        const cur = overlap.get(rec.id) || { rec, n: 0 };
+        cur.n += 1; overlap.set(rec.id, cur);
+      }
+    const candidates = [...overlap.values()]
+      .filter(({ rec, n }) => !claimed.has(rec.id) &&
+        (n >= 2 || rec.fingerprint === cluster.fingerprint ||
+          n === Math.min(cluster.alertIds.length, (rec.alertIds || []).length)))
+      .sort((a, b) => b.n - a.n || a.rec.id.localeCompare(b.rec.id));
+    let rec = candidates[0]?.rec || null;
+    // Absorbed clusters: other registered clusters mostly inside this
+    // one are marked merged into the surviving ID.
+    for (const { rec: other, n } of candidates.slice(1)) {
+      if (n >= 2 && other.mergedInto !== (rec?.id || cluster.fingerprint)) {
+        other.mergedInto = rec?.id || cluster.fingerprint;
+        other.status = 'merged';
+        claimed.add(other.id);
+        changed = true;
+      }
+    }
+    if (!rec) {
+      rec = {
+        id: cluster.fingerprint, fingerprint: cluster.fingerprint,
+        instanceId, alertIds: [], alertCount: 0, windowHours,
+        firstSeenAt: now, lastSeenAt: now, lastComputedAt: now,
+        status: 'observed', storyId: cluster.storyId || null,
+        mergedInto: null, recomputes: 0,
+      };
+      correlationClusters.unshift(rec);
+      existing.push(rec);
+      changed = true;
+    }
+    claimed.add(rec.id);
+    const membershipChanged =
+      JSON.stringify([...(rec.alertIds || [])].sort()) !==
+      JSON.stringify([...cluster.alertIds].sort());
+    if (membershipChanged || rec.fingerprint !== cluster.fingerprint ||
+        (cluster.storyId && !rec.storyId) || rec.status === 'merged') {
+      changed = true;
+    }
+    rec.fingerprint = cluster.fingerprint;
+    rec.alertIds = [...cluster.alertIds];
+    rec.alertCount = cluster.alertIds.length;
+    rec.windowHours = windowHours;
+    rec.lastSeenAt = now;
+    rec.lastComputedAt = now;
+    rec.status = 'observed';
+    rec.mergedInto = null;
+    if (cluster.storyId && !rec.storyId) rec.storyId = cluster.storyId;
+    rec.recomputes = (Number(rec.recomputes) || 0) + 1;
+    out.set(cluster.fingerprint, rec);
+  }
+  // Bounded registry per instance (oldest merged/stale pruned first).
+  const mine = correlationClusters.filter((r) => r.instanceId === instanceId);
+  if (mine.length > CORRELATION_REGISTRY_CAP_PER_INSTANCE) {
+    const prune = new Set([...mine]
+      .sort((a, b) => String(a.lastComputedAt).localeCompare(String(b.lastComputedAt)))
+      .slice(0, mine.length - CORRELATION_REGISTRY_CAP_PER_INSTANCE)
+      .map((r) => r.id));
+    correlationClusters = correlationClusters.filter((r) => !prune.has(r.id));
+    changed = true;
+  }
+  if (changed) scheduleSaveState();
+  return out;
 }
 
 // Retention/archival job (phase 4D). Previously pruneRetention() ran a
@@ -1413,6 +1705,11 @@ function startSiemBackgroundJobs() {
     let excSweep: any = { expired: [], alertsCreated: [] };
     try { excSweep = sweepExpiredExceptions(); }
     catch (e) { console.warn('[Eyeofhorus] Exception expiry sweep failed:', e); }
+    // Scheduled Oracle briefings/handovers (phase 8B): due schedules
+    // generate + persist + deliver through configured alerting
+    // channels; delivery results are recorded on the summary/schedule.
+    runDueOracleSchedules()
+      .catch((e) => console.warn('[Eyeofhorus] Oracle schedule run failed:', e?.message || e));
     if (changed || deadCheck.alertsCreated.length || excSweep.expired.length) saveState();
   }, Math.max(5000, intervalMs));
   timer.unref?.();
@@ -1828,6 +2125,9 @@ async function startServer() {
     fimEvents = [];
     mitreItems = [];
     cases = [];
+    oracleSummaries = [];
+    oracleSchedules = [];
+    correlationClusters = [];
     soarPlaybooks = [];
     rules = [];
     decoders = [];
@@ -3282,12 +3582,7 @@ async function startServer() {
   // unfiltered compliance state was passed, so a tenant could see another
   // tenant's latest scan summary). Neural model/drift status is
   // deployment-global system state, not tenant records.
-  const oracleData = (req: any) => ({
-    alerts: scoped(req, securityAlerts), agents: scoped(req, agents),
-    cases: scoped(req, cases), events: scoped(req, hscEvents),
-    compliance: { scans: scoped(req, getComplianceState()?.scans || []) },
-    neural: (() => { try { return neuralStatus(); } catch { return null; } })(),
-  });
+  const oracleData = (req: any) => oracleDataForScope(req);
   const oracleGemini = () => {
     const configured = !!process.env.GEMINI_API_KEY;
     return { configured, used: false,
@@ -3295,12 +3590,22 @@ async function startServer() {
         ? 'GEMINI_API_KEY is set; structured summaries stay extractive by design (evidence record with record-ID citations). Free-form chat may use Gemini, grounded on the same facts.'
         : 'GEMINI_API_KEY is not set (not configured); this is an extractive summary of stored data, not LLM analysis. No Gemini call was made.' };
   };
+  // Every structured summary is persisted to tenant-scoped history
+  // (identical content deduplicates to the existing record) and is
+  // retrievable/searchable via /api/oracle/history.
   const sendSummary = (req: any, res: any, summary: any, notFound: string) => {
     if (!summary) return res.status(404).json({ error: notFound,
       source: 'local-extractive', grounded: true, empty: true,
       gemini: oracleGemini() });
-    audit(req, 'oracle.summary', `${summary.kind} ${summary.title.slice(0, 120)}`);
-    return res.json({ ...summary, gemini: oracleGemini() });
+    const { record, deduplicated } = persistOracleSummary(summary, {
+      instanceId: oracleScopeId(req), trigger: 'on-demand',
+      createdBy: req.auth?.email || '',
+    });
+    audit(req, 'oracle.summary', `${summary.kind} ${record.id} ${summary.title.slice(0, 120)}`);
+    return res.json({ ...summary, id: record.id, summaryId: record.id,
+      persisted: true, deduplicated,
+      historyUrl: `/api/oracle/history/${record.id}`,
+      gemini: oracleGemini() });
   };
 
   // Structured extractive summaries (Phase 7D-B). GET so viewer role can
@@ -3314,7 +3619,21 @@ async function startServer() {
         ? 'Severidad 1-6: la IA maneja autónomamente. 7+: se escala a Gustavo para decisión humana.'
         : 'Severity 1-6: AI handles autonomously. 7+: escalates to Gustavo for human decision.',
       capabilities: ['case-summary', 'alert-summary', 'shift-handover',
-        'daily-briefing', 'entity-risk', 'chat'],
+        'daily-briefing', 'entity-risk', 'chat', 'summary-history',
+        'summary-search', 'scheduled-briefing', 'scheduled-handover',
+        'summary-delivery'],
+      history: {
+        stored: oracleSummaries.filter((r) => oracleVisible(req, r)).length,
+        capPerInstance: ORACLE_HISTORY_CAP_PER_INSTANCE,
+        note: 'Structured summaries persist to tenant-scoped history; identical content deduplicates.',
+      },
+      schedules: oracleSchedules.filter((r) => inScope(req, r))
+        .map((r) => ({ id: r.id, kind: r.kind, name: r.name,
+          enabled: r.enabled !== false, instanceId: r.instanceId,
+          timeUtc: r.timeUtc, everyMinutes: r.everyMinutes,
+          channels: r.channels, lastRunAt: r.lastRunAt,
+          nextRunAt: r.nextRunAt, lastSummaryId: r.lastSummaryId })),
+      deliveryChannels: summaryChannelStatus(systemConfig, integrationsConfig),
       endpoints: {
         case: 'GET /api/oracle/summaries/case/:id?lang=en|es',
         alert: 'GET /api/oracle/summaries/alert/:id?lang=en|es',
@@ -3322,6 +3641,10 @@ async function startServer() {
         dailyBriefing: 'GET /api/oracle/summaries/daily-briefing?date=YYYY-MM-DD&lang=en|es',
         entity: 'GET /api/oracle/summaries/entity?entity=<host|user|ip>&type=host|user|ip&lang=en|es',
         chat: 'POST /api/oracle/chat {query, lang}',
+        history: 'GET /api/oracle/history?kind=&lang=&q=&from=&to=&limit=&offset=',
+        historyItem: 'GET /api/oracle/history/:id',
+        deliver: 'POST /api/oracle/history/:id/deliver {channels:[webhook|email|slack|teams]}',
+        schedules: 'GET|POST /api/oracle/schedules; PUT|DELETE /api/oracle/schedules/:id; POST /api/oracle/schedules/:id/run-now',
       } });
   });
   app.get('/api/oracle/summaries/case/:id', (req: any, res) =>
@@ -3355,11 +3678,154 @@ async function startServer() {
       'Entity not found in this scope');
   });
 
+
+  // Persisted summary history (phase 8B): tenant-scoped list/search,
+  // retrieve, re-deliver, delete (admin via generic DELETE rule).
+  app.get('/api/oracle/history', (req: any, res) => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
+    const q = String(req.query.q || '').trim().toLowerCase().slice(0, 500);
+    const kind = String(req.query.kind || '');
+    const lang = String(req.query.lang || '');
+    const from = req.query.from ? Date.parse(String(req.query.from)) : NaN;
+    const to = req.query.to ? Date.parse(String(req.query.to)) : NaN;
+    if ((req.query.from && !Number.isFinite(from)) ||
+        (req.query.to && !Number.isFinite(to)))
+      return res.status(400).json({ error: 'from/to must be ISO timestamps' });
+    const matches = oracleSummaries.filter((r) => {
+      if (!oracleVisible(req, r)) return false;
+      if (kind && r.kind !== kind) return false;
+      if (lang && r.lang !== lang) return false;
+      const t = Date.parse(r.generatedAt || r.persistedAt || '');
+      if (Number.isFinite(from) && t < from) return false;
+      if (Number.isFinite(to) && t > to) return false;
+      if (q) {
+        const hay = `${r.title} ${r.text} ${r.kind} ` +
+          (r.citations || []).map((c: any) => `${c.type}:${c.id} ${c.label}`).join(' ') +
+          ` ${JSON.stringify(r.facts || {})}`;
+        if (!hay.toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
+    res.json({ total: matches.length, limit, offset,
+      nextOffset: offset + limit < matches.length ? offset + limit : null,
+      summaries: matches.slice(offset, offset + limit).map(oracleSummaryMeta) });
+  });
+  app.get('/api/oracle/history/:id', (req: any, res) => {
+    const rec = oracleSummaries.find((r) => r.id === req.params.id &&
+      oracleVisible(req, r));
+    if (!rec) return res.status(404).json({ error: 'Oracle summary not found in this scope' });
+    res.json({ ...rec, summaryId: rec.id, persisted: true, gemini: oracleGemini() });
+  });
+  app.post('/api/oracle/history/:id/deliver', async (req: any, res) => {
+    const rec = oracleSummaries.find((r) => r.id === req.params.id &&
+      oracleVisible(req, r));
+    if (!rec) return res.status(404).json({ error: 'Oracle summary not found in this scope' });
+    const channels = req.body?.channels;
+    if (!Array.isArray(channels) || !channels.length ||
+        channels.some((c: any) => !(SUMMARY_CHANNELS as readonly string[]).includes(c)))
+      return res.status(400).json({
+        error: `channels must be a non-empty subset of ${SUMMARY_CHANNELS.join(', ')}` });
+    const results = await dispatchSummary(rec, channels,
+      systemConfig, integrationsConfig);
+    const attempt = { attemptedAt: new Date().toISOString(),
+      channels: [...new Set(channels)], results,
+      requestedBy: req.auth?.email || '' };
+    rec.delivery = attempt;
+    (rec.deliveryAttempts ||= []).push(attempt);
+    audit(req, 'oracle.summary.deliver',
+      `${rec.id} -> ${results.map((r) =>
+        `${r.channel}=${r.ok ? 'delivered' : r.configured ? 'failed' : 'not-configured'}`).join(', ')}`);
+    res.json({ summaryId: rec.id, delivery: attempt });
+  });
+  app.delete('/api/oracle/history/:id', (req: any, res) => {
+    const idx = oracleSummaries.findIndex((r) => r.id === req.params.id &&
+      oracleVisible(req, r));
+    if (idx < 0) return res.status(404).json({ error: 'Oracle summary not found in this scope' });
+    oracleSummaries.splice(idx, 1);
+    audit(req, 'oracle.history.delete', req.params.id);
+    res.json({ success: true, id: req.params.id });
+  });
+
+  // Scheduled daily briefing / shift handover (phase 8B). Delivery
+  // destinations are the deployment-global alerting channels; summary
+  // content stays scoped to the schedule's instance.
+  app.get('/api/oracle/schedules', (req: any, res) => {
+    res.json({ schedules: oracleSchedules.filter((r) => inScope(req, r))
+      .map(oracleScheduleView),
+      deliveryChannels: summaryChannelStatus(systemConfig, integrationsConfig) });
+  });
+  app.post('/api/oracle/schedules', (req: any, res) => {
+    const validated = validateOracleScheduleInput(req.body || {});
+    if ('error' in validated) return res.status(400).json({ error: validated.error });
+    if (req.body?.instanceId &&
+        !instances.some((i) => i.id === req.body.instanceId))
+      return res.status(400).json({ error: 'instanceId is not a known instance' });
+    const sch: any = {
+      id: `oracle-schedule-${crypto.randomUUID()}`,
+      ...validated.fields,
+      instanceId: createInstanceId(req, req.body?.instanceId),
+      createdAt: new Date().toISOString(),
+      createdBy: req.auth?.email || '',
+      lastRunAt: null, lastRunKey: null, lastSummaryId: null,
+      lastDelivery: null, lastError: null, nextRunAt: null,
+    };
+    sch.nextRunAt = sch.kind === 'shift-handover' && sch.enabled
+      ? new Date().toISOString() // first handover on next scheduler tick
+      : nextOracleRunAt(sch);
+    oracleSchedules.unshift(sch);
+    audit(req, 'oracle.schedule.create',
+      `${sch.name} (${sch.kind}, ${sch.instanceId}, channels=${sch.channels.join(',') || 'history-only'})`);
+    res.status(201).json(oracleScheduleView(sch));
+  });
+  app.put('/api/oracle/schedules/:id', (req: any, res) => {
+    const sch = oracleSchedules.find((r) => r.id === req.params.id &&
+      inScope(req, r));
+    if (!sch) return res.status(404).json({ error: 'Oracle schedule not found in this scope' });
+    const validated = validateOracleScheduleInput(req.body || {}, sch);
+    if ('error' in validated) return res.status(400).json({ error: validated.error });
+    Object.assign(sch, validated.fields);
+    sch.nextRunAt = nextOracleRunAt(sch);
+    sch.updatedAt = new Date().toISOString();
+    sch.updatedBy = req.auth?.email || '';
+    audit(req, 'oracle.schedule.update', `${sch.name} (${sch.kind}, enabled=${sch.enabled})`);
+    res.json(oracleScheduleView(sch));
+  });
+  app.delete('/api/oracle/schedules/:id', (req: any, res) => {
+    const idx = oracleSchedules.findIndex((r) => r.id === req.params.id &&
+      inScope(req, r));
+    if (idx < 0) return res.status(404).json({ error: 'Oracle schedule not found in this scope' });
+    const [removed] = oracleSchedules.splice(idx, 1);
+    audit(req, 'oracle.schedule.delete', `${removed.name} (${removed.id})`);
+    res.json({ success: true, id: removed.id });
+  });
+  app.post('/api/oracle/schedules/:id/run-now', async (req: any, res) => {
+    const sch = oracleSchedules.find((r) => r.id === req.params.id &&
+      inScope(req, r));
+    if (!sch) return res.status(404).json({ error: 'Oracle schedule not found in this scope' });
+    const record = await generateScheduledOracleSummary(
+      sch, 'manual-run', req.auth?.email || '');
+    audit(req, 'oracle.schedule.run-now', `${sch.name} -> ${record.id}`);
+    res.json({ schedule: oracleScheduleView(sch),
+      summary: { ...record, summaryId: record.id, persisted: true },
+      delivery: record.delivery });
+  });
+
   app.post('/api/oracle/chat', async (req: any, res) => {
     const query = String(req.body?.query || '').slice(0, 4000);
     if (!query) return res.status(400).json({ error: 'Query is required' });
     const lang = oracleLang(req.body?.lang || req.query?.lang);
     const local = localOracleAnswer(query, oracleData(req), lang);
+    if (local.summary) {
+      const { record, deduplicated } = persistOracleSummary(local.summary, {
+        instanceId: oracleScopeId(req), trigger: 'chat',
+        createdBy: req.auth?.email || '',
+      });
+      (local.summary as any).id = record.id;
+      (local.summary as any).summaryId = record.id;
+      (local.summary as any).persisted = true;
+      (local.summary as any).deduplicated = deduplicated;
+    }
     const ai = getAiClient();
     if (!ai) {
       return res.json({ reply: local.reply, configured: false,
@@ -3921,34 +4387,146 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   // 66. ATTACK DISCOVERY & 67. ML SECURITY ANALYTICS
   // =========================================================================
   // Correlation window/limit are operator-tunable within hard bounds;
-  // invalid values are a 400, never silently reinterpreted.
+  // invalid values are a 400, never silently reinterpreted. Phase 8B:
+  // consideration defaults to the most recent 5,000 alerts (max
+  // 20,000, offset pages older), rendering paginates separately
+  // (clusterLimit/nodeLimit/storyLimit), and clusters register with
+  // stable persisted IDs across recomputes.
   const correlationOpts = (req: any, res: any) => {
+    const src = { ...(req.query || {}), ...(req.body || {}) };
     const opts: any = {};
-    for (const [param, key, lo, hi] of [['windowHours', 'windowHours', 1, 720],
-      ['limit', 'limit', 1, 1000], ['minLevel', 'minLevel', 0, 15]] as any[]) {
-      if (req.query[param] === undefined) continue;
-      const n = Number(req.query[param]);
+    for (const [param, lo, hi] of [['windowHours', 1, 720],
+      ['limit', 1, 20000], ['offset', 0, 100000], ['minLevel', 0, 15],
+      ['clusterLimit', 1, 500], ['clusterOffset', 0, 100000],
+      ['nodeLimit', 1, 5000], ['storyLimit', 1, 500],
+      ['storyOffset', 0, 100000]] as any[]) {
+      if (src[param] === undefined) continue;
+      const n = Number(src[param]);
       if (!Number.isFinite(n) || n < lo || n > hi) {
         res.status(400).json({ error: `${param} must be a number between ${lo} and ${hi}` });
         return null;
       }
-      opts[key] = n;
+      opts[param] = n;
     }
     return opts;
   };
+  const registerStories = (req: any, stories: any[], windowHours: number) => {
+    const registry = registerCorrelationClusters(
+      [...stories].sort((a, b) => b.alertIds.length - a.alertIds.length)
+        .map((st) => ({ fingerprint: st.clusterFingerprint,
+          alertIds: st.alertIds, storyId: st.id })),
+      oracleScopeId(req), windowHours);
+    for (const st of stories) {
+      const rec = registry.get(st.clusterFingerprint);
+      if (!rec) continue;
+      st.clusterId = rec.id;
+      if (rec.storyId) st.id = rec.storyId; // stable story ID across growth
+      st.clusterFirstSeenAt = rec.firstSeenAt;
+      st.clusterLastSeenAt = rec.lastSeenAt;
+      st.clusterPersisted = true;
+    }
+    return stories;
+  };
+  const correlatedStories = (req: any, opts: any) =>
+    registerStories(req,
+      attackStories(scoped(req, securityAlerts), attackDiscoveryStories, opts),
+      opts.windowHours || 24);
   app.get('/api/attack-discovery', (req: any, res) => {
     const opts = correlationOpts(req, res); if (!opts) return;
-    const stories = attackStories(scoped(req, securityAlerts), attackDiscoveryStories, opts);
-    res.json(stories);
+    const stories = correlatedStories(req, opts);
+    const storyLimit = Math.min(500, Math.max(1, Number(opts.storyLimit) || 100));
+    const storyOffset = Math.max(0, Math.floor(Number(opts.storyOffset) || 0));
+    res.setHeader('X-Total-Count', String(stories.length));
+    res.setHeader('X-Story-Limit', String(storyLimit));
+    res.setHeader('X-Story-Offset', String(storyOffset));
+    res.json(stories.slice(storyOffset, storyOffset + storyLimit));
   });
   app.get('/api/incident-graph', (req: any, res) => {
     const opts = correlationOpts(req, res); if (!opts) return;
-    res.json(incidentGraph(scoped(req, securityAlerts), opts));
+    const graph: any = incidentGraph(scoped(req, securityAlerts), opts);
+    const registry = registerCorrelationClusters(
+      graph.clusters.map((c: any) => ({ fingerprint: c.fingerprint,
+        alertIds: c.alertIds })),
+      oracleScopeId(req), graph.windowHours);
+    for (const c of graph.clusters) {
+      const rec = registry.get(c.fingerprint);
+      if (!rec) continue;
+      c.id = rec.id;
+      c.storyId = rec.storyId;
+      c.firstSeenAt = rec.firstSeenAt;
+      c.lastSeenAt = rec.lastSeenAt;
+      c.persisted = true;
+    }
+    res.json(graph);
+  });
+  // Persisted incident clusters: recompute+register, then list/search
+  // the registry (stable IDs, membership, merge history).
+  app.get('/api/correlation/clusters', (req: any, res) => {
+    const opts = correlationOpts(req, res); if (!opts) return;
+    const startedAt = performance.now();
+    const stories = correlatedStories(req, opts);
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 50));
+    const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
+    const q = String(req.query.q || '').trim().toLowerCase().slice(0, 500);
+    const status = String(req.query.status || '');
+    const matches = correlationClusters.filter((r) => {
+      if (!oracleVisible(req, r)) return false;
+      if (status && r.status !== status) return false;
+      if (q && !`${r.id} ${r.storyId || ''} ${(r.alertIds || []).join(' ')}`
+        .toLowerCase().includes(q)) return false;
+      return true;
+    }).sort((a, b) => String(b.lastComputedAt).localeCompare(String(a.lastComputedAt)));
+    res.json({
+      total: matches.length, limit, offset,
+      nextOffset: offset + limit < matches.length ? offset + limit : null,
+      recomputedClusters: stories.length,
+      computeMs: Math.round((performance.now() - startedAt) * 10) / 10,
+      clusters: matches.slice(offset, offset + limit),
+    });
+  });
+  app.get('/api/correlation/clusters/:id', (req: any, res) => {
+    const rec = correlationClusters.find((r) =>
+      (r.id === req.params.id || r.storyId === req.params.id) &&
+      oracleVisible(req, r));
+    if (!rec) return res.status(404).json({ error: 'Correlation cluster not found in this scope' });
+    res.json(rec);
+  });
+  app.post('/api/correlation/recompute', (req: any, res) => {
+    const opts = correlationOpts(req, res); if (!opts) return;
+    const startedAt = performance.now();
+    const graph: any = incidentGraph(scoped(req, securityAlerts), opts);
+    const registry = registerCorrelationClusters(
+      graph.clusters.map((c: any) => ({ fingerprint: c.fingerprint,
+        alertIds: c.alertIds })),
+      oracleScopeId(req), graph.windowHours);
+    for (const c of graph.clusters) {
+      const rec = registry.get(c.fingerprint);
+      if (rec) { c.id = rec.id; c.storyId = rec.storyId; c.persisted = true; }
+    }
+    audit(req, 'correlation.recompute',
+      `considered=${graph.consideredAlerts}/${graph.totalAlerts} clusters=${graph.clusterCount} computeMs=${graph.computeMs}`);
+    res.json({
+      windowHours: graph.windowHours, limit: graph.limit,
+      offset: graph.offset, nextOffset: graph.nextOffset,
+      totalAlerts: graph.totalAlerts,
+      consideredAlerts: graph.consideredAlerts,
+      truncated: graph.truncated,
+      clusterCount: graph.clusterCount,
+      singletonAlerts: graph.singletonAlerts,
+      correlatedPairs: graph.totalCorrelatedPairs,
+      entityBuckets: graph.entityBuckets,
+      candidatePairs: graph.candidatePairs,
+      computeMs: graph.computeMs,
+      totalMs: Math.round((performance.now() - startedAt) * 10) / 10,
+      clusters: graph.clusters,
+      method: graph.method,
+    });
   });
 
   app.post('/api/attack-discovery/:id/contain', (req: any, res) => {
-    const stories = attackStories(scoped(req, securityAlerts), attackDiscoveryStories);
-    const story: any = stories.find(s => s.id === req.params.id);
+    const stories = correlatedStories(req, {});
+    const story: any = stories.find(s =>
+      s.id === req.params.id || s.clusterId === req.params.id);
     if (!story) return res.status(404).json({ error: 'Story not found' });
     // Real containment bookkeeping: open a case and acknowledge the linked
     // alerts. Endpoint isolation itself needs an agent command channel and

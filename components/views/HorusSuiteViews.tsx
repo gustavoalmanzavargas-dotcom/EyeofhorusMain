@@ -49,7 +49,7 @@ export const HorusIncidentGraphView: React.FC = () => {
   const alertNodes = (graph?.nodes || []).filter((n: any) => n.type === 'alert');
   const corrEdges = (graph?.edges || []).filter((e: any) => e.relation === 'correlated');
   const clusterIds: string[] = graph?.clusters?.[0]?.alertIds || [];
-  const chainIds = clusterIds.length >= 2 ? clusterIds
+  const chainIds = clusterIds.length >= 2 ? clusterIds.slice(0, 50)
     : [...alertNodes].sort((a: any, b: any) => String(b.timestamp).localeCompare(String(a.timestamp)))
         .slice(0, 12).map((n: any) => n.alertId);
   const linkToNext = (alertId: string, nextId?: string) => corrEdges.find((e: any) =>
@@ -180,6 +180,11 @@ export const HorusIncidentGraphView: React.FC = () => {
                   )}
                 </div>
               ))}
+              {clusterIds.length > chainIds.length && (
+                <p className="text-[11px] font-mono text-slate-500 dark:text-gray-400">
+                  {t('Showing the first 50 alerts of this cluster')} ({clusterIds.length} {t('alerts')}).
+                </p>
+              )}
               {graph?.truncated && (
                 <p className="text-[11px] font-mono text-slate-500 dark:text-gray-400">
                   {t('Showing correlation over the most recent')} {graph.consideredAlerts} {t('of')} {graph.totalAlerts} {t('alerts')}.
@@ -591,6 +596,30 @@ export const HorusOracleView: React.FC = () => {
     }
   };
 
+  // Persisted summary history (phase 8B): same chip row/chat surface;
+  // lists saved summaries (title, kind, time, delivery) from history.
+  const handleHistory = async () => {
+    if (loading) return;
+    const label = t('Summary history');
+    setChatLog(prev => [...prev, { sender: 'user', text: label }]);
+    setLoading(true);
+    try {
+      const res = await api.getOracleHistory({ limit: '20' });
+      const lines = (res.summaries || []).map((r: any) =>
+        `- ${r.generatedAt} [${r.kind}] ${r.title} (${r.id})` +
+        (r.delivery?.results?.length
+          ? ` — ${r.delivery.results.map((d: any) =>
+              `${d.channel}: ${d.ok ? 'delivered' : d.configured ? 'failed' : 'not configured'}`).join(', ')}`
+          : ''));
+      setChatLog(prev => [...prev, { sender: 'oracle',
+        text: lines.length ? lines.join('\n') : t('No saved Oracle summaries yet.') }]);
+    } catch (err) {
+      setChatLog(prev => [...prev, { sender: 'oracle', text: 'The Oracle request failed. Please try again, or configure the AI integration on the server.' }]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="p-8 space-y-6">
       <PageHeader title="HORUS ORACLE — AI Security Assistant & Root Cause Summarizer" />
@@ -615,6 +644,13 @@ export const HorusOracleView: React.FC = () => {
               {prompt}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={handleHistory}
+            className="text-[11px] font-medium bg-slate-100 dark:bg-gray-800 hover:bg-indigo-50 dark:hover:bg-indigo-950 text-slate-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-300 px-3 py-1 rounded-xl border border-slate-200 dark:border-gray-700/80 transition-colors shrink-0"
+          >
+            {t('Summary history')}
+          </button>
           {([
             ['shift-handover', t('Shift handover summary')],
             ['daily-briefing', t('Daily SOC briefing')],

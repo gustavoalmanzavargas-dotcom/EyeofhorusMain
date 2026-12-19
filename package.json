@@ -32,7 +32,8 @@
     "test:ldap": "node scripts/ldap-e2e.mjs",
     "test:oracle": "node scripts/oracle-summaries-e2e.mjs",
     "test:exceptions": "node scripts/security-exceptions-e2e.mjs",
-    "test:correlation": "node scripts/correlation-e2e.mjs"
+    "test:correlation": "node scripts/correlation-e2e.mjs",
+    "test:oracle-correlation": "node scripts/oracle-correlation-scale-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

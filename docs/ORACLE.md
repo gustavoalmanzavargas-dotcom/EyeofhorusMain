@@ -1,4 +1,4 @@
-# Horus Oracle — extractive summarization (Phase 7D-B)
+# Horus Oracle — extractive summarization (Phase 7D-B, history/schedules 8B)
 
 Oracle summarizes the console's **own stored records**. Structured
 summaries are always deterministic and extractive — with or without a
@@ -21,6 +21,12 @@ with its triggering citations); Oracle itself takes no action.
 | `GET /api/oracle/summaries/daily-briefing?date=YYYY-MM-DD&lang=` | One UTC calendar day (default today) with previous-day delta; future dates are honest empty days |
 | `GET /api/oracle/summaries/entity?entity=<host\|user\|ip>&type=host\|user\|ip&lang=` | Entity/host/user/IP risk narrative |
 | `POST /api/oracle/chat {query, lang}` | Chat intents incl. `summarize case CASE-…`, shift handover, daily briefing, entity/host risk, MITRE, investigate-first, critical, agents, cases, compliance, neural, HQL shape (EN/ES) |
+| `GET /api/oracle/history?kind=&lang=&q=&from=&to=&limit=&offset=` | Persisted summary history (tenant-scoped): list + full-text search over title/text/citations/facts |
+| `GET /api/oracle/history/:id` | Retrieve one persisted summary (full grounded text + citations + delivery record) |
+| `POST /api/oracle/history/:id/deliver {channels}` | Re-deliver a stored summary via webhook/email/Slack/Teams (operator+) |
+| `DELETE /api/oracle/history/:id` | Delete a stored summary (admin) |
+| `GET/POST /api/oracle/schedules`, `PUT/DELETE /api/oracle/schedules/:id` | Scheduled daily briefing / shift handover CRUD (viewer reads; operator writes; delete admin) |
+| `POST /api/oracle/schedules/:id/run-now` | Generate + persist + deliver now (operator+) |
 
 A case/alert/entity outside the caller's instance scope is a plain
 `404` — no cross-tenant content, counts, or existence detail. All
@@ -60,17 +66,62 @@ report `gemini.used: false`.
 - Absence of a record is not proof the estate is clean.
 - Timelines cap at 50 entries (overflow counted), alert lists at
   10–20 per section, citations at 200 — caps are stated in output.
-- Summaries are computed on demand from current stored records; they
-  are not persisted, scheduled, or emailed. (Scheduled reporting is a
-  separate surface.)
+- History is capped at 1,000 summaries per instance (oldest pruned);
+  the correlation cluster registry at 2,000 per instance.
+- Delivery destinations are the deployment-global alerting channels
+  (one webhook/SMTP/Slack/Teams config for the deployment); summary
+  content is always scoped to the schedule's instance. In a
+  multi-tenant deployment, schedule delivery only to destinations
+  appropriate for that tenant's content.
+
+## Persisted history (Phase 8B)
+
+Every structured summary — on-demand endpoint, structured chat intent,
+scheduled, or manual run — is persisted as a tenant-scoped evidence
+record (`oracle-<uuid>`) with its full text, sections, citations,
+facts, trigger, author, and delivery record. Responses carry
+`summaryId`/`persisted`. Identical content (same kind/lang/title/text
+in the same instance) deduplicates to the existing record instead of
+flooding history; scheduled/manual runs always create a fresh record.
+History survives restarts (database-backed state), is searchable
+(`q` matches title, text, citation IDs/labels, facts), and a record
+outside the caller's instance scope is a plain `404`.
+
+## Scheduled briefings + handovers (Phase 8B)
+
+Schedules are per-instance records:
+
+- **Daily briefing**: `timeUtc` `HH:MM` (UTC). Runs once per UTC day
+  at/after that time; enabling a schedule (or starting the server)
+  after today's time runs one catch-up briefing for today, then daily.
+- **Shift handover**: `everyMinutes` shift interval (1–10080, default
+  720 = 12 h) with an `hours` lookback window (1–168, default 12).
+  The first handover runs on the next scheduler tick after creation,
+  then every interval.
+
+The scheduler ticks with the SIEM background jobs
+(`DETECTION_INTERVAL_MS`, default 60 s). Each run generates through
+the same extractive pipeline, persists to history, and delivers via
+the schedule's selected channels — **webhook, email (SMTP), Slack,
+Teams** — reusing the existing alerting configuration
+(`webhookEnabled`+`webhookUrl`, `emailNotifications`+SMTP/adminEmail,
+chat integrations). PagerDuty/Jira are not summary channels (they
+page/file incidents). Alert level thresholds do not apply to
+summaries. Every channel reports its real result on the summary and
+schedule (`delivered` / `failed` / `not-configured` with the reason);
+an unconfigured channel sends nothing and says so. Empty `channels`
+means persist-to-history only, stated on the record. Slack/Teams
+messages truncate at 3,500 chars with a pointer to the history record;
+webhook/email carry the full text and citations.
 
 ## Console
 
-The existing Horus Oracle view (design unchanged) gains two chips in
-the existing quick-query row — **Shift handover summary** and
-**Daily SOC briefing** — which append the grounded summary to the chat
-in the console language (EN/ES). Case/alert/entity summaries are
-reachable by asking in chat (e.g. “Summarize case CASE-…”) or via API.
+The existing Horus Oracle view (design unchanged) has chips in the
+existing quick-query row — **Shift handover summary**, **Daily SOC
+briefing**, and **Summary history** (lists saved summaries with
+delivery status) — in the console language (EN/ES). Case/alert/entity
+summaries are reachable by asking in chat (e.g. “Summarize case
+CASE-…”) or via API; schedules are managed via API.
 
 ## Verification
 
@@ -81,3 +132,11 @@ citations (every citation resolves to a stored record), timeline /
 entities / MITRE / severity rationale, handover, briefing, entity
 risk, EN/ES, chat intents, tenant isolation, viewer read-only, and
 restart persistence.
+
+`node scripts/oracle-correlation-scale-e2e.mjs`
+(`npm run test:oracle-correlation`): history persistence/dedupe/
+search/retrieve, schedule validation, honest not-configured delivery,
+scheduled daily briefing + handover with real delivery to local
+webhook/SMTP/Slack/Teams receivers, ES schedule, tenant/viewer
+isolation, 5,000-alert correlation timing/pagination, stable cluster
+IDs across growth + restart (see `docs/CORRELATION.md`).

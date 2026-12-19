@@ -675,6 +675,25 @@ export const api = {
     return handleResponse<any>(await authFetch(path));
   },
 
+  async getOracleHistory(params: Record<string, string> = {}): Promise<any> {
+    const q = new URLSearchParams(params);
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/history?${q}`));
+  },
+
+  async getOracleHistoryItem(id: string): Promise<any> {
+    return handleResponse<any>(await authFetch(
+      `${API_BASE}/oracle/history/${encodeURIComponent(id)}`));
+  },
+
+  async getOracleSchedules(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/schedules`));
+  },
+
+  async getCorrelationClusters(params: Record<string, string> = {}): Promise<any> {
+    const q = new URLSearchParams(params);
+    return handleResponse<any>(await authFetch(`${API_BASE}/correlation/clusters?${q}`));
+  },
+
   // =========================================================================
   // HORUS SEARCH & HQL ENGINE (54, 55, 56)
   // =========================================================================
