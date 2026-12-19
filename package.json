@@ -34,7 +34,8 @@
     "test:exceptions": "node scripts/security-exceptions-e2e.mjs",
     "test:correlation": "node scripts/correlation-e2e.mjs",
     "test:oracle-correlation": "node scripts/oracle-correlation-scale-e2e.mjs",
-    "test:phase8-depth": "node scripts/phase8-depth-e2e.mjs"
+    "test:phase8-depth": "node scripts/phase8-depth-e2e.mjs",
+    "test:phase9-depth": "node scripts/phase9-depth-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

@@ -24,6 +24,7 @@
 import { KvStore, uid, nowIso, cleanStr } from './suitesStore';
 import { safeFetch, readBodyCapped } from './security';
 import { geoLookupBatch, withCoarseCentroid, classifyNonPublicIp } from './siem/scaleDepth';
+import { parseIp, parseIpCidr, normalizeIp, normalizeCidr } from './ipUtil';
 
 export type IocType = 'ip' | 'domain' | 'url' | 'sha256' | 'md5' | 'cidr' | 'cve';
 export interface Ioc {
@@ -67,6 +68,10 @@ let index = new Map<string, Ioc>();
 let indexReady = false;
 let cidrIndex: Array<{ ioc: Ioc; start: number; end: number }> = [];
 let cidrPrefixMaxEnd: number[] = [];
+// IPv6 CIDR intervals (BigInt ranges; phase 9C). Same sorted-interval +
+// prefix-max-end structure as IPv4, kept separate so families never mix.
+let cidr6Index: Array<{ ioc: Ioc; start: bigint; end: bigint }> = [];
+let cidr6PrefixMaxEnd: bigint[] = [];
 let cachedConfig: FeedState['config'] = { abuseChAuthKey: '', ttlDays: 30 };
 let indexVersion = 0;
 let builtVersion = -1;
@@ -75,18 +80,25 @@ function rebuildIndex(s: FeedState) {
   // CIDR intervals sorted by network start for binary-search matching:
   // a linear scan over 1,700+ Spamhaus netblocks per event made
   // retro-hunt (10k events) take ~a minute.
-  cidrIndex = s.iocs.filter((i) => i.type === 'cidr').flatMap((ioc) => {
-    const [net, bitsRaw] = ioc.value.split('/');
-    const start0 = ipv4ToInt(net);
-    const bits = Number(bitsRaw);
-    if (start0 === null || !(bits >= 0 && bits <= 32)) return [];
-    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
-    const start = (start0 & mask) >>> 0;
-    return [{ ioc, start, end: (start | (~mask >>> 0)) >>> 0 }];
+  const cidrIocs = s.iocs.filter((i) => i.type === 'cidr');
+  cidrIndex = cidrIocs.flatMap((ioc) => {
+    const parsed = parseIpCidr(ioc.value);
+    if (!parsed || parsed.family !== 4) return [];
+    return [{ ioc, start: Number(parsed.start), end: Number(parsed.end) }];
   }).sort((a, b) => a.start - b.start);
   cidrPrefixMaxEnd = [];
   for (const c of cidrIndex)
     cidrPrefixMaxEnd.push(Math.max(c.end, cidrPrefixMaxEnd[cidrPrefixMaxEnd.length - 1] || 0));
+  cidr6Index = cidrIocs.flatMap((ioc) => {
+    const parsed = parseIpCidr(ioc.value);
+    if (!parsed || parsed.family !== 6) return [];
+    return [{ ioc, start: parsed.start, end: parsed.end }];
+  }).sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+  cidr6PrefixMaxEnd = [];
+  for (const c of cidr6Index) {
+    const prev = cidr6PrefixMaxEnd[cidr6PrefixMaxEnd.length - 1];
+    cidr6PrefixMaxEnd.push(prev === undefined || c.end > prev ? c.end : prev);
+  }
   cachedConfig = s.config;
   indexReady = true;
   builtVersion = indexVersion;
@@ -108,29 +120,28 @@ loadIndex().catch((e) => console.warn('[ThreatFeed] initial load failed:', e?.me
 export function normalizeIocValue(type: IocType, raw: string): string | null {
   const v = String(raw || '').trim();
   if (!v) return null;
-  if (type === 'ip') return /^\d{1,3}(\.\d{1,3}){3}$/.test(v) && v.split('.').every((o) => Number(o) <= 255) ? v : null;
+  if (type === 'ip') return normalizeIp(v); // v4 + v6, canonical (mapped v6 unwraps to v4)
   if (type === 'domain') {
+    // An all-numeric dotted quad is an (invalid) IP, never a domain:
+    // "010.1.2.3" must not slip in as a domain IOC.
+    if (/^\d+(\.\d+){3}$/.test(v)) return null;
     const d = v.toLowerCase().replace(/\.$/, '');
     return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(d) ? d : null;
   }
   if (type === 'url') { try { const u = new URL(v); return /^https?:$/.test(u.protocol) ? v : null; } catch { return null; } }
   if (type === 'sha256') return /^[a-f0-9]{64}$/i.test(v) ? v.toLowerCase() : null;
   if (type === 'md5') return /^[a-f0-9]{32}$/i.test(v) ? v.toLowerCase() : null;
-  if (type === 'cidr') {
-    const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(v);
-    if (!m || Number(m[2]) > 32 || m[1].split('.').some((o) => Number(o) > 255)) return null;
-    return `${m[1]}/${Number(m[2])}`;
-  }
+  if (type === 'cidr') return normalizeCidr(v); // v4 /0-32 + v6 /0-128, network-canonical
   if (type === 'cve') return /^CVE-\d{4}-\d{4,}$/i.test(v) ? v.toUpperCase() : null;
   return null;
 }
 export function detectIocType(raw: string): IocType | null {
   const v = String(raw || '').trim();
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return 'ip';
   if (/^https?:\/\//i.test(v)) return 'url';
   if (/^[a-f0-9]{64}$/i.test(v)) return 'sha256';
   if (/^[a-f0-9]{32}$/i.test(v)) return 'md5';
-  if (/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(v)) return 'cidr';
+  if (v.includes('/') && parseIpCidr(v)) return 'cidr';
+  if (parseIp(v)) return 'ip';
   if (/^CVE-\d{4}-\d{4,}$/i.test(v)) return 'cve';
   if (normalizeIocValue('domain', v)) return 'domain';
   return null;
@@ -543,6 +554,12 @@ export function matchEventIocs(event: any): Ioc[] {
   for (const m of msg.match(/\b(?:[a-z0-9-]+\.)+(?:com|net|org|info|xyz|top|io|ru|su|click|zip|mov)\b/gi) || [])
     push('domain', m);
   for (const m of msg.match(/\bCVE-\d{4}-\d{4,}\b/gi) || []) push('cve', m);
+  // IPs embedded in message text (both families). A candidate only
+  // becomes a hit if it exactly matches a stored IOC / CIDR below, so
+  // extraction breadth does not create false alerts on its own.
+  for (const m of msg.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) || []) push('ip', m);
+  for (const m of msg.match(/\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b/gi) || [])
+    if (parseIp(m)?.family === 6) push('ip', m);
   if (event.cve) push('cve', event.cve);
   const hits: Ioc[] = [];
   const seen = new Set<string>();
@@ -575,6 +592,28 @@ export function matchEventIocs(event: any): Ioc[] {
       }
       for (let i = at; i >= 0 && cidrPrefixMaxEnd[i] >= ipNum; i--) {
         const { ioc, start, end } = cidrIndex[i];
+        if (ipNum < start || ipNum > end) continue;
+        if (seen.has(ioc.id)) continue;
+        if (ioc.expiresAt && Date.parse(ioc.expiresAt) <= nowMs) continue;
+        seen.add(ioc.id); hits.push(ioc);
+      }
+    }
+  }
+  // IPv6 CIDR IOCs match any IPv6 address inside them (same interval
+  // search as IPv4, BigInt ranges).
+  if (cidr6Index.length) {
+    const ips = candidates.filter(([t]) => t === 'ip').map(([, v]) => v);
+    for (const rawIp of ips) {
+      const parsed = parseIp(rawIp);
+      if (!parsed || parsed.family !== 6) continue;
+      const ipNum = parsed.value;
+      let lo = 0, hi = cidr6Index.length - 1, at = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (cidr6Index[mid].start <= ipNum) { at = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      for (let i = at; i >= 0 && cidr6PrefixMaxEnd[i] >= ipNum; i--) {
+        const { ioc, start, end } = cidr6Index[i];
         if (ipNum < start || ipNum > end) continue;
         if (seen.has(ioc.id)) continue;
         if (ioc.expiresAt && Date.parse(ioc.expiresAt) <= nowMs) continue;
@@ -818,8 +857,8 @@ export function buildStixBundle(iocs: Ioc[], opts: { minConfidence?: number } = 
       continue;
     }
     const pattern =
-      ioc.type === 'ip' ? `[ipv4-addr:value = '${stixEscape(ioc.value)}']` :
-      ioc.type === 'cidr' ? `[ipv4-addr:value ISSUBSET '${stixEscape(ioc.value)}']` :
+      ioc.type === 'ip' ? `[${ioc.value.includes(':') ? 'ipv6' : 'ipv4'}-addr:value = '${stixEscape(ioc.value)}']` :
+      ioc.type === 'cidr' ? `[${ioc.value.includes(':') ? 'ipv6' : 'ipv4'}-addr:value ISSUBSET '${stixEscape(ioc.value)}']` :
       ioc.type === 'domain' ? `[domain-name:value = '${stixEscape(ioc.value)}']` :
       ioc.type === 'url' ? `[url:value = '${stixEscape(ioc.value)}']` :
       ioc.type === 'sha256' ? `[file:hashes.'SHA-256' = '${stixEscape(ioc.value)}']` :

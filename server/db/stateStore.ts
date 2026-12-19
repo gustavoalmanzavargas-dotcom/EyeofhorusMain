@@ -87,37 +87,45 @@ function identityId(obj: object): number {
   return id;
 }
 
-type SigEntry = [string, any, SigEntry[] | null];
+// Signature entry: primitives by value (v), objects/arrays by identity
+// (oid; arrays also by length, alen), nested plain objects expanded one
+// level. Phase 9C: identity is stored as a number, not an "o#123"
+// string -- the previous form allocated a fresh string for every
+// object/array field of every record on every persist check, which at
+// 50k stored alerts was a measurable slice of single-event ingest cost.
+interface SigEntry {
+  k: string; v: any; oid: number; alen: number; nested: SigEntry[] | null;
+}
 type Signature = SigEntry[] | string;
 
+function sigEntry(k: string, v: any, expand: boolean): SigEntry {
+  if (v === null || typeof v !== 'object')
+    return { k, v, oid: 0, alen: -1, nested: null };
+  if (Array.isArray(v))
+    return { k, v: undefined, oid: identityId(v), alen: v.length, nested: null };
+  return {
+    k, v: undefined, oid: identityId(v), alen: -1,
+    nested: expand ? Object.keys(v).map((kk) => sigEntry(kk, v[kk], false)) : null,
+  };
+}
 /** Signature of one level: primitives by value, objects by identity,
- *  arrays by identity + length. Compared element-wise (no string
- *  building) so checking tens of thousands of records stays cheap. */
+ *  arrays by identity + length. */
 function shallowSig(value: any): Signature {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined';
   if (Array.isArray(value)) return `a#${identityId(value)}:${value.length}`;
-  return Object.keys(value).map((k): SigEntry => {
-    const v = value[k];
-    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-      // Expand nested plain objects one level: record.host.name = ...
-      return [k, identityId(v), Object.keys(v).map((kk): SigEntry => [kk, sigValue(v[kk]), null])];
-    }
-    return [k, sigValue(v), null];
-  });
+  return Object.keys(value).map((k) => sigEntry(k, value[k], true));
 }
-function sigValue(v: any): any {
-  if (v === null || typeof v !== 'object') return v;
-  return Array.isArray(v) ? `a#${identityId(v)}:${v.length}` : `o#${identityId(v)}`;
-}
-function sigEqual(a: Signature, b: Signature): boolean {
-  if (typeof a === 'string' || typeof b === 'string') return a === b;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const [ka, va, na] = a[i];
-    const [kb, vb, nb] = b[i];
-    if (ka !== kb || va !== vb) return false;
-    if ((na === null) !== (nb === null)) return false;
-    if (na && nb && !sigEqual(na, nb)) return false;
+function sigEntryMatches(v: any, e: SigEntry): boolean {
+  if (e.oid === 0) return v === e.v;
+  if (v === null || typeof v !== 'object') return false;
+  if (identityId(v) !== e.oid) return false;
+  if (e.alen >= 0) return Array.isArray(v) && v.length === e.alen;
+  if (Array.isArray(v)) return false;
+  if (e.nested) {
+    let ncount = 0;
+    for (const kk in v) ncount++;
+    if (ncount !== e.nested.length) return false;
+    for (const ne of e.nested) if (!sigEntryMatches(v[ne.k], ne)) return false;
   }
   return true;
 }
@@ -131,20 +139,9 @@ function sigMatches(record: any, sig: Signature): boolean {
   let count = 0;
   for (const k in record) count++;
   if (count !== sig.length) return false;
-  for (const [key, val, nested] of sig) {
-    const v = record[key];
-    if (nested) {
-      if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
-      if (identityId(v) !== val) return false;
-      let ncount = 0;
-      for (const k in v) ncount++;
-      if (ncount !== nested.length) return false;
-      for (const [kk, vv] of nested) {
-        if (sigValue(v[kk]) !== vv) return false;
-      }
-    } else if (sigValue(v) !== val) {
-      return false;
-    }
+  for (const e of sig) {
+    if (e.oid === 0) { if (record[e.k] !== e.v) return false; }
+    else if (!sigEntryMatches(record[e.k], e)) return false;
   }
   return true;
 }
@@ -233,6 +230,12 @@ interface BaselineCollection {
   rows: Map<string, BaselineRow>;
   arrayRef: any[] | null;
   head: any; tail: any; length: number;
+  // Ordered record references + row ids as last durably written. Lets
+  // the shape fast paths verify "only k prepended/appended, rest is
+  // the identical records in order" by reference scan, and lets the
+  // append-only path find cap-dropped ids without copying the whole
+  // baseline Map on every persist (phase 9C ingest cost).
+  refs: any[]; ids: string[];
 }
 let baseline: {
   collections: Map<string, BaselineCollection>;
@@ -292,6 +295,10 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
 
   const breakdown = { collectionsMs: 0, kvMs: 0, commitMs: 0,
     rowsWritten: 0, rowsDeleted: 0, kvKeysWritten: 0 };
+  // Fast paths reuse the previous baseline collection object and stage
+  // their mutation here; deltas apply only after the transaction
+  // commits, so a failed write leaves the baseline exactly as it was.
+  const baselineDeltas: Array<() => void> = [];
   const tStart = performance.now();
   let tMark = tStart;
   await db.transaction(async (trx) => {
@@ -302,7 +309,7 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
       const nextColl: BaselineCollection = {
         rows: nextRows, arrayRef: list,
         head: list[0] ?? null, tail: list[list.length - 1] ?? null,
-        length: list.length,
+        length: list.length, refs: [], ids: [],
       };
       nextBaseline.collections.set(collection, nextColl);
 
@@ -329,13 +336,12 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
         if (mode && (!headCached || sigMatches(prev.head, headCached.sig))) {
           const dropped = mode === 'prepend'
             ? Math.max(0, prev.length - (list.length - k)) : 0;
-          const prevIds = [...prev.rows.keys()];
-          const droppedIds = dropped ? prevIds.slice(-dropped) : [];
+          const droppedIds = dropped ? prev.ids.slice(-dropped) : [];
           const newRecords = mode === 'prepend' ? list.slice(0, k)
             : mode === 'append' ? list.slice(prev.length) : [];
-          const headSort = prev.rows.get(prevIds[0])?.sort ?? 0;
-          const tailSort = prev.rows.get(prevIds[prevIds.length - 1])?.sort ?? 0;
-          const seenNew = new Set<string>(prevIds);
+          const headSort = prev.rows.get(prev.ids[0])?.sort ?? 0;
+          const tailSort = prev.rows.get(prev.ids[prev.ids.length - 1])?.sort ?? 0;
+          const seenNew = new Set<string>(prev.ids);
           const insertRows = newRecords.map((record: any, idx: number) => {
             const { fp, json } = recordJson(record);
             const id = rowId(record, idx, seenNew);
@@ -352,16 +358,126 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
               insertRows.slice(d, d + INSERT_CHUNK).map(({ fp, ...row }) => row));
             breakdown.rowsWritten += Math.min(INSERT_CHUNK, insertRows.length - d);
           }
-          if (mode === 'prepend') {
-            for (const r of insertRows) nextRows.set(r.id, { fp: r.fp, sort: r.sort_order });
-          }
-          for (const [id, row] of prev.rows) {
-            if (!droppedIds.includes(id)) nextRows.set(id, row);
-          }
-          if (mode === 'append') {
-            for (const r of insertRows) nextRows.set(r.id, { fp: r.fp, sort: r.sort_order });
-          }
+          // Reuse prev baseline; stage the delta for post-commit.
+          // Capture the written shape now: `list` is live and may grow
+          // while the transaction runs; the baseline must describe
+          // what was written, not what the array holds at apply time.
+          const written = { length: list.length, head: list[0] ?? null,
+            tail: list[list.length - 1] ?? null };
+          nextBaseline.collections.set(collection, prev);
+          baselineDeltas.push(() => {
+            for (const id of droppedIds) prev.rows.delete(id);
+            for (const r of insertRows) prev.rows.set(r.id, { fp: r.fp, sort: r.sort_order });
+            if (mode === 'prepend') {
+              prev.refs.unshift(...newRecords);
+              prev.ids.unshift(...insertRows.map((r) => r.id));
+              if (dropped) { prev.refs.length -= dropped; prev.ids.length -= dropped; }
+            } else if (mode === 'append') {
+              prev.refs.push(...newRecords);
+              prev.ids.push(...insertRows.map((r) => r.id));
+            }
+            prev.arrayRef = list;
+            prev.head = written.head;
+            prev.tail = written.tail;
+            prev.length = written.length;
+          });
           continue;
+        }
+      }
+
+      // Shape fast path for mutable-record collections (phase 9C):
+      // securityAlerts/cases/fimEvents/... only ever prepend (unshift)
+      // or append between persists, but records DO mutate in place
+      // (acknowledge, status, notes), so unlike APPEND_ONLY every old
+      // record is still signature-checked and changed ones upserted.
+      // What this skips is the allocation churn of the full diff --
+      // rows array, id Sets, sort arrays and a fresh baseline Map for
+      // tens of thousands of unchanged records on every single-event
+      // ingest. Any other shape (deletion, reorder, array replaced,
+      // duplicate new id) falls through to the full diff below.
+      if (prev && prev.arrayRef === list && prev.length > 0 &&
+          prev.refs.length === prev.length) {
+        let mode: 'prepend' | 'append' | 'same' | null = null;
+        let k = 0;
+        if (list.length === prev.length) mode = 'same';
+        else if (list.length > prev.length && list.length - prev.length <= 1000) {
+          k = list.length - prev.length;
+          mode = list[k] === prev.head ? 'prepend'
+            : list[prev.length - 1] === prev.tail ? 'append' : null;
+        }
+        if (mode) {
+          const offset = mode === 'prepend' ? k : 0;
+          let shapeOk = true;
+          for (let idx = 0; idx < prev.length; idx++) {
+            if (list[idx + offset] !== prev.refs[idx]) { shapeOk = false; break; }
+          }
+          const newRecords = mode === 'prepend' ? list.slice(0, k)
+            : mode === 'append' ? list.slice(prev.length) : [];
+          const newIds: string[] = [];
+          if (shapeOk) {
+            const seenNew = new Set<string>();
+            for (let idx = 0; idx < newRecords.length; idx++) {
+              const id = rowId(newRecords[idx], idx, seenNew);
+              // A new record reusing an existing id (or an index id)
+              // needs the full diff's dedupe/renumber logic.
+              if (prev.rows.has(id) || id.startsWith('__idx_')) { shapeOk = false; break; }
+              newIds.push(id);
+            }
+          }
+          if (shapeOk) {
+            const headSort = prev.rows.get(prev.ids[0])?.sort ?? 0;
+            const tailSort = prev.rows.get(prev.ids[prev.ids.length - 1])?.sort ?? 0;
+            const upserts: Array<{ id: string; fp: string; json: string; sort: number }> = [];
+            // Changed old records (in-place mutations) upsert at their
+            // existing sort; unchanged ones cost only the sig check.
+            for (let idx = 0; idx < prev.length; idx++) {
+              const record = prev.refs[idx];
+              const base = prev.rows.get(prev.ids[idx]);
+              if (!base) { shapeOk = false; break; }
+              const { fp, json } = recordJson(record);
+              if (fp !== base.fp) upserts.push({ id: prev.ids[idx], fp, json, sort: base.sort });
+            }
+            if (shapeOk) {
+              newRecords.forEach((record: any, idx: number) => {
+                const { fp, json } = recordJson(record);
+                upserts.push({ id: newIds[idx], fp, json,
+                  sort: mode === 'prepend' ? headSort - (k - idx) : tailSort + 1 + idx });
+              });
+              if (upserts.length) {
+                const upsertIds = upserts.map((r) => r.id);
+                for (let d = 0; d < upsertIds.length; d += INSERT_CHUNK) {
+                  await trx('documents').where({ collection })
+                    .whereIn('id', upsertIds.slice(d, d + INSERT_CHUNK)).delete();
+                }
+                const insertRows = upserts.map((r) => ({
+                  collection, id: r.id, data: r.json,
+                  sort_order: r.sort, updated_at: now,
+                }));
+                for (let d = 0; d < insertRows.length; d += INSERT_CHUNK) {
+                  await trx('documents').insert(insertRows.slice(d, d + INSERT_CHUNK));
+                  breakdown.rowsWritten += Math.min(INSERT_CHUNK, insertRows.length - d);
+                }
+              }
+              const written = { length: list.length, head: list[0] ?? null,
+                tail: list[list.length - 1] ?? null };
+              nextBaseline.collections.set(collection, prev);
+              baselineDeltas.push(() => {
+                for (const r of upserts) prev.rows.set(r.id, { fp: r.fp, sort: r.sort });
+                if (mode === 'prepend') {
+                  prev.refs.unshift(...newRecords);
+                  prev.ids.unshift(...newIds);
+                } else if (mode === 'append') {
+                  prev.refs.push(...newRecords);
+                  prev.ids.push(...newIds);
+                }
+                prev.arrayRef = list;
+                prev.head = written.head;
+                prev.tail = written.tail;
+                prev.length = written.length;
+              });
+              continue;
+            }
+          }
         }
       }
 
@@ -370,6 +486,8 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
         const { fp, json } = recordJson(record);
         return { id: rowId(record, index, seen), fp, json, index };
       });
+      nextColl.refs = list.slice();
+      nextColl.ids = rows.map((r) => r.id);
 
       if (!prev) {
         // First write of this collection in this process: full rewrite
@@ -484,7 +602,9 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
   breakdown.commitMs = Math.max(0,
     Math.round((performance.now() - tStart - breakdown.collectionsMs - breakdown.kvMs) * 10) / 10);
   persistMetrics.lastWriteBreakdown = breakdown;
-  // Only advance the baseline after the transaction commits.
+  // Only advance the baseline after the transaction commits. Fast-path
+  // deltas mutate the reused prev collection objects now, and only now.
+  for (const apply of baselineDeltas) apply();
   baseline = nextBaseline;
 }
 

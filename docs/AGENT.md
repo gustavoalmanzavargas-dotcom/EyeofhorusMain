@@ -95,6 +95,16 @@ and **not live-tested on real Windows/Mac**; unsigned/un-notarized.
   Console: `POST /api/agents/:id/fim/baseline` (admin),
   `/fim/check`, `/fim/status` (operator). Polling-based, not kernel
   real-time — a change made and reverted between checks is missed.
+- **Offline event queues:** FIM, DNS, tamper, and real-time prevention
+  events that cannot reach the console are queued on disk in the agent
+  state directory (`fim-queue.json`, `dns-events-queue.json`,
+  `tamper-queue.json`, `realtime-queue.json`) and delivered on
+  reconnect/restart. State writes are atomic (temp file + fsync +
+  rename), a flush removes exactly the events the console accepted
+  (events queued mid-flush survive), and queue caps drop the oldest
+  events only with a counted record in `<queue>.meta.json` plus a log
+  line — drops are never silent. A corrupt state file is quarantined
+  to `<name>.corrupt-<timestamp>` instead of being treated as empty.
 - **Persistence / footholds:** the agent inventories autostart entries
   (systemd units, cron, shell profiles, XDG autostart on Linux;
   Run/RunOnce keys, scheduled tasks, services, Startup folder on
