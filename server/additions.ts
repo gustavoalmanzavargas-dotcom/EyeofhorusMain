@@ -94,6 +94,7 @@ function registerCanary(app: any) {
         agentId: agent.id, agentName: agent.name, tactic: 'Ransomware Defense',
         description: `Ransomware canaries armed on "${agent.name}" (${record.files.length} file(s) in ${(record.dirs || []).join(', ') || 'agent default dirs'}); auto-isolate ${autoIsolate ? 'ON' : 'OFF'}.`,
         level: 5, ruleId: '90400', rule: 'Ransomware Canary Deployed',
+        exceptionContext: { source: 'canary', host: agent.name },
       });
       getCtx().saveState();
     }
@@ -129,26 +130,40 @@ function registerCanary(app: any) {
     const s = await store.load();
     const armed = s.canaries.filter((c) => c.agentId === agent.id);
     const autoIsolate = armed.some((c) => c.autoIsolate) || req.body?.autoIsolate === true;
+    // Phase 9B: check the approved-exception gate BEFORE auto-isolate --
+    // a suppressed canary trigger opens no alert/case and does not
+    // isolate the host; the canary event record below remains evidence.
+    // (pushAlert re-checks on the non-suppressed path; no double count,
+    // a match is only counted by whichever check suppresses.)
+    const canaryAlert: any = {
+      agentId: agent.id, agentName: agent.name, instanceId: recInstance(agent),
+      tactic: 'Ransomware', technique: 'T1486 Data Encrypted for Impact',
+      description: `RANSOMWARE CANARY TRIGGERED on "${agent.name}": ${kind} — ${detail || files.join(', ')}`,
+      level: 15, ruleId: '90410', rule: 'Ransomware Canary Triggered',
+      exceptionContext: { source: 'canary', host: agent.name, path: files[0] || '' },
+    };
+    const suppressed = !!getCtx().exceptionSuppressesAlert?.(canaryAlert);
     let isolateCmd: any = null;
-    if (autoIsolate && !agent.isolated) {
+    if (!suppressed && autoIsolate && !agent.isolated) {
       isolateCmd = queueCommand(getCtx(), agent, 'isolate', { isolate: true }, 'canary-auto-isolate');
     }
     await store.mutate((st) => {
-      st.canaryEvents.unshift(event);
+      st.canaryEvents.unshift(suppressed
+        ? { ...event, suppressedByExceptionId: canaryAlert.suppressedByExceptionId || null }
+        : event);
       st.canaryEvents = st.canaryEvents.slice(0, 500);
       for (const c of st.canaries.filter((x) => x.agentId === agent.id)) c.status = 'Triggered';
     });
-    pushAlert({
-      agentId: agent.id, agentName: agent.name, tactic: 'Ransomware',
-      technique: 'T1486 Data Encrypted for Impact',
-      description: `RANSOMWARE CANARY TRIGGERED on "${agent.name}": ${kind} — ${detail || files.join(', ')}${isolateCmd ? ' Auto-isolate command queued.' : ''}`,
-      level: 15, ruleId: '90410', rule: 'Ransomware Canary Triggered',
-    });
-    pushCase(`Ransomware canary triggered on ${agent.name}`,
-      `${kind}: ${detail}\nFiles: ${files.join(', ')}\n${isolateCmd ? 'Auto-isolate queued via command channel.' : 'Auto-isolate not enabled for this agent.'}`,
-      agent, 'Critical');
+    if (!suppressed) {
+      pushAlert({ ...canaryAlert,
+        description: `${canaryAlert.description}${isolateCmd ? ' Auto-isolate command queued.' : ''}` });
+      pushCase(`Ransomware canary triggered on ${agent.name}`,
+        `${kind}: ${detail}\nFiles: ${files.join(', ')}\n${isolateCmd ? 'Auto-isolate queued via command channel.' : 'Auto-isolate not enabled for this agent.'}`,
+        agent, 'Critical');
+    }
     getCtx().saveState();
-    res.status(201).json({ success: true, event, autoIsolateQueued: !!isolateCmd, isolateCommandId: isolateCmd?.id || null });
+    res.status(201).json({ success: true, event, suppressedByException: suppressed,
+      autoIsolateQueued: !!isolateCmd, isolateCommandId: isolateCmd?.id || null });
   });
 
   // Snapshots (protected copies on the agent) + rollback.
@@ -190,6 +205,7 @@ function registerCanary(app: any) {
         agentId: agent.id, agentName: agent.name, tactic: 'Ransomware Recovery',
         description: `Rollback on "${agent.name}" from snapshot ${snap.id}: restored ${cmd.result?.restored ?? '?'} file(s), quarantined ${cmd.result?.quarantined ?? 0} current file(s).`,
         level: 10, ruleId: '90420', rule: 'Ransomware Rollback Executed',
+        exceptionContext: { source: 'canary', host: agent.name },
       });
       getCtx().saveState();
     }
@@ -373,10 +389,18 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
   };
   if (!ev.user) throw new Error('identity event requires a user');
   const detections: string[] = [];
+  // Phase 9B: identity alerts carry the user in agentName for display;
+  // exception matching uses the true fields (user, source IP, and the
+  // workstation as host when reported) so a host-scoped exception can
+  // never match a username and a user-scoped one actually applies.
+  const identityCtx = { source: 'identity', user: ev.user,
+    sourceIp: ev.ip || '', host: ev.workstation || '' };
   const alert = (rule: string, level: number, description: string, technique = '') => {
     detections.push(rule);
-    pushAlert({ instanceId, tactic: 'Identity', technique, description, level, ruleId: '90500', rule, agentName: ev.user });
-    if (level >= 12) pushCase(`Identity: ${rule} (${ev.user})`, description, null, 'Critical', instanceId);
+    const stored = pushAlert({ instanceId, tactic: 'Identity', technique, description, level,
+      ruleId: '90500', rule, agentName: ev.user, user: ev.user, srcip: ev.ip || '',
+      exceptionContext: identityCtx });
+    if (stored && level >= 12) pushCase(`Identity: ${rule} (${ev.user})`, description, null, 'Critical', instanceId);
   };
   let riskOut: any = null;
   await store.mutate((s) => {
@@ -604,7 +628,8 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
         approvedGrant.usedAt = ev.at;
         pushAlert({ instanceId, tactic: 'Identity', technique: 'T1098 Account Manipulation',
           description: `Approved privileged access for "${ev.user}" (${approvedGrant.role || 'role'}, request ${approvedGrant.id}, approved by ${approvedGrant.approvedBy || 'operator'}, expires ${approvedGrant.expiresAt}).`,
-          level: 5, ruleId: '90500', rule: 'Approved Privileged Access', agentName: ev.user });
+          level: 5, ruleId: '90500', rule: 'Approved Privileged Access', agentName: ev.user,
+          user: ev.user, srcip: ev.ip || '', exceptionContext: identityCtx });
       } else {
         alert('Privilege Escalation', 13,
           `Privilege change for "${ev.user}": ${ev.type} ${ev.detail}`.trim(), 'T1098 Account Manipulation');
@@ -801,7 +826,8 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
       detections.push('Detection Velocity');
       pushAlert({ instanceId, tactic: 'Identity', technique: 'T1078 Valid Accounts',
         description: `"${ev.user}" triggered ${recentRules.size} distinct identity detections in 24h (${[...recentRules].join(', ')}).`,
-        level: 11, ruleId: '90500', rule: 'Detection Velocity', agentName: ev.user });
+        level: 11, ruleId: '90500', rule: 'Detection Velocity', agentName: ev.user,
+        user: ev.user, srcip: ev.ip || '', exceptionContext: identityCtx });
     }
     const multiplier = prev.privileged ? 1.5 : 1;
     for (const rule of detections) {
@@ -825,10 +851,11 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
     if (score >= 75 && (!prev.riskAlertAt || atMs - Date.parse(prev.riskAlertAt) > 86400000)) {
       prev.riskAlertAt = ev.at;
       detections.push('Identity Risk Critical');
-      pushAlert({ instanceId, tactic: 'Identity', technique: 'T1078 Valid Accounts',
+      const riskStored = pushAlert({ instanceId, tactic: 'Identity', technique: 'T1078 Valid Accounts',
         description: `Identity risk for "${ev.user}" reached ${score}/100 (critical). Top factors: ${factors.slice(0, 3).map((f: any) => `${f.rule} +${f.points}`).join(', ')}.`,
-        level: 13, ruleId: '90510', rule: 'Identity Risk Critical', agentName: ev.user });
-      pushCase(`Identity risk critical: ${ev.user}`,
+        level: 13, ruleId: '90510', rule: 'Identity Risk Critical', agentName: ev.user,
+        user: ev.user, srcip: ev.ip || '', exceptionContext: identityCtx });
+      if (riskStored) pushCase(`Identity risk critical: ${ev.user}`,
         `Risk score ${score}/100. Factors: ${factors.map((f: any) => `${f.rule} (+${f.points}, ${f.at})`).join('; ')}`,
         null, 'Critical', instanceId);
     }
@@ -1047,11 +1074,12 @@ function registerIdentity(app: any) {
       s.identity.privilegedRequests.unshift(request);
       s.identity.privilegedRequests = s.identity.privilegedRequests.slice(0, 500); });
     if (breakGlass) {
-      pushAlert({ instanceId: request.instanceId, tactic: 'Identity',
+      const bgStored = pushAlert({ instanceId: request.instanceId, tactic: 'Identity',
         technique: 'T1078.002 Domain Accounts', level: 13, ruleId: '90520',
-        rule: 'Break-Glass Access', agentName: user,
-        description: `Break-glass privileged access requested for "${user}" (${role}) by ${request.requestedBy}: ${justification}` });
-      pushCase(`Break-glass access: ${user} (${role})`, justification, null, 'Critical', request.instanceId);
+        rule: 'Break-Glass Access', agentName: user, user,
+        description: `Break-glass privileged access requested for "${user}" (${role}) by ${request.requestedBy}: ${justification}`,
+        exceptionContext: { source: 'identity', user } });
+      if (bgStored) pushCase(`Break-glass access: ${user} (${role})`, justification, null, 'Critical', request.instanceId);
       getCtx().saveState();
     }
     getCtx().audit(req, 'identity.privileged-request', `${user} ${role} ${durationHours}h${breakGlass ? ' break-glass' : ''}`);
@@ -1143,11 +1171,12 @@ function registerIdentity(app: any) {
       return { graph, newPaths };
     });
     for (const p of outcome.newPaths) {
-      pushAlert({ instanceId, tactic: 'Identity',
+      const pathStored = pushAlert({ instanceId, tactic: 'Identity',
         technique: 'T1098 Account Manipulation', level: 13, ruleId: '90500',
-        rule: 'New Privileged Attack Path', agentName: p.user,
-        description: `"${p.user}" now has a group-membership path to a privileged group: ${p.path.join(' -> ')} (${p.hops} hop(s)). Review whether this nesting is intended.` });
-      pushCase(`Identity: New Privileged Attack Path (${p.user})`,
+        rule: 'New Privileged Attack Path', agentName: p.user, user: p.user,
+        description: `"${p.user}" now has a group-membership path to a privileged group: ${p.path.join(' -> ')} (${p.hops} hop(s)). Review whether this nesting is intended.`,
+        exceptionContext: { source: 'identity', user: p.user } });
+      if (pathStored) pushCase(`Identity: New Privileged Attack Path (${p.user})`,
         `Path: ${p.path.join(' -> ')}`, null, 'Critical', instanceId);
     }
     if (outcome.newPaths.length) getCtx().saveState();
@@ -1222,8 +1251,9 @@ function registerIdentity(app: any) {
       level: record.status === 'performed' ? 10 : 12, ruleId: '90530',
       rule: record.status === 'performed'
         ? 'Sessions Revoked' : 'Session Revocation Not Performed',
-      agentName: user,
-      description: `Session revocation for "${user}" by ${record.requestedBy}: ${record.status}. ${record.detail}${reason ? ` Reason: ${reason}` : ''}` });
+      agentName: user, user,
+      description: `Session revocation for "${user}" by ${record.requestedBy}: ${record.status}. ${record.detail}${reason ? ` Reason: ${reason}` : ''}`,
+      exceptionContext: { source: 'identity', user } });
     getCtx().saveState();
     getCtx().audit(req, 'identity.revoke-sessions',
       `${user} via ${record.provider}: ${record.status}`);
@@ -1500,6 +1530,7 @@ function registerVuln(app: any) {
           agentId: agent.id, agentName: agent.name, tactic: 'Vulnerability Management',
           description: `Vulnerability scan of "${agent.name}" (${ecosystem}, ${scan.packagesScanned} packages via OSV) found ${matches.length} match(es); ${created} new record(s).`,
           level: 9, ruleId: '90600', rule: 'Vulnerabilities Detected',
+          exceptionContext: { source: 'vuln-scan', host: agent.name },
         });
         getCtx().saveState();
       }
@@ -1573,6 +1604,7 @@ function registerVuln(app: any) {
         agentId: agent.id, agentName: agent.name, tactic: 'Vulnerability Management',
         description: `Patch of ${vuln.package} on "${agent.name}" for ${vuln.cve}: ${cmd.result?.beforeVersion || '?'} -> ${after || '?'} via ${cmd.result?.via || 'agent'}; status now "${vuln.status}".`,
         level: 7, ruleId: '90610', rule: 'Package Patched Via Agent',
+        exceptionContext: { source: 'vuln-scan', host: agent.name },
       });
       getCtx().saveState();
     } else if (cmd.status === 'failed') {
@@ -1671,12 +1703,17 @@ function registerDarkweb(app: any) {
       if (d) { d.lastCheckedAt = check.at; d.lastResult = check.status; }
     });
     if (check.status === 'exposed') {
-      pushAlert({
+      const dwUser = check.kind === 'email' ? check.target : '';
+      const dwDomain = check.kind === 'domain' ? check.target
+        : String(check.target).split('@')[1] || '';
+      const dwStored = pushAlert({
         instanceId: check.instanceId, tactic: 'Dark Web Monitoring', technique: 'T1589 Gather Victim Identity Information',
         description: `Credential exposure for ${check.target}: found in ${check.breaches.length} breach(es) via breach-check API. Force password reset + MFA review.`,
         level: 12, ruleId: '90700', rule: 'Breached Credentials Found',
+        user: dwUser, domain: dwDomain,
+        exceptionContext: { source: 'dark-web', user: dwUser, domain: dwDomain },
       });
-      pushCase(`Breached credentials: ${check.target}`,
+      if (dwStored) pushCase(`Breached credentials: ${check.target}`,
         `Found in ${check.breaches.length} breach(es). Force reset, revoke sessions, confirm MFA.`, null, 'High', check.instanceId);
       getCtx().saveState();
     }

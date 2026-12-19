@@ -17,6 +17,14 @@
 // ingest when the event itself carries the rule, and per-alert in the rule
 // engine, so an exception for rule A never silences rule B on the same
 // event. Nothing here invents data: counters only move on real matches.
+// Phase 9B: the same matcher now also gates the direct-alert paths
+// (identity/canary/dark-web/phishing/shadow-IT, SCA/DNS, exposure and
+// compliance regressions, manual IP-blacklist notices) via per-path
+// normalized fields in server.ts; system/governance notices (exception
+// expiry, dead log source, neural drift) stay non-suppressible. IP
+// conditions accept IPv4 and IPv6, exact (canonical, so spelling
+// variants and IPv4-mapped forms match) or CIDR.
+import { parseIp, parseIpCidr, ipInRange } from './ipUtil';
 
 export const EXCEPTION_STATUSES = [
   'Pending Approval', 'Active', 'Rejected', 'Revoked', 'Expired',
@@ -51,27 +59,20 @@ export function parseExceptionTime(value: any, kind: 'expiration' | 'validFrom')
   return Date.parse(s);
 }
 
-function isIpv4(s: string): boolean {
-  const parts = s.split('.');
-  return parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
-}
-function ipv4ToInt(s: string): number {
-  return s.split('.').reduce((acc, p) => ((acc << 8) + Number(p)) >>> 0, 0);
-}
-/** Exact IP or CIDR containment (IPv4). Non-IP values compare as strings. */
+/** Exact IP or CIDR containment (IPv4 and IPv6, canonical comparison so
+ *  spelling variants / IPv4-mapped forms of one address match; families
+ *  never cross-match). Non-IP values compare as strings. */
 export function ipMatches(actual: any, expected: string): boolean {
   const a = String(actual || '').trim();
   const e = String(expected || '').trim();
   if (!a || !e) return false;
   if (e.includes('/')) {
-    const [net, bitsRaw] = e.split('/');
-    const bits = Number(bitsRaw);
-    if (!isIpv4(a) || !isIpv4(net) || !Number.isInteger(bits) || bits < 0 || bits > 32)
-      return false;
-    if (bits === 0) return true;
-    const mask = (0xffffffff << (32 - bits)) >>> 0;
-    return (ipv4ToInt(a) & mask) === (ipv4ToInt(net) & mask);
+    const range = parseIpCidr(e);
+    const ip = parseIp(a);
+    return !!range && !!ip && ipInRange(ip, range);
   }
+  const pa = parseIp(a), pe = parseIp(e);
+  if (pa && pe) return pa.family === pe.family && pa.canonical === pe.canonical;
   return a.toLowerCase() === e.toLowerCase();
 }
 
@@ -260,17 +261,12 @@ export function validateExceptionInput(body: any, nowMs = Date.now()):
   }
   for (const key of ['sourceIp', 'destinationIp'] as const) {
     const v = conditions[key];
-    if (v && v.includes('/')) {
-      const [net, bits] = v.split('/');
-      if (!isIpv4(net) || !/^\d{1,2}$/.test(bits) || Number(bits) > 32)
-        return { error: `Condition ${key} "${v}" is not a valid IPv4 CIDR.` };
-    }
+    if (v && v.includes('/') && !parseIpCidr(v))
+      return { error: `Condition ${key} "${v}" is not a valid IPv4 or IPv6 CIDR.` };
   }
-  if (scope === 'Network Excluded' && targetValue.includes('/')) {
-    const [net, bits] = targetValue.split('/');
-    if (!isIpv4(net) || !/^\d{1,2}$/.test(bits) || Number(bits) > 32)
-      return { error: `Target "${targetValue}" is not a valid IPv4 CIDR.` };
-  }
+  if (scope === 'Network Excluded' && targetValue.includes('/') &&
+      !parseIpCidr(targetValue))
+    return { error: `Target "${targetValue}" is not a valid IPv4 or IPv6 CIDR.` };
   const probe = { scope, targetValue, field, conditions };
   if (!exceptionMatchers(probe).length)
     return { error: 'At least one matcher is required: targetValue (with scope/field) or a conditions entry.' };

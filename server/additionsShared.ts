@@ -65,19 +65,36 @@ export function getCtx(): AdditionsContext {
   return ctxRef;
 }
 
-export function pushAlert(alert: any) {
+// Phase 9B: additions direct alerts (identity/canary/dark-web/phishing/
+// shadow-IT/vuln) are exception-checked exactly like ingest and
+// agent-channel alerts. Callers pass `exceptionContext` with the true
+// per-path fields (identity user is not a host, dark-web target is a
+// user/domain, shadow-IT IPs are checked per asset). Returns true when
+// stored, false when an approved exception suppressed it -- callers
+// that also open a case or auto-act must key off this so a suppressed
+// detection does not page a human through the side door. The
+// underlying record (identity/canary event, breach check, campaign
+// click, shadow scan) remains as evidence either way.
+export function pushAlert(alert: any): boolean {
   const ctx = getCtx();
   if (!alert.instanceId && alert.agentId)
     alert.instanceId = ctx.getAgents().find((a) => a.id === alert.agentId)?.instanceId || 'default';
-  ctx.getAlerts().unshift({
+  const candidate: any = {
     id: `al-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     time: new Date().toTimeString().split(' ')[0],
     timestamp: nowIso().replace('T', ' ').substring(0, 19),
     technique: '', tactic: '', level: 3, ruleId: '', rule: '',
     ...alert,
+    instanceId: alert.instanceId || 'default',
     agent: alert.agentName || alert.agent || '',
     Mitre: alert.technique || alert.Mitre || '',
-  });
+  };
+  if (ctx.exceptionSuppressesAlert?.(candidate)) return false;
+  delete candidate.exceptionContext;
+  delete candidate.exceptionChecked;
+  delete candidate.systemNotice;
+  ctx.getAlerts().unshift(candidate);
+  return true;
 }
 export function pushCase(title: string, description: string, agent: any, severity = 'High', instanceId?: string) {
   getCtx().getCases().unshift({

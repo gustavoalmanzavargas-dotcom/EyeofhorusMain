@@ -799,48 +799,105 @@ function exceptionSuppressingAlert(event: any, instanceId: string, ruleInfo: any
   }
   return null;
 }
-/** Phase 8A: exception check for alerts created outside the ingest
- *  pipeline (agent channel pushAlert). Builds the same normalized event
- *  shape ingest matching uses from the alert's real reported fields, so
- *  host/user/IP/process/hash/path/domain/technique/rule conditions all
- *  apply identically. Returns true when suppressed (counter + audit
- *  already recorded); the caller must not store the alert or open a
- *  case for it. */
-function exceptionSuppressingDirectAlert(alert: any): boolean {
-  const technique = String(alert?.technique || '').trim();
+/** Phase 8A + 9B: exception check for alerts created outside the ingest
+ *  pipeline (agent channel, additions identity/canary/dark-web/phishing/
+ *  shadow-IT, SCA/DNS, manual IP-blacklist notices). Builds the same
+ *  normalized event shape ingest matching uses from the alert's real
+ *  reported fields, so host/user/IP/process/hash/path/domain/technique/
+ *  rule conditions all apply identically. Callers whose stored alert
+ *  shape conflates fields (identity alerts carry the user in agentName,
+ *  dark-web carries an email/domain target, shadow-IT aggregates IPs)
+ *  pass an explicit `exceptionContext` with the true per-path fields;
+ *  when present ONLY those fields are matched (empty = absent), so a
+ *  user can never match as a host or vice versa. `systemNotice` alerts
+ *  (exception expiry, dead log source, neural drift) are governance
+ *  notices and are never suppressible by the exceptions they report on;
+ *  `exceptionChecked` marks an aggregate already checked per item.
+ *  Returns true when suppressed (counter + audit already recorded); the
+ *  caller must not store the alert, open a case, or auto-act for it --
+ *  the underlying record (identity event, canary event, scan, DNS log,
+ *  breach check, list entry) remains as evidence. */
+function directAlertException(alert: any): any | null {
+  if (!alert || alert.systemNotice || alert.exceptionChecked) return null;
+  const ctx = alert.exceptionContext && typeof alert.exceptionContext === 'object'
+    ? alert.exceptionContext : null;
+  const pick = (ctxVal: any, legacyVal: any) => ctx ? (ctxVal || '') : (legacyVal || '');
+  const host = pick(ctx?.host,
+    alert.hostName || alert.hostname || alert.agentName || alert.agent || '');
+  const userRaw = pick(ctx?.user, alert.user || '');
+  const user = typeof userRaw === 'string' ? userRaw : userRaw?.name || '';
+  const srcip = pick(ctx?.sourceIp,
+    alert.srcip || alert.source_ip || alert.sourceIp || alert.clientIp || '');
+  const dstip = pick(ctx?.destinationIp, alert.dstip || alert.destinationIp || '');
+  const domain = pick(ctx?.domain, alert.domain || '');
+  const processName = pick(ctx?.process,
+    alert.processName || alert.process?.name || alert.process || '');
+  const filePath = pick(ctx?.path, alert.filePath || alert.path || '');
+  const hash = pick(ctx?.hash, alert.hash || alert.sha256 || '');
+  const technique = String(pick(ctx?.technique, alert.technique || '')).trim();
   const event: any = {
-    id: alert?.id || `direct-${crypto.randomUUID()}`,
+    id: alert.id || `direct-${crypto.randomUUID()}`,
     timestamp: new Date().toISOString(),
     instanceId: recordInstance(alert),
-    ingestionSource: alert?.source || 'agent-channel',
-    message: alert?.description || '',
-    agentId: alert?.agentId || '',
-    agentName: alert?.agentName || alert?.agent || '',
-    host: (alert?.agentName || alert?.agent)
-      ? { name: alert.agentName || alert.agent } : undefined,
-    user: alert?.user
-      ? { name: typeof alert.user === 'string' ? alert.user : alert.user.name || '' }
-      : undefined,
-    source_ip: alert?.srcip || alert?.source_ip || '',
-    source: (alert?.srcip || alert?.source_ip)
-      ? { ip: alert.srcip || alert.source_ip } : undefined,
-    destination: (alert?.dstip || alert?.domain)
-      ? { ip: alert.dstip || '', domain: alert.domain || '' } : undefined,
-    process: (alert?.processName || alert?.process)
-      ? { name: alert.processName || alert.process?.name || alert.process || '' } : undefined,
-    file: (alert?.filePath || alert?.path || alert?.hash || alert?.sha256)
-      ? { path: alert.filePath || alert.path || '', hash: alert.hash || alert.sha256 || '' }
-      : undefined,
+    ingestionSource: ctx?.source || alert.source || 'direct-alert',
+    message: alert.description || alert.message || '',
+    agentId: alert.agentId || '',
+    agentName: host,
+    host: host ? { name: host } : undefined,
+    user: user ? { name: user } : undefined,
+    source_ip: srcip,
+    source: srcip ? { ip: srcip } : undefined,
+    destination: (dstip || domain) ? { ip: dstip, domain } : undefined,
+    process: processName ? { name: processName } : undefined,
+    file: (filePath || hash) ? { path: filePath, hash } : undefined,
     threat: {
-      // Agent alerts carry e.g. "T1547 Boot or Logon Autostart Execution";
+      // Direct alerts carry e.g. "T1547 Boot or Logon Autostart Execution";
       // match on the technique code, as ingest events store it.
       technique: /^T\d{4}(\.\d{3})?\b/.exec(technique)?.[0] || technique,
-      tactic: alert?.tactic || '',
+      tactic: alert.tactic || '',
     },
-    rule: alert?.rule || '', ruleId: String(alert?.ruleId || ''),
+    rule: alert.rule || '', ruleId: String(alert.ruleId || ''),
   };
-  return !!exceptionSuppressingAlert(event, recordInstance(alert),
+  const exc = exceptionSuppressingAlert(event, recordInstance(alert),
     { ruleId: event.ruleId, rule: event.rule });
+  if (exc) {
+    // Annotate the caller's record the way ingest annotates stored
+    // events, so evidence carries which exception suppressed it.
+    (alert.suppressedAlerts ||= []).push({
+      ruleId: event.ruleId, rule: event.rule, exceptionId: exc.id,
+      exceptionTitle: exc.title || '', at: new Date().toISOString(),
+    });
+    alert.suppressedByExceptionId = exc.id;
+  }
+  return exc;
+}
+function exceptionSuppressingDirectAlert(alert: any): boolean {
+  return !!directAlertException(alert);
+}
+/** Phase 9B: exception-checked createAlertFromEvent for direct-alert
+ *  paths that already speak the normalized event shape (exposure SLA,
+ *  compliance regressions, IOC retro-hunt). An event may carry an
+ *  explicit exceptionContext for fields its alert shape conflates
+ *  (exposure target IP/domain vs host); systemNotice events bypass.
+ *  Suppressed returns {alert: null, suppressed: true, exceptionId} and
+ *  creates no alert/case/dispatch; the finding/scan record remains. */
+function createAlertUnlessExcepted(event: any, ruleInfo: any): any {
+  if (event?.systemNotice) return createAlertFromEvent(event, ruleInfo);
+  if (event?.exceptionContext) {
+    const exc = directAlertException({
+      id: event.id, instanceId: recordInstance(event),
+      description: event.message || '', agentId: event.agentId || '',
+      rule: ruleInfo?.rule || '', ruleId: String(ruleInfo?.ruleId || ''),
+      technique: ruleInfo?.technique || event.threat?.technique || '',
+      tactic: ruleInfo?.tactic || event.threat?.tactic || '',
+      exceptionContext: event.exceptionContext,
+    });
+    if (exc) return { alert: null, deduped: false, suppressed: true, exceptionId: exc.id };
+    return createAlertFromEvent(event, ruleInfo);
+  }
+  const exc = exceptionSuppressingAlert(event, recordInstance(event), ruleInfo);
+  if (exc) return { alert: null, deduped: false, suppressed: true, exceptionId: exc.id };
+  return createAlertFromEvent(event, ruleInfo);
 }
 /** Expiry sweep: Active/Pending past expiration -> Expired. Records that
  *  were Active (actually suppressing) raise one expiry alert + audit;
@@ -872,6 +929,8 @@ function sweepExpiredExceptions(): { expired: any[]; alertsCreated: any[] } {
       level: 8, agentName: exc.owner || 'security-exceptions',
       host: { name: exc.owner || 'security-exceptions' },
       user: undefined, source_ip: '', dedupeDiscriminator: exc.id,
+      // Governance notice: never suppressible by an exception (9B).
+      systemNotice: true,
       threat: { indicator: exc.id, technique: 'T1562', tactic: 'Defense Evasion' },
     };
     const { alert, deduped } = createAlertFromEvent(event, {
@@ -1277,7 +1336,8 @@ function checkDeadLogSources(): { evaluated: any[]; alertsCreated: any[] } {
       instanceId: src.instanceId || 'default', ingestionSource: 'log-source-health',
       message: `Log source "${src.name}" (${src.source}) is DEAD: ${silence}; expected every ${src.expectedIntervalMinutes} minutes.`,
       level: 10, agentName: src.name, host: { name: src.name },
-      user: undefined, source_ip: '', threat: { indicator: src.source, technique: 'T1562', tactic: 'Defense Evasion' },
+      user: undefined, source_ip: '', systemNotice: true,
+      threat: { indicator: src.source, technique: 'T1562', tactic: 'Defense Evasion' },
     };
     const { alert, deduped } = createAlertFromEvent(event, {
       level: 10, ruleId: '90500', rule: 'Log Source Dead (no telemetry)',
@@ -2193,6 +2253,8 @@ async function startServer() {
     getAlerts: () => securityAlerts,
     getSystemConfig: () => systemConfig,
     setSystemConfig: (patch: any) => { systemConfig = { ...systemConfig, ...patch }; },
+    // Phase 9B: SCA/DNS direct alerts are exception-checked like ingest.
+    exceptionSuppressesAlert: exceptionSuppressingDirectAlert,
     saveState, audit, scoped, inScope, recordInstance,
   };
   const agentChannelCtx = {
@@ -2863,23 +2925,36 @@ async function startServer() {
       return res.status(409).json({ error:
         `IP ${ip} is whitelisted in this instance; remove it from the whitelist before blacklisting it.` });
     const alreadyListed = lists.blacklist.includes(ip);
+    let alertSuppressed = false;
     if (!alreadyListed) {
       if (lists.blacklist.length >= 10000) return res.status(413).json({ error: 'Blacklist is full.' });
       lists.blacklist.unshift(ip);
       syncBlacklistCdb(inst);
-      securityAlerts.unshift({
+      // Phase 9B: the blacklist notice is exception-checked on the IP
+      // itself (sourceIp, IPv4/IPv6 exact or CIDR). Suppression silences
+      // only the notice: the operator's list entry and fleet block below
+      // are explicit actions, not alert side effects, and still happen.
+      const notice: any = {
         id: `alert-${crypto.randomUUID()}`,
         time: new Date().toTimeString().split(' ')[0],
         timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
         instanceId: inst,
         agentId: '', agentName: '', technique: '', tactic: 'IP Blacklist',
         description: `IP ${ip} added to the blacklist.`,
-        level: 10, ruleId: '80100', rule: 'IP Blacklisted', agent: '', Mitre: ''
-      });
-      audit(req, 'ip-lists.blacklist.add', `${ip} (${inst})`);
+        level: 10, ruleId: '80100', rule: 'IP Blacklisted', agent: '', Mitre: '',
+        srcip: ip,
+        exceptionContext: { source: 'ip-blacklist', sourceIp: ip },
+      };
+      alertSuppressed = exceptionSuppressingDirectAlert(notice);
+      if (!alertSuppressed) {
+        delete notice.exceptionContext;
+        securityAlerts.unshift(notice);
+      }
+      audit(req, 'ip-lists.blacklist.add',
+        `${ip} (${inst})${alertSuppressed ? ' (notice suppressed by approved exception)' : ''}`);
     }
     const enforcement = queueIpFleetCommand(req, inst, 'block_ip', ip);
-    res.json({ ...ipView(req, inst), alreadyListed, enforcement });
+    res.json({ ...ipView(req, inst), alreadyListed, alertSuppressed, enforcement });
   });
 
   app.delete('/api/ip-lists/blacklist/:ip', (req: any, res) => {
@@ -5188,12 +5263,21 @@ Return strictly a valid JSON object representing the HSC mapping.`;
         if (alreadyAlerted.has(event.id)) continue;
         const hit = hits[0];
         const before = securityAlerts.length;
-        const { alert, deduped } = createAlertFromEvent(event, {
+        // Phase 9B: retro-hunt alerts honor approved exceptions on the
+        // stored event's real fields; the event + match log remain.
+        const { alert, deduped, suppressed } = createAlertUnlessExcepted(event, {
           level: Math.max(Number(event.level) || 0, hit.severity === 'CRITICAL' ? 14 : 12),
           ruleId: '90601', rule: 'Threat Intel IOC Match (retro-hunt)',
           technique: 'T1071.001', tactic: 'Command and Control',
           description: `Retro-hunt IOC match: ${hit.type} ${hit.value} (${hit.source}) in historical event from ${event.host?.name || event.agentName || 'unknown host'} at ${event.timestamp}.`,
         });
+        if (suppressed) {
+          recordIocMatches(event, hits);
+          matchedEvents.push({ eventId: event.id, timestamp: event.timestamp,
+            host: event.host?.name || event.agentName || '', suppressedByException: true,
+            iocs: hits.map((h: any) => ({ type: h.type, value: h.value, source: h.source })) });
+          continue;
+        }
         alert.indicator = hit.value;
         alert.iocMatches = hits.map((h: any) => ({
           iocId: h.id, type: h.type, value: h.value, source: h.source,
@@ -5233,13 +5317,16 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     // through the normal pipeline (neural triage + dispatch/escalation).
     onRegression: (regressions, scan) => {
       for (const r of regressions.slice(0, 10)) {
-        createAlertFromEvent({
+        // Phase 9B: exception-checked on the scanned host + regression
+        // rule; the scan/regression record remains as evidence either way.
+        createAlertUnlessExcepted({
           id: `compliance-regression-${scan.id}-${r.checkId}`,
           instanceId: scan.instanceId || 'default',
           message: `Compliance regression: ${r.title} (${r.checkId}) went PASS -> FAIL. ` +
             `Frameworks affected: ${r.frameworks.join(', ')}. Scan ${scan.id} at ${scan.finishedAt}.`,
           host: { name: scan.host?.hostname || '' }, agentName: scan.host?.hostname || '',
           level: r.severity === 'critical' ? 14 : 12,
+          exceptionContext: { source: 'compliance', host: scan.host?.hostname || '' },
         }, { rule: `Compliance regression: ${r.title}`,
              ruleId: `compliance-regression-${r.checkId}`,
              level: r.severity === 'critical' ? 14 : 12 });
@@ -5384,7 +5471,9 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getVulns: () => vulnerabilities,
     getInventories: () => inventories,
     inScope, scoped,
-    createAlert: createAlertFromEvent,
+    // Phase 9B: exposure SLA alerts are exception-checked (per-finding
+    // normalized fields supplied by server/exposure.ts).
+    createAlert: createAlertUnlessExcepted,
     saveState, audit,
   });
 
