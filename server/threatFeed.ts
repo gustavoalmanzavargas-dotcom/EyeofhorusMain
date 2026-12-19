@@ -588,6 +588,40 @@ export function matchEventIocs(event: any): Ioc[] {
     : hits;
 }
 
+/** Warm the in-memory IOC index (idempotent; cheap after first load). */
+export async function ensureThreatIndex(): Promise<void> {
+  await loadIndex();
+}
+
+/** Look up one file hash in the persistent IOC store. Returns the IOC
+ *  plus whether it has expired (expired IOCs no longer match telemetry
+ *  and must not be reported as a live hit), or null when the hash is
+ *  not in the store. Synchronous against the in-memory index; call
+ *  ensureThreatIndex() first if the index may not be loaded yet. */
+export function lookupHashIoc(hash: string): { ioc: Ioc; expired: boolean } | null {
+  const value = String(hash || '').trim().toLowerCase();
+  const type: IocType | null = /^[a-f0-9]{64}$/.test(value) ? 'sha256'
+    : /^[a-f0-9]{32}$/.test(value) ? 'md5' : null;
+  if (!type || !indexReady) return null;
+  const ioc = index.get(keyOf(type, value));
+  if (!ioc) return null;
+  return { ioc, expired: !!(ioc.expiresAt && Date.parse(ioc.expiresAt) <= Date.now()) };
+}
+
+/** All live (unexpired) hash IOCs in the store, for hash-reputation
+ *  consumers (console hash lookup list, neural known-bad set). */
+export function listHashIocs(): Ioc[] {
+  if (!indexReady) return [];
+  const nowMs = Date.now();
+  const out: Ioc[] = [];
+  for (const ioc of index.values()) {
+    if (ioc.type !== 'sha256' && ioc.type !== 'md5') continue;
+    if (ioc.expiresAt && Date.parse(ioc.expiresAt) <= nowMs) continue;
+    out.push(ioc);
+  }
+  return out;
+}
+
 /** Record a match (hit count + match log) without blocking ingestion. */
 // Match records are coalesced for up to 2s: store.mutate() rewrites the
 // whole persisted IOC set, so one write per matched event would make

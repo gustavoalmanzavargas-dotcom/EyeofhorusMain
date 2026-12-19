@@ -115,8 +115,8 @@ interface NeuralState {
   driftHistory: any[];
   versionSeq: Record<string, number>;
   /** Rolling window of scored inputs for drift monitoring (features+score). */
-  driftWindow: { malware: Array<{ x: number[]; p: number; at: string }>;
-                 triage: Array<{ x: number[]; p: number; at: string }> };
+  driftWindow: { malware: Array<{ id: string; x: number[]; p: number; at: string }>;
+                 triage: Array<{ id: string; x: number[]; p: number; at: string }> };
   lastDriftLogAt: Record<string, string>;
   counters: { scored: number; suppressed: number; autoTriaged: number; escalated: number; autoRemediated: number };
 }
@@ -130,13 +130,70 @@ const freshState = (): NeuralState => ({
 });
 let state: NeuralState = freshState();
 export const getNeuralState = () => state;
-export function setNeuralState(v: any) {
-  if (!v || typeof v !== 'object') return;
-  state = { ...freshState(), ...v, counters: { ...freshState().counters, ...(v.counters || {}) },
-    snapshots: { malware: v.snapshots?.malware || [], triage: v.snapshots?.triage || [] },
-    challengers: { malware: v.challengers?.malware || [], triage: v.challengers?.triage || [] },
-    driftHistory: Array.isArray(v.driftHistory) ? v.driftHistory : [],
-    driftWindow: { malware: v.driftWindow?.malware || [], triage: v.driftWindow?.triage || [] } };
+
+/** Persistence split (phase 8C): the whole neural state used to persist as
+ *  ONE KV blob, so every triage/escalation (which appends an action +
+ *  escalation record and bumps counters) re-serialized and rewrote the
+ *  entire blob -- models, snapshots, samples, up to 5,000 actions and
+ *  1,000 escalations (~700KB at 500 escalations, multi-MB at caps) -- on
+ *  every mutating request. Now:
+ *   - `cold` KV: models/history/samples/snapshots/challengers/drift
+ *     history/version sequence. Changes only on train/feedback/rollback/
+ *     drift-check, so the KV fingerprint skips it on the ingest path.
+ *   - `runtime` KV: counters + feedback/drift-log bookkeeping (tiny).
+ *   - actions/escalations/drift observations: per-record collections the
+ *     state store diffs row-by-row (prepend/append fast paths), so one
+ *     escalation persists one action row + one escalation row.
+ *  Action/escalation/drift records are immutable once created (the
+ *  append-only invariant the state store relies on); never mutate them. */
+export function getNeuralPersistParts() {
+  return {
+    cold: {
+      models: state.models, history: state.history, samples: state.samples,
+      snapshots: state.snapshots, challengers: state.challengers,
+      driftHistory: state.driftHistory, versionSeq: state.versionSeq,
+    },
+    runtime: {
+      counters: state.counters, feedbackSinceTrain: state.feedbackSinceTrain,
+      lastDriftLogAt: state.lastDriftLogAt,
+    },
+    actions: state.actions,
+    escalations: state.escalations,
+    driftMalware: state.driftWindow.malware,
+    driftTriage: state.driftWindow.triage,
+  };
+}
+
+export function setNeuralState(v: any, hot?: {
+  actions?: any[]; escalations?: any[];
+  driftMalware?: any[]; driftTriage?: any[]; runtime?: any;
+}) {
+  const cold = v && typeof v === 'object' ? v : {};
+  const runtime = hot?.runtime && typeof hot.runtime === 'object' ? hot.runtime : {};
+  // Legacy single-blob shape (pre-8C): actions/escalations/driftWindow/
+  // counters lived inside the KV value. Collections/runtime, when present,
+  // win; the legacy fields are the migration source otherwise.
+  const drift = (rows: any, legacy: any) => (Array.isArray(rows) ? rows
+    : Array.isArray(legacy) ? legacy : [])
+    .map((r: any, i: number) => (r && r.id ? r : { ...r, id: `drift-legacy-${i}` }));
+  state = { ...freshState(), ...cold,
+    counters: { ...freshState().counters, ...(cold.counters || {}), ...(runtime.counters || {}) },
+    feedbackSinceTrain: Number(runtime.feedbackSinceTrain ?? cold.feedbackSinceTrain) || 0,
+    lastDriftLogAt: runtime.lastDriftLogAt || cold.lastDriftLogAt || {},
+    snapshots: { malware: cold.snapshots?.malware || [], triage: cold.snapshots?.triage || [] },
+    challengers: { malware: cold.challengers?.malware || [], triage: cold.challengers?.triage || [] },
+    driftHistory: Array.isArray(cold.driftHistory) ? cold.driftHistory : [],
+    actions: Array.isArray(hot?.actions) ? hot.actions
+      : Array.isArray(cold.actions) ? cold.actions : [],
+    escalations: Array.isArray(hot?.escalations) ? hot.escalations
+      : Array.isArray(cold.escalations) ? cold.escalations : [],
+    driftWindow: {
+      malware: drift(hot?.driftMalware, cold.driftWindow?.malware),
+      triage: drift(hot?.driftTriage, cold.driftWindow?.triage),
+    } };
+  // The cold object must not retain legacy hot fields, or the next
+  // persist would write them back into the KV blob.
+  delete (state as any).runtime;
 }
 export function clearNeuralState() { state = freshState(); }
 
@@ -548,7 +605,7 @@ export function modelVersions() {
 // --- Drift monitoring ---------------------------------------------------------
 function recordDrift(kind: 'malware' | 'triage', x: number[], p: number) {
   const w = state.driftWindow[kind];
-  w.push({ x, p, at: nowIso() });
+  w.push({ id: uid('driftobs'), x, p, at: nowIso() });
   if (w.length > 1000) w.splice(0, w.length - 1000);
 }
 
@@ -812,16 +869,83 @@ export function ensureModels() {
 }
 
 // --- Scoring ----------------------------------------------------------------
+// Host/user frequency context over the stored event corpus. Rebuilding
+// these maps scanned every stored event (up to the 50k cap) on EVERY
+// score, making burst ingest quadratic. The corpus only ever prepends
+// (ingest unshifts, truncating the tail at the cap) or is wholesale
+// replaced (retention prune / reset / reload), so counts are maintained
+// incrementally: prepended events are added, tail-truncated events are
+// subtracted via the counted queue, and any shape that does not match
+// that pattern (head/tail identity checks) falls back to a full rebuild.
+// Counts are exact for the corpus as it stands at call time.
+interface CorpusCache {
+  eventsRef: any[]; head: any;
+  hostCounts: Map<string, number>; userCounts: Map<string, number>;
+  queue: any[]; qHead: number; // counted events, oldest first
+}
+let corpusCache: CorpusCache | null = null;
+function corpusAdd(c: CorpusCache, e: any, delta: 1 | -1) {
+  const h = e.host?.name || e.agentName;
+  if (h) c.hostCounts.set(h, Math.max(0, (c.hostCounts.get(h) || 0) + delta));
+  const u = e.user?.name;
+  if (u) c.userCounts.set(u, Math.max(0, (c.userCounts.get(u) || 0) + delta));
+}
 function corpusContext() {
   const events = ctx?.getEvents() || [];
-  const hostCounts = new Map<string, number>();
-  const userCounts = new Map<string, number>();
-  for (const e of events) {
-    const h = e.host?.name || e.agentName; if (h) hostCounts.set(h, (hostCounts.get(h) || 0) + 1);
-    const u = e.user?.name; if (u) userCounts.set(u, (userCounts.get(u) || 0) + 1);
+  let c = corpusCache;
+  let rebuilt = false;
+  if (!c || c.eventsRef !== events) {
+    c = { eventsRef: events, head: null, hostCounts: new Map(),
+      userCounts: new Map(), queue: [], qHead: 0 };
+    rebuilt = true;
+  } else if (events.length === 0) {
+    if (c.queue.length - c.qHead !== 0) rebuilt = true;
+  } else if (c.head === null) {
+    // Was empty; everything present is new (handled by the delta path).
+  } else {
+    // Locate the previous head: everything before it was prepended.
+    let at = -1;
+    for (let i = 0; i < events.length; i++) {
+      if (events[i] === c.head) { at = i; break; }
+    }
+    if (at < 0) rebuilt = true;
+    else {
+      const counted = c.queue.length - c.qHead;
+      const dropped = counted + at - events.length;
+      // Tail truncation drops the oldest counted events; the surviving
+      // tail must be exactly the oldest remaining counted event, or the
+      // corpus changed shape some other way (prune/reset) -> rebuild.
+      if (dropped < 0 || (dropped > 0 &&
+          events[events.length - 1] !== c.queue[c.qHead + dropped])) {
+        rebuilt = true;
+      } else {
+        for (let d = 0; d < dropped; d++) corpusAdd(c, c.queue[c.qHead + d], -1);
+        c.qHead += dropped;
+        for (let i = at - 1; i >= 0; i--) {
+          corpusAdd(c, events[i], 1);
+          c.queue.push(events[i]);
+        }
+        if (c.qHead > 4096 && c.qHead * 2 > c.queue.length) {
+          c.queue = c.queue.slice(c.qHead);
+          c.qHead = 0;
+        }
+      }
+    }
   }
+  if (rebuilt) {
+    c.hostCounts.clear(); c.userCounts.clear();
+    c.queue = [...events].reverse(); c.qHead = 0;
+    for (const e of events) corpusAdd(c, e, 1);
+  } else if (c.head === null && events.length > 0) {
+    c.hostCounts.clear(); c.userCounts.clear();
+    c.queue = [...events].reverse(); c.qHead = 0;
+    for (const e of events) corpusAdd(c, e, 1);
+  }
+  c.head = events[0] ?? null;
+  corpusCache = c;
   return {
-    hostCounts, userCounts, corpusSize: events.length,
+    hostCounts: c.hostCounts, userCounts: c.userCounts,
+    corpusSize: events.length,
     blacklistIps: new Set(ctx?.getIpLists()?.blacklist || []),
   };
 }
@@ -971,6 +1095,10 @@ export function knownBadHashSet(): Set<string> {
   for (const h of ctx?.getThreatHashes() || []) {
     if (h.sha256) set.add(String(h.sha256).toLowerCase());
     if (h.md5) set.add(String(h.md5).toLowerCase());
+    // IOC-store shape ({type:'sha256'|'md5', value}) -- hash IOCs from
+    // feeds/imports count as known-bad reputation, same as legacy rows.
+    if ((h.type === 'sha256' || h.type === 'md5') && h.value)
+      set.add(String(h.value).toLowerCase());
   }
   return set;
 }

@@ -52,10 +52,18 @@ let writeQueue: Promise<void> = Promise.resolve();
 let pendingSnapshot: StateSnapshot | null = null;
 
 // Persist-queue metrics (phase 4D): real counters for /api/metrics.
+// Phase 8C adds a last-write breakdown (collections diff+rows vs KV vs
+// transaction commit) and row counts, so a persist regression -- e.g. a
+// hot record set falling back to rewriting a whole blob -- is visible
+// in /api/metrics instead of only as ingest latency.
 const persistMetrics = {
   snapshotsQueued: 0, writesCompleted: 0, writesCoalesced: 0,
   writeErrors: 0, lastWriteMs: 0, maxWriteMs: 0, totalWriteMs: 0,
   queueDepth: 0, maxQueueDepth: 0, lastWriteAt: null as string | null,
+  lastWriteBreakdown: null as null | {
+    collectionsMs: number; kvMs: number; commitMs: number;
+    rowsWritten: number; rowsDeleted: number; kvKeysWritten: number;
+  },
 };
 export function getPersistMetrics() {
   return {
@@ -159,37 +167,62 @@ function recordJson(record: any): { fp: string; json: string } {
   return entry;
 }
 
-/** KV value JSON + hash, recomputed only when the signature of the root
- *  (expanding arrays of records per record) changes. KV roots in this
- *  codebase are replaced or mutated at the top two levels (config
- *  objects, inventories map, counters, dashboard aggregates). */
-const kvCache = new WeakMap<object, { sig: string; json: string; hash: string }>();
-function kvSig(value: any): string {
-  if (Array.isArray(value)) {
-    return `a:${value.length}:` + value.map((v) =>
-      v !== null && typeof v === 'object' ? identityId(v) : JSON.stringify(v)).join(',');
+/** KV value JSON + hash, recomputed only when the value's signature
+ *  changes. The cache is keyed by KV key name, not object identity:
+ *  several snapshot builders return a fresh wrapper object per snapshot
+ *  (dashboard, agentChannel, neural cold state), and identity keying
+ *  re-serialized those blobs on every persist even when nothing changed.
+ *
+ *  The signature is a cheap structural fingerprint, not a full
+ *  serialization: primitives by value, nested objects recursively
+ *  (depth-capped), arrays by length + head/tail identity + a rolling
+ *  hash over each element's id/status/completedAt/y/at fields (the
+ *  fields this codebase mutates in place on stored records: command
+ *  completion, sample relabeling, scan status). Enumerating element
+ *  identities into a giant string, as before, cost O(n) allocation per
+ *  persist for large arrays (samples, IP lists, commands). A mutation
+ *  to some other field deep inside a KV record may not move the
+ *  fingerprint until a tracked field changes; do not rely on KV for
+ *  records mutated that way (collections diff per record instead). */
+const kvCache = new Map<string, { sig: string; json: string; hash: string }>();
+function fnv(str: string, h: number): number {
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
   }
-  return Object.keys(value).map((k) => {
-    const v = value[k];
-    if (Array.isArray(v)) return `${k}=${kvSig(v)}`;
-    if (v !== null && typeof v === 'object') {
-      const inner = Object.keys(v).map((kk) => `${kk}=${sigValue(v[kk])}`).join(',');
-      return `${k}={${inner}}`;
-    }
-    return `${k}=${JSON.stringify(v)}`;
-  }).join(';');
+  return h >>> 0;
 }
-function kvJson(value: any): { json: string; hash: string } {
+function kvSig(value: any, depth = 0): string {
+  if (value === null || typeof value !== 'object')
+    return JSON.stringify(value) ?? 'undefined';
+  if (Array.isArray(value)) {
+    let h = 0x811c9dc5;
+    for (const v of value) {
+      if (v !== null && typeof v === 'object') {
+        h = fnv(`${v.id ?? ''}|${v.status ?? ''}|${v.completedAt ?? ''}|${v.y ?? ''}|${v.at ?? ''};`, h);
+      } else {
+        h = fnv(`${JSON.stringify(v)};`, h);
+      }
+    }
+    const head = value[0], tail = value[value.length - 1];
+    const idOf = (v: any) => v !== null && typeof v === 'object'
+      ? `#${identityId(v)}` : JSON.stringify(v);
+    return `a:${value.length}:${idOf(head)}:${idOf(tail)}:${h.toString(36)}`;
+  }
+  if (depth >= 3) return `o#${identityId(value)}`;
+  return Object.keys(value).map((k) => `${k}=${kvSig(value[k], depth + 1)}`).join(';');
+}
+function kvJson(key: string, value: any): { json: string; hash: string } {
   if (value === null || typeof value !== 'object') {
     const json = JSON.stringify(value ?? null);
     return { json, hash: crypto.createHash('sha256').update(json).digest('hex') };
   }
   const sig = kvSig(value);
-  const cached = kvCache.get(value);
+  const cached = kvCache.get(key);
   if (cached && cached.sig === sig) return cached;
   const json = JSON.stringify(value);
   const entry = { sig, json, hash: crypto.createHash('sha256').update(json).digest('hex') };
-  kvCache.set(value, entry);
+  kvCache.set(key, entry);
   return entry;
 }
 
@@ -212,7 +245,12 @@ let baseline: {
 // writes just the new rows instead of re-checking every stored record.
 // INVARIANT: never mutate a stored hscEvents/auditLog record in place;
 // any other shape of change falls back to the full diff below.
-const APPEND_ONLY = new Set(['hscEvents', 'auditLog']);
+const APPEND_ONLY = new Set([
+  'hscEvents', 'auditLog',
+  // Neural action/escalation records: created complete, only prepended
+  // (unshift) with tail truncation at their caps. See engine.ts.
+  'neuralActions', 'neuralEscalations',
+]);
 
 /** Forget what this process last wrote (e.g. after a backup restore
  *  replaced the database). The next persist is a full write. */
@@ -252,6 +290,10 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
     kv: new Map(),
   };
 
+  const breakdown = { collectionsMs: 0, kvMs: 0, commitMs: 0,
+    rowsWritten: 0, rowsDeleted: 0, kvKeysWritten: 0 };
+  const tStart = performance.now();
+  let tMark = tStart;
   await db.transaction(async (trx) => {
     for (const [collection, records] of Object.entries(snapshot.collections)) {
       const list = records || [];
@@ -303,10 +345,12 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
           for (let d = 0; d < droppedIds.length; d += INSERT_CHUNK) {
             await trx('documents').where({ collection })
               .whereIn('id', droppedIds.slice(d, d + INSERT_CHUNK)).delete();
+            breakdown.rowsDeleted += Math.min(INSERT_CHUNK, droppedIds.length - d);
           }
           for (let d = 0; d < insertRows.length; d += INSERT_CHUNK) {
             await trx('documents').insert(
               insertRows.slice(d, d + INSERT_CHUNK).map(({ fp, ...row }) => row));
+            breakdown.rowsWritten += Math.min(INSERT_CHUNK, insertRows.length - d);
           }
           if (mode === 'prepend') {
             for (const r of insertRows) nextRows.set(r.id, { fp: r.fp, sort: r.sort_order });
@@ -330,12 +374,14 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
       if (!prev) {
         // First write of this collection in this process: full rewrite
         // (also repairs any drift from a previous process/restore).
+        breakdown.rowsDeleted += prev?.rows.size ?? 0;
         await trx('documents').where({ collection }).delete();
         const insertRows = rows.map((r) => ({
           collection, id: r.id, data: r.json, sort_order: r.index, updated_at: now,
         }));
         for (let i = 0; i < insertRows.length; i += INSERT_CHUNK) {
           await trx('documents').insert(insertRows.slice(i, i + INSERT_CHUNK));
+          breakdown.rowsWritten += Math.min(INSERT_CHUNK, insertRows.length - i);
         }
         for (const r of rows) nextRows.set(r.id, { fp: r.fp, sort: r.index });
         continue;
@@ -379,12 +425,14 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
       }
 
       if (needsRenumber) {
+        breakdown.rowsDeleted += prev.rows.size;
         await trx('documents').where({ collection }).delete();
         const insertRows = rows.map((r) => ({
           collection, id: r.id, data: r.json, sort_order: r.index, updated_at: now,
         }));
         for (let k = 0; k < insertRows.length; k += INSERT_CHUNK) {
           await trx('documents').insert(insertRows.slice(k, k + INSERT_CHUNK));
+          breakdown.rowsWritten += Math.min(INSERT_CHUNK, insertRows.length - k);
         }
         for (const r of rows) nextRows.set(r.id, { fp: r.fp, sort: r.index });
         continue;
@@ -399,6 +447,7 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
       for (let k = 0; k < deletedIds.length; k += INSERT_CHUNK) {
         await trx('documents').where({ collection })
           .whereIn('id', deletedIds.slice(k, k + INSERT_CHUNK)).delete();
+          breakdown.rowsDeleted += Math.min(INSERT_CHUNK, deletedIds.length - k);
       }
       if (upserts.length) {
         const upsertIds = upserts.map((r) => r.id);
@@ -412,22 +461,29 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
         }));
         for (let k = 0; k < insertRows.length; k += INSERT_CHUNK) {
           await trx('documents').insert(insertRows.slice(k, k + INSERT_CHUNK));
+          breakdown.rowsWritten += Math.min(INSERT_CHUNK, insertRows.length - k);
         }
       }
       rows.forEach((r, idx) => nextRows.set(r.id, { fp: r.fp, sort: sorts[idx] }));
     }
 
+    breakdown.collectionsMs = Math.round((performance.now() - tMark) * 10) / 10;
+    tMark = performance.now();
     for (const [key, value] of Object.entries(snapshot.kv)) {
-      const { json, hash } = kvJson(value);
+      const { json, hash } = kvJson(key, value);
       nextBaseline.kv.set(key, hash);
       if (baseline?.kv.get(key) === hash) continue;
       const row = { key, value: json, updated_at: now };
       const existing = await trx('app_state').where({ key }).first();
+      breakdown.kvKeysWritten++;
       if (existing) await trx('app_state').where({ key }).update(row);
       else await trx('app_state').insert(row);
     }
+    breakdown.kvMs = Math.round((performance.now() - tMark) * 10) / 10;
   });
-
+  breakdown.commitMs = Math.max(0,
+    Math.round((performance.now() - tStart - breakdown.collectionsMs - breakdown.kvMs) * 10) / 10);
+  persistMetrics.lastWriteBreakdown = breakdown;
   // Only advance the baseline after the transaction commits.
   baseline = nextBaseline;
 }

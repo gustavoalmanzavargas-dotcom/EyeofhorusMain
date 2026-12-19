@@ -24,6 +24,7 @@ import {
 import {
   registerThreatFeedRoutes, refreshThreatFeeds, matchEventIocs, recordIocMatches,
   persistedAttacks, persistedStats, listIocs, enrichIocGeo, iocConfidence,
+  ensureThreatIndex, lookupHashIoc, listHashIocs,
 } from './server/threatFeed';
 import {
   buildFirewallBlocklist, FIREWALL_FORMATS, geoLookupBatch, evaluateLogSources,
@@ -103,11 +104,12 @@ import {
 import { registerExposureRoutes } from './server/exposure';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
-  resetAgentChannel, enrichAgent, queueCommand,
+  resetAgentChannel, enrichAgent, queueCommand, hasPendingCommand,
+  cancelQueuedCommands, isAgentOnline,
 } from './server/agentChannel';
 import {
-  getNeuralState, setNeuralState, clearNeuralState, triageAlert, escalate,
-  neuralEnabled, anomalyScan,
+  getNeuralPersistParts, setNeuralState, clearNeuralState,
+  triageAlert, escalate, neuralEnabled, anomalyScan,
 } from './server/neural/engine';
 import { registerNeuralRoutes } from './server/neural/routes';
 import {
@@ -484,6 +486,11 @@ function replaceArrayContents(target: any[], items: any[] | undefined) {
 }
 
 function snapshotState(): StateSnapshot {
+  // Neural state persists split (phase 8C, see engine.ts): cold models/
+  // samples in KV, tiny runtime counters in KV, and the hot action/
+  // escalation/drift records as diffed collections -- one escalation no
+  // longer rewrites the whole neural blob.
+  const neural = getNeuralPersistParts();
   return {
     collections: {
       agents,
@@ -527,6 +534,10 @@ function snapshotState(): StateSnapshot {
       instances,
       auditLog,
       notificationReads,
+      neuralActions: neural.actions,
+      neuralEscalations: neural.escalations,
+      neuralDriftMalware: neural.driftMalware,
+      neuralDriftTriage: neural.driftTriage,
     },
     kv: {
       dashboard: { stats, alertsEvolution, mitreAttck, topAgents, topAgentsEvolution },
@@ -537,7 +548,8 @@ function snapshotState(): StateSnapshot {
       compliance: getComplianceState(),
       ingestionCounters,
       agentChannel: serializeAgentChannel(),
-      neural: getNeuralState(),
+      neural: neural.cold,
+      neuralRuntime: neural.runtime,
       blocklistFeed: getBlocklistFeedState(),
     },
   };
@@ -670,7 +682,13 @@ function applyState(snapshot: StateSnapshot) {
     }
   }
   if (kv.agentChannel) restoreAgentChannel(kv.agentChannel);
-  if (kv.neural) setNeuralState(kv.neural);
+  // Neural split persistence; setNeuralState also migrates the legacy
+  // single-blob shape (actions/escalations inside kv.neural).
+  setNeuralState(kv.neural, {
+    actions: c.neuralActions, escalations: c.neuralEscalations,
+    driftMalware: c.neuralDriftMalware, driftTriage: c.neuralDriftTriage,
+    runtime: kv.neuralRuntime,
+  });
   if (kv.blocklistFeed) setBlocklistFeedState(kv.blocklistFeed);
 }
 
@@ -1297,7 +1315,7 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
       const decision = triageAlert(existing, event);
       if (decision.action === 'escalate') {
         escalate(existing, decision, { dedupedCount: existing.count })
-          .then((rec) => { existing.deliveries = rec.deliveries; saveState(); })
+          .then((rec) => { existing.deliveries = rec.deliveries; scheduleSaveState(); })
           .catch(() => {});
       }
     }
@@ -1347,17 +1365,23 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
   // auto-handled by the AI with audit (no outbound noise), 7+ escalates to
   // Gustavo with full context over every configured channel. With
   // NEURAL_ENABLED=false the pre-neural dispatch behavior is preserved.
+  // Escalation/dispatch completion persists via the coalesced scheduled
+  // save (<=1s), not an immediate full-state write per alert: the alert
+  // itself is already persisted by the ingest request's write-through,
+  // and a burst of 7+ escalations otherwise queues a full persist each
+  // (the phase-8B 5k-seeding bottleneck). A crash inside that second
+  // can lose delivery receipts/escalation records, never the alert.
   if (neuralEnabled()) {
     const decision = triageAlert(alert, event);
     if (decision.action === 'escalate') {
       escalate(alert, decision, { eventId: event.id })
-        .then((rec) => { alert.deliveries = rec.deliveries; saveState(); })
-        .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; });
+        .then((rec) => { alert.deliveries = rec.deliveries; scheduleSaveState(); })
+        .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; scheduleSaveState(); });
     }
   } else {
     dispatchAlert(alert, systemConfig, integrationsConfig)
-      .then((results) => { alert.deliveries = results; if (results.length) saveState(); })
-      .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; });
+      .then((results) => { alert.deliveries = results; if (results.length) scheduleSaveState(); })
+      .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; scheduleSaveState(); });
   }
   // SOAR auto-triggers: playbooks with trigger {type:'alert',...} fire on
   // matching alerts. SOAR-created alerts never re-trigger (recursion guard).
@@ -1371,7 +1395,7 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
         .includes(String(trig.ruleContains).toLowerCase())) continue;
       if (trig.technique && alert.technique !== trig.technique) continue;
       executePlaybook(pb, { alert, actor: 'soar-auto-trigger' })
-        .then(() => saveState())
+        .then(() => scheduleSaveState())
         .catch((e) => console.warn('[SOAR] auto-trigger failed:', e?.message || e));
     }
   }
@@ -2771,13 +2795,55 @@ async function startServer() {
   app.post('/api/agents/:id/isolate', agentChannel.isolate);
   app.post('/api/agents/:id/xdr-action', agentChannel.xdrAction);
 
-  // IP Blacklist & Whitelist Routes (per-instance; admin writes via RBAC)
+  // IP Blacklist & Whitelist Routes (per-instance; admin writes via RBAC).
+  // Phase 8C fleet enforcement: a blacklist change is no longer just a
+  // server-side list entry -- block_ip/unblock_ip commands are queued to
+  // every agent in the instance (offline agents run them on reconnect;
+  // identical pending commands dedupe). The response reports queued vs
+  // already-pending vs online counts honestly: queued is not blocked
+  // until the agent acknowledges, which the command record shows.
+  // Whitelist wins over blacklist: whitelisting removes any blacklist
+  // entry and queues unblock; blacklisting a whitelisted IP is a 409
+  // until the whitelist entry is removed. Ingestion already exempted
+  // whitelisted sources; endpoint state now matches that.
   const validIp = (v: any) => typeof v === 'string' && v.length <= 45 &&
     /^(\d{1,3}\.){3}\d{1,3}$/.test(v) && v.split('.').every((o) => Number(o) <= 255);
-  const ipView = (req: any) => {
-    const lists = ipListsFor(createInstanceId(req));
-    return { blacklist: lists.blacklist, whitelist: lists.whitelist,
-      instanceId: createInstanceId(req) };
+  const ipView = (req: any, inst?: string) => {
+    const instanceId = inst || createInstanceId(req);
+    const lists = ipListsFor(instanceId);
+    return { blacklist: lists.blacklist, whitelist: lists.whitelist, instanceId };
+  };
+  const syncBlacklistCdb = (inst: string) => {
+    const lists = ipListsFor(inst);
+    const blacklistCdb = cdbLists.find((c: any) => recordInstance(c) === inst &&
+      (c.id === 'cdb-1' || c.name === 'blacklisted-ips'));
+    if (blacklistCdb) {
+      blacklistCdb.entries = lists.blacklist;
+      blacklistCdb.entriesCount = lists.blacklist.length;
+    }
+  };
+  const queueIpFleetCommand = (req: any, inst: string, type: 'block_ip' | 'unblock_ip', ip: string) => {
+    const fleet = agents.filter((a: any) => recordInstance(a) === inst);
+    const opposite = type === 'block_ip' ? 'unblock_ip' : 'block_ip';
+    let queued = 0, alreadyPending = 0, online = 0, superseded = 0;
+    const commandIds: string[] = [];
+    for (const agent of fleet) {
+      if (isAgentOnline(agent)) online++;
+      // A newer fleet decision supersedes a still-queued opposite
+      // command, so endpoints cannot end in the stale state.
+      superseded += cancelQueuedCommands(agent.id, opposite, ip);
+      if (hasPendingCommand(agent.id, type, ip)) { alreadyPending++; continue; }
+      const cmd = queueCommand(agentChannelCtx, agent, type, { ip },
+        req.auth?.email || 'ip-lists', { save: false });
+      commandIds.push(cmd.id);
+      queued++;
+    }
+    return { action: type, ip, instanceId: inst, agents: fleet.length,
+      onlineAgents: online, queued, alreadyPending, superseded, commandIds,
+      note: fleet.length === 0
+        ? 'No agents are registered in this instance; the list entry applies to ingestion/perimeter exports only until agents enroll.'
+        : 'Commands are queued to instance agents (offline agents run them on reconnect); ' +
+          'an endpoint is only blocked/unblocked once its command completes -- see the agent command history.' };
   };
   app.get('/api/ip-lists', (req: any, res) => res.json(ipView(req)));
 
@@ -2786,15 +2852,14 @@ async function startServer() {
     if (!validIp(ip)) return res.status(400).json({ error: 'A valid IPv4 address is required.' });
     const inst = createInstanceId(req, req.body?.instanceId);
     const lists = ipListsFor(inst);
-    if (!lists.blacklist.includes(ip)) {
+    if (lists.whitelist.includes(ip))
+      return res.status(409).json({ error:
+        `IP ${ip} is whitelisted in this instance; remove it from the whitelist before blacklisting it.` });
+    const alreadyListed = lists.blacklist.includes(ip);
+    if (!alreadyListed) {
       if (lists.blacklist.length >= 10000) return res.status(413).json({ error: 'Blacklist is full.' });
       lists.blacklist.unshift(ip);
-      const blacklistCdb = cdbLists.find(c => recordInstance(c) === inst &&
-        (c.id === 'cdb-1' || c.name === 'blacklisted-ips'));
-      if (blacklistCdb) {
-        blacklistCdb.entries = lists.blacklist;
-        blacklistCdb.entriesCount = lists.blacklist.length;
-      }
+      syncBlacklistCdb(inst);
       securityAlerts.unshift({
         id: `alert-${crypto.randomUUID()}`,
         time: new Date().toTimeString().split(' ')[0],
@@ -2804,31 +2869,58 @@ async function startServer() {
         description: `IP ${ip} added to the blacklist.`,
         level: 10, ruleId: '80100', rule: 'IP Blacklisted', agent: '', Mitre: ''
       });
+      audit(req, 'ip-lists.blacklist.add', `${ip} (${inst})`);
     }
-    res.json(ipView(req));
+    const enforcement = queueIpFleetCommand(req, inst, 'block_ip', ip);
+    res.json({ ...ipView(req, inst), alreadyListed, enforcement });
   });
 
   app.delete('/api/ip-lists/blacklist/:ip', (req: any, res) => {
-    const lists = ipListsFor(createInstanceId(req));
-    lists.blacklist = lists.blacklist.filter((item: string) => item !== req.params.ip);
-    res.json(ipView(req));
+    const ip = req.params.ip;
+    if (!validIp(ip)) return res.status(400).json({ error: 'A valid IPv4 address is required.' });
+    const inst = createInstanceId(req);
+    const lists = ipListsFor(inst);
+    const wasListed = lists.blacklist.includes(ip);
+    lists.blacklist = lists.blacklist.filter((item: string) => item !== ip);
+    syncBlacklistCdb(inst);
+    if (wasListed) audit(req, 'ip-lists.blacklist.remove', `${ip} (${inst})`);
+    const enforcement = wasListed
+      ? queueIpFleetCommand(req, inst, 'unblock_ip', ip) : null;
+    res.json({ ...ipView(req, inst), wasListed, enforcement });
   });
 
   app.post('/api/ip-lists/whitelist', (req: any, res) => {
     const ip = req.body?.ip;
     if (!validIp(ip)) return res.status(400).json({ error: 'A valid IPv4 address is required.' });
-    const lists = ipListsFor(createInstanceId(req, req.body?.instanceId));
-    if (!lists.whitelist.includes(ip)) {
+    const inst = createInstanceId(req, req.body?.instanceId);
+    const lists = ipListsFor(inst);
+    const alreadyListed = lists.whitelist.includes(ip);
+    if (!alreadyListed) {
       if (lists.whitelist.length >= 10000) return res.status(413).json({ error: 'Whitelist is full.' });
       lists.whitelist.unshift(ip);
+      audit(req, 'ip-lists.whitelist.add', `${ip} (${inst})`);
     }
-    res.json(ipView(req));
+    // Whitelist wins: drop any blacklist entry and unblock the fleet.
+    const wasBlacklisted = lists.blacklist.includes(ip);
+    let enforcement = null;
+    if (wasBlacklisted) {
+      lists.blacklist = lists.blacklist.filter((item: string) => item !== ip);
+      syncBlacklistCdb(inst);
+      enforcement = queueIpFleetCommand(req, inst, 'unblock_ip', ip);
+    }
+    res.json({ ...ipView(req, inst), alreadyListed, wasBlacklisted, enforcement });
   });
 
   app.delete('/api/ip-lists/whitelist/:ip', (req: any, res) => {
-    const lists = ipListsFor(createInstanceId(req));
-    lists.whitelist = lists.whitelist.filter((item: string) => item !== req.params.ip);
-    res.json(ipView(req));
+    const ip = req.params.ip;
+    if (!validIp(ip)) return res.status(400).json({ error: 'A valid IPv4 address is required.' });
+    const inst = createInstanceId(req);
+    const lists = ipListsFor(inst);
+    const wasListed = lists.whitelist.includes(ip);
+    lists.whitelist = lists.whitelist.filter((item: string) => item !== ip);
+    if (wasListed) audit(req, 'ip-lists.whitelist.remove', `${ip} (${inst})`);
+    // Removing a whitelist entry does not re-blacklist the IP.
+    res.json({ ...ipView(req, inst), wasListed, enforcement: null });
   });
 
   // =========================================================================
@@ -2977,24 +3069,74 @@ async function startServer() {
   // WEBROOT INTEROPERABILITY: WEB THREAT SHIELD, DNS FILTERING & THREAT INTEL HASHES
   // =========================================================================
 
-  app.get('/api/webroot/threat-intel/hashes', (req: any, res) => {
-    res.json(scoped(req, threatIntelHashes));
+  // Hash reputation (phase 8C): the legacy threatIntelHashes collection
+  // had no producer, so lookup always answered "unknown" even when the
+  // persistent IOC store held sha256/md5 IOCs (feed or operator import).
+  // Lookup/list now consult the IOC store first, then legacy rows, and
+  // label the EICAR test hash as a test file rather than malware.
+  const EICAR_SHA256 = '275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f';
+  const EICAR_MD5 = '44d88612fea8a8f36de82e1278abb02f';
+  app.get('/api/webroot/threat-intel/hashes', async (req: any, res) => {
+    await ensureThreatIndex().catch(() => {});
+    const iocHashes = listHashIocs().map((ioc) => ({
+      id: ioc.id, instanceId: 'default',
+      md5: ioc.type === 'md5' ? ioc.value : '',
+      sha256: ioc.type === 'sha256' ? ioc.value : '',
+      type: ioc.type, value: ioc.value, source: ioc.source,
+      malwareFamily: ioc.malwareFamily, severity: ioc.severity,
+      firstSeenAt: ioc.firstSeenAt, lastSeenAt: ioc.lastSeenAt,
+      expiresAt: ioc.expiresAt, hits: ioc.hits,
+    }));
+    res.json([...scoped(req, threatIntelHashes), ...iocHashes]);
   });
 
-  app.post('/api/webroot/threat-intel/lookup', (req, res) => {
-    const { hash } = req.body;
-    if (!hash) return res.status(400).json({ error: 'Hash required' });
-
+  app.post('/api/webroot/threat-intel/lookup', async (req, res) => {
+    const { hash } = req.body || {};
+    if (!hash || typeof hash !== 'string')
+      return res.status(400).json({ error: 'Hash required' });
     const query = hash.trim().toLowerCase();
-    const match = scoped(req as any, threatIntelHashes).find(h => String(h.md5||'').toLowerCase() === query || String(h.sha256||'').toLowerCase() === query);
+    const hashType = /^[a-f0-9]{64}$/.test(query) ? 'sha256'
+      : /^[a-f0-9]{32}$/.test(query) ? 'md5' : null;
+    if (!hashType)
+      return res.status(400).json({
+        error: 'Hash must be a 32-char MD5 or 64-char SHA-256 hex string.' });
 
-    if (match) {
-      res.json({ matchFound: true, threatData: match, source: 'local-database' });
-    } else {
-      // No external reputation service is connected; an unknown hash is
-      // unknown, not "clean" or "suspect".
-      res.json({ matchFound: false, threatData: null, configured: false, source: 'none' });
+    if (query === EICAR_SHA256 || query === EICAR_MD5) {
+      return res.json({ matchFound: true, hashType, source: 'eicar-test-file',
+        threatData: { [hashType]: query, verdict: 'test-file',
+          description: 'EICAR standard anti-virus test file (not real malware)' } });
     }
+    await ensureThreatIndex().catch(() => {});
+    const hit = lookupHashIoc(query);
+    if (hit && !hit.expired) {
+      const ioc = hit.ioc;
+      return res.json({ matchFound: true, hashType, source: ioc.source,
+        configured: true,
+        threatData: { id: ioc.id, type: ioc.type, value: ioc.value,
+          md5: ioc.type === 'md5' ? ioc.value : '',
+          sha256: ioc.type === 'sha256' ? ioc.value : '',
+          source: ioc.source, threatType: ioc.threatType,
+          malwareFamily: ioc.malwareFamily, severity: ioc.severity,
+          firstSeenAt: ioc.firstSeenAt, lastSeenAt: ioc.lastSeenAt,
+          expiresAt: ioc.expiresAt, hits: ioc.hits,
+          referenceUrl: ioc.referenceUrl, ...iocConfidence(ioc) } });
+    }
+    const legacy = scoped(req as any, threatIntelHashes).find((h: any) =>
+      String(h.md5 || '').toLowerCase() === query ||
+      String(h.sha256 || '').toLowerCase() === query);
+    if (legacy) {
+      return res.json({ matchFound: true, hashType, threatData: legacy,
+        source: 'local-database', configured: true });
+    }
+    // Unknown is unknown, not "clean": no external reputation service
+    // is connected, and an expired IOC is stated as expired, not a hit.
+    return res.json({ matchFound: false, hashType, threatData: null,
+      configured: true, source: 'ioc-store',
+      ...(hit?.expired ? { expiredMatch: { source: hit.ioc.source,
+        malwareFamily: hit.ioc.malwareFamily, expiresAt: hit.ioc.expiresAt,
+        note: 'This hash was in the IOC store but has expired; it no longer matches telemetry.' } } : {}),
+      note: 'Hash not present in the local IOC store or hash database. ' +
+        'No external reputation service is connected, so unknown does not mean clean.' });
   });
 
 
@@ -5203,7 +5345,10 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getEvents: () => hscEvents,
     getCases: () => cases,
     getIpLists: () => ipLists,
-    getThreatHashes: () => threatIntelHashes,
+    // Legacy hash rows + live hash IOCs from the persistent IOC store,
+    // so feed/imported hash IOCs count as known-bad reputation in
+    // neural file scoring (phase 8C).
+    getThreatHashes: () => [...threatIntelHashes, ...listHashIocs()],
     getAgents: () => agents,
     getSystemConfig: () => systemConfig,
     getIntegrations: () => integrationsConfig,
