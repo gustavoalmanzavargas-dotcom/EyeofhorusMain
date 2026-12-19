@@ -16,7 +16,10 @@ import { getStateValue, setStateValue } from './db/stateStore';
 // explicitly in production.
 //
 // First admin: set ADMIN_EMAIL + ADMIN_PASSWORD (seeded on boot if the
-// account does not exist yet) or run `npm run create-admin`.
+// account does not exist yet), run `npm run create-admin`, or use the
+// first-run setup screen in the web console (POST /api/auth/setup),
+// which is open only while zero admin accounts exist and closes
+// permanently once one does.
 // Public sign-up is OFF by default: registration is allowed only when
 // ALLOW_PUBLIC_SIGNUP=true or the email is on ALLOWED_USER_EMAILS.
 // ---------------------------------------------------------------------------
@@ -62,6 +65,82 @@ export async function findAuthUserById(id: string): Promise<AuthUser | null> {
 export async function countAuthUsers(): Promise<number> {
   const rows = await getDb()('auth_users').count({ n: '*' });
   return Number((rows[0] as any)?.n || 0);
+}
+
+export async function countAdmins(): Promise<number> {
+  const rows = await getDb()('auth_users').where({ role: 'admin' }).count({ n: '*' });
+  return Number((rows[0] as any)?.n || 0);
+}
+
+// --- First-run setup (web console) ---------------------------------------
+// Open only while zero admin accounts exist. The check-and-create runs
+// under an in-process lock so two concurrent setup requests cannot both
+// create an admin; the console is a single server process (state is
+// held in memory), so the lock covers every request this deployment
+// serves. Once an admin exists -- created here, seeded by the installer
+// from ADMIN_EMAIL/ADMIN_PASSWORD, or via `npm run create-admin` --
+// setup is closed and stays closed.
+
+let setupChain: Promise<unknown> = Promise.resolve();
+
+/** Minimum length for the first admin password: never below 12, and
+ *  never below the operator password policy when that is stricter. */
+export function setupPasswordMinLength(policyMinLength: number): number {
+  return Math.max(12, Number(policyMinLength) || 0);
+}
+
+const COMMON_SETUP_PASSWORDS = new Set([
+  'password123!', 'password1234', 'admin123456!', 'administrator1',
+  'changeme123!', 'letmein12345', 'eyeofhorus123', 'cyverax12345',
+]);
+
+/** Strength rules for the first admin password. Returns an error
+ *  message, or null when the password is acceptable. */
+export function validateSetupPassword(
+  email: string, password: string, policyMinLength: number,
+): string | null {
+  const minLength = setupPasswordMinLength(policyMinLength);
+  if (password.length < minLength) {
+    return `Password must be at least ${minLength} characters long.`;
+  }
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/]
+    .filter((re) => re.test(password)).length;
+  if (classes < 3) {
+    return 'Password must mix at least three of: lowercase letters, uppercase letters, numbers, and symbols.';
+  }
+  const localPart = email.split('@')[0].toLowerCase();
+  if (localPart.length >= 3 && password.toLowerCase().includes(localPart)) {
+    return 'Password must not contain your email name.';
+  }
+  if (COMMON_SETUP_PASSWORDS.has(password.toLowerCase())) {
+    return 'That password is too common. Choose a less predictable one.';
+  }
+  return null;
+}
+
+/**
+ * Create the first admin iff zero admins exist. Returns the created
+ * admin, or null when setup is already closed (an admin exists, or the
+ * email is taken by a non-admin account -- setup never promotes or
+ * overwrites an existing account).
+ */
+export function createFirstAdmin(input: {
+  email: string; password: string; name?: string;
+}): Promise<AuthUser | null> {
+  const run = async (): Promise<AuthUser | null> => {
+    if ((await countAdmins()) > 0) return null;
+    if (await findAuthUserByEmail(input.email)) return null;
+    return createAuthUser({
+      email: input.email,
+      password: input.password,
+      name: input.name || undefined,
+      role: 'admin',
+      instanceIds: ['default'],
+    });
+  };
+  const result = setupChain.then(run, run);
+  setupChain = result.catch(() => undefined);
+  return result;
 }
 
 export async function createAuthUser(input: {
