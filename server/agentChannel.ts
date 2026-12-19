@@ -104,8 +104,13 @@ let commands: any[] = [];
 let unlockTokens: any[] = [];
 const waiters = new Map<string, Array<(cmd: any) => void>>();
 
+// Retained command history cap. Fleet-wide pushes (e.g. an IP blacklist
+// entry queued to every agent in an instance) need headroom well above
+// a single-agent action history; oldest records drop first.
+export const COMMAND_HISTORY_CAP = 2000;
+
 export function serializeAgentChannel() {
-  return { commands: commands.slice(0, 500), unlockTokens: unlockTokens.filter((t) => !t.used && Date.parse(t.expiresAt) > Date.now()) };
+  return { commands: commands.slice(0, COMMAND_HISTORY_CAP), unlockTokens: unlockTokens.filter((t) => !t.used && Date.parse(t.expiresAt) > Date.now()) };
 }
 export function restoreAgentChannel(data: any) {
   if (Array.isArray(data?.commands)) commands = data.commands;
@@ -386,7 +391,8 @@ export function ingestPersistence(ctx: AgentChannelContext, agent: any, result: 
   return { upserted: footholds.length, suspicious: agent.persistence.suspicious, alerts };
 }
 
-export function queueCommand(ctx: AgentChannelContext, agent: any, type: string, params: any, createdBy = '') {
+export function queueCommand(ctx: AgentChannelContext, agent: any, type: string, params: any,
+  createdBy = '', opts: { save?: boolean } = {}) {
   const cmd = {
     id: `cmd-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
     agentId: agent.id, agentName: agent.name, type, params: params || {},
@@ -396,9 +402,39 @@ export function queueCommand(ctx: AgentChannelContext, agent: any, type: string,
     agentOnlineAtQueue: isAgentOnline(agent),
   };
   commands.unshift(cmd);
-  commands = commands.slice(0, 500);
-  ctx.saveState();
+  commands = commands.slice(0, COMMAND_HISTORY_CAP);
+  // Fleet pushes queue one command per agent; persisting the full state
+  // per command made that O(fleet) full writes. Batch callers pass
+  // save:false and persist once (their request write-through does).
+  if (opts.save !== false) ctx.saveState();
   return cmd;
+}
+
+/** Is an identical command already queued/delivered for this agent?
+ *  Fleet pushes dedupe on this so re-adding a blacklist entry does not
+ *  stack duplicate block commands on every endpoint. */
+export function hasPendingCommand(agentId: string, type: string, ip?: string): boolean {
+  return commands.some((c) => c.agentId === agentId && c.type === type &&
+    (c.status === 'queued' || c.status === 'delivered') &&
+    (ip === undefined || c.params?.ip === ip));
+}
+
+/** Cancel still-queued (not yet delivered) commands of one type for an
+ *  agent/IP. Fleet IP pushes use this so a newer block supersedes a
+ *  queued unblock (and vice versa) instead of the agent executing both
+ *  in queue order and ending in the stale state. Delivered commands
+ *  cannot be recalled and are left alone. Returns how many cancelled. */
+export function cancelQueuedCommands(agentId: string, type: string, ip?: string): number {
+  let cancelled = 0;
+  for (const c of commands) {
+    if (c.agentId !== agentId || c.type !== type || c.status !== 'queued') continue;
+    if (ip !== undefined && c.params?.ip !== ip) continue;
+    c.status = 'cancelled';
+    c.completedAt = nowIso();
+    c.error = 'Superseded by a newer fleet IP-list change before delivery.';
+    cancelled++;
+  }
+  return cancelled;
 }
 export function waitForCommand(id: string, timeoutMs: number): Promise<any> {
   const existing = commands.find((c) => c.id === id);

@@ -124,7 +124,11 @@ monitoring** (`GET /api/neural/drift`) compares the rolling window of
 scored inputs against each card's training feature baseline (shift in
 training-std units; ≥1.0 drift, ≥0.5 watch, honest insufficient-data
 below 30 scored inputs) and audit-logs drift at most hourly. Weights +
-snapshots + samples + action log persist in the database. Drift reporting
+snapshots + samples + action log persist in the database — split since
+phase 8C so hot records don't rewrite the model blob: cold
+models/samples/snapshots and tiny runtime counters in KV, action/
+escalation/drift-observation records as per-record diffed collections
+(legacy single-blob state migrates on load). Drift reporting
 adds per-feature PSI vs the training baseline, prediction-above-threshold
 rate vs training positive rate, and **concept drift** (performance on labels
 recorded *after* the champion trained — never in-sample).

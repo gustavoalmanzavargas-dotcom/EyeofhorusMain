@@ -49,6 +49,23 @@ errors in both runs.
    5,000, `?offset=`, `X-Total-Count` header).
 3. Audit-trail persists are coalesced (≤1 s behind) instead of one state
    write per request.
+4. **Neural state was one KV blob** (phase 8C): every triage/escalation
+   appended an action/escalation record and bumped counters, so every
+   mutating request re-serialized and rewrote the whole blob — models,
+   snapshots, samples, up to 5,000 actions and 1,000 escalations
+   (~700 KB at 500 escalations, multi-MB at caps) — and each escalation
+   completion queued another full persist. Neural persistence is now
+   split: cold models/samples/snapshots in KV (fingerprint-skipped on
+   the ingest path), tiny runtime counters in KV, and action/
+   escalation/drift records as per-record diffed collections with
+   prepend/append fast paths. Escalation/dispatch/SOAR completion
+   persists coalesce through the ≤1 s scheduled save (the alert itself
+   is still write-through persisted by its ingest request; a crash in
+   that second can lose delivery receipts, never the alert). Host/user
+   rarity features no longer rescan the whole event corpus per score —
+   counts are maintained incrementally with exact rebuild fallback.
+   `/api/metrics` persist queue now reports a last-write breakdown
+   (collections/KV/commit ms, rows written/deleted, KV keys written).
 
 ### Honest scale limits
 
