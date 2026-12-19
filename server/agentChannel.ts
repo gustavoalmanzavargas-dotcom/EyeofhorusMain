@@ -7,6 +7,7 @@
 // detection -> alert/incident creation, tamper events, console-issued
 // one-time unlock tokens, console device removal, and the Deploy Agent
 // installer scripts that install the real daemon in agent/.
+import { normalizeIp } from './ipUtil';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -1037,27 +1038,27 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const { action, target } = req.body || {};
     if (action === 'block_ip') {
       if (!target) return res.status(400).json({ error: 'target IP is required for block_ip.' });
-      if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(String(target)) ||
-          String(target).split('.').some((o: string) => Number(o) > 255))
-        return res.status(400).json({ error: 'target must be a valid IPv4 address.' });
+      const canonicalTarget = normalizeIp(String(target));
+      if (!canonicalTarget)
+        return res.status(400).json({ error: 'target must be a valid IP address (IPv4 or IPv6).' });
       const ipLists = ctx.getIpListsFor ? ctx.getIpListsFor(agent.instanceId || 'default') : ctx.getIpLists();
-      if (!ipLists.blacklist.includes(target)) {
-        ipLists.blacklist.unshift(target);
+      if (!ipLists.blacklist.includes(canonicalTarget)) {
+        ipLists.blacklist.unshift(canonicalTarget);
         const cdb = ctx.getCdbLists().find((c) => (c.instanceId || 'default') === (agent.instanceId || 'default') &&
           (c.id === 'cdb-1' || c.name === 'blacklisted-ips'));
         if (cdb) { cdb.entries = ipLists.blacklist; cdb.entriesCount = ipLists.blacklist.length; }
       }
-      const cmd = await queueAndWait(ctx, agent, 'block_ip', { ip: target }, req.body?.waitSec ?? 20, req.auth?.email || '');
+      const cmd = await queueAndWait(ctx, agent, 'block_ip', { ip: canonicalTarget }, req.body?.waitSec ?? 20, req.auth?.email || '');
       pushAlert(ctx, {
         agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'XDR Active Response',
         description: cmd.status === 'completed'
-          ? `IP '${target}' blocked on endpoint "${agent.name}" (${cmd.result?.via}) and added to the server blacklist.`
-          : `IP '${target}' added to the server blacklist; endpoint block ${cmd.status}${cmd.error ? `: ${cmd.error}` : ''}.`,
+          ? `IP '${canonicalTarget}' blocked on endpoint "${agent.name}" (${cmd.result?.via}) and added to the server blacklist.`
+          : `IP '${canonicalTarget}' added to the server blacklist; endpoint block ${cmd.status}${cmd.error ? `: ${cmd.error}` : ''}.`,
         level: 12, ruleId: '90300', rule: 'IP Blocked (XDR)',
       });
       ctx.saveState();
       return res.json({
-        success: cmd.status !== 'failed', action, target, command: cmd,
+        success: cmd.status !== 'failed', action, target: canonicalTarget, command: cmd,
         endpointBlocked: cmd.status === 'completed', agent: enrichAgent(ctx, agent),
         ...(cmd.status === 'failed' ? { error: cmd.error } : {}),
       });

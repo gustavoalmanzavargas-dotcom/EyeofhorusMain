@@ -33,6 +33,7 @@ import {
   type FirewallFormat,
 } from './server/siem/scaleDepth';
 import { libraryCatalog, LIBRARY_DECODERS, LIBRARY_RULES } from './server/siem/packs';
+import { normalizeIp } from './server/ipUtil';
 import { soarLibraryCatalog, LIBRARY_PLAYBOOKS } from './server/soarLibrary';
 import { initDb } from './server/db/index';
 import { isRestorePendingRestart, loadState, persistState, getPersistMetrics, type StateSnapshot } from './server/db/stateStore';
@@ -1423,9 +1424,12 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
 
   applyDecoders(event, decoders.filter((d) => recordInstance(d) === instanceId));
   event.cdbMatches = cdbMatches(event, cdbLists.filter((c) => recordInstance(c) === instanceId));
+  // Canonical form so IPv6 spelling variants and IPv4-mapped sources
+  // match the stored list entry (lists store canonical IPs, phase 9C).
+  const canonicalSrcIp = event.source_ip ? normalizeIp(String(event.source_ip)) : null;
   const blacklisted = event.cdbMatches.some((n: string) => /blacklist|blocklist|denylist/i.test(n)) ||
-    (event.source_ip && ipListsFor(instanceId).blacklist.includes(event.source_ip));
-  const whitelisted = event.source_ip && ipListsFor(instanceId).whitelist.includes(event.source_ip);
+    (canonicalSrcIp && ipListsFor(instanceId).blacklist.includes(canonicalSrcIp));
+  const whitelisted = canonicalSrcIp && ipListsFor(instanceId).whitelist.includes(canonicalSrcIp);
   if (blacklisted && !whitelisted) {
     event.level = Math.max(event.level, 12);
     event.event.severity = event.level;
@@ -1687,8 +1691,8 @@ async function executePlaybook(pb: any, context: {
           configured: deliveries.length > 0, deliveries,
           ...(deliveries.length ? {} : { error: 'No alerting channel is configured; nothing was sent.' }) });
       } else if (action.type === 'block_ip') {
-        const ip = String(action.ip || alert?.srcip || '').trim();
-        if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip))
+        const ip = normalizeIp(String(action.ip || alert?.srcip || '').trim()) || '';
+        if (!ip)
           execution.results.push({ type: action.type, ok: false, error: 'No valid source IP to block (alert has no srcip and action.ip not set)' });
         else {
           const lists = ipListsFor(instanceId);
@@ -2806,8 +2810,11 @@ async function startServer() {
   // entry and queues unblock; blacklisting a whitelisted IP is a 409
   // until the whitelist entry is removed. Ingestion already exempted
   // whitelisted sources; endpoint state now matches that.
-  const validIp = (v: any) => typeof v === 'string' && v.length <= 45 &&
-    /^(\d{1,3}\.){3}\d{1,3}$/.test(v) && v.split('.').every((o) => Number(o) <= 255);
+  // IPv4 + IPv6 (phase 9C): stored/compared in canonical form so
+  // spelling variants of one address are one list entry. The agent
+  // block_ip/unblock_ip channel already enforces both families.
+  const canonicalListIp = (v: any): string | null =>
+    typeof v === 'string' && v.length <= 45 ? normalizeIp(v) : null;
   const ipView = (req: any, inst?: string) => {
     const instanceId = inst || createInstanceId(req);
     const lists = ipListsFor(instanceId);
@@ -2848,8 +2855,8 @@ async function startServer() {
   app.get('/api/ip-lists', (req: any, res) => res.json(ipView(req)));
 
   app.post('/api/ip-lists/blacklist', (req: any, res) => {
-    const ip = req.body?.ip;
-    if (!validIp(ip)) return res.status(400).json({ error: 'A valid IPv4 address is required.' });
+    const ip = canonicalListIp(req.body?.ip);
+    if (!ip) return res.status(400).json({ error: 'A valid IP address (IPv4 or IPv6) is required.' });
     const inst = createInstanceId(req, req.body?.instanceId);
     const lists = ipListsFor(inst);
     if (lists.whitelist.includes(ip))
@@ -2876,8 +2883,8 @@ async function startServer() {
   });
 
   app.delete('/api/ip-lists/blacklist/:ip', (req: any, res) => {
-    const ip = req.params.ip;
-    if (!validIp(ip)) return res.status(400).json({ error: 'A valid IPv4 address is required.' });
+    const ip = canonicalListIp(req.params.ip);
+    if (!ip) return res.status(400).json({ error: 'A valid IP address (IPv4 or IPv6) is required.' });
     const inst = createInstanceId(req);
     const lists = ipListsFor(inst);
     const wasListed = lists.blacklist.includes(ip);
@@ -2890,8 +2897,8 @@ async function startServer() {
   });
 
   app.post('/api/ip-lists/whitelist', (req: any, res) => {
-    const ip = req.body?.ip;
-    if (!validIp(ip)) return res.status(400).json({ error: 'A valid IPv4 address is required.' });
+    const ip = canonicalListIp(req.body?.ip);
+    if (!ip) return res.status(400).json({ error: 'A valid IP address (IPv4 or IPv6) is required.' });
     const inst = createInstanceId(req, req.body?.instanceId);
     const lists = ipListsFor(inst);
     const alreadyListed = lists.whitelist.includes(ip);
@@ -2912,8 +2919,8 @@ async function startServer() {
   });
 
   app.delete('/api/ip-lists/whitelist/:ip', (req: any, res) => {
-    const ip = req.params.ip;
-    if (!validIp(ip)) return res.status(400).json({ error: 'A valid IPv4 address is required.' });
+    const ip = canonicalListIp(req.params.ip);
+    if (!ip) return res.status(400).json({ error: 'A valid IP address (IPv4 or IPv6) is required.' });
     const inst = createInstanceId(req);
     const lists = ipListsFor(inst);
     const wasListed = lists.whitelist.includes(ip);

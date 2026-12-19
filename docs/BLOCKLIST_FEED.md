@@ -121,8 +121,11 @@ verifying, so redistribute the new public key to pollers first.
   whitelisted host (the whole prefix is skipped; a firewall set cannot
   carve holes in a prefix).
 - Non-public ranges (RFC1918, loopback, link-local, CGNAT,
-  documentation, benchmark, multicast, reserved) — including CIDRs
-  that merely **overlap** them.
+  documentation, benchmark, multicast, reserved; IPv6 ULA, link-local,
+  loopback, multicast, documentation, discard/Teredo/6to4) — including
+  CIDRs that merely **overlap** them. IPv4 and IPv6 indicators are both
+  served, canonicalized; the iptables format emits an `inet6` ipset +
+  `ip6tables` rules and nftables an `ipv6_addr` set for IPv6 entries.
 - Expired IOCs, IOCs below the token's `minConfidence`, and non-IP
   indicators (domain/URL/hash/CVE), which an IP firewall cannot
   enforce. Skips are counted in `X-Blocklist-Skipped`, never silent.

@@ -22,6 +22,7 @@
 import crypto from 'crypto';
 import zlib from 'zlib';
 import { safeFetch } from '../security';
+import { parseIp, parseIpCidr, ipOrCidrRange, rangesOverlap as ipRangesOverlap } from '../ipUtil';
 
 // ---------------------------------------------------------------------------
 // IP helpers
@@ -39,6 +40,24 @@ export function parseCidr(v: string): { network: string; bits: number } | null {
 }
 /** Exact local classification for non-public ranges; null for public IPs. */
 export function classifyNonPublicIp(ip: string): { scope: string; label: string } | null {
+  const parsed = parseIp(ip);
+  if (parsed?.family === 6) {
+    const v = parsed.value;
+    const in6 = (net: string, bits: number) => {
+      const r = parseIpCidr(`${net}/${bits}`)!;
+      return v >= r.start && v <= r.end;
+    };
+    if (v === 0n) return { scope: 'reserved', label: 'IPv6 unspecified address (::)' };
+    if (v === 1n) return { scope: 'loopback', label: 'IPv6 loopback address (::1)' };
+    if (in6('fc00::', 7)) return { scope: 'private', label: 'RFC4193 unique-local address (no GeoIP location exists)' };
+    if (in6('fe80::', 10)) return { scope: 'link-local', label: 'IPv6 link-local address' };
+    if (in6('ff00::', 8)) return { scope: 'multicast', label: 'IPv6 multicast address' };
+    if (in6('2001:db8::', 32)) return { scope: 'documentation', label: 'RFC3849 documentation/test range (not a real host)' };
+    if (in6('100::', 64)) return { scope: 'reserved', label: 'RFC6666 discard-only address' };
+    if (in6('2001::', 32)) return { scope: 'reserved', label: 'Teredo tunnelling range (embedded IPv4 not geolocated)' };
+    if (in6('2002::', 16)) return { scope: 'reserved', label: '6to4 tunnelling range (embedded IPv4 not geolocated)' };
+    return null;
+  }
   const n = ipv4ToInt(ip);
   if (n === null) return null;
   const [a, b] = ip.split('.').map(Number);
@@ -57,7 +76,7 @@ export function classifyNonPublicIp(ip: string): { scope: string; label: string 
   if (a === 0) return { scope: 'reserved', label: 'RFC1122 "this network" address' };
   return null;
 }
-export const isPublicIp = (ip: string) => isValidIpv4(ip) && classifyNonPublicIp(ip) === null;
+export const isPublicIp = (ip: string) => parseIp(ip) !== null && classifyNonPublicIp(ip) === null;
 
 // ---------------------------------------------------------------------------
 // Perimeter blocklist export (export-only)
@@ -85,27 +104,23 @@ const EXPORT_NOTE =
 // (e.g. 45.0.0.0/1 covers 10.0.0.0/8), and a CIDR can cover a
 // whitelisted host without equalling it. Both must be excluded whole --
 // an IP firewall set cannot carve holes out of a prefix.
-const NON_PUBLIC_RANGES: Array<[string, number, string]> = [
-  ['10.0.0.0', 8, 'private'], ['172.16.0.0', 12, 'private'],
-  ['192.168.0.0', 16, 'private'], ['127.0.0.0', 8, 'loopback'],
-  ['169.254.0.0', 16, 'link-local'], ['100.64.0.0', 10, 'cgnat'],
-  ['192.0.2.0', 24, 'documentation'], ['198.51.100.0', 24, 'documentation'],
-  ['203.0.113.0', 24, 'documentation'], ['198.18.0.0', 15, 'benchmark'],
-  ['224.0.0.0', 4, 'multicast'], ['240.0.0.0', 4, 'reserved'],
-  ['0.0.0.0', 8, 'reserved'],
+const NON_PUBLIC_RANGES: Array<[string, string]> = [
+  ['10.0.0.0/8', 'private'], ['172.16.0.0/12', 'private'],
+  ['192.168.0.0/16', 'private'], ['127.0.0.0/8', 'loopback'],
+  ['169.254.0.0/16', 'link-local'], ['100.64.0.0/10', 'cgnat'],
+  ['192.0.2.0/24', 'documentation'], ['198.51.100.0/24', 'documentation'],
+  ['203.0.113.0/24', 'documentation'], ['198.18.0.0/15', 'benchmark'],
+  ['224.0.0.0/4', 'multicast'], ['240.0.0.0/4', 'reserved'],
+  ['0.0.0.0/8', 'reserved'],
+  // IPv6 (phase 9C): same exclusion logic, family-tagged ranges.
+  ['::/128', 'reserved'], ['::1/128', 'loopback'],
+  ['fc00::/7', 'private'], ['fe80::/10', 'link-local'],
+  ['ff00::/8', 'multicast'], ['2001:db8::/32', 'documentation'],
+  ['100::/64', 'reserved'], ['2001::/32', 'reserved'], ['2002::/16', 'reserved'],
 ];
-function ipRange(value: string): { start: number; end: number } | null {
-  const cidr = parseCidr(value);
-  if (cidr) {
-    const size = 2 ** (32 - cidr.bits);
-    const start = Math.floor((ipv4ToInt(cidr.network) || 0) / size) * size;
-    return { start, end: start + size - 1 };
-  }
-  const n = ipv4ToInt(value);
-  return n === null ? null : { start: n, end: n };
-}
-const rangesOverlap = (a: { start: number; end: number }, b: { start: number; end: number }) =>
-  a.start <= b.end && b.start <= a.end;
+type IpRange = { family: 4 | 6; start: bigint; end: bigint };
+const ipRange = (value: string): IpRange | null => ipOrCidrRange(value);
+const rangesOverlap = ipRangesOverlap;
 
 /**
  * Render IP/CIDR indicators as a firewall blocklist. Non-IP indicators
@@ -124,24 +139,28 @@ export function buildFirewallBlocklist(
   const whitelistRanges = (opts.whitelist || [])
     .map((v) => String(v).trim()).filter(Boolean)
     .map((v) => ({ value: v, range: ipRange(v) }))
-    .filter((w): w is { value: string; range: { start: number; end: number } } => !!w.range);
-  const nonPublicRanges = NON_PUBLIC_RANGES.map(([net, bits, scope]) => ({
-    scope, range: ipRange(`${net}/${bits}`)!,
+    .filter((w): w is { value: string; range: IpRange } => !!w.range);
+  const nonPublicRanges = NON_PUBLIC_RANGES.map(([cidr, scope]) => ({
+    scope, range: ipRange(cidr)!,
   }));
   const excludeNonPublic = opts.excludeNonPublic !== false;
   const skipped: BlocklistExport['skipped'] = [];
   const seen = new Set<string>();
-  const nets: string[] = []; // ip or cidr strings, deduped, sorted
+  const nets: Array<{ value: string; family: 4 | 6; start: bigint }> = []; // canonical, deduped, sorted
   for (const e of entries) {
     const value = String(e.value || '').trim();
     if (e.type !== 'ip' && e.type !== 'cidr') {
       skipped.push({ value, type: e.type, reason: 'not an IP/CIDR indicator (IP firewalls cannot enforce it)' });
       continue;
     }
-    const cidr = e.type === 'cidr' ? parseCidr(value) : null;
-    if (e.type === 'ip' && !isValidIpv4(value)) { skipped.push({ value, type: e.type, reason: 'invalid IPv4 address' }); continue; }
-    if (e.type === 'cidr' && !cidr) { skipped.push({ value, type: e.type, reason: 'invalid CIDR' }); continue; }
-    const range = ipRange(value)!;
+    // Both families (phase 9C); entries are canonicalized so the same
+    // address in different spellings dedupes and exports once.
+    const parsedIp = e.type === 'ip' ? parseIp(value) : null;
+    const parsedCidr = e.type === 'cidr' ? parseIpCidr(value) : null;
+    if (e.type === 'ip' && !parsedIp) { skipped.push({ value, type: e.type, reason: 'invalid IP address' }); continue; }
+    if (e.type === 'cidr' && !parsedCidr) { skipped.push({ value, type: e.type, reason: 'invalid CIDR' }); continue; }
+    const canonical = parsedIp ? parsedIp.canonical : parsedCidr!.canonical;
+    const range = ipRange(canonical)!;
     const whitelisted = whitelistRanges.find((w) => rangesOverlap(range, w.range));
     if (whitelisted) {
       skipped.push({ value, type: e.type,
@@ -157,11 +176,14 @@ export function buildFirewallBlocklist(
         continue;
       }
     }
-    if (seen.has(value)) continue;
-    seen.add(value);
-    nets.push(value);
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    nets.push({ value: canonical, family: range.family, start: range.start });
   }
-  nets.sort((x, y) => (ipv4ToInt(x.split('/')[0]) || 0) - (ipv4ToInt(y.split('/')[0]) || 0));
+  nets.sort((x, y) => x.family - y.family || (x.start < y.start ? -1 : x.start > y.start ? 1 : 0));
+  const netValues = nets.map((n) => n.value);
+  const nets4 = nets.filter((n) => n.family === 4).map((n) => n.value);
+  const nets6 = nets.filter((n) => n.family === 6).map((n) => n.value);
   const header = [
     `Eyeofhorus perimeter blocklist (${format})`,
     `Generated: ${generatedAt}${opts.instanceId ? `  Instance: ${opts.instanceId}` : ''}`,
@@ -173,42 +195,61 @@ export function buildFirewallBlocklist(
     // pfSense URL Table / OPNsense URL Table (IPs) alias: one IP/CIDR per
     // line; '#' comment lines are ignored by both.
     filename = `eyeofhorus-blocklist-${format}.txt`;
-    content = header.map((h) => `# ${h}`).join('\n') + '\n' + nets.join('\n') + (nets.length ? '\n' : '');
+    content = header.map((h) => `# ${h}`).join('\n') + '\n' + netValues.join('\n') + (nets.length ? '\n' : '');
   } else if (format === 'iptables') {
     filename = 'eyeofhorus-blocklist-iptables.sh';
-    const adds = nets.map((n) => `ipset add -exist eyeofhorus_block ${n}`).join('\n');
-    content = [
+    // ipset hash:net is per-family: IPv4 entries go to the inet set via
+    // iptables, IPv6 entries to an inet6 set via ip6tables. A family
+    // with no entries emits no rules for that family.
+    const lines = [
       '#!/bin/sh', ...header.map((h) => `# ${h}`),
-      '# Requires ipset + iptables on the target host. Review before running.',
+      '# Requires ipset + iptables/ip6tables on the target host. Review before running.',
       'set -eu',
+    ];
+    if (nets4.length) lines.push(
       'ipset create -exist eyeofhorus_block hash:net family inet hashsize 4096 maxelem 100000',
       'ipset flush eyeofhorus_block',
-      adds,
+      ...nets4.map((n) => `ipset add -exist eyeofhorus_block ${n}`),
       'iptables -C INPUT -m set --match-set eyeofhorus_block src -j DROP 2>/dev/null || \\',
       '  iptables -I INPUT -m set --match-set eyeofhorus_block src -j DROP',
       'iptables -C FORWARD -m set --match-set eyeofhorus_block src -j DROP 2>/dev/null || \\',
-      '  iptables -I FORWARD -m set --match-set eyeofhorus_block src -j DROP',
-      `echo "eyeofhorus_block loaded: ${nets.length} entries"`,
-      '',
-    ].join('\n');
+      '  iptables -I FORWARD -m set --match-set eyeofhorus_block src -j DROP');
+    if (nets6.length) lines.push(
+      'ipset create -exist eyeofhorus_block6 hash:net family inet6 hashsize 4096 maxelem 100000',
+      'ipset flush eyeofhorus_block6',
+      ...nets6.map((n) => `ipset add -exist eyeofhorus_block6 ${n}`),
+      'ip6tables -C INPUT -m set --match-set eyeofhorus_block6 src -j DROP 2>/dev/null || \\',
+      '  ip6tables -I INPUT -m set --match-set eyeofhorus_block6 src -j DROP',
+      'ip6tables -C FORWARD -m set --match-set eyeofhorus_block6 src -j DROP 2>/dev/null || \\',
+      '  ip6tables -I FORWARD -m set --match-set eyeofhorus_block6 src -j DROP');
+    lines.push(`echo "eyeofhorus blocklist loaded: ${nets.length} entries (${nets4.length} IPv4, ${nets6.length} IPv6)"`, '');
+    content = lines.join('\n');
   } else if (format === 'nftables') {
     filename = 'eyeofhorus-blocklist.nft';
-    const elems = nets.length ? `\n    elements = { ${nets.join(', ')} }` : '';
+    // nft sets are per-family too: ipv4_addr + ipv6_addr sets in one
+    // inet table, each family rule emitted only when it has entries.
+    const setBlock = (name: string, type: string, values: string[]) => values.length ? [
+      `  set ${name} {`,
+      `    type ${type}`,
+      `    flags interval`,
+      `    elements = { ${values.join(', ')} }`,
+      '  }',
+    ] : [];
     content = [
       ...header.map((h) => `# ${h}`),
       '# Load with: nft -f eyeofhorus-blocklist.nft  (review first; replaces table inet eyeofhorus)',
       'table inet eyeofhorus {',
-      '  set blocklist {',
-      '    type ipv4_addr',
-      '    flags interval' + elems,
-      '  }',
+      ...setBlock('blocklist', 'ipv4_addr', nets4),
+      ...setBlock('blocklist6', 'ipv6_addr', nets6),
       '  chain input {',
       '    type filter hook input priority -10; policy accept;',
-      '    ip saddr @blocklist drop',
+      ...(nets4.length ? ['    ip saddr @blocklist drop'] : []),
+      ...(nets6.length ? ['    ip6 saddr @blocklist6 drop'] : []),
       '  }',
       '  chain forward {',
       '    type filter hook forward priority -10; policy accept;',
-      '    ip saddr @blocklist drop',
+      ...(nets4.length ? ['    ip saddr @blocklist drop'] : []),
+      ...(nets6.length ? ['    ip6 saddr @blocklist6 drop'] : []),
       '  }',
       '}',
       '',
@@ -219,7 +260,7 @@ export function buildFirewallBlocklist(
     content = JSON.stringify({
       format: 'eyeofhorus-blocklist', version: 1, generatedAt,
       instanceId: opts.instanceId || 'default', note: EXPORT_NOTE,
-      count: nets.length, entries: nets,
+      count: nets.length, entries: netValues,
       skipped: skipped.length,
     }, null, 2) + '\n';
   }
@@ -294,9 +335,9 @@ export async function geoLookupBatch(ips: string[]): Promise<Map<string, GeoResu
   const out = new Map<string, GeoResult>();
   const publicIps: string[] = [];
   for (const ip of [...new Set(ips)]) {
-    if (!isValidIpv4(ip)) {
+    if (!parseIp(ip)) {
       out.set(ip, { ip, scope: 'invalid', country: '', countryCode: '', city: '', lat: null, lng: null,
-        asn: '', org: '', source: 'local-classification', accuracy: 'none', note: 'Not a valid IPv4 address.' });
+        asn: '', org: '', source: 'local-classification', accuracy: 'none', note: 'Not a valid IP address.' });
       continue;
     }
     const local = classifyNonPublicIp(ip);

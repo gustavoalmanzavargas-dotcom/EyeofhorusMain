@@ -193,11 +193,92 @@ function defaultFimPaths() {
 }
 function stateFile(cfg, name) { return path.join(cfg.stateDir, name); }
 function readJson(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return fallback; }
+  try { return JSON.parse(text); } catch {
+    // A torn/corrupt state file (crash mid-write on an older build,
+    // disk fault) must not be silently treated as empty and then
+    // overwritten: quarantine it as evidence and say so in the log.
+    // writeJson below is atomic, so this should not recur.
+    if (text.trim()) {
+      const quarantine = `${file}.corrupt-${Date.now()}`;
+      try { fs.renameSync(file, quarantine); } catch { /* best effort */ }
+      console.log(`[eyeofhorus-agent ${new Date().toISOString()}] corrupt state file quarantined: ${quarantine}`);
+    }
+    return fallback;
+  }
 }
+// Atomic + durable JSON state writes (phase 9C): write to a temp file in
+// the same directory, fsync it, rename over the target, then fsync the
+// directory (POSIX). A crash/power loss at any point leaves either the
+// old or the new complete file -- never a torn one that readJson would
+// have to discard (which previously lost whole offline event queues).
+// Existing file mode is preserved (config/state may hold the agent key).
 function writeJson(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2));
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  let mode;
+  try { mode = fs.statSync(file).mode; } catch { /* new file */ }
+  const fd = fs.openSync(tmp, 'w', mode ?? 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(value, null, 2));
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, file);
+  if (!IS_WIN) {
+    try { const dfd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); } }
+    catch { /* directory fsync unsupported on some filesystems */ }
+  }
+}
+// --- Offline event queues (FIM / DNS / tamper / realtime) -------------------
+// Events carry a stable _qid assigned when queued. A flush sends a
+// snapshot and, on success, removes exactly the sent qids from the
+// CURRENT queue file -- events queued while the send was in flight
+// survive (the old flush overwrote the file with [], wiping them).
+// Caps drop the oldest events, but every drop is counted in a sidecar
+// meta file and logged; nothing is silently discarded.
+function queueMetaFile(cfg, name) { return stateFile(cfg, `${name}.meta.json`); }
+function queueDroppedTotal(cfg, name) {
+  return Number(readJson(queueMetaFile(cfg, name), {})?.droppedTotal) || 0;
+}
+function noteQueueDropped(cfg, name, dropped) {
+  if (!dropped) return;
+  const meta = readJson(queueMetaFile(cfg, name), {});
+  writeJson(queueMetaFile(cfg, name), {
+    droppedTotal: (Number(meta.droppedTotal) || 0) + dropped,
+    lastDroppedAt: new Date().toISOString(), lastDroppedCount: dropped,
+  });
+  log(`${name}: queue cap reached, dropped ${dropped} oldest event(s) ` +
+    `(total dropped ${queueDroppedTotal(cfg, name)}; see ${name}.meta.json)`);
+}
+const withQids = (events) => events.map((e) =>
+  e && typeof e === 'object' && !e._qid ? { ...e, _qid: crypto.randomUUID() } : e);
+const stripQids = (events) => events.map((e) => {
+  if (!e || typeof e !== 'object' || !('_qid' in e)) return e;
+  const { _qid, ...rest } = e; return rest;
+});
+function queueAppend(cfg, name, events, cap) {
+  const file = stateFile(cfg, name);
+  const queue = withQids([...readJson(file, []), ...events]);
+  const dropped = Math.max(0, queue.length - cap);
+  writeJson(file, dropped ? queue.slice(dropped) : queue);
+  noteQueueDropped(cfg, name, dropped);
+  return { queued: Math.min(queue.length, cap), dropped };
+}
+/** Send the queued events via `send(strippedEvents)`; remove exactly the
+ *  sent events on success. Returns {sent, remaining}. On send failure
+ *  the queue file is left untouched for the next flush. */
+async function queueFlush(cfg, name, send) {
+  const file = stateFile(cfg, name);
+  const queue = withQids(readJson(file, []));
+  if (!queue.length) return { sent: 0, remaining: 0 };
+  writeJson(file, queue); // persist qids so removal below matches the file
+  await send(stripQids(queue));
+  const sentIds = new Set(queue.map((e) => e._qid));
+  const remaining = readJson(file, []).filter((e) => !sentIds.has(e?._qid));
+  writeJson(file, remaining);
+  return { sent: queue.length, remaining: remaining.length };
 }
 function log(...a) { console.log(`[eyeofhorus-agent ${new Date().toISOString()}]`, ...a); }
 
@@ -1019,9 +1100,38 @@ async function isolateHost(cfg, isolate) {
   }
   throw new Error(`host isolation not supported on ${process.platform}`);
 }
+// Strict IP validation for firewall commands (phase 9C): the old
+// /^[0-9a-fA-F:]+$/ check accepted nonsense like ":::dead" and let the
+// OS tool fail (or worse, interpret it). Both families are enforced:
+// nft ip/ip6, netsh remoteip, pf anchor rules all take IPv6.
+function isValidIpAddress(ip) {
+  const v = String(ip || '').trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v))
+    return v.split('.').every((o) => Number(o) <= 255 && !(o.length > 1 && o.startsWith('0')));
+  if (!v.includes(':') || v.includes('%')) return false;
+  const halves = v.split('::');
+  if (halves.length > 2) return false;
+  const side = (t) => {
+    if (t === '') return 0;
+    const parts = t.split(':');
+    let n = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].includes('.')) {
+        if (i !== parts.length - 1 || !isValidIpAddress(parts[i])) return -1;
+        n += 2;
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(parts[i])) n += 1;
+      else return -1;
+    }
+    return n;
+  };
+  const left = side(halves[0]);
+  if (left < 0) return false;
+  if (halves.length === 1) return left === 8;
+  const right = side(halves[1]);
+  return right >= 0 && left + right < 8;
+}
 async function blockIp(cfg, ip) {
-  if (!/^\d+\.\d+\.\d+\.\d+$/.test(String(ip)) && !/^[0-9a-fA-F:]+$/.test(String(ip)))
-    throw new Error(`invalid IP address: ${ip}`);
+  if (!isValidIpAddress(ip)) throw new Error(`invalid IP address: ${ip}`);
   if (process.platform === 'linux') {
     if (!which('nft')) throw new Error('nftables (nft) not installed; IP not blocked on endpoint');
     const fam = String(ip).includes(':') ? 'ip6' : 'ip';
@@ -1066,8 +1176,7 @@ async function blockIp(cfg, ip) {
 }
 
 async function unblockIp(cfg, ip) {
-  if (!/^\d+\.\d+\.\d+\.\d+$/.test(String(ip)) && !/^[0-9a-fA-F:]+$/.test(String(ip)))
-    throw new Error(`invalid IP address: ${ip}`);
+  if (!isValidIpAddress(ip)) throw new Error(`invalid IP address: ${ip}`);
   if (process.platform === 'linux') {
     if (!which('nft')) throw new Error('nftables (nft) not installed; cannot remove endpoint block');
     const fam = String(ip).includes(':') ? 'ip6' : 'ip';
@@ -1217,8 +1326,7 @@ async function fimCheck(cfg, { report = true } = {}) {
       await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
         { kind: 'fim', events });
     } catch (e) {
-      const queue = readJson(stateFile(cfg, 'fim-queue.json'), []);
-      writeJson(stateFile(cfg, 'fim-queue.json'), [...queue, ...events].slice(-500));
+      queueAppend(cfg, 'fim-queue.json', events, 500);
       log(`FIM event ship failed, queued ${events.length}: ${e.message}`);
     }
   }
@@ -1226,11 +1334,10 @@ async function fimCheck(cfg, { report = true } = {}) {
     events, missing: snap.missing, errors: snap.errors };
 }
 async function flushFimQueue(cfg) {
-  const queue = readJson(stateFile(cfg, 'fim-queue.json'), []);
-  if (!queue.length || !cfg.agentId) return;
-  await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
-    { kind: 'fim', events: queue });
-  writeJson(stateFile(cfg, 'fim-queue.json'), []);
+  if (!cfg.agentId) return;
+  await queueFlush(cfg, 'fim-queue.json', (events) =>
+    api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+      { kind: 'fim', events }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2426,9 +2533,7 @@ async function syncDnsBlocklist(cfg) {
 // honest way for a userland agent to observe other processes' DNS queries,
 // so nothing is invented.
 function queueDnsEvent(cfg, event) {
-  const queue = readJson(stateFile(cfg, 'dns-events-queue.json'), []);
-  queue.push(event);
-  writeJson(stateFile(cfg, 'dns-events-queue.json'), queue.slice(-200));
+  queueAppend(cfg, 'dns-events-queue.json', [event], 200);
 }
 function collectResolverDnsLogs(cfg) {
   const logPath = cfg.dnsmasqLogPath || '/var/log/dnsmasq.log';
@@ -2466,10 +2571,10 @@ function collectResolverDnsLogs(cfg) {
 }
 async function flushDnsEvents(cfg) {
   collectResolverDnsLogs(cfg);
-  const queue = readJson(stateFile(cfg, 'dns-events-queue.json'), []);
-  if (!queue.length || !cfg.agentId) return;
-  await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`, { kind: 'dns', events: queue });
-  writeJson(stateFile(cfg, 'dns-events-queue.json'), []);
+  if (!cfg.agentId) return;
+  await queueFlush(cfg, 'dns-events-queue.json', (events) =>
+    api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+      { kind: 'dns', events }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2484,21 +2589,26 @@ async function reportTamper(cfg, kind, detail) {
     }
     throw new Error('not enrolled');
   } catch {
-    const queue = readJson(stateFile(cfg, 'tamper-queue.json'), []);
-    queue.push(event);
-    writeJson(stateFile(cfg, 'tamper-queue.json'), queue);
+    queueAppend(cfg, 'tamper-queue.json', [event], 500);
     return false;
   }
 }
 async function flushTamperQueue(cfg) {
-  const queue = readJson(stateFile(cfg, 'tamper-queue.json'), []);
-  if (!queue.length || !cfg.agentId) return;
-  const remaining = [];
+  if (!cfg.agentId) return;
+  const file = stateFile(cfg, 'tamper-queue.json');
+  const queue = withQids(readJson(file, []));
+  if (!queue.length) return;
+  writeJson(file, queue);
+  const delivered = new Set();
   for (const event of queue) {
-    try { await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/tamper-event`, event); }
-    catch { remaining.push(event); }
+    try {
+      await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/tamper-event`,
+        stripQids([event])[0]);
+      delivered.add(event._qid);
+    } catch { /* stays queued; events appended meanwhile are preserved */ }
   }
-  writeJson(stateFile(cfg, 'tamper-queue.json'), remaining);
+  // Remove only what was delivered from the current file contents.
+  writeJson(file, readJson(file, []).filter((e) => !delivered.has(e?._qid)));
 }
 // Removes service + files. Only reached via console uninstall command or a
 // verified console-issued unlock token (or the break-glass in docs/AGENT.md).
@@ -3681,7 +3791,7 @@ function procMemoryAnomalies(proc) {
 // Ordinary file churn is counted, never shipped.
 const realtime = {
   watchers: [], dirs: [], key: '', startedAt: null, mechanism: '',
-  eventsSeen: 0, suspicious: 0, lastEventAt: null, queue: [],
+  eventsSeen: 0, suspicious: 0, lastEventAt: null, queue: [], dropped: 0, queueLoaded: false,
   timers: new Map(), seen: new Map(), burst: [], burstAlertedAt: 0, flushTimer: null,
 };
 function realtimeMechanism() {
@@ -3716,7 +3826,8 @@ function realtimeStatus(cfg) {
     eventsSeen: active ? realtime.eventsSeen : (persisted?.eventsSeen ?? 0),
     suspicious: active ? realtime.suspicious : (persisted?.suspicious ?? 0),
     lastEventAt: active ? realtime.lastEventAt : (persisted?.lastEventAt || null),
-    queued: realtime.queue.length, dropped: realtime.dropped || 0,
+    queued: realtime.queue.length,
+    dropped: (realtime.dropped || 0) + queueDroppedTotal(cfg, 'realtime-queue.json'),
     limits: 'Userland fs.watch notifications, not a kernel minifilter/ESF client: ' +
       'events can coalesce under burst load and a file created+deleted between ' +
       'notification and inspection is reported as vanished, not scanned.',
@@ -3731,21 +3842,54 @@ function persistRealtimeStatus(cfg) {
     });
   } catch { /* state dir may be gone during uninstall */ }
 }
+// The realtime queue is persisted (phase 9C): it used to be memory-only,
+// so an agent restart -- including the watchdog resurrecting a killed
+// agent -- silently lost up to 200 undelivered prevention events,
+// severity >= 7 included. Events are written through on enqueue and
+// removed by _qid only after the console accepts them.
+function persistRealtimeQueue(cfg) {
+  try { writeJson(stateFile(cfg, 'realtime-queue.json'), realtime.queue); }
+  catch { /* state dir may be gone during uninstall */ }
+}
+function loadRealtimeQueue(cfg) {
+  if (realtime.queueLoaded) return;
+  realtime.queueLoaded = true;
+  const stored = withQids(readJson(stateFile(cfg, 'realtime-queue.json'), []));
+  if (stored.length) {
+    realtime.queue = [...stored, ...realtime.queue].slice(-200);
+    log(`realtime queue: restored ${stored.length} undelivered event(s) from disk`);
+    persistRealtimeQueue(cfg);
+    if (cfg.agentId && cfg.key) flushRealtimeQueue(cfg).catch(() => {});
+  }
+}
 async function flushRealtimeQueue(cfg) {
-  if (!realtime.queue.length || !cfg.agentId || !cfg.key) return { flushed: 0, queued: realtime.queue.length };
-  const events = realtime.queue.splice(0, realtime.queue.length);
+  loadRealtimeQueue(cfg);
+  if (!realtime.queue.length || !cfg.agentId || !cfg.key)
+    return { flushed: 0, queued: realtime.queue.length };
+  const events = [...realtime.queue];
   try {
-    await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/prevention-event`, { events });
-    return { flushed: events.length, queued: 0 };
+    await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/prevention-event`,
+      { events: stripQids(events) });
+    const sentIds = new Set(events.map((e) => e._qid));
+    realtime.queue = realtime.queue.filter((e) => !sentIds.has(e._qid));
+    persistRealtimeQueue(cfg);
+    return { flushed: events.length, queued: realtime.queue.length };
   } catch (e) {
-    realtime.queue.unshift(...events.slice(-100)); // retry on next flush
+    // Keep every undelivered event (cap enforced at enqueue, drops
+    // counted); the next flush retries from disk-backed state.
     log(`realtime event report failed: ${e.message}`);
     return { flushed: 0, queued: realtime.queue.length };
   }
 }
 function queueRealtimeEvent(cfg, event) {
-  realtime.queue.push(event);
-  if (realtime.queue.length > 200) realtime.queue.splice(0, realtime.queue.length - 200);
+  loadRealtimeQueue(cfg);
+  realtime.queue.push(withQids([event])[0]);
+  if (realtime.queue.length > 200) {
+    const dropped = realtime.queue.length - 200;
+    realtime.queue.splice(0, dropped);
+    noteQueueDropped(cfg, 'realtime-queue.json', dropped);
+  }
+  persistRealtimeQueue(cfg);
   preventionAudit(cfg, { type: 'realtime-file', kind: event.kind, severity: event.severity,
     detail: event.detail, by: 'realtime-monitor' });
   if (event.severity >= 7 && !realtime.flushTimer) {
@@ -3849,6 +3993,7 @@ function stopRealtimeMonitor() {
   realtime.timers.clear();
 }
 function ensureRealtimeMonitor(cfg, opts = {}) {
+  loadRealtimeQueue(cfg);
   const policy = preventionPolicy(cfg);
   if (!policy.enabled || !policy.rules.realtimeFile) {
     if (realtime.watchers.length) stopRealtimeMonitor();
