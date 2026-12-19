@@ -25,7 +25,6 @@ BrandingText "Eyeofhorus"
 !endif
 
 !include "MUI2.nsh"
-!include "nsDialogs.nsh"
 !include "LogicLib.nsh"
 !include "WinMessages.nsh"
 
@@ -40,21 +39,17 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Eyeofhorus"
 
 Var DataRoot
-Var AdminEmail
-Var AdminPassword
-Var Dialog
-Var EmailText
-Var PasswordText
-Var ConfirmText
 Var KeepData
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_LINK "Open Eyeofhorus (http://localhost:3000)"
 !define MUI_FINISHPAGE_LINK_LOCATION "http://localhost:3000"
-!define MUI_FINISHPAGE_TEXT "Eyeofhorus is installed and running as Windows services (Eyeofhorus + EyeofhorusPostgres, auto-start on boot).$\r$\n$\r$\nWeb UI: http://localhost:3000$\r$\nSign in with the admin email and password you just chose.$\r$\n$\r$\nData, config and logs: $DataRoot"
+!define MUI_FINISHPAGE_TEXT "Eyeofhorus is installed and running as Windows services (Eyeofhorus + EyeofhorusPostgres, auto-start on boot).$\r$\n$\r$\nWeb UI: http://localhost:3000$\r$\nNext: open the web UI now and create the first administrator account there (email + password, click create). On an upgrade your existing account is kept and setup stays closed.$\r$\n$\r$\nDo this immediately: whoever opens an unconfigured console first can claim that account, so do not expose it publicly before setup is complete.$\r$\n$\r$\nData, config and logs: $DataRoot"
 
 !insertmacro MUI_PAGE_WELCOME
-Page custom AdminPageCreate AdminPageLeave
+; No admin wizard page: the installer never asks for or seeds an admin
+; account. The first administrator is created in the web UI first-run
+; setup when the install finishes (see the finish page warning).
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -66,63 +61,6 @@ Function .onInit
   SetRegView 64
   ReadEnvStr $DataRoot "PROGRAMDATA"
   StrCpy $DataRoot "$DataRoot\Eyeofhorus"
-FunctionEnd
-
-; --- First-admin wizard page (skipped on upgrade/reinstall) ------------------
-Function AdminPageCreate
-  IfFileExists "$DataRoot\config\eyeofhorus.env" 0 +2
-    Abort ; existing install: data, secrets and admin account are kept
-  !insertmacro MUI_HEADER_TEXT "First admin account" "Create the administrator account for the Eyeofhorus console."
-  nsDialogs::Create 1018
-  Pop $Dialog
-  ${If} $Dialog == error
-    Abort
-  ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 24u "This account is created on first boot and stored (argon2-hashed) in the bundled PostgreSQL database. Public sign-up stays off."
-  Pop $0
-  ${NSD_CreateLabel} 0 34u 100% 10u "Admin email:"
-  Pop $0
-  ${NSD_CreateText} 0 46u 100% 13u ""
-  Pop $EmailText
-  ${NSD_CreateLabel} 0 66u 100% 10u "Admin password (at least 12 characters):"
-  Pop $0
-  ${NSD_CreatePassword} 0 78u 100% 13u ""
-  Pop $PasswordText
-  ${NSD_CreateLabel} 0 98u 100% 10u "Repeat password:"
-  Pop $0
-  ${NSD_CreatePassword} 0 110u 100% 13u ""
-  Pop $ConfirmText
-  nsDialogs::Show
-FunctionEnd
-
-Function AdminPageLeave
-  ${NSD_GetText} $EmailText $AdminEmail
-  ${NSD_GetText} $PasswordText $AdminPassword
-  ${NSD_GetText} $ConfirmText $0
-  ${If} $AdminEmail == ""
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Enter an admin email address."
-    Abort
-  ${EndIf}
-  StrCpy $1 0 ; scan for "@" (LogicLib in NSIS 3.09 has no contains)
-  StrLen $2 $AdminEmail
-  scan_at:
-    ${If} $1 >= $2
-      MessageBox MB_OK|MB_ICONEXCLAMATION "That email address does not look valid (missing @)."
-      Abort
-    ${EndIf}
-    StrCpy $3 $AdminEmail 1 $1
-    IntOp $1 $1 + 1
-    StrCmp $3 "@" found_at scan_at
-  found_at:
-  StrLen $1 $AdminPassword
-  ${If} $1 < 12
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Use a password of at least 12 characters."
-    Abort
-  ${EndIf}
-  ${If} $AdminPassword != $0
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Passwords do not match."
-    Abort
-  ${EndIf}
 FunctionEnd
 
 Section "Eyeofhorus" SecMain
@@ -159,19 +97,13 @@ Section "Eyeofhorus" SecMain
   CreateDirectory "$SMPROGRAMS\Eyeofhorus"
   WriteINIStr "$SMPROGRAMS\Eyeofhorus\Eyeofhorus.url" "InternetShortcut" "URL" "http://localhost:3000"
   CreateShortCut "$SMPROGRAMS\Eyeofhorus\Uninstall Eyeofhorus.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortCut "$SMPROGRAMS\Eyeofhorus\Eyeofhorus Control (status).lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" '-NoProfile -ExecutionPolicy Bypass -NoExit -File "$INSTDIR\scripts\eyeofhorusctl.ps1" status' 
 
-  ; First-run setup: secrets, PostgreSQL cluster, services, admin seed.
-  ; Admin credentials travel via this process's environment (inherited by
-  ; setup.ps1), never on a command line. On silent installs, set
-  ; EYEOFHORUS_ADMIN_EMAIL / EYEOFHORUS_ADMIN_PASSWORD before running /S.
+  ; Setup: secrets, PostgreSQL cluster, services. No admin account is
+  ; asked for or seeded (silent /S installs need no credentials either);
+  ; the first administrator is created in the web UI after install.
   DetailPrint "Configuring database and Windows services (this can take a minute)..."
-  ${If} $AdminEmail != ""
-    System::Call 'kernel32::SetEnvironmentVariable(t "EYEOFHORUS_ADMIN_EMAIL", t "$AdminEmail")'
-    System::Call 'kernel32::SetEnvironmentVariable(t "EYEOFHORUS_ADMIN_PASSWORD", t "$AdminPassword")'
-  ${EndIf}
   ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\scripts\setup.ps1" -InstallDir "$INSTDIR"' $0
-  System::Call 'kernel32::SetEnvironmentVariable(t "EYEOFHORUS_ADMIN_PASSWORD", t "")'
-  StrCpy $AdminPassword ""
   ${If} $0 != 0
     DetailPrint "Setup failed with exit code $0. See $DataRoot\logs\install.log"
     MessageBox MB_OK|MB_ICONSTOP "Eyeofhorus setup failed (exit code $0).$\r$\n$\r$\nDetails: $DataRoot\logs\install.log$\r$\nProgram files were installed to $INSTDIR; fix the cause and run the installer again (existing data is kept)."
@@ -179,6 +111,8 @@ Section "Eyeofhorus" SecMain
     Abort
   ${EndIf}
   DetailPrint "Eyeofhorus is running at http://localhost:3000"
+  DetailPrint "Next: open the web UI and create the first administrator account there, immediately."
+  DetailPrint "Whoever opens an unconfigured console first can claim that account; do not expose it publicly before setup."
 SectionEnd
 
 Function un.onInit

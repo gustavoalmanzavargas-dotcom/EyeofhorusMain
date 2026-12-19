@@ -3,22 +3,39 @@
 #
 # Everything is bundled in this tarball: Node.js runtime, PostgreSQL server
 # binaries, the built app and its production dependencies. No prerequisites
-# and no downloads at install time.
+# and no downloads at install time (fully offline install + run).
 #
 #   sudo ./install.sh                 # system install + systemd units
 #   ./install.sh --prefix ~/eyeofhorus  # user install, no root needed
 #
 # Options:
 #   --prefix DIR        Install everything under DIR (data/config inside DIR)
-#   --port N            Web UI port (default 3000)
-#   --pg-port N         Bundled PostgreSQL port, localhost only (default 55432)
-#   --admin-email E     First admin email (or EYEOFHORUS_ADMIN_EMAIL)
-#   --non-interactive   Never prompt (admin password from
-#                       EYEOFHORUS_ADMIN_PASSWORD; generated + printed if unset)
+#   --port N            Web UI port (default 3000; existing install's port
+#                       is kept on upgrade/repair unless --port is given)
+#   --pg-port N         Bundled PostgreSQL port, localhost only (default
+#                       55432; existing port kept on upgrade/repair)
+#   --non-interactive   Never prompt (the installer never prompts for an
+#                       admin account; see below)
 #   --no-start          Install files + database but do not start services
 #   --no-systemd        Do not install systemd units (system mode)
+#   --no-backup         Skip the pre-upgrade data backup (not recommended)
+#   --upgrade/--repair  Accepted for clarity: re-running the installer is
+#                       always an in-place upgrade/repair that keeps data,
+#                       config and secrets and restores missing/broken
+#                       program files.
 #
-# Re-running is safe: existing data and generated secrets are kept.
+# First account: the installer does NOT ask for or seed an admin. When the
+# install finishes, open the web UI and create the first administrator
+# account there (email + password, click create, you are in). That setup
+# screen exists only while no admin account exists and closes permanently
+# once the first admin is created. Because whoever opens an unconfigured
+# console first can claim that account, complete setup immediately after
+# installing and do not expose the console publicly before setup is done.
+#
+# Upgrade/repair: existing data, config and secrets are preserved, a cold
+# backup of data+config is taken first (unless --no-backup), program files
+# are staged and swapped, and a failed upgrade rolls back to the previous
+# program files and config.
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,34 +43,49 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX=""
 APP_PORT="${EYEOFHORUS_PORT:-3000}"
 PG_PORT="${EYEOFHORUS_PG_PORT:-55432}"
-ADMIN_EMAIL="${EYEOFHORUS_ADMIN_EMAIL:-${ADMIN_EMAIL:-}}"
-ADMIN_PASSWORD="${EYEOFHORUS_ADMIN_PASSWORD:-${ADMIN_PASSWORD:-}}"
+PORT_EXPLICIT=0; [ -n "${EYEOFHORUS_PORT:-}" ] && PORT_EXPLICIT=1
+PG_PORT_EXPLICIT=0; [ -n "${EYEOFHORUS_PG_PORT:-}" ] && PG_PORT_EXPLICIT=1
 NON_INTERACTIVE=0
 NO_START=0
 WANT_SYSTEMD=1
+NO_BACKUP=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) PREFIX="$2"; shift 2 ;;
-    --port) APP_PORT="$2"; shift 2 ;;
-    --pg-port) PG_PORT="$2"; shift 2 ;;
-    --admin-email) ADMIN_EMAIL="$2"; shift 2 ;;
+    --port) APP_PORT="$2"; PORT_EXPLICIT=1; shift 2 ;;
+    --pg-port) PG_PORT="$2"; PG_PORT_EXPLICIT=1; shift 2 ;;
+    --admin-email)
+      echo "Note: --admin-email is ignored. The installer does not seed an admin;" >&2
+      echo "      create the first account in the web UI after install." >&2
+      shift 2 ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     --no-start) NO_START=1; shift ;;
     --no-systemd) WANT_SYSTEMD=0; shift ;;
-    -h|--help) sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-backup) NO_BACKUP=1; shift ;;
+    --upgrade|--repair) shift ;;
+    -h|--help) sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
 done
+export NON_INTERACTIVE
+
+valid_port() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+valid_port "$APP_PORT" || { echo "Invalid --port: $APP_PORT" >&2; exit 2; }
+valid_port "$PG_PORT" || { echo "Invalid --pg-port: $PG_PORT" >&2; exit 2; }
+[ "$APP_PORT" != "$PG_PORT" ] || { echo "--port and --pg-port must differ." >&2; exit 2; }
 
 case "$(uname -m)" in
   x86_64|amd64) ;;
   *) echo "This bundle is for Linux x86_64; this machine is $(uname -m)." >&2; exit 1 ;;
 esac
 
-for f in app/dist/server.cjs app/dist/index.html runtime/node/bin/node runtime/postgres/bin/postgres runtime/postgres/bin/initdb runtime/postgres/bin/pg_ctl; do
+for f in app/dist/server.cjs app/dist/index.html runtime/node/bin/node \
+         runtime/postgres/bin/postgres runtime/postgres/bin/initdb \
+         runtime/postgres/bin/pg_ctl eyeofhorusctl.sh uninstall.sh; do
   [ -e "$SRC_DIR/$f" ] || { echo "Bundle is incomplete: missing $f" >&2; exit 1; }
 done
+SRC_NODE="$SRC_DIR/runtime/node/bin/node"
 
 # --- Layout -----------------------------------------------------------------
 if [ -n "$PREFIX" ]; then
@@ -91,8 +123,48 @@ PGDATA="$DATA_DIR/postgres"
 CONFIG_FILE="$CONFIG_DIR/eyeofhorus.env"
 NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
 PG_BIN="$INSTALL_DIR/runtime/postgres/bin"
+BACKUP_DIR="$DATA_DIR/backups"
 
-echo "Installing Eyeofhorus ($MODE mode)"
+if [ "$SRC_DIR" = "$INSTALL_DIR" ]; then
+  echo "Do not run the installer from inside the install directory." >&2
+  echo "Extract the bundle elsewhere and re-run; data/config are kept." >&2
+  exit 1
+fi
+
+# Read one KEY=value from an existing .install.conf / env file without
+# sourcing it (values may be quoted; the file is data, not code).
+conf_get() { # file key
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | head -n 1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//"
+}
+
+EXISTING=0
+[ -f "$INSTALL_DIR/.install.conf" ] && EXISTING=1
+[ -d "$PGDATA/base" ] && EXISTING=1
+OLD_VERSION=""
+[ -f "$INSTALL_DIR/VERSION" ] && OLD_VERSION="$(head -n 1 "$INSTALL_DIR/VERSION")"
+NEW_VERSION=""
+[ -f "$SRC_DIR/VERSION" ] && NEW_VERSION="$(head -n 1 "$SRC_DIR/VERSION")"
+
+# Upgrade/repair keeps the existing ports unless explicitly overridden, so
+# config, PostgreSQL and eyeofhorusctl never disagree after a re-run.
+if [ "$EXISTING" = "1" ]; then
+  if [ "$PORT_EXPLICIT" = "0" ]; then
+    _p="$(conf_get "$INSTALL_DIR/.install.conf" APP_PORT)"
+    [ -n "$_p" ] || _p="$(conf_get "$CONFIG_FILE" PORT)"
+    if valid_port "${_p:-}"; then APP_PORT="$_p"; fi
+  fi
+  if [ "$PG_PORT_EXPLICIT" = "0" ]; then
+    _p="$(conf_get "$INSTALL_DIR/.install.conf" PG_PORT)"
+    if valid_port "${_p:-}"; then PG_PORT="$_p"; fi
+  fi
+fi
+
+if [ "$EXISTING" = "1" ]; then
+  echo "Upgrading/repairing existing Eyeofhorus install ($MODE mode)${OLD_VERSION:+: $OLD_VERSION}${NEW_VERSION:+ -> $NEW_VERSION}"
+else
+  echo "Installing Eyeofhorus ($MODE mode)${NEW_VERSION:+: $NEW_VERSION}"
+fi
 echo "  install : $INSTALL_DIR"
 echo "  data    : $DATA_DIR"
 echo "  config  : $CONFIG_FILE"
@@ -114,138 +186,350 @@ as_service_user() {
   fi
 }
 
-# Stop a previous install before replacing binaries (data is untouched).
-if [ -x "$INSTALL_DIR/bin/eyeofhorusctl" ] && [ -f "$INSTALL_DIR/.install.conf" ]; then
-  echo "Existing install found; stopping services for upgrade (data kept)..."
-  "$INSTALL_DIR/bin/eyeofhorusctl" stop >/dev/null 2>&1 || true
+# Is a pid really our app/postgres? Guards against killing a recycled pid.
+pid_is_ours() {
+  [ -n "${1:-}" ] && [ -r "/proc/$1/cmdline" ] || return 1
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q "server.cjs"
+}
+pg_is_ours() {
+  [ -n "${1:-}" ] && [ -r "/proc/$1/cmdline" ] || return 1
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qF "$PGDATA"
+}
+
+WAS_RUNNING=0
+if [ -f "$RUN_DIR/app.pid" ] && pid_is_ours "$(cat "$RUN_DIR/app.pid" 2>/dev/null)"; then
+  WAS_RUNNING=1
+fi
+if [ -f "$PGDATA/postmaster.pid" ] && pg_is_ours "$(head -n 1 "$PGDATA/postmaster.pid" 2>/dev/null)"; then
+  WAS_RUNNING=1
 fi
 
-# --- Copy bundle --------------------------------------------------------------
-mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR" "$RUN_DIR"
-# Replace app + runtime wholesale; never touch data/config here.
-rm -rf "$INSTALL_DIR/app" "$INSTALL_DIR/runtime" "$INSTALL_DIR/bin"
-cp -R --preserve=mode,timestamps "$SRC_DIR/app" "$INSTALL_DIR/app"
-cp -R --preserve=mode,timestamps "$SRC_DIR/runtime" "$INSTALL_DIR/runtime"
-mkdir -p "$INSTALL_DIR/bin"
-cp -R --preserve=mode,timestamps "$SRC_DIR/eyeofhorusctl.sh" "$INSTALL_DIR/bin/eyeofhorusctl"
-cp -R --preserve=mode,timestamps "$SRC_DIR/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
-[ -f "$SRC_DIR/VERSION" ] && cp -R --preserve=mode,timestamps "$SRC_DIR/VERSION" "$INSTALL_DIR/VERSION"
-[ -f "$SRC_DIR/README-LINUX.md" ] && cp -R --preserve=mode,timestamps "$SRC_DIR/README-LINUX.md" "$INSTALL_DIR/README-LINUX.md"
-chmod +x "$INSTALL_DIR/bin/eyeofhorusctl" "$INSTALL_DIR/uninstall.sh" \
-  "$NODE_BIN" "$PG_BIN"/* 2>/dev/null || true
-touch "$INSTALL_DIR/.eyeofhorus-install"
+SUCCESS=0
+SWAPPED=0
+STOPPED_EXISTING=0
+STAGE_DIR="$INSTALL_DIR/.stage-$$"
+PREV_DIR="$INSTALL_DIR/.previous-$$"
 
-cat > "$INSTALL_DIR/.install.conf" <<EOF
-# Written by install.sh -- paths for eyeofhorusctl/uninstall. No secrets here.
-MODE=$MODE
-INSTALL_DIR=$INSTALL_DIR
-DATA_DIR=$DATA_DIR
-PGDATA=$PGDATA
-CONFIG_DIR=$CONFIG_DIR
-CONFIG_FILE=$CONFIG_FILE
-LOG_DIR=$LOG_DIR
-RUN_DIR=$RUN_DIR
-APP_PORT=$APP_PORT
-PG_PORT=$PG_PORT
-SERVICE_USER=$SERVICE_USER
-USE_SYSTEMD=$USE_SYSTEMD
-ADMIN_EMAIL=$ADMIN_EMAIL
-EOF
-chmod 644 "$INSTALL_DIR/.install.conf"
-
-# --- Secrets + config (generated once, kept on re-run) -----------------------
-gen_secret() { # bytes -> base64, no shell-hostile chars
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -base64 "$1" | tr -d '\n'
-  else
-    head -c "$1" /dev/urandom | base64 | tr -d '\n'
+restart_old_if_needed() {
+  if [ "$WAS_RUNNING" = "1" ] && [ -x "$INSTALL_DIR/bin/eyeofhorusctl" ]; then
+    echo "Restarting previous install..." >&2
+    "$INSTALL_DIR/bin/eyeofhorusctl" start >/dev/null 2>&1 || true
   fi
 }
 
-FRESH_CONFIG=0
+rollback() {
+  [ "$SUCCESS" = "1" ] && return 0
+  set +e
+  echo "Install failed; rolling back to the previous program files/config." >&2
+  if [ -x "$INSTALL_DIR/bin/eyeofhorusctl" ]; then
+    "$INSTALL_DIR/bin/eyeofhorusctl" stop >/dev/null 2>&1
+  fi
+  if [ "$SWAPPED" = "1" ] && [ -d "$PREV_DIR" ]; then
+    rm -rf "$INSTALL_DIR/app" "$INSTALL_DIR/runtime" "$INSTALL_DIR/bin"
+    for d in app runtime bin; do
+      [ -e "$PREV_DIR/$d" ] && mv "$PREV_DIR/$d" "$INSTALL_DIR/$d"
+    done
+    for f in uninstall.sh VERSION README-LINUX.md; do
+      [ -e "$PREV_DIR/$f" ] && mv "$PREV_DIR/$f" "$INSTALL_DIR/$f"
+    done
+    [ -f "$PREV_DIR/.install.conf.bak" ] && cp "$PREV_DIR/.install.conf.bak" "$INSTALL_DIR/.install.conf"
+    if [ -f "$PREV_DIR/eyeofhorus.env.bak" ]; then
+      mkdir -p "$CONFIG_DIR"
+      cp "$PREV_DIR/eyeofhorus.env.bak" "$CONFIG_FILE"; chmod 600 "$CONFIG_FILE"
+    fi
+    if [ -f "$PREV_DIR/postgresql.conf.bak" ] && [ -d "$PGDATA" ]; then
+      cp "$PREV_DIR/postgresql.conf.bak" "$PGDATA/postgresql.conf"
+    fi
+    rm -rf "$PREV_DIR"
+  fi
+  rm -rf "$STAGE_DIR"
+  if [ "$STOPPED_EXISTING" = "1" ]; then restart_old_if_needed; fi
+  set -e
+}
+trap rollback EXIT
+
+# --- Stop a previous install before replacing binaries -----------------------
+stop_existing() {
+  if [ -x "$INSTALL_DIR/bin/eyeofhorusctl" ] && [ -f "$INSTALL_DIR/.install.conf" ]; then
+    "$INSTALL_DIR/bin/eyeofhorusctl" stop >/dev/null 2>&1 || true
+  fi
+  if [ -f /etc/systemd/system/eyeofhorus.service ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl stop eyeofhorus.service eyeofhorus-postgres.service >/dev/null 2>&1 || true
+  fi
+  # Direct fallbacks for a broken/missing ctl (repair case).
+  if [ -f "$RUN_DIR/app.pid" ]; then
+    _pid="$(cat "$RUN_DIR/app.pid" 2>/dev/null || true)"
+    if pid_is_ours "$_pid"; then
+      kill "$_pid" 2>/dev/null || true
+      for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        kill -0 "$_pid" 2>/dev/null || break; sleep 1
+      done
+      kill -9 "$_pid" 2>/dev/null || true
+    fi
+    rm -f "$RUN_DIR/app.pid"
+  fi
+  if [ -d "$PGDATA/base" ] && [ -x "$PG_BIN/pg_ctl" ]; then
+    as_service_user "$PG_BIN/pg_ctl" -D "$PGDATA" -m fast -w -t 30 stop >/dev/null 2>&1 || true
+  fi
+  if [ -f "$PGDATA/postmaster.pid" ]; then
+    _pid="$(head -n 1 "$PGDATA/postmaster.pid" 2>/dev/null || true)"
+    if pg_is_ours "$_pid"; then
+      kill "$_pid" 2>/dev/null || true
+      for _i in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$_pid" 2>/dev/null || break; sleep 1
+      done
+    fi
+  fi
+}
+if [ "$EXISTING" = "1" ]; then
+  echo "Existing install found; stopping services (data kept)..."
+  stop_existing
+  STOPPED_EXISTING=1
+  if [ -f "$PGDATA/postmaster.pid" ] && pg_is_ours "$(head -n 1 "$PGDATA/postmaster.pid" 2>/dev/null)"; then
+    echo "Could not stop the existing PostgreSQL; aborting before changing anything." >&2
+    exit 1
+  fi
+fi
+
+# --- Port conflicts (a stranger on our ports must fail before the swap) -----
+port_listening() {
+  "$SRC_NODE" -e '
+    const net = require("net");
+    const s = net.connect(Number(process.argv[1]), "127.0.0.1");
+    s.setTimeout(1500);
+    s.on("connect", () => { s.end(); process.exit(0); });
+    s.on("timeout", () => { s.destroy(); process.exit(1); });
+    s.on("error", () => process.exit(1));
+  ' "$1" >/dev/null 2>&1
+}
+for _p in "$APP_PORT" "$PG_PORT"; do
+  if port_listening "$_p"; then
+    echo "Port $_p is already in use by another process; aborting." >&2
+    echo "Free the port or re-run with --port/--pg-port." >&2
+    exit 1
+  fi
+done
+
+# --- Pre-upgrade cold backup (data + config, services stopped) --------------
+# The bundled PostgreSQL ships no pg_dump, so backups are a stopped-cluster
+# snapshot: manifest.txt + config/eyeofhorus.env + postgres/ (the cluster).
+# The archive contains secrets: mode 600, treat it like the database.
+make_backup() { # output-file label
+  _out="$1"
+  mkdir -p "$BACKUP_DIR"
+  _tmp="$(mktemp -d "$BACKUP_DIR/.tmp-XXXXXX")"
+  mkdir -p "$_tmp/config"
+  {
+    echo "format=1"
+    echo "label=$2"
+    echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "version=${OLD_VERSION:-unknown}"
+    echo "app_port=$APP_PORT"
+    echo "pg_port=$PG_PORT"
+  } > "$_tmp/manifest.txt"
+  [ -f "$CONFIG_FILE" ] && cp "$CONFIG_FILE" "$_tmp/config/eyeofhorus.env"
+  ( umask 077; tar -czf "$_out.tmp" -C "$_tmp" manifest.txt config -C "$DATA_DIR" postgres )
+  mv "$_out.tmp" "$_out"
+  chmod 600 "$_out"
+  rm -rf "$_tmp"
+}
+if [ "$EXISTING" = "1" ] && [ -d "$PGDATA/base" ] && [ "$NO_BACKUP" = "0" ]; then
+  _bk="$BACKUP_DIR/pre-upgrade-$(date +%Y%m%d-%H%M%S).tar.gz"
+  echo "Backing up existing data+config to $_bk ..."
+  if ! make_backup "$_bk" pre-upgrade; then
+    echo "Pre-upgrade backup failed; aborting before changing program files." >&2
+    echo "Fix the cause, or re-run with --no-backup to proceed without one." >&2
+    exit 1
+  fi
+  # Keep the newest 5 pre-upgrade backups.
+  ls -t "$BACKUP_DIR"/pre-upgrade-*.tar.gz 2>/dev/null | tail -n +6 | while read -r _old; do
+    rm -f "$_old"
+  done
+fi
+
+# --- Stage + swap program files (data/config untouched here) -----------------
+mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR" "$RUN_DIR"
+rm -rf "$STAGE_DIR" "$PREV_DIR"
+mkdir -p "$STAGE_DIR/bin" "$PREV_DIR"
+cp -R --preserve=mode,timestamps "$SRC_DIR/app" "$STAGE_DIR/app"
+cp -R --preserve=mode,timestamps "$SRC_DIR/runtime" "$STAGE_DIR/runtime"
+cp --preserve=mode,timestamps "$SRC_DIR/eyeofhorusctl.sh" "$STAGE_DIR/bin/eyeofhorusctl"
+cp --preserve=mode,timestamps "$SRC_DIR/uninstall.sh" "$STAGE_DIR/uninstall.sh"
+[ -f "$SRC_DIR/VERSION" ] && cp --preserve=mode,timestamps "$SRC_DIR/VERSION" "$STAGE_DIR/VERSION"
+[ -f "$SRC_DIR/README-LINUX.md" ] && cp --preserve=mode,timestamps "$SRC_DIR/README-LINUX.md" "$STAGE_DIR/README-LINUX.md"
+chmod +x "$STAGE_DIR/bin/eyeofhorusctl" "$STAGE_DIR/uninstall.sh" \
+  "$STAGE_DIR/runtime/node/bin/node" "$STAGE_DIR/runtime/postgres/bin"/* 2>/dev/null || true
+# Verify the staged copy before it replaces anything (repair + upgrade).
+for f in app/dist/server.cjs app/dist/index.html runtime/node/bin/node \
+         runtime/postgres/bin/postgres bin/eyeofhorusctl uninstall.sh; do
+  [ -e "$STAGE_DIR/$f" ] || { echo "Staged copy is incomplete: missing $f" >&2; exit 1; }
+done
+# Save copies the rollback needs.
+[ -f "$INSTALL_DIR/.install.conf" ] && cp "$INSTALL_DIR/.install.conf" "$PREV_DIR/.install.conf.bak"
+[ -f "$CONFIG_FILE" ] && cp "$CONFIG_FILE" "$PREV_DIR/eyeofhorus.env.bak"
+[ -f "$PGDATA/postgresql.conf" ] && cp "$PGDATA/postgresql.conf" "$PREV_DIR/postgresql.conf.bak"
+for d in app runtime bin; do
+  [ -e "$INSTALL_DIR/$d" ] && mv "$INSTALL_DIR/$d" "$PREV_DIR/$d"
+done
+for f in uninstall.sh VERSION README-LINUX.md; do
+  [ -e "$INSTALL_DIR/$f" ] && mv "$INSTALL_DIR/$f" "$PREV_DIR/$f"
+done
+SWAPPED=1
+for d in app runtime bin; do mv "$STAGE_DIR/$d" "$INSTALL_DIR/$d"; done
+for f in uninstall.sh VERSION README-LINUX.md; do
+  [ -e "$STAGE_DIR/$f" ] && mv "$STAGE_DIR/$f" "$INSTALL_DIR/$f"
+done
+rm -rf "$STAGE_DIR"
+touch "$INSTALL_DIR/.eyeofhorus-install"
+
+# .install.conf: paths for eyeofhorusctl/uninstall. No secrets. Values are
+# shell-quoted so install paths containing spaces survive sourcing.
+{
+  echo "# Written by install.sh -- paths for eyeofhorusctl/uninstall. No secrets here."
+  printf 'MODE=%q\n' "$MODE"
+  printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR"
+  printf 'DATA_DIR=%q\n' "$DATA_DIR"
+  printf 'PGDATA=%q\n' "$PGDATA"
+  printf 'CONFIG_DIR=%q\n' "$CONFIG_DIR"
+  printf 'CONFIG_FILE=%q\n' "$CONFIG_FILE"
+  printf 'LOG_DIR=%q\n' "$LOG_DIR"
+  printf 'RUN_DIR=%q\n' "$RUN_DIR"
+  printf 'APP_PORT=%q\n' "$APP_PORT"
+  printf 'PG_PORT=%q\n' "$PG_PORT"
+  printf 'SERVICE_USER=%q\n' "$SERVICE_USER"
+  printf 'USE_SYSTEMD=%q\n' "$USE_SYSTEMD"
+} > "$INSTALL_DIR/.install.conf"
+chmod 644 "$INSTALL_DIR/.install.conf"
+
+# --- Secrets + config (generated once, kept + repaired on re-run) ------------
+gen_secret() { # bytes -> url-safe base64, no shell/URL-hostile chars
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 "$1" | tr '+/' '-_' | tr -d '=\n'
+  else
+    head -c "$1" /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'
+  fi
+}
+config_set() { # key value -- replace or append in CONFIG_FILE
+  _tmp="$CONFIG_FILE.tmp.$$"
+  grep -v "^$1=" "$CONFIG_FILE" > "$_tmp" 2>/dev/null || true
+  printf '%s=%s\n' "$1" "$2" >> "$_tmp"
+  mv "$_tmp" "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE"
+}
+
+DB_PW=""
 if [ -f "$CONFIG_FILE" ]; then
   echo "Keeping existing config/secrets in $CONFIG_FILE"
-  # Recover the DB password so a fresh cluster (data wiped manually) matches.
-  DB_PASSWORD="$(sed -n 's|^DATABASE_URL=postgres://eyeofhorus:\([^@]*\)@.*|\1|p' "$CONFIG_FILE" | head -n1)"
-  [ -n "$DB_PASSWORD" ] || DB_PASSWORD="$(gen_secret 24 | tr -dc 'A-Za-z0-9' | head -c 32)"
+  # The installer never seeds an admin: drop any stale seed lines left by
+  # an older installer or a manual edit. An existing admin account lives
+  # in the database and is unaffected; with no admin yet, the web UI
+  # first-run setup creates it.
+  if grep -q '^ADMIN_EMAIL=\|^ADMIN_PASSWORD=' "$CONFIG_FILE"; then
+    grep -v '^ADMIN_EMAIL=\|^ADMIN_PASSWORD=' "$CONFIG_FILE" > "$CONFIG_FILE.tmp.$$" || true
+    mv "$CONFIG_FILE.tmp.$$" "$CONFIG_FILE"
+    echo "Removed stale ADMIN_EMAIL/ADMIN_PASSWORD seed lines from config."
+  fi
+  chmod 600 "$CONFIG_FILE"
+  # Repair missing keys without touching operator values.
+  [ -n "$(conf_get "$CONFIG_FILE" NODE_ENV)" ] || config_set NODE_ENV production
+  if [ -z "$(conf_get "$CONFIG_FILE" JWT_SECRET)" ]; then
+    config_set JWT_SECRET "$(gen_secret 48)"
+    echo "Repaired config: generated missing JWT_SECRET."
+  fi
+  _url="$(conf_get "$CONFIG_FILE" DATABASE_URL)"
+  if [ -z "$_url" ]; then
+    if [ -d "$PGDATA/base" ]; then
+      echo "Config has no DATABASE_URL but a database cluster exists in $PGDATA." >&2
+      echo "The database password cannot be recovered from the cluster; restore" >&2
+      echo "eyeofhorus.env from a backup (eyeofhorusctl restore) and re-run." >&2
+      exit 1
+    fi
+    DB_PW="$(gen_secret 24)"
+    config_set DATABASE_URL "postgres://eyeofhorus:$DB_PW@127.0.0.1:$PG_PORT/eyeofhorus"
+    echo "Repaired config: generated DATABASE_URL for a fresh cluster."
+  else
+    DB_PW="$(printf '%s' "$_url" | sed -n 's|^postgres://eyeofhorus:\([^@]*\)@.*|\1|p')"
+    # Keep DATABASE_URL's port in step with an explicit --pg-port change.
+    _url_port="$(printf '%s' "$_url" | sed -n 's|^postgres://[^@]*@127\.0\.0\.1:\([0-9]*\)/.*|\1|p')"
+    if [ -n "$_url_port" ] && [ "$_url_port" != "$PG_PORT" ]; then
+      config_set DATABASE_URL "$(printf '%s' "$_url" | sed "s|@127\.0\.0\.1:$_url_port/|@127.0.0.1:$PG_PORT/|")"
+      echo "Updated DATABASE_URL port $_url_port -> $PG_PORT."
+    fi
+  fi
+  if [ "$(conf_get "$CONFIG_FILE" PORT)" != "$APP_PORT" ]; then
+    config_set PORT "$APP_PORT"
+  fi
 else
-  FRESH_CONFIG=1
-  DB_PASSWORD="$(gen_secret 24 | tr -dc 'A-Za-z0-9' | head -c 32)"
-  JWT_SECRET="$(gen_secret 48)"
+  if [ -d "$PGDATA/base" ]; then
+    echo "No config file, but a database cluster exists in $PGDATA." >&2
+    echo "Refusing to invent new secrets that would not match the existing" >&2
+    echo "database. Restore eyeofhorus.env from a backup, or uninstall with" >&2
+    echo "--remove-data and install fresh." >&2
+    exit 1
+  fi
+  DB_PW="$(gen_secret 24)"
+  JWT_VALUE="$(gen_secret 48)"
   umask 077
   cat > "$CONFIG_FILE" <<EOF
 NODE_ENV=production
 PORT=$APP_PORT
-DATABASE_URL=postgres://eyeofhorus:$DB_PASSWORD@127.0.0.1:$PG_PORT/eyeofhorus
-JWT_SECRET=$JWT_SECRET
+DATABASE_URL=postgres://eyeofhorus:$DB_PW@127.0.0.1:$PG_PORT/eyeofhorus
+JWT_SECRET=$JWT_VALUE
 EOF
   chmod 600 "$CONFIG_FILE"
   echo "Generated per-install DB password + JWT secret in $CONFIG_FILE (mode 600)"
 fi
-
-# --- First admin ---------------------------------------------------------------
-# Seeded by the app on first boot from ADMIN_EMAIL/ADMIN_PASSWORD, then the
-# installer removes both from the config file (the account lives in the DB).
-NEED_ADMIN_SEED=0
-if [ ! -d "$PGDATA/base" ]; then
-  NEED_ADMIN_SEED=1
-fi
-GENERATED_ADMIN_PASSWORD=""
-if [ "$NEED_ADMIN_SEED" = "1" ]; then
-  if [ -z "$ADMIN_EMAIL" ]; then
-    if [ "$NON_INTERACTIVE" = "0" ] && [ -t 0 ]; then
-      printf "First admin email [admin@localhost]: "
-      read -r ADMIN_EMAIL || true
-      ADMIN_EMAIL="${ADMIN_EMAIL:-admin@localhost}"
-    else
-      ADMIN_EMAIL="admin@localhost"
-    fi
-  fi
-  if [ -z "$ADMIN_PASSWORD" ]; then
-    if [ "$NON_INTERACTIVE" = "0" ] && [ -t 0 ]; then
-      while true; do
-        printf "First admin password (min 12 chars): "
-        read -rs ADMIN_PASSWORD; echo
-        printf "Repeat password: "
-        read -rs ADMIN_PASSWORD2; echo
-        [ "$ADMIN_PASSWORD" = "$ADMIN_PASSWORD2" ] || { echo "Passwords do not match."; continue; }
-        [ "${#ADMIN_PASSWORD}" -ge 12 ] || { echo "Use at least 12 characters."; continue; }
-        break
-      done
-    else
-      ADMIN_PASSWORD="$(gen_secret 18 | tr -dc 'A-Za-z0-9' | head -c 20)"
-      GENERATED_ADMIN_PASSWORD="$ADMIN_PASSWORD"
-    fi
-  fi
-  # Append seed credentials (removed after first successful boot).
-  grep -v '^ADMIN_EMAIL=\|^ADMIN_PASSWORD=' "$CONFIG_FILE" > "$CONFIG_FILE.tmp" || true
-  printf 'ADMIN_EMAIL=%s\nADMIN_PASSWORD=%s\n' "$ADMIN_EMAIL" "$ADMIN_PASSWORD" >> "$CONFIG_FILE.tmp"
-  mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
-  chmod 600 "$CONFIG_FILE"
-  sed -i "s|^ADMIN_EMAIL=.*|ADMIN_EMAIL=$ADMIN_EMAIL|" "$INSTALL_DIR/.install.conf"
-fi
+[ -n "$DB_PW" ] || DB_PW="$(gen_secret 24)"
 
 # --- Ownership ------------------------------------------------------------------
 if [ "$MODE" = "system" ]; then
-  chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR" "$LOG_DIR" "$RUN_DIR"
-  chown -R "$SERVICE_USER:$SERVICE_USER" "$CONFIG_DIR"
+  chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR" "$LOG_DIR" "$RUN_DIR" "$CONFIG_DIR"
   chmod 700 "$DATA_DIR" "$CONFIG_DIR"
   chmod 600 "$CONFIG_FILE"
 fi
 
 # --- PostgreSQL cluster -----------------------------------------------------------
+repair_pg_conf() {
+  # Idempotently enforce the managed settings; operator lines are kept,
+  # stale managed values are replaced (last value wins in postgresql.conf,
+  # so strip ours and re-append).
+  _conf="$PGDATA/postgresql.conf"
+  [ -f "$_conf" ] || : > "$_conf"
+  grep -v -E '^(port|listen_addresses|unix_socket_directories)[[:space:]]*=' "$_conf" \
+    | grep -v '^# --- Eyeofhorus bundled PostgreSQL' > "$_conf.tmp.$$" || true
+  cat >> "$_conf.tmp.$$" <<EOF
+
+# --- Eyeofhorus bundled PostgreSQL (localhost only) ---
+port = $PG_PORT
+listen_addresses = '127.0.0.1'
+unix_socket_directories = '$RUN_DIR'
+EOF
+  mv "$_conf.tmp.$$" "$_conf"
+  _hba="$PGDATA/pg_hba.conf"
+  [ -f "$_hba" ] || : > "$_hba"
+  grep -q '^local[[:space:]]' "$_hba" || \
+    echo "local   all             all                                     trust" >> "$_hba"
+  grep -q '127\.0\.0\.1/32' "$_hba" || \
+    echo "host    all             all             127.0.0.1/32            scram-sha-256" >> "$_hba"
+  grep -q '::1/128' "$_hba" || \
+    echo "host    all             all             ::1/128                 scram-sha-256" >> "$_hba"
+  if [ "$MODE" = "system" ]; then
+    chown "$SERVICE_USER:$SERVICE_USER" "$_conf" "$_hba"
+  fi
+}
+
 if [ -d "$PGDATA/base" ]; then
   echo "Keeping existing PostgreSQL data in $PGDATA"
+  repair_pg_conf
 else
   echo "Initialising bundled PostgreSQL cluster in $PGDATA ..."
   mkdir -p "$PGDATA"
   [ "$MODE" = "system" ] && chown "$SERVICE_USER:$SERVICE_USER" "$PGDATA"
   chmod 700 "$PGDATA"
   PWFILE="$(mktemp)"
-  printf '%s' "$DB_PASSWORD" > "$PWFILE"
+  printf '%s' "$DB_PW" > "$PWFILE"
   chmod 600 "$PWFILE"
   [ "$MODE" = "system" ] && chown "$SERVICE_USER:$SERVICE_USER" "$PWFILE"
-  # initdb creates superuser "eyeofhorus" and a database of the same name.
   as_service_user "$PG_BIN/initdb" -D "$PGDATA" -U eyeofhorus \
     --auth-host=scram-sha-256 --auth-local=trust \
     --pwfile="$PWFILE" -E UTF8 --locale=C.UTF-8 >/dev/null 2>&1 \
@@ -253,20 +537,7 @@ else
     --auth-host=scram-sha-256 --auth-local=trust \
     --pwfile="$PWFILE" -E UTF8 --locale=C
   rm -f "$PWFILE"
-  cat >> "$PGDATA/postgresql.conf" <<EOF
-
-# --- Eyeofhorus bundled PostgreSQL (localhost only) ---
-port = $PG_PORT
-listen_addresses = '127.0.0.1'
-unix_socket_directories = '$RUN_DIR'
-EOF
-  cat > "$PGDATA/pg_hba.conf" <<EOF
-# Eyeofhorus bundled PostgreSQL: localhost only, password auth over TCP.
-local   all             all                                     trust
-host    all             all             127.0.0.1/32            scram-sha-256
-host    all             all             ::1/128                 scram-sha-256
-EOF
-  [ "$MODE" = "system" ] && chown "$SERVICE_USER:$SERVICE_USER" "$PGDATA/postgresql.conf" "$PGDATA/pg_hba.conf"
+  repair_pg_conf
 fi
 
 # --- systemd units ------------------------------------------------------------------
@@ -315,15 +586,20 @@ EOF
   systemctl enable eyeofhorus-postgres.service eyeofhorus.service >/dev/null
   echo "Installed + enabled systemd units: eyeofhorus-postgres, eyeofhorus"
 elif [ "$MODE" = "system" ]; then
-  echo "Note: systemd not detected; services will run directly."
+  # Repair: a previous systemd install re-run with --no-systemd (or systemd
+  # gone) must not leave enabled units pointing at this install.
+  if [ -f /etc/systemd/system/eyeofhorus.service ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now eyeofhorus.service eyeofhorus-postgres.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/eyeofhorus.service /etc/systemd/system/eyeofhorus-postgres.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "Removed systemd units (--no-systemd / systemd unavailable)."
+  fi
+  echo "Note: services run directly and do not auto-start on boot."
   echo "      Start/stop with: $INSTALL_DIR/bin/eyeofhorusctl start|stop"
 fi
 
 # --- Ensure application database exists ---------------------------------------------
-# initdb creates only postgres/template databases. Create "eyeofhorus" using
-# the bundled Node + the app's pg driver (no psql in the bundle).
 ensure_database() {
-  # Start PostgreSQL alone first.
   if [ "$USE_SYSTEMD" = "1" ]; then
     systemctl start eyeofhorus-postgres.service
   else
@@ -355,32 +631,52 @@ ensure_database() {
   ' "$CONFIG_FILE" "$INSTALL_DIR/app"
 }
 
-# --- Start + verify -------------------------------------------------------------------
+setup_required() { # prints true/false/unknown
+  "$NODE_BIN" -e '
+    fetch(`http://127.0.0.1:${process.argv[1]}/api/auth/setup-status`)
+      .then(async r => { const j = await r.json(); console.log(j.setupRequired ? "true" : "false"); })
+      .catch(() => console.log("unknown"));
+  ' "$APP_PORT" 2>/dev/null || echo unknown
+}
+
+print_done() {
+  echo
+  echo "Eyeofhorus is installed${1:- and running}."
+  echo "  Web UI : http://localhost:$APP_PORT"
+  case "$(setup_required)" in
+    true)
+      echo "  Next   : open the web UI and create the first administrator"
+      echo "           account there (email + password, click create)."
+      echo "           Do this now: whoever opens the unconfigured console"
+      echo "           first can claim that account, so do not expose it"
+      echo "           publicly before setup is complete."
+      ;;
+    false)
+      echo "  Next   : sign in with your existing administrator account."
+      echo "           (First-run setup is closed; the account was kept.)"
+      ;;
+    *)
+      echo "  Next   : open the web UI; if no administrator exists yet it"
+      echo "           shows first-run setup to create the first account."
+      ;;
+  esac
+  echo "  Control: $INSTALL_DIR/bin/eyeofhorusctl {start|stop|restart|status|health|logs|backup|restore|doctor}"
+  echo "  Remove : $INSTALL_DIR/uninstall.sh"
+}
+
 ensure_database
 if [ "$NO_START" = "1" ]; then
   "$INSTALL_DIR/bin/eyeofhorusctl" stop >/dev/null 2>&1 || true
+  SUCCESS=1
+  rm -rf "$PREV_DIR"
   echo "Installed (not started). Start with: $INSTALL_DIR/bin/eyeofhorusctl start"
+  echo "Then open http://localhost:$APP_PORT and create the first administrator"
+  echo "account in the web UI if none exists yet. Do not expose the console"
+  echo "publicly before that setup is complete."
   exit 0
 fi
 
 "$INSTALL_DIR/bin/eyeofhorusctl" start
-
-# First boot succeeded: admin is seeded in the DB. Remove the plaintext seed
-# credentials from the config file (both must go; app requires both or neither).
-if [ "$NEED_ADMIN_SEED" = "1" ]; then
-  grep -v '^ADMIN_EMAIL=\|^ADMIN_PASSWORD=' "$CONFIG_FILE" > "$CONFIG_FILE.tmp" || true
-  mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
-  chmod 600 "$CONFIG_FILE"
-  [ "$MODE" = "system" ] && chown "$SERVICE_USER:$SERVICE_USER" "$CONFIG_FILE"
-  echo "Admin account seeded; removed seed credentials from $CONFIG_FILE"
-fi
-
-echo
-echo "Eyeofhorus is installed and running."
-echo "  Web UI : http://localhost:$APP_PORT"
-[ -n "$ADMIN_EMAIL" ] && echo "  Admin  : $ADMIN_EMAIL"
-if [ -n "$GENERATED_ADMIN_PASSWORD" ]; then
-  echo "  Admin password (generated, shown once): $GENERATED_ADMIN_PASSWORD"
-fi
-echo "  Control: $INSTALL_DIR/bin/eyeofhorusctl {start|stop|restart|status|logs}"
-echo "  Remove : $INSTALL_DIR/uninstall.sh"
+SUCCESS=1
+rm -rf "$PREV_DIR"
+print_done ""

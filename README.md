@@ -67,22 +67,30 @@ The fastest way to run Eyeofhorus: download an installer from the
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
-installer generates per-install database and session secrets, asks you
-to create the first admin account, installs Eyeofhorus as a service,
-and opens the web UI at <http://localhost:3000> (app port **3000**).
+installer generates per-install database and session secrets, installs
+Eyeofhorus as a service, and finishes at the web UI
+<http://localhost:3000> (app port **3000**). No installer asks for or
+seeds an admin account and there is no install token: **open the web UI
+and create the first administrator there** (email + password, click
+create). That setup screen closes permanently once the first admin
+exists — complete it immediately, because whoever opens an unconfigured
+console first can claim that account; do not expose the console
+publicly before setup is done.
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
 **Windows** — download `eyeofhorus-0.13.0-windows-x64-setup.exe` and
-double-click it. Approve the administrator prompt, create the first
-admin account when asked, and finish the wizard; program files go to
+double-click it. Approve the administrator prompt and finish the wizard,
+then create the first admin in the web UI (above); program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
 `%ProgramData%\Eyeofhorus`, and Eyeofhorus runs as Windows services
 that start on boot, with a Start Menu shortcut to the web UI. Control
 the services from the Windows Services console. To uninstall, use
 **Settings → Apps → Eyeofhorus** (or the uninstaller in the Start Menu
 folder) and choose whether to keep or remove the data in
-`%ProgramData%\Eyeofhorus`.
+`%ProgramData%\Eyeofhorus`. Control it with
+`scripts\eyeofhorusctl.ps1 status|health|restart|logs|backup|restore|doctor`
+in the install folder.
 
 **Linux** (x86_64, glibc) — download
 `eyeofhorus-0.13.0-linux-x64.tar.gz`, extract it, and run the installer:
@@ -98,7 +106,7 @@ A system install puts program files in `/opt/eyeofhorus`, the
 PostgreSQL data in `/var/lib/eyeofhorus`, and configuration/secrets in
 `/etc/eyeofhorus/eyeofhorus.env` (mode 600); a `--prefix` install keeps
 everything under that one directory. Control it with
-`/opt/eyeofhorus/bin/eyeofhorusctl status|start|stop|restart|logs`
+`/opt/eyeofhorus/bin/eyeofhorusctl status|health|start|stop|restart|logs|backup|restore|upgrade|doctor`
 (systemd installs also respond to
 `systemctl status eyeofhorus eyeofhorus-postgres`). Uninstall with
 `sudo /opt/eyeofhorus/uninstall.sh`, which asks whether to keep or
@@ -106,7 +114,7 @@ remove the data (`--keep-data` / `--remove-data`); keeping the data
 lets a later reinstall pick up where you left off. Re-running the
 installer upgrades in place and keeps existing data and secrets. See
 [`installer/linux/README.md`](installer/linux/README.md) for options
-(custom ports, non-interactive admin creation, no-systemd mode).
+(custom ports, no-systemd mode, upgrade/repair + backup behavior).
 
 > **Verification status:** the Linux installer has been live-tested
 > end to end (install, sign-in, service control, uninstall). The
@@ -122,7 +130,7 @@ Mac — upstream argon2 has no darwin-x64 prebuild) — download
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
 to `/Library/Eyeofhorus`, data/config to
 `/Library/Application Support/Eyeofhorus`, logs to `/Library/Logs/Eyeofhorus`.
-Control with `sudo /Library/Eyeofhorus/bin/eyeofhorusctl status|restart|logs`;
+Control with `sudo /Library/Eyeofhorus/bin/eyeofhorusctl status|health|restart|logs|backup|restore|doctor`;
 uninstall with `sudo /Library/Eyeofhorus/uninstall.sh` (keep/remove data).
 A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 [`installer/macos/README.md`](installer/macos/README.md).
@@ -190,8 +198,10 @@ password (12+ characters, at least three of lowercase/uppercase/
 numbers/symbols), click **Create Administrator & Sign In**, and you are
 in. Setup is open only while no admin exists, is rate-limited and
 audit-logged, and closes permanently the moment the first admin is
-created. The installers seed an admin for you, so an installed console
-goes straight to sign-in and never shows this screen.
+created. This is the default path for every one-click installer
+(Linux/Windows/macOS): install finishes, you open the web UI, create
+the first administrator, and you are in. On upgrade/repair the existing
+account is kept and setup stays closed.
 
 ```bash
 # Option 1: seed from environment on boot

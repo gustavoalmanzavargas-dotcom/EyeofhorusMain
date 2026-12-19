@@ -14,6 +14,12 @@ $ConfigFile = Join-Path $DataRoot 'config\eyeofhorus.env'
 $LogFile = Join-Path $DataRoot 'logs\app.log'
 $NodeExe = Join-Path $InstallDir 'runtime\node\node.exe'
 
+# Clear any inherited admin-seed variables first: the installed console is
+# never seeded from the service environment. An operator who deliberately
+# puts ADMIN_* in the config file still gets them via the load below.
+foreach ($name in @('ADMIN_EMAIL', 'ADMIN_PASSWORD', 'ADMIN_NAME')) {
+  [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+}
 foreach ($line in Get-Content -LiteralPath $ConfigFile) {
   if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
     [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')

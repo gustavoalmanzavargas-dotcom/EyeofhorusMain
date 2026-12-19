@@ -1,10 +1,11 @@
 #!/bin/bash
 # Eyeofhorus .pkg postinstall: program files are already in
 # /Library/Eyeofhorus (payload). Set up the service user, bundled
-# PostgreSQL cluster, generated secrets, first admin account and launchd
-# daemons, then start everything. There is no terminal in a .pkg install,
-# so the generated first-admin password is written (mode 600) to
-# /Library/Application Support/Eyeofhorus/etc/FIRST-RUN-ADMIN.txt --
-# sign in at http://localhost:3000 and delete that file.
+# PostgreSQL cluster, generated secrets and launchd daemons, then start
+# everything. The installer does NOT create or seed an admin account:
+# when it finishes, open http://localhost:3000 and create the first
+# administrator in the web UI first-run setup, immediately -- whoever
+# opens an unconfigured console first can claim that account, so do not
+# expose it publicly before setup is complete.
 set -eu
 exec /bin/bash /Library/Eyeofhorus/install.sh --already-installed --from-pkg

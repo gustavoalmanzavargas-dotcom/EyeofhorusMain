@@ -203,7 +203,8 @@ EOF
   # the small pkg scripts + Distribution.xml under pkg/ for inspection;
   # build.sh on a Mac stages the payload and runs pkgbuild/productbuild.
   # install.sh --already-installed (run by pkg-scripts/postinstall)
-  # creates the service user, data, secrets, admin and launchd daemons.
+  # creates the service user, data, secrets and launchd daemons.
+  # No admin is seeded: first account is created in the web UI setup.
   PKG_ROOT="$STAGE_PARENT/pkg-root-$ARCH"
   mkdir -p "$PKG_ROOT/Library/Eyeofhorus/bin" "$PKG_ROOT/Library/LaunchDaemons" \
            "$STAGE_PARENT/pkg-scripts-$ARCH" "$STAGE/pkg"

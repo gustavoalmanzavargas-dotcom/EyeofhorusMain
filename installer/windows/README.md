@@ -21,8 +21,8 @@ PostgreSQL, Docker, or network access needed on the target.
 
 ## Install
 
-Double-click the setup `.exe` and follow the wizard. It asks for the
-first admin email/password (minimum 12 characters), then:
+Double-click the setup `.exe` and follow the wizard. It does **not** ask
+for or seed an admin account, and there is no install token. It:
 
 1. Installs program files to `C:\Program Files\Eyeofhorus`.
 2. Creates `C:\ProgramData\Eyeofhorus\{config,data,logs}` with ACLs
@@ -39,23 +39,30 @@ first admin email/password (minimum 12 characters), then:
 6. Registers two auto-start Windows services and starts them:
    `EyeofhorusPostgres` (via `pg_ctl register`) and `Eyeofhorus`
    (WinSW, depends on the PostgreSQL service, restarts on failure).
-7. Seeds the admin account on first boot, then removes the plaintext
-   seed credentials from the config file and restarts the app once
-   without them. The account lives in the database, argon2-hashed.
-8. Adds Desktop and Start Menu shortcuts to <http://localhost:3000>.
+7. Adds Desktop and Start Menu shortcuts to <http://localhost:3000>.
 
-Re-running the installer upgrades in place: services are stopped,
-program files replaced, and existing data, secrets and the admin
-account are kept (the admin wizard page is skipped).
+**Then open the web UI and create the first administrator account there**
+(email + password, click create, you are in). That first-run setup
+screen exists only while no admin account exists and closes permanently
+once the first admin is created; the account lives in the database,
+argon2-hashed, and no admin credentials are ever written to the config
+file. Complete setup immediately: whoever opens an unconfigured console
+first can claim that account, so do not expose it publicly before setup
+is done.
 
-Silent install (first install needs the admin credentials in the
-environment; they are not taken from the command line):
+Re-running the installer upgrades/repairs in place: services are
+stopped, program files replaced, and existing data, config, secrets,
+admin account and ports are kept. Stale `ADMIN_EMAIL`/`ADMIN_PASSWORD`
+seed lines from an older installer are removed from the config.
+
+Silent install needs no credentials:
 
 ```powershell
-$env:EYEOFHORUS_ADMIN_EMAIL = 'admin@example.com'
-$env:EYEOFHORUS_ADMIN_PASSWORD = '<at least 12 characters>'
 .\eyeofhorus-0.13.0-windows-x64-setup.exe /S
 ```
+
+After a silent first install, open <http://localhost:3000> and complete
+the first-run setup immediately (same first-opener warning as above).
 
 ## Layout
 
@@ -71,10 +78,27 @@ $env:EYEOFHORUS_ADMIN_PASSWORD = '<at least 12 characters>'
 ## Control
 
 ```powershell
+# Same commands as the Linux/macOS eyeofhorusctl where feasible
+# (start/stop/backup/restore/upgrade need an elevated PowerShell):
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' status
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' health
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' restart
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' logs app 50
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' backup
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' restore <backup.zip> -Yes
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' upgrade <new-setup.exe>
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' doctor
+& 'C:\Program Files\Eyeofhorus\scripts\eyeofhorusctl.ps1' version
+# Or directly:
 Get-Service Eyeofhorus, EyeofhorusPostgres
 Restart-Service Eyeofhorus
 Get-Content C:\ProgramData\Eyeofhorus\logs\app.log -Tail 50
 ```
+
+`status` also reports whether first-run setup is still required.
+Backup/restore are cold snapshots (`.zip` with manifest + config +
+PostgreSQL cluster; contain secrets, ACL-restricted) that stop the
+services and restart them if they were running.
 
 Both services auto-start on boot; the app service depends on the
 PostgreSQL service and restarts on failure.
@@ -106,4 +130,6 @@ every remaining native module is a Windows x64 PE binary, and produces
 Binaries are never committed to git.
 
 Note: the installer is unsigned, so Windows SmartScreen will warn on
-first run ("More info" → "Run anyway") until it is code-signed.
+first run ("More info" → "Run anyway") until it is code-signed. It is
+built and contents-inspected on Linux and has **not yet been run on a
+real Windows machine**.
