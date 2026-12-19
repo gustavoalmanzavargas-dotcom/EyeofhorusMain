@@ -5631,9 +5631,11 @@ Return strictly a valid JSON object representing the HSC mapping.`;
       if (req.path.endsWith('.map')) return res.status(404).json({ error: 'Not found' });
       return next();
     });
-    app.use(express.static(distPath, { index: false }));
+    // dotfiles:'allow' -- the install prefix may live under a dot-directory
+    // (e.g. ~/.local/share/eyeofhorus); send's default would 404 the UI.
+    app.use(express.static(distPath, { index: false, dotfiles: 'allow' }));
     app.get('*all', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      res.sendFile(path.join(distPath, 'index.html'), { dotfiles: 'allow' });
     });
   }
 
