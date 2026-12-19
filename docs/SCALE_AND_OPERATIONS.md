@@ -98,6 +98,24 @@ until the server restarts and reloads from the restored database.
 Verified live at 6,619 document rows: backup 709,046 bytes, restore-test
 PASS, mutation refused post-restore, marker present after restart.
 
+Phase 11 drill automation: every completed backup is restore-drilled
+immediately (`autoDrillOnBackup`, default on) and the latest complete
+backup is re-drilled on `drillIntervalHours` (default weekly;
+`GET /api/backup/drills`, drill summary on `GET /api/backup/status`).
+A drill is no longer decrypt-only: the payload is validated
+(format/version/columns/primary keys/JSON/duplicate emails, no-enabled-
+admin warning) and actually inserted into a throwaway scratch SQLite
+database with the real keys and read back (`mode: scratch-db`; if the
+native SQLite driver is unavailable on the platform it reports
+`validation-only` explicitly). `POST /api/backup/backups/:id/restore-test`
+runs the same drill manually. Disaster recovery on a fresh console:
+`POST /api/backup/import` (admin, raw `.eohbk` body) decrypts,
+validates and drills a downloaded backup before registering it —
+wrong key/corrupt/duplicate files register nothing. A real restore
+first takes a pre-restore safety backup of the current database and
+carries its record into the restored database, so a wrong restore is
+undoable after restart (`skipSafetyBackup:true` overrides explicitly).
+
 ## Upgrade path
 
 `scripts/upgrade-test.sh <old-build-dir> <new-build-dir>` boots the old

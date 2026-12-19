@@ -51,6 +51,23 @@ export function initNeural(c: NeuralContext) { ctx = c; }
 export const neuralEnabled = () => !/^(0|false|no)$/i.test(process.env.NEURAL_ENABLED || 'true');
 const autoRemediateEnabled = () => /^(1|true|yes)$/i.test(process.env.NEURAL_AUTO_REMEDIATE || '');
 const retrainAfter = () => Math.max(1, Number(process.env.NEURAL_RETRAIN_AFTER) || 25);
+
+/** Strict disposition/label parser (phase 11). Returns null for anything
+ *  ambiguous or unrecognized so callers refuse it instead of silently
+ *  training on a guessed label. Negative phrases are checked FIRST:
+ *  "not_malicious" / "false_positive" must never match the positive
+ *  "malicious"/"positive" substrings they contain, and "unconfirmed"
+ *  must not match "confirmed". */
+export function parseDispositionLabel(input: unknown): 0 | 1 | null {
+  if (input === 1 || input === '1' || input === true) return 1;
+  if (input === 0 || input === '0' || input === false) return 0;
+  if (typeof input !== 'string') return null;
+  const t = input.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!t) return null;
+  if (/^(false_positive|fp|benign|not_malicious|non_malicious|noise|dismissed|false|negative|allow|allowed|safe|clean)$/.test(t)) return 0;
+  if (/^(true_positive|tp|confirmed|malicious|escalate|escalated|true|positive|block|blocked|incident)$/.test(t)) return 1;
+  return null;
+}
 /** Real labeled samples per class at which the synthetic bootstrap seed is
  *  fully phased out (it scales down linearly before that). */
 export const bootstrapMinRealPerClass = () =>
@@ -102,7 +119,11 @@ interface NeuralState {
   history: ModelCard[];
   /** Analyst-labeled + imported training samples (features only). */
   samples: Array<{ id: string; kind: 'malware' | 'triage'; x: number[]; y: 0 | 1;
-                   source: string; at: string; ref?: string; note?: string }>;
+                   source: string; at: string; ref?: string; note?: string;
+                   by?: string;
+                   contributors?: Array<{ by: string; label: 0 | 1; at: string }>;
+                   quarantined?: boolean;
+                   conflict?: { at: string; labels: Array<{ by: string; label: 0 | 1 }> } | null }>;
   actions: any[];
   escalations: any[];
   feedbackSinceTrain: number;
@@ -348,16 +369,14 @@ export function harvestRealSamples() {
     source: string, ref: string, note = '') => {
     if (!x?.length || x.some((v) => !Number.isFinite(v))) return;
     const before = state.samples.length;
-    const r: any = addFeedback(kind, x, y, source, ref, note, { deferRetrain: true, silent: true });
+    let r: any;
+    try {
+      r = addFeedback(kind, x, y, source, ref, note, { deferRetrain: true, silent: true });
+    } catch { return; /* wrong-length measured vector: skip, never fabricate */ }
     if (state.samples.length > before) { added++; bySource[source] = (bySource[source] || 0) + 1; }
     else if (r.updated) updated++;
   };
-  const labelOf = (d: any): 0 | 1 | null => {
-    const t = String(d || '').toLowerCase();
-    if (/true.?positive|confirmed|malicious|escalat/.test(t)) return 1;
-    if (/false.?positive|benign|noise|not.?malicious/.test(t)) return 0;
-    return null;
-  };
+  const labelOf = (d: any): 0 | 1 | null => parseDispositionLabel(d);
   const iocHashes = knownBadHashSet();
   for (const a of ctx?.getAlerts() || []) {
     const y = labelOf(a.neuralFeedback?.disposition ?? a.disposition);
@@ -398,7 +417,7 @@ function trainClassifier(kind: 'malware' | 'triage',
   opts: { bootstrap?: BootstrapMode; force?: boolean } = {}): ModelCard {
   harvestRealSamples();
   const real: LabeledSample[] = state.samples
-    .filter((s) => s.kind === kind)
+    .filter((s) => s.kind === kind && !s.quarantined)
     .map((s) => ({ x: s.x, y: s.y, source: s.source, weight: 5 }));
   const realPerClass = {
     negative: real.filter((s) => s.y === 0).length,
@@ -625,7 +644,7 @@ export function driftReport() {
     let concept: any = { status: 'insufficient-data', postTrainingLabels: 0,
       note: 'Needs >=20 labels (both classes) recorded after the champion trained.' };
     if (card && model) {
-      const post = state.samples.filter((x) => x.kind === kind && x.at > card.trainedAt);
+      const post = state.samples.filter((x) => x.kind === kind && !x.quarantined && x.at > card.trainedAt);
       if (post.length >= 20 && post.some((x) => x.y === 1) && post.some((x) => x.y === 0)) {
         const m = computeMetrics(post.map((x) => x.y),
           post.map((x) => applyPlatt(card.calibration?.calibrator, predictMlp(model, x.x))),
@@ -788,8 +807,13 @@ export function datasetSummary() {
     const e = byKindSource[s.kind][s.source] ||= { total: 0, positive: 0, negative: 0 };
     e.total++; if (s.y === 1) e.positive++; else e.negative++;
   }
+  const quarantined = state.samples.filter((s) => s.quarantined);
   return {
     realSamples: state.samples.length, byKindSource,
+    quarantinedSamples: quarantined.length,
+    quarantinedNote: quarantined.length
+      ? 'Samples with conflicting analyst labels are quarantined: excluded from training until an admin resolves them (POST /api/neural/feedback/:id/resolve).'
+      : 'No conflicting-label samples are quarantined.',
     bootstrap: { policy: 'synthetic seed, separated by source=bootstrap-synthetic-seed; ' +
         'auto phase-out to zero, or removable immediately with bootstrap=off / NEURAL_BOOTSTRAP=off',
       phaseOutAtRealPerClass: bootstrapMinRealPerClass(),
@@ -1251,39 +1275,117 @@ export async function escalate(alert: any, decision: TriageDecision, extraContex
 }
 
 // --- Feedback loop ------------------------------------------------------------
+const ANALYST_SOURCES = ['analyst-feedback', 'analyst-disposition', 'case-disposition'];
+
 export function addFeedback(kind: 'malware' | 'triage', x: number[], y: 0 | 1,
   source: string, ref = '', note = '',
-  opts: { deferRetrain?: boolean; silent?: boolean } = {}) {
-  // Same source+ref re-submitted (e.g. harvest re-run, disposition changed):
-  // update the label in place instead of double-counting one ground truth.
-  if (ref) {
-    const existing = state.samples.find((s) => s.kind === kind && s.source === source && s.ref === ref);
-    if (existing) {
-      const changed = existing.y !== y;
-      existing.y = y; existing.x = x; existing.note = note; existing.at = nowIso();
-      if (changed && !opts.silent) logAction('feedback.updated', { kind, label: y, source, ref });
-      return { sample: existing, retrained: null, updated: changed };
-    }
-  }
-  const sample = { id: uid('sample'), kind, x, y, source, at: nowIso(), ref, note };
-  state.samples.push(sample);
-  if (state.samples.length > 20000) state.samples.splice(0, state.samples.length - 20000);
-  state.feedbackSinceTrain++;
-  if (!opts.silent) logAction('feedback.recorded', { kind, label: y, source, ref });
-  let retrained: ModelCard[] | null = null;
-  if (!opts.deferRetrain && state.feedbackSinceTrain >= retrainAfter()) {
-    retrained = [trainClassifier(kind)];
+  opts: { deferRetrain?: boolean; silent?: boolean; by?: string } = {}) {
+  const expected = kind === 'malware' ? FILE_FEATURES.length : EVENT_FEATURES.length;
+  if (!Array.isArray(x) || x.length !== expected || x.some((v) => !Number.isFinite(v)))
+    throw new Error(`feature vector for ${kind} must be ${expected} finite numbers`);
+  const by = String(opts.by || '').slice(0, 200);
+  const maybeRetrain = () => {
+    if (opts.deferRetrain || state.feedbackSinceTrain < retrainAfter()) return null;
+    const cards = [trainClassifier(kind)];
     state.feedbackSinceTrain = 0;
     logAction('model.auto-retrain', { kind, afterFeedback: retrainAfter() });
+    return cards;
+  };
+  // Same ground truth re-submitted: update in place instead of
+  // double-counting. Analyst feedback and the harvester's disposition
+  // copy of the SAME alert/case are one ground truth, not two samples.
+  if (ref) {
+    const existing = state.samples.find((s) => s.kind === kind && s.ref === ref &&
+      (s.source === source ||
+        (ANALYST_SOURCES.includes(s.source) && ANALYST_SOURCES.includes(source))));
+    if (existing) {
+      const contributors = existing.contributors?.length
+        ? existing.contributors
+        : [{ by: existing.by || existing.source, label: existing.y, at: existing.at }];
+      const mine = by ? contributors.find((c) => c.by === by) : undefined;
+      const othersDisagree = contributors.some((c) => c.by !== by && c.label !== y);
+      if (by) {
+        if (mine) { mine.label = y; mine.at = nowIso(); }
+        else contributors.push({ by, label: y, at: nowIso() });
+        existing.contributors = contributors.slice(-20);
+      }
+      const changed = existing.y !== y;
+      existing.x = x; existing.note = note || existing.note; existing.at = nowIso();
+      if (by) existing.by = by;
+      // A second analyst disagreeing does not silently flip the label:
+      // the sample is quarantined (excluded from training) until an
+      // admin resolves it. The original label is kept meanwhile.
+      if (by && othersDisagree && !existing.quarantined) {
+        existing.quarantined = true;
+        existing.conflict = { at: nowIso(),
+          labels: contributors.map((c) => ({ by: c.by, label: c.label })) };
+        state.feedbackSinceTrain++;
+        if (!opts.silent) logAction('feedback.conflict-quarantined',
+          { kind, source, ref, by, sampleId: existing.id });
+        return { sample: existing, retrained: maybeRetrain(), updated: true, quarantined: true };
+      }
+      if (!existing.quarantined) existing.y = y;
+      if (changed && !existing.quarantined) state.feedbackSinceTrain++;
+      if (changed && !opts.silent) logAction('feedback.updated', { kind, label: y, source, ref, by });
+      return { sample: existing, retrained: changed ? maybeRetrain() : null,
+        updated: changed, quarantined: !!existing.quarantined };
+    }
   }
-  return { sample, retrained };
+  const sample = { id: uid('sample'), kind, x, y, source, at: nowIso(), ref, note,
+    by: by || undefined,
+    contributors: by ? [{ by, label: y, at: nowIso() }] : undefined };
+  state.samples.push(sample);
+  if (state.samples.length > 20000) {
+    // Evict quarantined/harvested samples before analyst ground truth.
+    const rank = (s: any) => s.quarantined ? 0
+      : ANALYST_SOURCES.includes(s.source) ? 2 : 1;
+    const excess = state.samples.length - 20000;
+    const evict = new Set([...state.samples]
+      .sort((a, b) => rank(a) - rank(b) || a.at.localeCompare(b.at))
+      .slice(0, excess).map((s) => s.id));
+    state.samples = state.samples.filter((s) => !evict.has(s.id));
+  }
+  state.feedbackSinceTrain++;
+  if (!opts.silent) logAction('feedback.recorded', { kind, label: y, source, ref, by });
+  return { sample, retrained: maybeRetrain(), quarantined: false };
 }
 
-export function feedbackForAlert(alert: any, disposition: string, note = '') {
-  const y = /true|confirm|malicious|escalat/i.test(disposition) ? 1 : 0;
+export function feedbackForAlert(alert: any, disposition: string, note = '', by = '') {
+  const y = parseDispositionLabel(disposition);
+  if (y === null) return null;
   const { vector } = extractEventFeatures(alert, corpusContext());
-  return addFeedback('triage', vector, y as 0 | 1, 'analyst-feedback', alert.id,
-    note || disposition);
+  return addFeedback('triage', vector, y, 'analyst-feedback', alert.id,
+    note || disposition, { by });
+}
+
+/** Admin resolution of a quarantined conflicting-label sample. */
+export function resolveFeedbackConflict(sampleId: string, label: 0 | 1, by: string) {
+  const s = state.samples.find((x) => x.id === sampleId);
+  if (!s) return null;
+  s.y = label; s.quarantined = false; s.conflict = null; s.at = nowIso(); s.by = by;
+  s.contributors = [{ by, label, at: nowIso() }];
+  state.feedbackSinceTrain++;
+  logAction('feedback.conflict-resolved', { sampleId, kind: s.kind, label, by });
+  return s;
+}
+
+export function retractFeedback(sampleId: string, by: string) {
+  const i = state.samples.findIndex((x) => x.id === sampleId);
+  if (i < 0) return null;
+  const [removed] = state.samples.splice(i, 1);
+  state.feedbackSinceTrain++;
+  logAction('feedback.retracted', { sampleId, kind: removed.kind, source: removed.source, by });
+  return removed;
+}
+
+export function listFeedback(filter: { kind?: string; quarantined?: boolean; limit?: number } = {}) {
+  let list = [...state.samples].reverse();
+  if (filter.kind) list = list.filter((s) => s.kind === filter.kind);
+  if (filter.quarantined !== undefined)
+    list = list.filter((s) => !!s.quarantined === filter.quarantined);
+  const limit = Math.min(500, Math.max(1, filter.limit || 100));
+  return { total: list.length,
+    samples: list.slice(0, limit).map(({ x: _x, ...rest }) => rest) };
 }
 
 // --- Behavioral anomaly scan ----------------------------------------------------

@@ -2199,6 +2199,7 @@ async function startServer() {
           // Neural model lifecycle.
           ['/neural/train', '/neural/datasets/harvest', '/neural/datasets/import',
            '/neural/feedback'].includes(path) ||
+          /^\/neural\/feedback\/[^/]+\/resolve$/.test(path) ||
           /^\/neural\/models\/[^/]+\/rollback$/.test(path) ||
           // Master/update credential + fleet actions.
           /^\/master\/clients\/[^/]+\/agent-download$/.test(path) ||

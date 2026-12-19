@@ -39,7 +39,8 @@
     "test:direct-exceptions": "node scripts/direct-alert-exceptions-e2e.mjs",
     "test:first-run-setup": "node scripts/first-run-setup-e2e.mjs",
     "test:integrations-reliability": "node scripts/integrations-reliability-e2e.mjs",
-    "test:reporting": "node scripts/reporting-depth-e2e.mjs"
+    "test:reporting": "node scripts/reporting-depth-e2e.mjs",
+    "test:phase11-depth": "node scripts/phase11-depth-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

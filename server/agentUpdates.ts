@@ -99,7 +99,13 @@ export function updateDirectiveFor(agent: any) {
   }
   const current = String(agent?.version || '');
   let action: 'none' | 'apply' | 'rollback' = 'none';
+  // Health-gated updates (phase 11): never stack a new apply directive
+  // on an agent whose previous update is still pending confirmation.
+  // A rollback directive still goes through (it is the escape hatch).
+  const pendingConfirmation =
+    /pending-confirmation$/.test(String(agent?.updateStatus?.state || ''));
   if (cfg.rollbackVersion && current && compareVersions(current, cfg.rollbackVersion) > 0) action = 'rollback';
+  else if (pendingConfirmation) action = 'none';
   else if (cfg.targetVersion && current && compareVersions(current, cfg.targetVersion) < 0 &&
     inRolloutBucket(agent.id, cfg.targetVersion, cfg.rolloutPercent)) action = 'apply';
   return {
@@ -134,7 +140,11 @@ function scopedAgents(req: Request, ctx: AgentUpdatesContext): any[] {
 export function agentUpdateStatus(agent: any, cfg: UpdateConfig) {
   const current = String(agent.version || '');
   const target = cfg.rollbackVersion || cfg.targetVersion;
-  const compliance = !current ? 'unknown-version'
+  const pendingConfirmation =
+    /pending-confirmation$/.test(String(agent.updateStatus?.state || ''));
+  const compliance = pendingConfirmation ? 'update-pending-confirmation'
+    : agent.updateStatus?.state === 'auto-rolled-back' ? 'auto-rolled-back'
+    : !current ? 'unknown-version'
     : !target ? 'no-target-set'
     : compareVersions(current, target) === 0 ? 'compliant'
     : compareVersions(current, target) < 0
@@ -146,6 +156,7 @@ export function agentUpdateStatus(agent: any, cfg: UpdateConfig) {
     version: current || null, targetVersion: target, compliance,
     lastSeen: agent.lastSeen || null,
     update: agent.updateStatus || null,
+    updateHistory: Array.isArray(agent.updateHistory) ? agent.updateHistory : [],
   };
 }
 
@@ -280,8 +291,15 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
       detail: cleanStr(b.detail, 500),
       at: nowIso(),
     };
-    if (b.state === 'applied' && b.toVersion) agent.version = String(b.toVersion);
-    if (b.state === 'rolled-back' && b.toVersion) agent.version = String(b.toVersion);
+    // Health-gated (phase 11): 'applied-pending-confirmation' /
+    // 'rollback-pending-confirmation' deliberately do NOT move the
+    // agent's recorded version. Only a confirmed applied / rolled-back
+    // / auto-rolled-back report from the new build does.
+    if (['applied', 'rolled-back', 'auto-rolled-back'].includes(b.state) && b.toVersion)
+      agent.version = String(b.toVersion).slice(0, 50);
+    if (!Array.isArray(agent.updateHistory)) agent.updateHistory = [];
+    agent.updateHistory.unshift(agent.updateStatus);
+    if (agent.updateHistory.length > 20) agent.updateHistory.length = 20;
     agent.lastSeen = nowIso();
     await ctx.saveState();
     res.json({ success: true, updateStatus: agent.updateStatus });

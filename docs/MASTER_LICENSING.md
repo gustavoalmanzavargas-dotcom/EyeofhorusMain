@@ -110,6 +110,22 @@ connection is ready on both sides:
   report to `POST /api/agents/:id/update-report`, and restart. Bad
   signature/hash = refused + reported, never applied. CLI:
   `eyeofhorus-agent check-update [--apply]`, `rollback-update`.
+- Health-gated apply/rollback (phase 11): the swap is atomic, the
+  artifact is size-capped (32 MB, streamed) and its embedded
+  `AGENT_VERSION` must match the manifest (mis-published artifacts are
+  refused), and the backed-up build is hash-recorded. An update reports
+  `applied-pending-confirmation` — the console does **not** move the
+  agent's recorded version — until a daemon on the new build enrolls
+  and heartbeats, which reports `applied` (same for rollback). A
+  top-of-file boot shim counts boots of an unconfirmed build; past the
+  budget (`EOH_UPDATE_MAX_BOOT_ATTEMPTS`, default 3) it restores the
+  previous build, preserves the failed build under
+  `updates/failed-<version>/`, restarts, and reports
+  `auto-rolled-back`. Per-agent `updateHistory` (last 20) is on
+  `GET /api/agent-updates/status`; compliance shows
+  `update-pending-confirmation` / `auto-rolled-back`. Limit: a build
+  that crashes inside Node module loading itself (before the shim)
+  still needs the service manager/watchdog to resurrect it.
 
 Manifest format the separate update server must serve:
 
