@@ -46,10 +46,25 @@ export interface StateSnapshot {
   kv: Record<string, any>;
 }
 
+/** Phase 16 incremental persist: only the named collections/KV keys are
+ *  diffed and written; every other collection's diff baseline is retained
+ *  untouched. `upserts` writes individual records (by id) without
+ *  scanning their collection at all -- e.g. an alert whose delivery
+ *  receipts landed after its ingest write-through. A pending full
+ *  snapshot subsumes pending partial work (it references the same live
+ *  records), so the two coalesce safely in one queue. */
+export interface PartialSnapshot {
+  collections?: Record<string, any[]>;
+  kv?: Record<string, any>;
+  upserts?: Array<{ collection: string; record: any }>;
+}
+
 const INSERT_CHUNK = 200; // stays well under SQL Server's parameter limit
 
 let writeQueue: Promise<void> = Promise.resolve();
 let pendingSnapshot: StateSnapshot | null = null;
+let pendingPartial: Required<Pick<PartialSnapshot, 'collections' | 'kv'>> | null = null;
+let pendingUpserts = new Map<string, { collection: string; record: any }>();
 
 // Persist-queue metrics (phase 4D): real counters for /api/metrics.
 // Phase 8C adds a last-write breakdown (collections diff+rows vs KV vs
@@ -58,11 +73,13 @@ let pendingSnapshot: StateSnapshot | null = null;
 // in /api/metrics instead of only as ingest latency.
 const persistMetrics = {
   snapshotsQueued: 0, writesCompleted: 0, writesCoalesced: 0,
+  fullWrites: 0, partialWrites: 0, recordUpserts: 0,
   writeErrors: 0, lastWriteMs: 0, maxWriteMs: 0, totalWriteMs: 0,
   queueDepth: 0, maxQueueDepth: 0, lastWriteAt: null as string | null,
   lastWriteBreakdown: null as null | {
     collectionsMs: number; kvMs: number; commitMs: number;
     rowsWritten: number; rowsDeleted: number; kvKeysWritten: number;
+    scope: 'full' | 'partial'; collectionsScanned: number;
   },
 };
 export function getPersistMetrics() {
@@ -71,6 +88,7 @@ export function getPersistMetrics() {
     avgWriteMs: persistMetrics.writesCompleted
       ? Math.round((persistMetrics.totalWriteMs / persistMetrics.writesCompleted) * 10) / 10 : 0,
     pendingSnapshot: pendingSnapshot !== null,
+    pendingPartial: pendingPartial !== null || pendingUpserts.size > 0,
   };
 }
 
@@ -253,12 +271,29 @@ const APPEND_ONLY = new Set([
   // Neural action/escalation records: created complete, only prepended
   // (unshift) with tail truncation at their caps. See engine.ts.
   'neuralActions', 'neuralEscalations',
+  // Neural drift observations: created complete, only appended (push)
+  // with head truncation at the 1,000-observation rolling cap
+  // (recordDrift). Before phase 16 these fell through to the full diff
+  // on every persist once the window filled -- 1,000 records re-checked
+  // per escalating alert. The rolling mode below handles them.
+  'neuralDriftMalware', 'neuralDriftTriage',
 ]);
 
 /** Forget what this process last wrote (e.g. after a backup restore
  *  replaced the database). The next persist is a full write. */
+let baselineIsFull = false;
+/** True once a full snapshot has been durably written in this process.
+ *  Incremental (partial) persists are only sound on top of that: without
+ *  it, a partial write would have to full-rewrite its collections and
+ *  could not retain baselines it never saw. Callers fall back to a full
+ *  persist until this is true (e.g. first mutation after a restart). */
+export function hasPersistBaseline(): boolean { return baselineIsFull; }
+
 export function invalidatePersistBaseline(): void {
   baseline = null;
+  baselineIsFull = false;
+  pendingPartial = null;
+  pendingUpserts.clear();
 }
 
 // After a backup restore, the database holds the restored snapshot while
@@ -271,6 +306,9 @@ let restorePendingRestart = false;
 export function markRestorePendingRestart(): void {
   restorePendingRestart = true;
   baseline = null;
+  baselineIsFull = false;
+  pendingPartial = null;
+  pendingUpserts.clear();
 }
 export function isRestorePendingRestart(): boolean {
   return restorePendingRestart;
@@ -285,16 +323,22 @@ function rowId(record: any, index: number, seen: Set<string>): string {
   return id;
 }
 
-async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
+async function writeSnapshot(snapshot: StateSnapshot,
+    opts: { partial?: boolean;
+            upserts?: Array<{ collection: string; record: any }> } = {}): Promise<void> {
   const db = getDb();
   const now = new Date().toISOString();
-  const nextBaseline: NonNullable<typeof baseline> = {
-    collections: new Map(),
-    kv: new Map(),
-  };
+  // Partial writes retain every unscanned collection/KV baseline as-is;
+  // only the named entries are replaced below. Dropping them here would
+  // make the next full persist full-rewrite those collections.
+  const nextBaseline: NonNullable<typeof baseline> = opts.partial && baseline
+    ? { collections: new Map(baseline.collections), kv: new Map(baseline.kv) }
+    : { collections: new Map(), kv: new Map() };
 
   const breakdown = { collectionsMs: 0, kvMs: 0, commitMs: 0,
-    rowsWritten: 0, rowsDeleted: 0, kvKeysWritten: 0 };
+    rowsWritten: 0, rowsDeleted: 0, kvKeysWritten: 0,
+    scope: (opts.partial ? 'partial' : 'full') as 'full' | 'partial',
+    collectionsScanned: Object.keys(snapshot.collections).length };
   // Fast paths reuse the previous baseline collection object and stage
   // their mutation here; deltas apply only after the transaction
   // commits, so a failed write leaves the baseline exactly as it was.
@@ -315,8 +359,9 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
 
       // Append/prepend fast path for immutable-record collections.
       if (prev && APPEND_ONLY.has(collection) && prev.arrayRef === list && prev.length > 0) {
-        let mode: 'prepend' | 'append' | 'same' | null = null;
+        let mode: 'prepend' | 'append' | 'same' | 'rolling' | null = null;
         let k = 0;
+        let droppedHead = 0;
         if (list.length === prev.length && list[0] === prev.head && list[list.length - 1] === prev.tail) {
           mode = 'same';
         } else if (list.length > prev.length && list.length - prev.length <= 1000 &&
@@ -331,17 +376,39 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
           const at = list.slice(0, 1001).indexOf(prev.head);
           if (at > 0) { mode = 'prepend'; k = at; }
         }
+        if (!mode && prev.refs.length === prev.length) {
+          // Rolling window (phase 16): appends at the tail with head
+          // truncation at a cap (neural drift observations). The old
+          // tail's position splits overlap from new records; the
+          // overlap must be the identical records in order, verified
+          // by reference scan, or this falls through to the full diff.
+          const at = list.indexOf(prev.tail);
+          const newK = at >= 0 ? list.length - at - 1 : -1;
+          const drop = at >= 0 ? prev.length - at - 1 : -1;
+          if (at >= 0 && newK >= 0 && newK <= 1000 && drop > 0 &&
+              list[0] === prev.refs[drop]) {
+            let overlapOk = true;
+            for (let i = 0; i <= at; i++)
+              if (list[i] !== prev.refs[drop + i]) { overlapOk = false; break; }
+            if (overlapOk) { mode = 'rolling'; k = newK; droppedHead = drop; }
+          }
+        }
         const headCached = prev.head && typeof prev.head === 'object'
           ? jsonCache.get(prev.head) : undefined;
         if (mode && (!headCached || sigMatches(prev.head, headCached.sig))) {
           const dropped = mode === 'prepend'
-            ? Math.max(0, prev.length - (list.length - k)) : 0;
-          const droppedIds = dropped ? prev.ids.slice(-dropped) : [];
+            ? Math.max(0, prev.length - (list.length - k))
+            : mode === 'rolling' ? droppedHead : 0;
+          const droppedIds = dropped
+            ? (mode === 'rolling' ? prev.ids.slice(0, dropped)
+              : prev.ids.slice(-dropped)) : [];
           const newRecords = mode === 'prepend' ? list.slice(0, k)
-            : mode === 'append' ? list.slice(prev.length) : [];
+            : mode === 'append' ? list.slice(prev.length)
+            : mode === 'rolling' ? list.slice(list.length - k) : [];
           const headSort = prev.rows.get(prev.ids[0])?.sort ?? 0;
           const tailSort = prev.rows.get(prev.ids[prev.ids.length - 1])?.sort ?? 0;
           const seenNew = new Set<string>(prev.ids);
+          for (const id of droppedIds) seenNew.delete(id);
           const insertRows = newRecords.map((record: any, idx: number) => {
             const { fp, json } = recordJson(record);
             const id = rowId(record, idx, seenNew);
@@ -373,6 +440,11 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
               prev.ids.unshift(...insertRows.map((r) => r.id));
               if (dropped) { prev.refs.length -= dropped; prev.ids.length -= dropped; }
             } else if (mode === 'append') {
+              prev.refs.push(...newRecords);
+              prev.ids.push(...insertRows.map((r) => r.id));
+            } else if (mode === 'rolling') {
+              prev.refs.splice(0, dropped);
+              prev.ids.splice(0, dropped);
               prev.refs.push(...newRecords);
               prev.ids.push(...insertRows.map((r) => r.id));
             }
@@ -585,6 +657,72 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
       rows.forEach((r, idx) => nextRows.set(r.id, { fp: r.fp, sort: sorts[idx] }));
     }
 
+    // Record-level upserts (phase 16): write named records by id
+    // without scanning their collection. A collection already diffed
+    // in this snapshot captured the record's current state, so its
+    // upserts are skipped. Records with no baseline collection are
+    // skipped too -- the caller's next full persist writes them.
+    // New records are assumed newest-first (prepend collections) and
+    // take sorts ahead of the current head, in caller order.
+    const upsertList = (opts.upserts || []).filter((u) =>
+      u.record && u.record.id !== undefined && u.record.id !== null &&
+      !(u.collection in snapshot.collections));
+    if (upsertList.length) {
+      const newTotals = new Map<string, number>();
+      for (const u of upsertList) {
+        const coll = nextBaseline.collections.get(u.collection);
+        if (coll && !coll.rows.has(String(u.record.id)))
+          newTotals.set(u.collection, (newTotals.get(u.collection) || 0) + 1);
+      }
+      const newSeen = new Map<string, number>();
+      const newByCollection = new Map<string, any[]>();
+      for (const u of upsertList) {
+        const coll = nextBaseline.collections.get(u.collection);
+        if (!coll) continue;
+        const id = String(u.record.id);
+        const existing = coll.rows.get(id);
+        const { fp, json } = recordJson(u.record);
+        let sort: number;
+        if (existing) {
+          sort = existing.sort;
+          if (existing.fp === fp) continue; // already durably current
+        } else {
+          const headSort = coll.ids.length
+            ? coll.rows.get(coll.ids[0])?.sort ?? 0 : 0;
+          const idx = newSeen.get(u.collection) || 0;
+          newSeen.set(u.collection, idx + 1);
+          sort = headSort - ((newTotals.get(u.collection) || 1) - idx);
+        }
+        await trx('documents').where({ collection: u.collection, id }).delete();
+        await trx('documents').insert({ collection: u.collection, id,
+          data: json, sort_order: sort, updated_at: now });
+        breakdown.rowsWritten++;
+        persistMetrics.recordUpserts++;
+        const record = u.record;
+        if (!existing) {
+          const arr = newByCollection.get(u.collection) || [];
+          arr.push(record); newByCollection.set(u.collection, arr);
+        }
+        baselineDeltas.push(() => {
+          coll.rows.set(id, { fp, sort });
+          if (existing) {
+            const at = coll.ids.indexOf(id);
+            if (at >= 0 && coll.refs[at] !== record) coll.refs[at] = record;
+          }
+        });
+      }
+      for (const [collection, records] of newByCollection) {
+        const coll = nextBaseline.collections.get(collection)!;
+        baselineDeltas.push(() => {
+          coll.refs.unshift(...records);
+          coll.ids.unshift(...records.map((r) => String(r.id)));
+          coll.length += records.length;
+          coll.head = records[0] ?? coll.head;
+          if (!coll.tail) coll.tail = records[records.length - 1] ?? null;
+        });
+      }
+    }
+
     breakdown.collectionsMs = Math.round((performance.now() - tMark) * 10) / 10;
     tMark = performance.now();
     for (const [key, value] of Object.entries(snapshot.kv)) {
@@ -606,6 +744,8 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
   // deltas mutate the reused prev collection objects now, and only now.
   for (const apply of baselineDeltas) apply();
   baseline = nextBaseline;
+  if (!opts.partial) baselineIsFull = true;
+  if (opts.partial) persistMetrics.partialWrites++; else persistMetrics.fullWrites++;
 }
 
 /**
@@ -613,25 +753,34 @@ async function writeSnapshot(snapshot: StateSnapshot): Promise<void> {
  * newer coalesced) snapshot is durably stored. Errors are logged, not
  * thrown into request handling, but the returned promise still resolves so
  * callers awaiting durability are never hung.
+ *
+ * Full and partial writes share one queue and coalesce: each queue step
+ * drains whatever is pending at its turn. A pending full snapshot
+ * subsumes pending partial collections/KV/upserts (the full snapshot
+ * references the same live records, so their current state is what gets
+ * diffed); pending partials merge per collection/KV key and per record
+ * id, latest wins. A burst of escalations therefore costs one merged
+ * incremental write, not one full-state diff per alert (phase 16).
  */
-export function persistState(snapshot: StateSnapshot): Promise<void> {
-  if (restorePendingRestart) {
-    console.warn('[Eyeofhorus] Persist skipped: backup restore pending restart.');
-    return Promise.resolve();
-  }
-  if (pendingSnapshot) persistMetrics.writesCoalesced++;
-  pendingSnapshot = snapshot;
+function enqueuePersist(): Promise<void> {
   persistMetrics.snapshotsQueued++;
   persistMetrics.queueDepth++;
   persistMetrics.maxQueueDepth = Math.max(persistMetrics.maxQueueDepth, persistMetrics.queueDepth);
   writeQueue = writeQueue.then(async () => {
     persistMetrics.queueDepth = Math.max(0, persistMetrics.queueDepth - 1);
-    const toWrite = pendingSnapshot;
+    const full = pendingSnapshot;
+    const partial = pendingPartial;
+    const upserts = [...pendingUpserts.values()];
     pendingSnapshot = null;
-    if (!toWrite) return;
+    pendingPartial = null;
+    pendingUpserts.clear();
+    if (!full && !partial && !upserts.length) return;
     const t0 = Date.now();
     try {
-      await writeSnapshot(toWrite);
+      if (full) await writeSnapshot(full);
+      else await writeSnapshot(
+        { collections: partial?.collections || {}, kv: partial?.kv || {} },
+        { partial: true, upserts });
       const ms = Date.now() - t0;
       persistMetrics.writesCompleted++;
       persistMetrics.lastWriteMs = ms;
@@ -646,6 +795,38 @@ export function persistState(snapshot: StateSnapshot): Promise<void> {
     }
   });
   return writeQueue;
+}
+
+export function persistState(snapshot: StateSnapshot): Promise<void> {
+  if (restorePendingRestart) {
+    console.warn('[Eyeofhorus] Persist skipped: backup restore pending restart.');
+    return Promise.resolve();
+  }
+  if (pendingSnapshot || pendingPartial || pendingUpserts.size)
+    persistMetrics.writesCoalesced++;
+  pendingSnapshot = snapshot;
+  return enqueuePersist();
+}
+
+/** Queue an incremental write of only the named collections/KV keys
+ *  and/or individual records. Same durability/coalescing contract as
+ *  persistState; see PartialSnapshot. Callers must only name state
+ *  they actually mutated -- anything else waits for the next full
+ *  persist, exactly as it would behind the coalesced scheduled save. */
+export function persistPartialState(partial: PartialSnapshot): Promise<void> {
+  if (restorePendingRestart) {
+    console.warn('[Eyeofhorus] Persist skipped: backup restore pending restart.');
+    return Promise.resolve();
+  }
+  if (pendingSnapshot || pendingPartial || pendingUpserts.size)
+    persistMetrics.writesCoalesced++;
+  pendingPartial ||= { collections: {}, kv: {} };
+  Object.assign(pendingPartial.collections, partial.collections || {});
+  Object.assign(pendingPartial.kv, partial.kv || {});
+  for (const u of partial.upserts || [])
+    if (u.record && u.record.id !== undefined && u.record.id !== null)
+      pendingUpserts.set(`${u.collection}:${u.record.id}`, u);
+  return enqueuePersist();
 }
 
 /** Load the stored snapshot, or null when the database has no state yet. */

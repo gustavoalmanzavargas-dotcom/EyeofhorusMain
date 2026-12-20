@@ -105,6 +105,9 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   }));
   // Plain-language explanation + counterfactual for one record or file.
   app.post('/api/neural/explain', (req: any, res: any) => {
+    // Scoring mutates drift/counters only; persist coalesced
+    // incrementally instead of write-through full-state (phase 16).
+    ctx.scheduleNeuralSave?.();
     if (req.body?.kind === 'malware' || req.body?.contentBase64 || req.body?.content) {
       const buf = decodeFile(req.body || {});
       if (!buf) return res.status(400).json({ error: 'contentBase64 or content is required for file explanation' });
@@ -161,6 +164,7 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   app.post('/api/neural/score/event', (req: any, res: any) => {
     const decision = scoreEvent(req.body?.event || req.body || {});
     logAction('score.event', { severity: decision.severity, action: decision.action, by: req.auth?.email || req.auth?.apiKeyName || '' });
+    ctx.scheduleNeuralSave?.();
     res.json(decision);
   });
 
@@ -169,13 +173,16 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
     if (!buf) return res.status(400).json({ error: `contentBase64 (max ${MAX_FILE_BYTES} bytes) or content is required` });
     const verdict = scoreFile(buf, String(req.body?.filename || ''));
     logAction('score.file', { sha256: verdict.sha256, verdict: verdict.verdict, severity: verdict.severity });
+    ctx.scheduleNeuralSave?.();
     res.json(verdict);
   });
 
   app.post('/api/neural/score/batch', (req: any, res: any) => {
     const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : null;
     if (!items) return res.status(400).json({ error: 'items[] is required (max 500)' });
-    res.json({ results: items.map((item: any) => scoreEvent(item)) });
+    const results = items.map((item: any) => scoreEvent(item));
+    ctx.scheduleNeuralSave?.();
+    res.json({ results });
   });
 
   // --- Uniform white-noise triage (alerts, tickets, any Nova app) ----------
@@ -211,7 +218,12 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
 
   app.post('/api/neural/triage', async (req: any, res: any) => {
     const record = req.body?.record || req.body?.ticket || req.body?.event || req.body || {};
-    res.json(await triageOne(req, record));
+    const result = await triageOne(req, record);
+    // Durable before responding (as under write-through), but only the
+    // neural collections/KV are diffed -- not the whole state per
+    // escalating alert (phase 16).
+    await ctx.saveNeuralIncremental?.();
+    res.json(result);
   });
 
   app.post('/api/neural/triage/batch', async (req: any, res: any) => {
@@ -225,6 +237,9 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
       autoHandled: results.filter((r) => r.action === 'auto-handle').length,
       escalated: results.filter((r) => r.action === 'escalate').length,
     };
+    // One incremental persist for the whole batch, however many items
+    // escalated (phase 16).
+    await ctx.saveNeuralIncremental?.();
     res.json({ summary, results });
   });
 

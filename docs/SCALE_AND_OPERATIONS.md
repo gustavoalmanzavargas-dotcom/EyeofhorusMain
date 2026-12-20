@@ -66,6 +66,31 @@ errors in both runs.
    counts are maintained incrementally with exact rebuild fallback.
    `/api/metrics` persist queue now reports a last-write breakdown
    (collections/KV/commit ms, rows written/deleted, KV keys written).
+5. **Per-escalation full-state diff** (phase 16): even diffed, a full
+   persist signature-scans every stored alert/case record, so each
+   escalating alert paid O(stored state) — measured ~33 ms of
+   collections diff (writing ~1 row) at 5,000 alerts/events, plus a
+   duplicate handler save and the audit trail's coalesced full save.
+   The hot paths now persist **incrementally**: REST ingest and neural
+   triage await a partial persist of exactly what they mutated
+   (append-only event/action/escalation/drift collections, record-level
+   upserts for created/deduped alerts and auto-cases, neural/ingestion
+   KV), escalation/dispatch completions batch through a 250 ms
+   coalescing window (early flush at 50 pending alerts; delivery
+   receipts upsert onto the alert by id), scoring coalesces the same
+   way, and the audit trail's post-response save diffs only the audit
+   log + chain anchor. Full and partial writes share one queue and
+   coalesce (a pending full snapshot subsumes pending partial work);
+   partial writes retain the diff baseline for unscanned collections,
+   so the next full persist stays row-sized. Until a full persist has
+   established the baseline in a process (first mutation after a
+   restart) and after a retention prune (deletions are not
+   incremental), incremental saves fall back to a full persist.
+   Measured on SQLite at 5,000 stored alerts/events: single escalating
+   ingest p50 43 ms → 8 ms, neural triage p50 42 ms → 6 ms, with zero
+   full-state writes across bursts of either. `/api/metrics` reports
+   `fullWrites`/`partialWrites`/`recordUpserts` and each write's
+   `scope`/`collectionsScanned` so a regression is visible.
 
 ### Honest scale limits
 
