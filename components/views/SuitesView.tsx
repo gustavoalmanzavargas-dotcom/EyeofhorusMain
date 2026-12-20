@@ -48,6 +48,7 @@ export const SuitesView: React.FC = () => {
   const [billing, setBilling] = useState<any>(null);
   const [invoices, setInvoices] = useState<any[]>([]);
   const [federation, setFederation] = useState<any>(null);
+  const [haStatus, setHaStatus] = useState<any>(null);
   const [auditFwd, setAuditFwd] = useState<any>(null);
 
   const refresh = useCallback(async () => {
@@ -69,8 +70,9 @@ export const SuitesView: React.FC = () => {
         setBilling(await call('/api/billing/status'));
         setInvoices(await call('/api/billing/invoices'));
         setFederation(await call('/api/federation/dashboard?cached=1'));
+        setHaStatus(await call('/api/platform/ha-status'));
         setAuditFwd(await call('/api/audit-log/forwarding'));
-      } catch { setBilling(null); setInvoices([]); setFederation(null); setAuditFwd(null); }
+      } catch { setBilling(null); setInvoices([]); setFederation(null); setHaStatus(null); setAuditFwd(null); }
       // Pentest is Enterprise-only; a Business suite gets an honest 403.
       try {
         setPentest(await call('/api/pentest/status'));
@@ -518,7 +520,25 @@ export const SuitesView: React.FC = () => {
                     {t('Agents:')} <b>{federation.totals.agentsActive}/{federation.totals.agentsTotal}</b> ·
                     {t('Open alerts:')} <b>{federation.totals.alertsOpen}</b>
                     {federation.totals.partial && <span className="text-amber-600 font-bold"> · {t('PARTIAL (a child is unreachable)')}</span>}</div>
+                  {(federation.children || []).map((c: any) => (
+                    <div key={c.id} className="text-xs">
+                      {c.name}: <b>{c.health?.effectiveState || 'unknown'}</b>
+                      {c.activeConflicts > 0 && <span className="text-amber-600 font-bold"> · {c.activeConflicts} {t('sync conflict(s)')}</span>}
+                      {c.stale && <span className="text-slate-500"> · {t('last summary stale')}</span>}
+                    </div>
+                  ))}
                   <div className="text-xs text-slate-500">{federation.note}</div>
+                </div>
+              )}
+              {haStatus?.readiness && (
+                <div className="text-sm border border-slate-200 dark:border-gray-800 rounded-xl p-3 space-y-1">
+                  <div className="font-bold">{t('Failover readiness')}</div>
+                  <div>{t('Verdict:')} <b>{haStatus.readiness.verdict}</b>
+                    {' · '}{t('Automatic failover:')} <b>{t('not built in (external manager required)')}</b></div>
+                  <div className="text-xs text-slate-500">{haStatus.readiness.verdictDetail}</div>
+                  {(haStatus.readiness.blockers || []).map((b: any) => (
+                    <div key={b.id} className="text-xs text-red-600">{b.label}: {b.remediation}</div>
+                  ))}
                 </div>
               )}
               {auditFwd && (

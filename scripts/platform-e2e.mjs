@@ -204,16 +204,32 @@ try {
   check('dashboard aggregates master+child, not partial',
     dash.json.totals.instancesReporting === 2 && dash.json.totals.partial === false &&
     dash.json.totals.monthlyTotalUsd === 4500, JSON.stringify(dash.json.totals));
-  // Wrong-secret child -> unreachable -> partial totals.
-  const badChild = await req(MASTER, 'POST', '/api/federation/children', mTok,
+  // Phase 16C: registering the same peer twice would double-count totals.
+  const dupPeer = await req(MASTER, 'POST', '/api/federation/children', mTok,
     { name: 'Bad Child', childId: 'child-2', baseUrl: `http://127.0.0.1:${CHILD}`,
       secret: 'wrong-secret-wrong-secret-012345', allowInsecureHttp: true });
-  check('wrong-secret child poll fails honestly',
-    badChild.status === 201 && badChild.json.poll.ok === false, JSON.stringify(badChild.json).slice(0, 300));
+  check('duplicate peer registration refused (no double-count)',
+    dupPeer.status === 409 && dupPeer.json.conflict === 'duplicate_peer',
+    JSON.stringify(dupPeer.json).slice(0, 300));
+  // Wrong secret (via PATCH) -> peer answers but rejects auth: degraded
+  // (reachable, not syncing), not unreachable; totals partial.
+  const wrongSecret = await req(MASTER, 'PATCH',
+    `/api/federation/children/${reg.json.child.id}`, mTok,
+    { secret: 'wrong-secret-wrong-secret-012345' });
+  check('wrong-secret poll fails honestly as auth_rejected',
+    wrongSecret.json.poll.ok === false &&
+    wrongSecret.json.poll.conflicts[0]?.type === 'auth_rejected',
+    JSON.stringify(wrongSecret.json).slice(0, 300));
   const dash2 = await req(MASTER, 'GET', '/api/federation/dashboard', mTok);
-  check('dashboard partial with unreachable child',
-    dash2.json.totals.partial === true && dash2.json.totals.childrenUnreachable === 1);
-  await req(MASTER, 'DELETE', `/api/federation/children/${badChild.json.child.id}`, mTok);
+  check('dashboard partial with degraded wrong-secret child',
+    dash2.json.totals.partial === true && dash2.json.totals.childrenDegraded === 1 &&
+    dash2.json.totals.childrenUnreachable === 0,
+    JSON.stringify(dash2.json.totals));
+  const fixedSecret = await req(MASTER, 'PATCH',
+    `/api/federation/children/${reg.json.child.id}`, mTok, { secret });
+  check('PATCH correct secret recovers child to healthy',
+    fixedSecret.json.poll.ok === true &&
+    fixedSecret.json.child.health.effectiveState === 'healthy');
 
   // Audit export + forwarding.
   const cef = await req(MASTER, 'GET', '/api/audit-log/export?format=cef&limit=50', mTok);
@@ -261,6 +277,11 @@ try {
   const ha = await req(MASTER, 'GET', '/api/platform/ha-status', mTok);
   check('HA status honest (no replica)',
     ha.json.replica.configured === false && ha.json.guidance.length >= 4);
+  check('HA readiness verdict not_ready, no automatic failover claimed',
+    ha.json.readiness.verdict === 'not_ready' &&
+    ha.json.readiness.automaticFailover === false &&
+    ha.json.readiness.blockers.length >= 1,
+    JSON.stringify(ha.json.readiness).slice(0, 300));
   const haProbe = await req(MASTER, 'GET', '/api/platform/ha-status?probe=1', mTok);
   check('HA probe without replica honest error', haProbe.json.probe.ok === false);
 

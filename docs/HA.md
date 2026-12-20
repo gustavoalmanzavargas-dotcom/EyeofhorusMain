@@ -15,6 +15,22 @@ not by itself make a deployment highly available.
   PostgreSQL replica and reports `pg_is_in_recovery()` and replay lag in
   seconds. Writes always go to the primary; the replica is for reporting /
   backup reads and failover readiness.
+- **Failover-readiness verdict** (phase 16C): `ha-status` also returns
+  `readiness` — an evidence-based assessment (`not_ready` /
+  `partially_ready` / `ready_for_manual_failover`) built only from what
+  this instance can verify: primary DB client, replica configuration,
+  replica probe (`inRecovery`, replay lag vs `HA_MAX_REPLAY_LAG_SECONDS`,
+  default 60), shared-secret presence (names only, never values),
+  last recorded backup, and federation child health. The external
+  failover manager / load balancer check is always `unknown` — the
+  process cannot detect Patroni/repmgr/cloud HA, so their presence is
+  never assumed. `automaticFailover` is always `false`: Eyeofhorus has
+  no built-in automatic failover, primary election, consensus, or
+  split-brain protection, and the verdict never claims otherwise. The
+  best possible outcome is ready for **manual** failover. Estimated data
+  loss comes from measured replay lag (null/unknown without a probe);
+  RTO is always null/unknown because it depends on the external manager
+  and operator response.
 - Tier-3 encrypted backups with restore tests (see Suites > Tier 3 Backup).
 
 ## Recommended topology
