@@ -11,11 +11,16 @@
 // (issue create) and email (SMTP) are deliberately NOT auto-retried: a
 // retry there can file a duplicate ticket / send a duplicate mail, and
 // neither destination honors an idempotency key. Alert dispatches,
-// test-sends, and Oracle summary dispatches are recorded in the
-// persistent delivery history (server/alertDeliveries.ts); a final
-// failure becomes a dead letter that can be re-driven against the
-// channel's current configuration. Email supports real MIME
-// attachments (Phase 11A: scheduled-report PDF).
+// test-sends, SOAR pagerduty/jira actions, and Oracle summary
+// dispatches are recorded in the persistent delivery history
+// (server/alertDeliveries.ts); a final failure becomes a dead letter
+// that can be re-driven against the channel's current configuration.
+// Email supports real MIME attachments (Phase 11A: scheduled-report
+// PDF). Phase 12: PagerDuty (Events API v2) and Jira (REST issue
+// create, basic auth email/token) are also Oracle summary channels;
+// destination secrets are redacted from every result/detail/error this
+// module returns, so they are never echoed to API callers, persisted
+// in delivery history, or mirrored onto summary records.
 import net from 'net';
 import tls from 'tls';
 import crypto from 'crypto';
@@ -70,8 +75,25 @@ function retryAfterMs(res: Response): number | null {
   return Math.min(ms, 30_000);
 }
 
+/** Replace every occurrence of each secret (and its URL-encoded form)
+ *  in a string a destination or transport produced. A destination that
+ *  echoes the routing key / API token / Authorization value back in an
+ *  error body must not get it persisted or returned to callers. */
+export function redactSecrets(text: string, secrets: Array<string | undefined>): string {
+  let out = String(text ?? '');
+  for (const secret of secrets) {
+    if (!secret) continue;
+    out = out.split(secret).join('[redacted]');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) out = out.split(encoded).join('[redacted]');
+  }
+  return out;
+}
+
 async function postJson(channel: string, url: string, body: any, headers: any = {},
-  opts: { retryable?: boolean } = {}): Promise<DeliveryResult> {
+  opts: { retryable?: boolean; redact?: string[] } = {}): Promise<DeliveryResult> {
+  const clean = (v: string | undefined) =>
+    v === undefined ? undefined : redactSecrets(v, opts.redact || []);
   if (!url) return { channel, ok: false, configured: false, error: `${channel} destination is not configured` };
   const deliveryId = crypto.randomUUID();
   const maxAttempts = opts.retryable === false ? 1 : retryMaxAttempts();
@@ -92,13 +114,14 @@ async function postJson(channel: string, url: string, body: any, headers: any = 
         },
         body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
       });
-      const text = (await readBodyCapped(res, 100_000).catch(() => '')).slice(0, 300);
+      const text = clean((await readBodyCapped(res, 100_000).catch(() => '')).slice(0, 300));
       last = { channel, ok: res.ok, configured: true, status: res.status, detail: text || undefined,
         error: res.ok ? undefined : `Destination returned HTTP ${res.status}` };
       transient = res.status === 408 || res.status === 429 || res.status >= 500;
       if (!res.ok && transient) serverDelayMs = retryAfterMs(res);
     } catch (e: any) {
-      last = { channel, ok: false, configured: true, error: `Delivery failed: ${e?.message || e}` };
+      last = { channel, ok: false, configured: true,
+        error: clean(`Delivery failed: ${e?.message || e}`) };
       transient = true;
     }
     const entry: DeliveryAttempt = {
@@ -133,29 +156,128 @@ export function sendTeams(url: string, alert: any) {
     title: `Eyeofhorus: ${alert.rule || 'Alert'} (level ${alert.level})`, text: alertText(alert),
   });
 }
+/** PagerDuty Events API v2 enqueue endpoint. Env override exists for
+ *  the EU service region (https://events.eu.pagerduty.com/v2/enqueue)
+ *  and for mock receivers in tests; it is server-environment only
+ *  (never API/UI settable, so the routing key cannot be redirected by
+ *  a console user) and still passes the outbound SSRF guard. */
+export function pagerDutyEventsUrl(): string {
+  return String(process.env.PAGERDUTY_EVENTS_URL || '').trim()
+    || 'https://events.pagerduty.com/v2/enqueue';
+}
+
 export function sendPagerDuty(routingKey: string, alert: any) {
   if (!routingKey) return Promise.resolve({ channel: 'pagerduty', ok: false, configured: false, error: 'PagerDuty routing key is not configured' } as DeliveryResult);
-  return postJson('pagerduty', 'https://events.pagerduty.com/v2/enqueue', {
+  return postJson('pagerduty', pagerDutyEventsUrl(), {
     routing_key: routingKey, event_action: 'trigger', dedup_key: `eyeofhorus-${alert.id}`,
     payload: {
       summary: alertText(alert).slice(0, 1024), source: alert.agentName || 'eyeofhorus',
       severity: Number(alert.level) >= 12 ? 'critical' : Number(alert.level) >= 10 ? 'error' : 'warning',
       custom_details: alert,
     },
-  });
+  }, {}, { redact: [routingKey] });
 }
-export async function sendJira(cfg: any, alert: any): Promise<DeliveryResult> {
-  if (!cfg?.siteUrl || !cfg?.apiToken || !cfg?.projectKey)
-    return { channel: 'jira', ok: false, configured: false, error: 'Jira site URL, API token and project key are required' };
-  const auth = Buffer.from(`${cfg.userEmail || ''}:${cfg.apiToken}`).toString('base64');
-  return postJson('jira', `${String(cfg.siteUrl).replace(/\/$/, '')}/rest/api/3/issue`, {
+
+/** Missing Jira fields by name (never values), or [] when the basic
+ *  auth email/token + site + project needed to file an issue exist. */
+export function jiraMissingFields(cfg: any): string[] {
+  const missing: string[] = [];
+  if (!cfg?.siteUrl) missing.push('site URL');
+  if (!cfg?.userEmail) missing.push('user email');
+  if (!cfg?.apiToken) missing.push('API token');
+  if (!cfg?.projectKey) missing.push('project key');
+  return missing;
+}
+
+/** Atlassian Document Format description: one paragraph per line so
+ *  the summary's headings/citations survive in the filed issue. */
+function jiraAdf(text: string): any {
+  const lines = String(text || '').split(/\r?\n/).slice(0, 500);
+  return { type: 'doc', version: 1, content: lines.map((line) => ({
+    type: 'paragraph',
+    ...(line ? { content: [{ type: 'text', text: line.slice(0, 2000) }] } : {}),
+  })) };
+}
+
+async function postJiraIssue(cfg: any, summaryLine: string,
+  descriptionText: string): Promise<DeliveryResult> {
+  const missing = jiraMissingFields(cfg);
+  if (missing.length)
+    return { channel: 'jira', ok: false, configured: false,
+      error: `Jira is not configured: missing ${missing.join(', ')}` };
+  const auth = Buffer.from(`${cfg.userEmail}:${cfg.apiToken}`).toString('base64');
+  return postJson('jira', `${String(cfg.siteUrl).replace(/\/+$/, '')}/rest/api/3/issue`, {
     fields: {
       project: { key: cfg.projectKey }, issuetype: { name: cfg.issueType || 'Task' },
-      summary: `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`.slice(0, 250),
-      description: { type: 'doc', version: 1, content: [{ type: 'paragraph',
-        content: [{ type: 'text', text: alertText(alert) }] }] },
+      summary: summaryLine.slice(0, 250),
+      description: jiraAdf(descriptionText),
     },
-  }, { Authorization: `Basic ${auth}` }, { retryable: false });
+  }, { Authorization: `Basic ${auth}` },
+  { retryable: false, redact: [cfg.apiToken, auth, `${cfg.userEmail}:${cfg.apiToken}`] });
+}
+
+export async function sendJira(cfg: any, alert: any): Promise<DeliveryResult> {
+  return postJiraIssue(cfg,
+    `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`,
+    alertText(alert));
+}
+
+/** PagerDuty severity for an Oracle summary, derived only from its
+ *  stored facts: any severity 7+ (Gustavo band) pages critical, any
+ *  level-12+ critical alert is error, otherwise info -- a routine
+ *  briefing the operator explicitly routed here must not page as an
+ *  incident it is not. */
+export function summaryPagerDutySeverity(summary: any): string {
+  const f = summary?.facts || {};
+  const sevenPlus = [f.severity7Plus, f.openSeverity7Plus,
+    f.windowSeverity7Plus].some((n) => Number(n) > 0)
+    || Number(f.maxSeverity) >= 7;
+  if (sevenPlus) return 'critical';
+  const critical = [f.criticalAlerts, f.windowCritical]
+    .some((n) => Number(n) > 0) || Number(f.maxLevel) >= 12;
+  return critical ? 'error' : 'info';
+}
+
+export function sendPagerDutySummary(routingKey: string, summary: any) {
+  if (!routingKey) return Promise.resolve({ channel: 'pagerduty', ok: false, configured: false, error: 'PagerDuty routing key is not configured' } as DeliveryResult);
+  const title = String(summary?.title || 'Eyeofhorus Oracle summary').slice(0, 300);
+  const text = String(summary?.text || '');
+  const es = summary?.lang === 'es';
+  const capped = text.slice(0, 10000);
+  return postJson('pagerduty', pagerDutyEventsUrl(), {
+    routing_key: routingKey, event_action: 'trigger',
+    // Stable per summary: retries and dead-letter redrives de-duplicate
+    // at PagerDuty instead of paging twice for one briefing.
+    dedup_key: `eyeofhorus-oracle-${summary?.id || 'summary'}`,
+    payload: {
+      summary: `[Eyeofhorus Oracle] ${title}`.slice(0, 1024),
+      source: 'eyeofhorus-oracle',
+      severity: summaryPagerDutySeverity(summary),
+      custom_details: {
+        type: 'oracle-summary', id: summary?.id || null,
+        kind: summary?.kind || null, title,
+        generatedAt: summary?.generatedAt || null, lang: summary?.lang || 'en',
+        instanceId: summary?.instanceId || 'default', empty: !!summary?.empty,
+        facts: summary?.facts || {}, citations: summary?.citations || [],
+        text: capped + (text.length > capped.length
+          ? (es ? `\n… (truncado para PagerDuty; resumen completo ${summary?.id || ''} en el historial del Oráculo)`
+            : `\n… (truncated for PagerDuty; full summary ${summary?.id || ''} in Oracle history)`)
+          : ''),
+      },
+    },
+  }, {}, { redact: [routingKey] });
+}
+
+export async function sendJiraSummary(cfg: any, summary: any): Promise<DeliveryResult> {
+  const title = String(summary?.title || 'Eyeofhorus Oracle summary').slice(0, 300);
+  const text = String(summary?.text || '');
+  const es = summary?.lang === 'es';
+  const capped = text.slice(0, 30000);
+  return postJiraIssue(cfg, `[Eyeofhorus Oracle] ${title}`,
+    capped + (text.length > capped.length
+      ? (es ? `\n… (truncado para Jira; resumen completo ${summary?.id || ''} en el historial del Oráculo)`
+        : `\n… (truncated for Jira; full summary ${summary?.id || ''} in Oracle history)`)
+      : ''));
 }
 
 /** Build the RFC 5322 message. Without attachments this is the plain
@@ -322,8 +444,10 @@ export function sendToChannel(channel: string, alert: any, systemConfig: any,
 }
 
 /** Record configured dispatches in the persistent delivery history.
- *  A recording failure never masks the real delivery result. */
-async function recordResults(kind: 'alert' | 'test', alert: any,
+ *  A recording failure never masks the real delivery result. Exported
+ *  for explicit SOAR pagerduty/jira actions, which record under the
+ *  same kind 'alert' history/dead-letter/redrive as alert dispatches. */
+export async function recordResults(kind: 'alert' | 'test', alert: any,
   results: DeliveryResult[]): Promise<DeliveryResult[]> {
   for (const result of results) {
     if (!result.configured) { result.statusLabel = 'not_configured'; continue; }
@@ -439,20 +563,29 @@ export function registerAlertDeliveryRoutes(app: Express, ctx: {
   });
 }
 
-/** Oracle summary delivery (Phase 8B): scheduled/on-demand briefings and
- *  handovers go out through the same configured alerting channels as
- *  alerts -- webhook, email (SMTP), Slack, Teams. PagerDuty/Jira are
- *  deliberately not summary channels (they page/file incidents; a
- *  briefing is neither). Every requested channel reports its real
- *  result; a channel that is not configured/enabled reports
- *  configured:false instead of claiming delivery. Alert level
- *  thresholds do not apply to summaries. Configured dispatches are
- *  recorded in the delivery history (Phase 11A). */
-export const SUMMARY_CHANNELS = ['webhook', 'email', 'slack', 'teams'] as const;
+/** Oracle summary delivery (Phase 8B; PagerDuty/Jira Phase 12):
+ *  scheduled/on-demand briefings and handovers go out through the same
+ *  configured alerting channels as alerts -- webhook, email (SMTP),
+ *  Slack, Teams, PagerDuty (Events API v2 trigger; severity derived
+ *  from the summary facts, routine briefings are info, not a page),
+ *  Jira (REST issue create). A channel only ever sends when the
+ *  operator explicitly selected it on a schedule/deliver request.
+ *  Every requested channel reports its real result; a channel that is
+ *  not configured/enabled reports configured:false instead of
+ *  claiming delivery. Alert level thresholds do not apply to
+ *  summaries, and Jira's autoTicket/minAlertLevel govern automatic
+ *  alert tickets only -- explicitly selecting the jira summary
+ *  channel needs the Jira credentials, not autoTicket, so briefings
+ *  never force alert ticketing on. Configured dispatches are
+ *  recorded in the delivery history (Phase 11A) with dead-letter +
+ *  redrive for every channel, PagerDuty/Jira included. */
+export const SUMMARY_CHANNELS =
+  ['webhook', 'email', 'slack', 'teams', 'pagerduty', 'jira'] as const;
 
 export function summaryChannelStatus(systemConfig: any, integrations: any) {
   const chat = integrations?.chat || {};
   const email = integrations?.email || {};
+  const jiraMissing = jiraMissingFields(integrations?.jira || {});
   return {
     webhook: { configured: !!(systemConfig?.webhookEnabled && systemConfig?.webhookUrl),
       detail: systemConfig?.webhookUrl
@@ -472,6 +605,14 @@ export function summaryChannelStatus(systemConfig: any, integrations: any) {
       detail: chat.teamsWebhook
         ? (chat.enabled ? 'Teams webhook set and chat integrations enabled' : 'Teams webhook set but chat integrations are disabled')
         : 'Teams webhook is not configured' },
+    pagerduty: { configured: !!(chat.enabled && chat.pagerdutyKey),
+      detail: chat.pagerdutyKey
+        ? (chat.enabled ? 'PagerDuty routing key set and chat integrations enabled' : 'PagerDuty routing key set but chat integrations are disabled')
+        : 'PagerDuty routing key is not configured' },
+    jira: { configured: jiraMissing.length === 0,
+      detail: jiraMissing.length === 0
+        ? 'Jira site URL, user email, API token and project key set'
+        : `Jira is not configured: missing ${jiraMissing.join(', ')}` },
   };
 }
 
@@ -504,6 +645,9 @@ export async function sendSummaryToChannel(channel: string, summary: any,
     text: `*${title}*\n${text.slice(0, 3500)}` +
       (text.length > 3500 ? `\n\u2026 (truncated for Slack; full summary ${summary.id || ''} in Oracle history)` : ''),
   });
+  if (channel === 'pagerduty')
+    return sendPagerDutySummary(integrations.chat.pagerdutyKey, summary);
+  if (channel === 'jira') return sendJiraSummary(integrations.jira || {}, summary);
   return postJson('teams', integrations.chat.teamsWebhook, {
     '@type': 'MessageCard', '@context': 'https://schema.org/extensions',
     summary: title, themeColor: '4F46E5', title: `Eyeofhorus Oracle: ${title}`,

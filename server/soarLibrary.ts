@@ -3,7 +3,9 @@
 // the instance's soarPlaybooks collection (idempotent by libraryId) where
 // the executor in server.ts runs its actions for real:
 //   create_alert / create_case / acknowledge_alert / webhook / notify
-//   (configured alerting channels) / block_ip (instance IP blacklist) /
+//   (configured alerting channels) / pagerduty / jira (explicit
+//   delivery targets, recorded in delivery history) / block_ip
+//   (instance IP blacklist) /
 //   agent_command (queued on the real agent command channel: isolate,
 //   kill_process, quarantine_file, scan, flush_dns, ...).
 // Templates that contain destructive actions carry an approval gate action

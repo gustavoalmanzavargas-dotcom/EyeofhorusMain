@@ -434,7 +434,7 @@ Scale/load numbers, the load harness, scheduled reporting
 | `TRUST_PROXY` | behind a proxy | Trust `X-Forwarded-*` from your proxy (see above) |
 | `BODY_LIMIT`, `RATE_LIMIT_*`, `REQUEST_LOG`, `CONTENT_SECURITY_POLICY`, `SHUTDOWN_TIMEOUT_MS` | no | Hardening knobs (see `.env.example`) |
 | `GEMINI_API_KEY` | no | Server-only AI triaging key |
-| `WEBHOOK_URL`, `LDAPS_BIND_PASSWORD`, `SAML_IDP_CERTIFICATE`, `JIRA_API_TOKEN`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `PAGERDUTY_KEY` | no | Initial integration secrets (masked in API) |
+| `WEBHOOK_URL`, `LDAPS_BIND_PASSWORD`, `SAML_IDP_CERTIFICATE`, `JIRA_API_TOKEN`, `JIRA_SITE_URL`, `JIRA_USER_EMAIL`, `JIRA_PROJECT_KEY`, `JIRA_ISSUE_TYPE`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `PAGERDUTY_KEY`, `PAGERDUTY_EVENTS_URL` | no | Initial integration secrets/config (secrets masked in API; `PAGERDUTY_EVENTS_URL` overrides the Events API v2 endpoint, e.g. EU region) |
 | `PORT` | no (3000) | Listen port |
 
 ---

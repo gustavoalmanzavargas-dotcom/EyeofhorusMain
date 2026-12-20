@@ -69,7 +69,7 @@ import {
   incidentGraph, attackStories, statisticalAnomalies, entityAnalytics,
   slaFields, parseDurationMs, getField,
 } from './server/siem/engine';
-import { dispatchAlert, testChannel, sendWebhook, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS, registerAlertDeliveryRoutes, redriveDelivery } from './server/siem/alerting';
+import { dispatchAlert, testChannel, sendWebhook, sendToChannel, recordResults, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS, registerAlertDeliveryRoutes, redriveDelivery } from './server/siem/alerting';
 import { listDeliveries, getDelivery } from './server/alertDeliveries';
 import {
   validateExceptionInput, expireSecurityExceptions, matchSecurityException,
@@ -445,11 +445,11 @@ let integrationsConfig = {
     enabled: false
   },
   jira: {
-    siteUrl: '',
-    userEmail: '',
+    siteUrl: process.env.JIRA_SITE_URL || '',
+    userEmail: process.env.JIRA_USER_EMAIL || '',
     apiToken: process.env.JIRA_API_TOKEN || '',
-    projectKey: '',
-    issueType: '',
+    projectKey: process.env.JIRA_PROJECT_KEY || '',
+    issueType: process.env.JIRA_ISSUE_TYPE || '',
     minAlertLevel: '12',
     autoTicket: false
   },
@@ -1663,7 +1663,8 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
 
 // ---------------------------------------------------------------------------
 // SOAR executor: runs playbook actions for real (alert/case/ack/webhook/
-// notify/block_ip/agent command via the command channel), with approval
+// notify/pagerduty/jira/block_ip/agent command via the command channel),
+// with approval
 // gates that pause execution until an admin approves. Used by the manual
 // execute route, the approval-resume route, and alert auto-triggers.
 // ---------------------------------------------------------------------------
@@ -1774,6 +1775,29 @@ async function executePlaybook(pb: any, context: {
           rule: pb.name, description: action.message || 'SOAR playbook executed',
           agentName: alert?.agentName || '', technique: alert?.technique || '' } as any);
         execution.results.push({ type: action.type, ok: delivery.ok, delivery });
+      } else if (action.type === 'pagerduty' || action.type === 'jira') {
+        // Phase 12: explicit PagerDuty (Events API v2 trigger) / Jira
+        // (REST issue create) SOAR targets. Like the webhook action,
+        // an explicit playbook action is the opt-in: destination
+        // presence matters, not auto-dispatch toggles or alert level
+        // thresholds. Configured dispatches join the persistent
+        // delivery history (kind alert) so a failure dead-letters and
+        // can be re-driven; unconfigured sends nothing and says so.
+        // Secrets are never echoed in the delivery result.
+        const note: any = {
+          id: alert?.id || `soar-${execution.id}`,
+          level: Number(action.level) || alert?.level || 10,
+          rule: action.title || action.rule || pb.name,
+          description: action.message || 'SOAR playbook executed',
+          agentName: action.agentName || alert?.agentName || '',
+          technique: action.technique || alert?.technique || '',
+          timestamp: new Date().toISOString(), instanceId };
+        const [delivery] = await recordResults('alert', note,
+          [await sendToChannel(action.type, note, systemConfig, integrationsConfig)]);
+        execution.results.push({ type: action.type, ok: delivery.ok,
+          configured: delivery.configured, delivery,
+          ...(delivery.configured ? {}
+            : { error: delivery.error || `${action.type} is not configured; nothing was sent.` }) });
       } else if (action.type === 'notify') {
         const note: any = { id: pb.id, level: Number(action.level) || alert?.level || 10,
           rule: pb.name, description: action.message || 'SOAR playbook executed',
@@ -4076,7 +4100,7 @@ async function startServer() {
         chat: 'POST /api/oracle/chat {query, lang}',
         history: 'GET /api/oracle/history?kind=&lang=&q=&from=&to=&limit=&offset=',
         historyItem: 'GET /api/oracle/history/:id',
-        deliver: 'POST /api/oracle/history/:id/deliver {channels:[webhook|email|slack|teams]}',
+        deliver: 'POST /api/oracle/history/:id/deliver {channels:[webhook|email|slack|teams|pagerduty|jira]}',
         deliveries: 'GET /api/oracle/deliveries?status=&channel=&summaryId=&limit=',
         deliveryItem: 'GET /api/oracle/deliveries/:id',
         deliveryRedrive: 'POST /api/oracle/deliveries/:id/redrive',

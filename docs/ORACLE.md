@@ -1,4 +1,4 @@
-# Horus Oracle — extractive summarization (Phase 7D-B, history/schedules 8B, delivery history/dead-letter 11A)
+# Horus Oracle — extractive summarization (Phase 7D-B, history/schedules 8B, delivery history/dead-letter 11A, PagerDuty/Jira channels 12)
 
 Oracle summarizes the console's **own stored records**. Structured
 summaries are always deterministic and extractive — with or without a
@@ -23,7 +23,7 @@ with its triggering citations); Oracle itself takes no action.
 | `POST /api/oracle/chat {query, lang}` | Chat intents incl. `summarize case CASE-…`, shift handover, daily briefing, entity/host risk, MITRE, investigate-first, critical, agents, cases, compliance, neural, HQL shape (EN/ES) |
 | `GET /api/oracle/history?kind=&lang=&q=&from=&to=&limit=&offset=` | Persisted summary history (tenant-scoped): list + full-text search over title/text/citations/facts |
 | `GET /api/oracle/history/:id` | Retrieve one persisted summary (full grounded text + citations + delivery record) |
-| `POST /api/oracle/history/:id/deliver {channels}` | Re-deliver a stored summary via webhook/email/Slack/Teams (operator+) |
+| `POST /api/oracle/history/:id/deliver {channels}` | Re-deliver a stored summary via webhook/email/Slack/Teams/PagerDuty/Jira (operator+) |
 | `GET /api/oracle/deliveries?status=&channel=&summaryId=&limit=` | Persisted delivery history for briefings/handovers (tenant-scoped; viewer may read) |
 | `GET /api/oracle/deliveries/:id` | One delivery record with attempts + summary snapshot |
 | `POST /api/oracle/deliveries/:id/redrive` | Redrive a dead letter against current channel config (operator+; delivered = 409, not configured = 501, nothing sent) |
@@ -72,7 +72,8 @@ report `gemini.used: false`.
 - History is capped at 1,000 summaries per instance (oldest pruned);
   the correlation cluster registry at 2,000 per instance.
 - Delivery destinations are the deployment-global alerting channels
-  (one webhook/SMTP/Slack/Teams config for the deployment); summary
+  (one webhook/SMTP/Slack/Teams/PagerDuty/Jira config for the
+  deployment); summary
   content is always scoped to the schedule's instance. In a
   multi-tenant deployment, schedule delivery only to destinations
   appropriate for that tenant's content.
@@ -106,16 +107,46 @@ The scheduler ticks with the SIEM background jobs
 (`DETECTION_INTERVAL_MS`, default 60 s). Each run generates through
 the same extractive pipeline, persists to history, and delivers via
 the schedule's selected channels — **webhook, email (SMTP), Slack,
-Teams** — reusing the existing alerting configuration
-(`webhookEnabled`+`webhookUrl`, `emailNotifications`+SMTP/adminEmail,
-chat integrations). PagerDuty/Jira are not summary channels (they
-page/file incidents). Alert level thresholds do not apply to
-summaries. Every channel reports its real result on the summary and
-schedule (`delivered` / `failed` / `not-configured` with the reason);
-an unconfigured channel sends nothing and says so. Empty `channels`
-means persist-to-history only, stated on the record. Slack/Teams
-messages truncate at 3,500 chars with a pointer to the history record;
-webhook/email carry the full text and citations.
+Teams, PagerDuty, Jira** — reusing the existing alerting
+configuration (`webhookEnabled`+`webhookUrl`,
+`emailNotifications`+SMTP/adminEmail, chat integrations for
+Slack/Teams/PagerDuty, Jira site/email/token/project). A channel
+only sends when explicitly selected on the schedule or deliver
+request. Alert level thresholds do not apply to summaries, and
+Jira's `autoTicket`/`minAlertLevel` govern automatic alert tickets
+only — selecting the `jira` summary channel needs the Jira
+credentials, not autoTicket. Every channel reports its real result
+on the summary and schedule (`delivered` / `failed` /
+`not-configured` with the reason); an unconfigured channel sends
+nothing and says so. Empty `channels` means persist-to-history
+only, stated on the record. Slack/Teams messages truncate at 3,500
+chars with a pointer to the history record; webhook/email carry the
+full text and citations; PagerDuty carries title/facts/citations
+plus text capped at 10,000 chars, Jira files an issue whose ADF
+description carries text capped at 30,000 chars (truncation stated
+in EN/ES).
+
+PagerDuty summaries are Events API v2 `trigger` events with a stable
+`dedup_key` (`eyeofhorus-oracle-<summaryId>`, so retries/redrives
+de-duplicate instead of paging twice) and severity derived only
+from the summary facts: any severity 7+ is `critical`, any
+level-12+ critical alert is `error`, otherwise `info` — a routine
+briefing explicitly routed to PagerDuty does not page as an
+incident it is not. The endpoint defaults to
+`https://events.pagerduty.com/v2/enqueue`;
+`PAGERDUTY_EVENTS_URL` (server environment only, never API/UI
+settable) overrides it for the EU region. Jira summaries are REST
+`POST /rest/api/3/issue` creates with basic auth (user email + API
+token), the configured project/issue type, and are deliberately
+not auto-retried (a retry can file a duplicate issue); PagerDuty
+retries transient failures like the webhook family. Routing
+key/token/Authorization values are redacted from every delivery
+result, history record, and API response, even if the destination
+echoes them back. Without the operator's routing key / Jira
+credentials both channels report honest `not_configured` and send
+nothing. SOAR playbooks can also target both explicitly with
+`{type:'pagerduty'}` / `{type:'jira'}` actions (recorded in the
+same delivery history; see `docs/INTEGRATIONS.md`).
 
 ## Delivery history + dead letters (Phase 11A)
 
@@ -164,3 +195,13 @@ scheduled daily briefing + handover with real delivery to local
 webhook/SMTP/Slack/Teams receivers, ES schedule, tenant/viewer
 isolation, 5,000-alert correlation timing/pagination, stable cluster
 IDs across growth + restart (see `docs/CORRELATION.md`).
+
+`node scripts/oracle-pagerduty-jira-e2e.mjs`
+(`npm run test:oracle-pagerduty-jira`, mock-verified): local
+PagerDuty Events API v2 + Jira REST mock receivers check honest
+not-configured, payload shape/basic auth, scheduled + re-deliver +
+ES delivery, failure -> dead-letter -> redrive for both channels
+(incl. redrive while unconfigured sending nothing), secret
+redaction, SOAR pagerduty/jira actions, tenant/viewer isolation,
+and restart persistence. Live delivery still needs the operator's
+PagerDuty routing key and Jira site/email/token/project.
