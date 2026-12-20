@@ -153,6 +153,10 @@ for ARCH in $ARCHES; do
   cp -R agent "$STAGE/app/agent"
   cp -R content-packs "$STAGE/app/content-packs"
   rm -f "$STAGE/app/dist/server.cjs.map"
+# Phase 14 code protection: minified/watermarked JS, no source maps or
+# source tree, integrity manifest tied to licensing (see
+# scripts/protect-bundle.mjs and server/integrity.ts).
+VERSION="$VERSION" node "$REPO_ROOT/scripts/protect-bundle.mjs" app "$STAGE/app"
 
   echo "== [$ARCH] Node.js $NODE_VERSION runtime (darwin-$ARCH) =="
   NODE_TARBALL="node-v$NODE_VERSION-darwin-$ARCH.tar.gz"

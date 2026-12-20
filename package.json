@@ -1,11 +1,11 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.15.0",
+  "version": "0.16.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist/server.cjs",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --minify --keep-names --legal-comments=none --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "lint": "tsc --noEmit",
     "create-admin": "tsx scripts/create-admin.ts",
@@ -48,7 +48,8 @@
     "test:uninstall-guard": "node scripts/uninstall-guard-e2e.mjs",
     "test:phase13-reporting-oracle": "node scripts/phase13-reporting-oracle-e2e.mjs",
     "test:compliance-evidence": "node scripts/compliance-evidence-e2e.mjs",
-    "test:phase13-threatmap": "node scripts/phase13-threatmap-e2e.mjs"
+    "test:phase13-threatmap": "node scripts/phase13-threatmap-e2e.mjs",
+    "test:phase14": "node scripts/phase14-license-protection-ratelimit-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

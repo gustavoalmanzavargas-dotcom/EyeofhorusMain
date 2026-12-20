@@ -7,6 +7,7 @@ import {
 } from './suitesStore';
 import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
 import { sanitizeValue } from './security';
+import { checkEnrollmentGate, effectiveLimitSync, enrolledCount } from './masterLicensing';
 
 // ---------------------------------------------------------------------------
 // MDM (mobile device management) -- server/protocol surface.
@@ -675,7 +676,7 @@ function policyDepthFields(body: any, existing?: MdmPolicy): Partial<MdmPolicy> 
 
 let mdmSweeperStarted = false;
 
-export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
+export function registerMdmRoutes(app: Express, ctx: SuitesContext): void {
   const gate = requireFeature('mdm');
   if (!mdmSweeperStarted) {
     mdmSweeperStarted = true;
@@ -1502,7 +1503,23 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
       retired: false,
     };
     applyAttestationReport(device, req.body);
+    // Signed-license device cap (Phase 14): MDM devices count toward
+    // the same limit as agents; unlicensed = 15 total, next refused.
+    const gate = await checkEnrollmentGate(ctx.getAgents(), device.instanceId);
+    if (!gate.allowed) {
+      res.status(gate.status).json({ error: gate.error, usage: gate.usage }); return;
+    }
+    let capRefused = false;
     const enrolled = await mutateState((s) => {
+      // Re-check inside the serialized mutation so concurrent MDM
+      // enrollments cannot both take the last seat.
+      const eff = effectiveLimitSync(device.instanceId);
+      const mdmNow = s.devices.filter((d) => !d.retired &&
+        recInstance(d) === device.instanceId).length;
+      const totalNow = enrolledCount(ctx.getAgents(), device.instanceId) + mdmNow;
+      if (!eff.licensed || eff.license?.overagePolicy !== 'allow_overage') {
+        if (totalNow >= eff.limit) { capRefused = true; return false; }
+      }
       // Re-validate inside the mutation so concurrent enrollments cannot
       // both spend the last use of a token.
       const t = s.tokens.find((x) => x.id === token.id);
@@ -1521,6 +1538,11 @@ export function registerMdmRoutes(app: Express, _ctx: SuitesContext): void {
       return true;
     });
     if (!enrolled) {
+      if (capRefused) {
+        const g2 = await checkEnrollmentGate(ctx.getAgents(), device.instanceId);
+        res.status(403).json({ error: g2.error || 'Device limit reached; enrollment refused.', usage: g2.usage });
+        return;
+      }
       res.status(401).json({ error: 'Invalid, expired, revoked, or exhausted enrollment code.' });
       return;
     }

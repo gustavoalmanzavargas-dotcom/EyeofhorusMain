@@ -26,6 +26,7 @@ const ghostCls = 'px-3 py-2 rounded-xl border border-slate-200 dark:border-gray-
 export const SuitesView: React.FC = () => {
   const [tab, setTab] = useState<'license' | 'mdm' | 'archive' | 'backup' | 'pentest' | 'platform'>('license');
   const [license, setLicense] = useState<any>(null);
+  const [cap, setCap] = useState<any>(null);
   const [mdm, setMdm] = useState<any>(null);
   const [devices, setDevices] = useState<any[]>([]);
   const [archive, setArchive] = useState<any>(null);
@@ -56,6 +57,10 @@ export const SuitesView: React.FC = () => {
         call('/api/archive/status'), call('/api/backup/status'), call('/api/backup/backups'),
       ]);
       setLicense(lic); setMdm(mdmStatus); setDevices(devs);
+      // Signed-license device cap (Phase 14): count vs limit + honest
+      // license/integrity state. Suite assignment above does not raise
+      // the cap; only a signed master license does.
+      try { setCap(await call('/api/master/license-status')); } catch { setCap(null); }
       setArchive(arc); setBackup(bkp); setBackups(bkps);
       setTenantName(lic.tenantName || '');
       // Platform depth (billing/federation/audit forwarding) is admin-
@@ -154,6 +159,18 @@ export const SuitesView: React.FC = () => {
             </button>
             <a className={ghostCls} href="/api/suites/billing-export?format=csv">{t('Billing export (CSV)')}</a>
           </div>
+          {cap && (
+            <div className="text-xs text-slate-500">
+              {t('Device limit (signed license)')}: <b>{cap.devices.enrolled} / {cap.devices.limit}</b>
+              {' '}({cap.devices.enrolledAgents} agents + {cap.devices.mdmDevices} MDM
+              {cap.devices.preRegistered > 0 && <>, {cap.devices.preRegistered} pre-registered</>})
+              {' · '}{t('License')}: <b>{cap.licenseStatus}</b>
+              {!cap.licensed && <> — {t('without a valid signed license enrollment is capped at')} {cap.unlicensedLimit} {t('devices; existing devices keep working')}</>}
+              {cap.devices.atLimit && <> · <b>{t('at limit: new enrollment will be refused')}</b></>}
+              {' · '}{t('Bundle integrity')}: <b>{cap.integrity?.status}</b>
+              {cap.integrity?.watermark && <> ({cap.integrity.watermark})</>}
+            </div>
+          )}
           <div className="text-xs text-slate-500">{license.billing.note}</div>
         </Card>
       )}

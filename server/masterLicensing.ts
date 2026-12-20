@@ -10,13 +10,24 @@
 // Licenses are Ed25519-signed tokens (offline-verifiable with the public
 // key from GET /api/master/public-key; see verifySignedToken). Device
 // limits are enforced at enrollment (checkEnrollmentGate, called from
-// server/agentChannel.ts): a 10-device license admits exactly 10 enrolled
-// devices; beyond that enrollment is refused, or admitted as billed
-// overage when the license's overagePolicy is 'allow_overage'
-// (Business $75/extra, Enterprise $55/extra by default; configurable
-// per license). No license for an instance = explicitly unconfigured
-// (evaluation / Gustavo's own instance) and enrollment is not gated --
-// the status says so plainly instead of pretending to be licensed.
+// server/agentChannel.ts and server/mdm.ts): a 10-device license admits
+// exactly 10 enrolled devices; beyond that enrollment is refused, or
+// admitted as billed overage when the license's overagePolicy is
+// 'allow_overage' (Business $75/extra, Enterprise $55/extra by default;
+// configurable per license).
+//
+// Phase 14 hard cap (Gustavo, 2026-12-20): WITHOUT a valid signed
+// license an instance is capped at UNLICENSED_DEVICE_LIMIT (15)
+// endpoints/devices total (enrolled agents + MDM devices). The 16th
+// enrollment is refused with a clear message; existing devices keep
+// working. Expired/revoked licenses fall back to the same 15 cap
+// instead of bricking enrollment entirely. Only an Ed25519-signed
+// license issued here raises the limit -- the admin-editable suite
+// assignment (server/suites.ts PUT /api/suites/license) and any plain
+// config/env value deliberately do NOT affect the cap, and a bundle
+// that fails its integrity check (server/integrity.ts) is treated as
+// unlicensed. The cap constant lives in the minified, watermarked
+// bundle; there is no editable config file for it.
 //
 // Agent distribution: per-client signed binding tokens. The console
 // mints a download (direct per-OS file or one-line script) with the
@@ -30,6 +41,21 @@ import { SUITE_CATALOG, suiteById, type SuiteId } from './suites';
 import {
   registerAgentUpdateRoutes, getUpdateConfig, compareVersions, type AgentUpdatesContext,
 } from './agentUpdates';
+import { verifyBundleIntegrity } from './integrity';
+
+/** Hard cap for any instance without a valid signed license. */
+export const UNLICENSED_DEVICE_LIMIT = 15;
+
+// MDM device counter, registered by suitesRegister (avoids a circular
+// import with server/mdm.ts). Counts toward the same device cap.
+let mdmCountProvider: ((instanceId: string) => Promise<number>) | null = null;
+export function registerMdmDeviceCounter(fn: (instanceId: string) => Promise<number>): void {
+  mdmCountProvider = fn;
+}
+async function mdmCount(instanceId: string): Promise<number> {
+  try { return mdmCountProvider ? await mdmCountProvider(instanceId) : 0; }
+  catch { return 0; }
+}
 
 // ---------------------------------------------------------------------------
 // Signing keys + signed tokens
@@ -182,23 +208,50 @@ export function licenseStatusOf(state: MasterState, instanceId: string):
   return latest.revokedAt ? 'revoked' : 'expired';
 }
 
-export function usageFor(state: MasterState, agents: any[], instanceId: string) {
-  const license = activeLicenseFor(state, instanceId);
+/**
+ * Effective device limit for an instance, from the SIGNED license only.
+ * No valid license (unconfigured/expired/revoked) or a tampered bundle
+ * => the 15-device hard cap. Suite assignment/config never raises this.
+ */
+export function effectiveLimit(state: MasterState | null, instanceId: string):
+  { limit: number; licensed: boolean; license: LicenseRecord | null; tampered: boolean } {
+  const tampered = verifyBundleIntegrity().status === 'tampered';
+  const license = !tampered && state ? activeLicenseFor(state, instanceId) : null;
+  if (license) return { limit: license.deviceLimit, licensed: true, license, tampered };
+  return { limit: UNLICENSED_DEVICE_LIMIT, licensed: false, license: null, tampered };
+}
+
+/** Sync variant for in-mutation re-checks (MDM enroll). Fail-closed. */
+export function effectiveLimitSync(instanceId: string) {
+  return effectiveLimit(store.peek(), instanceId);
+}
+
+export function usageFor(state: MasterState, agents: any[], instanceId: string, mdmDevices = 0) {
+  const eff = effectiveLimit(state, instanceId);
+  const license = eff.license;
   const suite = suiteById(license?.suiteId);
-  const enrolled = enrolledCount(agents, instanceId);
+  const enrolledAgents = enrolledCount(agents, instanceId);
+  const enrolled = enrolledAgents + mdmDevices;
   const preRegistered = agents.filter((a) =>
     (a.instanceId || 'default') === instanceId && !a.lastSeen).length;
-  const limit = license ? license.deviceLimit : null;
-  const overage = limit === null ? 0 : Math.max(0, enrolled - limit);
+  const limit = eff.limit;
+  const overage = license ? Math.max(0, enrolled - limit) : 0;
   const rate = license ? license.overageRateUsd : 0;
+  const integrity = verifyBundleIntegrity();
   return {
     instanceId,
-    licenseStatus: licenseStatusOf(state, instanceId),
+    licenseStatus: eff.tampered ? 'tampered' as const : licenseStatusOf(state, instanceId),
+    licensed: eff.licensed,
+    unlicensedLimit: UNLICENSED_DEVICE_LIMIT,
+    integrity: { status: integrity.status, watermark: integrity.watermark,
+      version: integrity.version, detail: integrity.detail },
     licenseId: license?.id || null,
     suiteId: license?.suiteId || null,
     suiteName: suite?.name || null,
-    devices: { enrolled, preRegistered, limit, remaining: limit === null ? null : Math.max(0, limit - enrolled), overage },
-    overagePolicy: license?.overagePolicy || null,
+    devices: { enrolled, enrolledAgents, mdmDevices, preRegistered, limit,
+      remaining: Math.max(0, limit - enrolled), overage,
+      atLimit: enrolled >= limit },
+    overagePolicy: license?.overagePolicy || 'refuse',
     monthly: {
       baseUsd: suite ? suite.monthlyPriceUsd : 0,
       overageRateUsd: rate,
@@ -208,6 +261,11 @@ export function usageFor(state: MasterState, agents: any[], instanceId: string) 
     },
     generatedAt: nowIso(),
   };
+}
+
+export async function usageForAsync(agents: any[], instanceId: string) {
+  const state = await store.load();
+  return usageFor(state, agents, instanceId, await mdmCount(instanceId));
 }
 
 export interface EnrollmentGateResult {
@@ -221,34 +279,41 @@ export interface EnrollmentGateResult {
 
 /**
  * Gate a NEW device enrollment into an instance. Existing devices
- * re-enrolling never call this. Refuse vs billed overage is per-license.
+ * re-enrolling never call this. Licensed: per-license limit + overage
+ * policy. Unlicensed/expired/revoked/tampered: hard cap of 15 total
+ * devices (agents + MDM), 16th refused, existing devices unaffected.
+ * opts.countPreRegistered also counts never-connected agent records
+ * (admin pre-registration cannot be used to stockpile seats past cap).
  */
-export async function checkEnrollmentGate(agents: any[], instanceId: string): Promise<EnrollmentGateResult> {
+export async function checkEnrollmentGate(
+  agents: any[], instanceId: string, opts: { countPreRegistered?: boolean } = {},
+): Promise<EnrollmentGateResult> {
   const state = await store.load();
-  const usage = usageFor(state, agents, instanceId);
-  if (usage.licenseStatus === 'unconfigured') return { allowed: true, status: 200, usage };
-  if (usage.licenseStatus !== 'active') {
-    return { allowed: false, status: 403, usage,
-      error: `Client license for instance "${instanceId}" is ${usage.licenseStatus}; new device enrollment is refused. Renew/reissue the license in the master console.` };
-  }
-  const license = activeLicenseFor(state, instanceId)!;
-  if (usage.devices.enrolled < license.deviceLimit)
-    return { allowed: true, status: 200, licenseId: license.id, overage: false, usage };
-  if (license.overagePolicy === 'allow_overage') {
+  const usage = usageFor(state, agents, instanceId, await mdmCount(instanceId));
+  const counted = usage.devices.enrolled +
+    (opts.countPreRegistered ? usage.devices.preRegistered : 0);
+  const license = usage.licensed ? activeLicenseFor(state, instanceId) : null;
+  if (counted < usage.devices.limit)
+    return { allowed: true, status: 200, licenseId: license?.id || null, overage: false, usage };
+  if (license && license.overagePolicy === 'allow_overage') {
     await store.mutate((s) => {
       s.audit.push({ at: nowIso(), by: 'enrollment', action: 'overage_enroll',
-        detail: `${instanceId}: device ${usage.devices.enrolled + 1} over limit ${license.deviceLimit} admitted as billed overage at $${license.overageRateUsd}/mo` });
+        detail: `${instanceId}: device ${counted + 1} over limit ${license.deviceLimit} admitted as billed overage at $${license.overageRateUsd}/mo` });
       s.audit = s.audit.slice(-500);
     });
     return { allowed: true, status: 200, licenseId: license.id, overage: true, usage };
   }
   await store.mutate((s) => {
     s.audit.push({ at: nowIso(), by: 'enrollment', action: 'enroll_refused_limit',
-      detail: `${instanceId}: enrollment refused at limit ${license.deviceLimit} (policy refuse)` });
+      detail: `${instanceId}: enrollment refused at ${counted}/${usage.devices.limit} devices (licenseStatus=${usage.licenseStatus})` });
     s.audit = s.audit.slice(-500);
   });
-  return { allowed: false, status: 403, licenseId: license.id, usage,
-    error: `Device limit reached for this client: license allows ${license.deviceLimit} device(s) and ${usage.devices.enrolled} are enrolled. Enrollment refused (overage policy: refuse). Raise the limit or switch the license to allow_overage in the master console.` };
+  const error = license
+    ? `Device limit reached for this client: license allows ${license.deviceLimit} device(s) and ${counted} are enrolled. Enrollment refused (overage policy: refuse). Raise the limit or switch the license to allow_overage in the master console. Existing devices keep working.`
+    : usage.licenseStatus === 'tampered'
+      ? `Device limit reached: this Eyeofhorus bundle failed its integrity check, so it is treated as unlicensed and capped at ${UNLICENSED_DEVICE_LIMIT} devices (${counted} enrolled). New enrollment refused; existing devices keep working. Install a genuine, unmodified bundle and a valid signed license to raise the limit.`
+      : `Device limit reached: without a valid signed license this instance is limited to ${UNLICENSED_DEVICE_LIMIT} endpoints/devices and ${counted} are already enrolled (license status: ${usage.licenseStatus}). The next enrollment is refused; existing devices keep working. Issue/activate a signed license in the master console to raise the limit.`;
+  return { allowed: false, status: 403, licenseId: license?.id || null, usage, error };
 }
 
 // ---------------------------------------------------------------------------
@@ -345,7 +410,7 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
       }
       res.json({ valid: !!rec && !rec.revokedAt, kind: 'license', payload: v.payload,
         revoked: !!rec?.revokedAt, known: !!rec,
-        usage: rec ? usageFor(state, ctx.getAgents(), rec.instanceId) : null });
+        usage: rec ? await usageForAsync(ctx.getAgents(), rec.instanceId) : null });
       return;
     }
     const rec = state.bindings.find((b) => b.jti === v.payload.jti);
@@ -358,11 +423,11 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
   // --- License CRUD (super-admin writes; scoped reads) ---
   app.get('/api/master/licenses', asyncRoute(async (req, res) => {
     const state = await store.load();
-    const rows = state.licenses
+    const rows = await Promise.all(state.licenses
       .filter((l) => canAccessInstance(req, l.instanceId))
-      .map((l) => ({ ...licenseView(l), status: l.revokedAt ? 'revoked'
+      .map(async (l) => ({ ...licenseView(l), status: l.revokedAt ? 'revoked'
         : l.expiresAt && Date.parse(l.expiresAt) <= Date.now() ? 'expired' : 'active',
-        usage: usageFor(state, ctx.getAgents(), l.instanceId) }));
+        usage: await usageForAsync(ctx.getAgents(), l.instanceId) })));
     res.json({ licenses: rows, superAdmin: isAdmin(req) });
   }));
 
@@ -407,9 +472,8 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
       s.audit = s.audit.slice(-500);
       return rec;
     });
-    const state = await store.load();
     res.status(201).json({ license: licenseView(record, true),
-      usage: usageFor(state, ctx.getAgents(), instanceId) });
+      usage: await usageForAsync(ctx.getAgents(), instanceId) });
   }));
 
   app.post('/api/master/licenses/:id/revoke', asyncRoute(async (req, res) => {
@@ -426,25 +490,35 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     });
     if (!record) { res.status(404).json({ error: 'License not found' }); return; }
     res.json({ license: licenseView(record),
-      note: 'New enrollments for this client are now refused; already-enrolled agents keep reporting until removed.' });
+      note: `License revoked: this client falls back to the unlicensed ${UNLICENSED_DEVICE_LIMIT}-device hard cap for new enrollments; already-enrolled agents keep reporting until removed.` });
   }));
 
   // Usage checks/reporting: super-admin sees every client; client admin own.
   app.get('/api/master/usage', asyncRoute(async (req, res) => {
-    const state = await store.load();
     const instances = ctx.getInstances()
       .filter((i) => canAccessInstance(req, i.id));
     res.json({
       generatedAt: nowIso(), superAdmin: isAdmin(req),
-      clients: instances.map((i) => ({ clientName: i.name, ...usageFor(state, ctx.getAgents(), i.id) })),
+      unlicensedLimit: UNLICENSED_DEVICE_LIMIT,
+      clients: await Promise.all(instances.map(async (i) =>
+        ({ clientName: i.name, ...await usageForAsync(ctx.getAgents(), i.id) }))),
     });
+  }));
+  // Current-instance license/cap state for the console UI (count vs
+  // limit + honest license/integrity state, scoped to the caller).
+  app.get('/api/master/license-status', asyncRoute(async (req, res) => {
+    const requested = String((req as any).instanceId || 'default');
+    const instanceId = requested === 'all' ? 'default' : requested;
+    if (!canAccessInstance(req, instanceId)) {
+      res.status(403).json({ error: 'Forbidden: no access to that client' }); return;
+    }
+    res.json(await usageForAsync(ctx.getAgents(), instanceId));
   }));
   app.get('/api/master/clients/:instanceId/usage', asyncRoute(async (req, res) => {
     if (!canAccessInstance(req, String(req.params.instanceId))) {
       res.status(403).json({ error: 'Forbidden: no access to that client' }); return;
     }
-    const state = await store.load();
-    res.json(usageFor(state, ctx.getAgents(), String(req.params.instanceId)));
+    res.json(await usageForAsync(ctx.getAgents(), String(req.params.instanceId)));
   }));
 
   // --- Client-bound agent distribution ---

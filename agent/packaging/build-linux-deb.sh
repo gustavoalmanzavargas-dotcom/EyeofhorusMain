@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 . agent/packaging/node-runtime.sh
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.15.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.16.0)"
 ARCH="${ARCH:-amd64}"
 case "$ARCH" in
   amd64) NODE_ARCH=x64 ;;
@@ -19,6 +19,7 @@ STAGE="$(mktemp -d "$OUT/.stage.XXXXXX")"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/DEBIAN" "$STAGE/opt/eyeofhorus-agent/yara" "$STAGE/etc/eyeofhorus-agent" \
   "$STAGE/lib/systemd/system" "$STAGE/usr/share/applications"
 cp agent/eyeofhorus-agent.mjs "$STAGE/opt/eyeofhorus-agent/"
+VERSION="$VERSION" node scripts/protect-bundle.mjs agent "$STAGE/opt/eyeofhorus-agent"
 cp agent/yara/eyeofhorus.yar "$STAGE/opt/eyeofhorus-agent/yara/"
 cp agent/packaging/eyeofhorus-agent-status.desktop "$STAGE/usr/share/applications/"
 stage_node_runtime "linux-$NODE_ARCH" "$STAGE/opt/eyeofhorus-agent"
