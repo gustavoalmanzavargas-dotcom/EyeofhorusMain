@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 . agent/packaging/node-runtime.sh
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.15.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.16.0)"
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 ARCHES="${ARCHES:-arm64 x64}"
 
@@ -25,6 +25,7 @@ for ARCH in $ARCHES; do
   # Tarball layout mirrors the Linux agent tarball.
   mkdir -p "$STAGE/tar/eyeofhorus-agent/yara"
   cp agent/eyeofhorus-agent.mjs agent/README.md "$STAGE/tar/eyeofhorus-agent/"
+  VERSION="$VERSION" node scripts/protect-bundle.mjs agent "$STAGE/tar/eyeofhorus-agent"
   cp agent/yara/eyeofhorus.yar "$STAGE/tar/eyeofhorus-agent/yara/"
   cp agent/packaging/install-macos.sh "$STAGE/tar/eyeofhorus-agent/install.sh"
   cp agent/packaging/eyeofhorus-tray.sh "$STAGE/tar/eyeofhorus-agent/"
@@ -51,7 +52,10 @@ EOF
   PAYLOAD="$STAGE/payload"
   mkdir -p "$PAYLOAD/opt/eyeofhorus-agent/yara" "$PAYLOAD/Library/LaunchDaemons" "$PAYLOAD/Library/LaunchAgents" \
            "$STAGE/scripts"
-  cp agent/eyeofhorus-agent.mjs "$PAYLOAD/opt/eyeofhorus-agent/"
+  # Reuse the already-protected (minified/watermarked) agent + manifest.
+  cp "$STAGE/tar/eyeofhorus-agent/eyeofhorus-agent.mjs" \
+     "$STAGE/tar/eyeofhorus-agent/INTEGRITY.json" \
+     "$STAGE/tar/eyeofhorus-agent/LICENSE" "$PAYLOAD/opt/eyeofhorus-agent/"
   cp agent/packaging/eyeofhorus-tray.sh "$PAYLOAD/opt/eyeofhorus-agent/"
   chmod 755 "$PAYLOAD/opt/eyeofhorus-agent/eyeofhorus-tray.sh"
   cat > "$PAYLOAD/Library/LaunchAgents/com.eyeofhorus.agent.tray.plist" <<'EOF'

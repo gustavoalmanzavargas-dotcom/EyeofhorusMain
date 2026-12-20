@@ -13,7 +13,7 @@ Unicode True
 !insertmacro GetParameters
 !insertmacro GetOptions
 !ifndef VERSION
-  !define VERSION "0.15.0"
+  !define VERSION "0.16.0"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "."
@@ -34,6 +34,8 @@ Section "Agent"
   ; Tray icon at every user logon (status only; cannot stop/uninstall).
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "EyeOfHorusAgentTray" 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"'
   File "${STAGE_DIR}\VERSION"
+  File "${STAGE_DIR}\LICENSE"
+  File "${STAGE_DIR}\INTEGRITY.json"
   SetOutPath "$INSTDIR\yara"
   File "${STAGE_DIR}\yara\eyeofhorus.yar"
   WriteUninstaller "$INSTDIR\uninstall.exe"

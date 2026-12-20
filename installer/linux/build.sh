@@ -11,12 +11,12 @@
 #                     (official PostgreSQL binaries repackaged; .sha256 on Maven)
 #
 # Usage: installer/linux/build.sh [output-dir]
-# Env:   VERSION (default 0.15.0), BUILD_CACHE (download cache dir)
+# Env:   VERSION (default 0.16.0), BUILD_CACHE (download cache dir)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VERSION="${VERSION:-0.15.0}"
+VERSION="${VERSION:-0.16.0}"
 OUT_DIR="${1:-$REPO_ROOT/dist-installer}"
 CACHE="${BUILD_CACHE:-$SCRIPT_DIR/.cache}"
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/eyeofhorus-linux-build.XXXXXX")"
@@ -81,6 +81,10 @@ cp -R --preserve=mode,timestamps dist "$STAGE/app/dist"
 cp -R --preserve=mode,timestamps agent "$STAGE/app/agent"
 cp -R --preserve=mode,timestamps content-packs "$STAGE/app/content-packs"
 rm -f "$STAGE/app/dist/server.cjs.map"
+# Phase 14 code protection: minified/watermarked JS, no source maps or
+# source tree, integrity manifest tied to licensing (see
+# scripts/protect-bundle.mjs and server/integrity.ts).
+VERSION="$VERSION" node "$REPO_ROOT/scripts/protect-bundle.mjs" app "$STAGE/app"
 
 echo "== Node.js $NODE_VERSION runtime =="
 download_verified "$NODE_URL" "$NODE_TARBALL" "$NODE_SHA256"

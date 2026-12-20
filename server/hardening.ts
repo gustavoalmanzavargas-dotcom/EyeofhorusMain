@@ -217,15 +217,50 @@ function requestLogger(req: Request, res: Response, next: NextFunction): void {
 }
 
 // --- Rate limiting (in-process fixed window) ---------------------------------
+//
+// Phase 14: limits are per-IP AND per-credential (a hash fingerprint of
+// the presented bearer/API/agent token -- never the raw token), with
+// failure-based lockouts on credential/enrollment surfaces so a fleet
+// behind one NAT address is not punished for successful enrollments
+// while credential guessing is throttled hard. Every 429 is logged and,
+// once server.ts registers the hook, written to the operator audit log.
+// Eyeofhorus has no SSH/remote-terminal surface; the equivalent session
+// surfaces (login, MFA, change-password, SSO/LDAP login, agent unlock
+// verify, operator command dispatch, live-query execute) get the tight
+// buckets below. In-process only: multi-replica deployments must also
+// limit at the reverse proxy (see header note).
+
+type AuditHook = (req: Request, action: string, detail: string) => void;
+let rateLimitAuditHook: AuditHook | null = null;
+export function setRateLimitAuditHook(fn: AuditHook): void { rateLimitAuditHook = fn; }
+
+function auditRateLimited(req: Request, scope: string, max: number, windowMs: number): void {
+  log('warn', 'rate limit exceeded', { ip: req.ip, method: req.method, path: req.path, scope, max, windowMs });
+  try {
+    rateLimitAuditHook?.(req, 'security.rate-limited',
+      `${scope} limit ${max}/${Math.round(windowMs / 1000)}s exceeded from ${req.ip || 'unknown'} on ${req.method} ${req.path}`);
+  } catch { /* auditing must never break the response */ }
+}
+
+/** Non-reversible fingerprint of the presented credential, for bucketing. */
+function credentialFingerprint(req: Request): string | null {
+  const presented = String(req.headers.authorization || '') ||
+    String(req.headers['x-api-key'] || '') || String(req.headers['x-agent-key'] || '');
+  if (!presented) return null;
+  return crypto.createHash('sha256').update(presented).digest('hex').slice(0, 16);
+}
 
 interface RateLimitOptions {
   windowMs: number;
   max: number;
+  scope: string;
   /** Requests matching this are not counted (e.g. health probes). */
   skip?: (req: Request) => boolean;
+  /** Bucket key; default per-IP. */
+  keyFn?: (req: Request) => string | null;
 }
 
-function rateLimit({ windowMs, max, skip }: RateLimitOptions) {
+function rateLimit({ windowMs, max, scope, skip, keyFn }: RateLimitOptions) {
   const buckets = new Map<string, { count: number; resetAt: number }>();
   const sweep = setInterval(() => {
     const now = Date.now();
@@ -235,24 +270,67 @@ function rateLimit({ windowMs, max, skip }: RateLimitOptions) {
 
   return (req: Request, res: Response, next: NextFunction): void => {
     if (skip?.(req)) return next();
+    const key = keyFn ? keyFn(req) : (req.ip || req.socket.remoteAddress || 'unknown');
+    if (!key) return next();
     const now = Date.now();
-    const key = req.ip || req.socket.remoteAddress || 'unknown';
     let bucket = buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       bucket = { count: 0, resetAt: now + windowMs };
       buckets.set(key, bucket);
     }
     bucket.count += 1;
-    const remaining = Math.max(0, max - bucket.count);
-    res.setHeader('RateLimit-Limit', String(max));
-    res.setHeader('RateLimit-Remaining', String(remaining));
-    res.setHeader('RateLimit-Reset', String(Math.ceil((bucket.resetAt - now) / 1000)));
     if (bucket.count > max) {
-      res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
-      log('warn', 'rate limit exceeded', { ip: key, method: req.method, path: req.path, max, windowMs });
-      res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfter));
+      res.setHeader('RateLimit-Limit', String(max));
+      res.setHeader('RateLimit-Remaining', '0');
+      res.setHeader('RateLimit-Reset', String(retryAfter));
+      auditRateLimited(req, scope, max, windowMs);
+      res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.', retryAfterSeconds: retryAfter });
       return;
     }
+    next();
+  };
+}
+
+/**
+ * Failure-based lockout: only 401/403 responses count. Once `max`
+ * failures land in the window, further attempts get an honest 429 +
+ * Retry-After until the window resets -- even with correct credentials
+ * from that IP, which is the point of a brute-force lockout. Successful
+ * requests never count, so legitimate fleet enrollment/login traffic
+ * behind NAT is unaffected until guessing starts.
+ */
+function failureLockout({ windowMs, max, scope }: { windowMs: number; max: number; scope: string }) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of buckets) if (bucket.resetAt <= now) buckets.delete(key);
+  }, windowMs);
+  sweep.unref?.();
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    let bucket = buckets.get(key);
+    if (bucket && bucket.resetAt <= now) { buckets.delete(key); bucket = undefined; }
+    if (bucket && bucket.count >= max) {
+      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfter));
+      auditRateLimited(req, scope, max, windowMs);
+      res.status(429).json({
+        error: 'Too many failed attempts from this address. Locked out temporarily; try again later.',
+        retryAfterSeconds: retryAfter,
+      });
+      return;
+    }
+    res.on('finish', () => {
+      if (res.statusCode !== 401 && res.statusCode !== 403) return;
+      const t = Date.now();
+      let b = buckets.get(key);
+      if (!b || b.resetAt <= t) { b = { count: 0, resetAt: t + windowMs }; buckets.set(key, b); }
+      b.count += 1;
+      if (b.count === max) auditRateLimited(req, `${scope}-lockout-engaged`, max, windowMs);
+    });
     next();
   };
 }
@@ -293,22 +371,66 @@ export function installHardening(app: Express): void {
   app.use(requestLogger);
 
   const windowMs = intEnv('RATE_LIMIT_WINDOW_MS', 15 * 60 * 1000);
-  // Credential endpoints get a much tighter budget than the general API
-  // (the login handler additionally limits per IP+email).
+  // Credential/session endpoints get a much tighter budget than the
+  // general API (the login handler additionally lockouts per IP+email
+  // on failures). Covers login/register/setup, MFA, change-password
+  // and the SSO/LDAP login surfaces.
   app.use(
-    ['/api/auth/login', '/api/auth/register', '/api/auth/setup'],
-    rateLimit({ windowMs, max: intEnv('RATE_LIMIT_AUTH_MAX', 30) })
+    ['/api/auth/login', '/api/auth/register', '/api/auth/setup',
+     '/api/auth/mfa', '/api/auth/change-password', '/api/auth/ldap/login'],
+    rateLimit({ windowMs, max: intEnv('RATE_LIMIT_AUTH_MAX', 30), scope: 'auth' })
+  );
+  // SSO flow endpoints (status/start/callback/exchange, ACS) are
+  // multi-request by design; a looser bucket still bounds abuse.
+  app.use(
+    ['/api/auth/oidc', '/api/auth/saml'],
+    rateLimit({ windowMs, max: intEnv('RATE_LIMIT_SSO_MAX', 300), scope: 'sso' })
+  );
+  // Brute-force lockouts (failures only): credential guessing on login
+  // and enrollment/installer/MDM-enroll credential guessing.
+  app.use(
+    ['/api/auth/login', '/api/auth/ldap/login'],
+    failureLockout({ windowMs, max: intEnv('RATE_LIMIT_LOGIN_FAIL_MAX', 10), scope: 'login-failures' })
   );
   app.use(
-    '/api',
-    rateLimit({
-      windowMs,
-      max: intEnv('RATE_LIMIT_API_MAX', 900),
-      skip: (req) =>
-        (req.method === 'GET' && (req.path === '/health' || req.path === '/ready')) ||
-        AGENT_MACHINE_TRAFFIC.test(req.path),
-    })
+    ['/api/agents/enroll', '/api/agent-installer.sh', '/api/agent-installer.ps1',
+     '/api/agent-bundle', '/api/master/agent-download', '/api/mdm/device/enroll',
+     '/api/client/invites/accept'],
+    failureLockout({ windowMs, max: intEnv('RATE_LIMIT_ENROLL_FAIL_MAX', 20), scope: 'enrollment-failures' })
   );
+  // Operator session/command surfaces (no SSH terminal exists in
+  // Eyeofhorus; these are the remote-action equivalents): command
+  // dispatch, live-query execution, agent unlock verification.
+  const commandLimiter = rateLimit({
+    windowMs, max: intEnv('RATE_LIMIT_COMMAND_MAX', 120), scope: 'command',
+    keyFn: (req) => {
+      const fp = credentialFingerprint(req);
+      return fp ? `tok:${fp}` : `ip:${req.ip || 'unknown'}`;
+    },
+  });
+  app.use((req, res, next) => {
+    const isCommandSurface = req.method === 'POST' && (
+      /^\/api\/agents\/[^/]+\/commands$/.test(req.path) ||
+      /^\/api\/agents\/[^/]+\/unlock\/verify$/.test(req.path) ||
+      req.path === '/api/live-query/execute');
+    return isCommandSurface ? commandLimiter(req, res, next) : next();
+  });
+  // General API: per-IP bucket plus per-credential bucket, so one
+  // abusive token cannot hide behind a shared NAT IP budget and one IP
+  // cannot rotate tokens past the IP budget.
+  const apiSkip = (req: Request) =>
+    (req.method === 'GET' && (req.path === '/health' || req.path === '/ready')) ||
+    AGENT_MACHINE_TRAFFIC.test(req.path);
+  app.use('/api', rateLimit({
+    windowMs, max: intEnv('RATE_LIMIT_API_MAX', 900), scope: 'api-ip', skip: apiSkip,
+  }));
+  app.use('/api', rateLimit({
+    windowMs, max: intEnv('RATE_LIMIT_TOKEN_MAX', 900), scope: 'api-token', skip: apiSkip,
+    keyFn: (req) => {
+      const fp = credentialFingerprint(req);
+      return fp ? `tok:${fp}` : null;
+    },
+  }));
 
   const bodyLimit = process.env.BODY_LIMIT || '2mb';
   app.use(express.json({ limit: bodyLimit,

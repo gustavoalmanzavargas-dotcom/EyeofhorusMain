@@ -96,7 +96,9 @@ import {
   apiNotFound,
   errorHandler,
   installGracefulShutdown,
+  setRateLimitAuditHook,
 } from './server/hardening';
+import { verifyBundleIntegrity } from './server/integrity';
 import {
   registerComplianceRoutes, getComplianceState, setComplianceState,
   clearComplianceState, getPasswordMinLength,
@@ -1995,6 +1997,14 @@ async function startServer() {
   // Security headers, structured logging, rate limiting, body size limits
   // (includes the JSON/urlencoded parsers) -- see server/hardening.ts.
   installHardening(app);
+  // Rate-limit 429s land in the operator audit log (Phase 14).
+  setRateLimitAuditHook((req: any, action: string, detail: string) => audit(req, action, detail));
+  const integrity = verifyBundleIntegrity();
+  if (integrity.status === 'tampered')
+    console.error(`[Eyeofhorus] INTEGRITY: ${integrity.detail}`);
+  else
+    console.log(`[Eyeofhorus] bundle integrity: ${integrity.status}` +
+      (integrity.watermark ? ` (watermark ${integrity.watermark})` : ''));
   app.use(cors({
     origin: (origin, callback) => {
       // Same-origin / non-browser requests send no Origin (or one the
@@ -2439,23 +2449,37 @@ async function startServer() {
 
   // Health
   app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', time: new Date().toISOString(), server: systemConfig.serverName });
+    const integrity = verifyBundleIntegrity();
+    res.json({ status: 'ok', time: new Date().toISOString(), server: systemConfig.serverName,
+      integrity: integrity.status, watermark: integrity.watermark });
   });
 
   // Readiness: process is up AND the database answers (see hardening.ts).
   app.get('/api/ready', readinessHandler);
 
   // --- Local operator authentication ---
-  const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-  function loginRateLimited(key: string): boolean {
+  // Brute-force lockout (Phase 14): failures only, per IP+email.
+  // 5 failures in 15 minutes locks that pair out for the rest of the
+  // window (429 + Retry-After, audited); a success clears the count.
+  // Pair-scoped (not account-global) so an attacker cannot lock the
+  // legitimate operator out from everywhere; the per-IP failure
+  // lockout in hardening.ts bounds distributed guessing per address.
+  const LOGIN_FAIL_MAX = Math.max(1, parseInt(process.env.RATE_LIMIT_LOGIN_PAIR_FAIL_MAX || '', 10) || 5);
+  const loginFailures = new Map<string, { count: number; resetAt: number }>();
+  function loginLockoutRetryAfter(key: string): number {
+    const entry = loginFailures.get(key);
+    if (!entry || entry.resetAt < Date.now()) return 0;
+    return entry.count >= LOGIN_FAIL_MAX
+      ? Math.max(1, Math.ceil((entry.resetAt - Date.now()) / 1000)) : 0;
+  }
+  function recordLoginFailure(key: string): void {
     const now = Date.now();
-    const entry = loginAttempts.get(key);
+    let entry = loginFailures.get(key);
     if (!entry || entry.resetAt < now) {
-      loginAttempts.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
-      return false;
+      entry = { count: 0, resetAt: now + 15 * 60 * 1000 };
+      loginFailures.set(key, entry);
     }
     entry.count += 1;
-    return entry.count > 20;
   }
 
   // --- First-run setup (web console) ---
@@ -2538,11 +2562,20 @@ async function startServer() {
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password are required.' });
     }
-    if (loginRateLimited(`${req.ip}:${email}`)) {
-      return res.status(429).json({ error: 'Too many failed attempts. Please wait a moment and try again.' });
+    const lockKey = `${req.ip}:${email}`;
+    const retryAfter = loginLockoutRetryAfter(lockKey);
+    if (retryAfter) {
+      audit(req, 'auth.login.locked-out', email);
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({
+        error: 'Too many failed sign-in attempts for this account from this address. Locked out temporarily; try again later.',
+        retryAfterSeconds: retryAfter,
+      });
     }
     const account = await verifyCredentials(email, password);
     if (!account) {
+      recordLoginFailure(lockKey);
+      audit(req, 'auth.login.failed', email);
       return res.status(401).json({ error: 'Invalid security credentials. Please check your email and password.' });
     }
     if ((ALLOWED_USER_EMAILS.length || ALLOWED_USER_UIDS.length) &&
@@ -2554,9 +2587,14 @@ async function startServer() {
     if (mfa.enabled) {
       const code = String(req.body?.totpCode || req.body?.mfaCode || '');
       if (!code) return res.status(401).json({ error: 'MFA code required', mfaRequired: true });
-      if (!mfa.secret || !(await consumeTotp(account.id, mfa.secret, code)))
+      if (!mfa.secret || !(await consumeTotp(account.id, mfa.secret, code))) {
+        recordLoginFailure(lockKey);
+        audit(req, 'auth.login.mfa-failed', email);
         return res.status(401).json({ error: 'Invalid or already-used MFA code', mfaRequired: true });
+      }
     }
+    loginFailures.delete(lockKey);
+    audit(req, 'auth.login', email);
     const token = await issueToken(account);
     res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: mfa.enabled } });
   });

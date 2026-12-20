@@ -977,7 +977,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       scaIntervalHours: ctx.getScaIntervalHours ? ctx.getScaIntervalHours() : undefined });
   };
 
-  const createAgent = (req: any, res: any) => {
+  const createAgent = async (req: any, res: any) => {
     if (!requireAdmin(req, res)) return;
     if (!req.body.name) return res.status(400).json({ error: 'name is required to register an agent.' });
     const instanceId = req.instanceId && req.instanceId !== 'all' ? req.instanceId
@@ -993,6 +993,12 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       lastSeen: null as string | null, machineId: '', isolated: false,
       instanceId,
     };
+    // Pre-registration counts toward the device cap (Phase 14): an
+    // admin cannot stockpile never-connected records past the limit
+    // and then enroll them all. Existing devices are unaffected.
+    const gate = await checkEnrollmentGate(ctx.getAgents(), instanceId,
+      { countPreRegistered: true });
+    if (!gate.allowed) return res.status(gate.status).json({ error: gate.error, usage: gate.usage });
     ctx.getAgents().unshift(newAgent);
     ctx.getInventories()[newAgent.id] = { hardware: [], network: [], packages: [], processes: [] };
     ctx.saveState();

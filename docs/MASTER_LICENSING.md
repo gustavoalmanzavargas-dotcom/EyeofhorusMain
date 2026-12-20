@@ -15,9 +15,9 @@ only ever see their own license, usage, downloads, and agent health
   $75/extra; Enterprise: 50, $55/extra). Returns the license including
   its signed token (shown in full only here).
 - `GET /api/master/licenses` — scoped list with status + live usage.
-- `POST /api/master/licenses/:id/revoke` (super-admin) — new enrollments
-  for that client are refused; enrolled agents keep reporting until
-  removed from the console.
+- `POST /api/master/licenses/:id/revoke` (super-admin) — the client
+  falls back to the unlicensed 15-device hard cap for new enrollments;
+  enrolled agents keep reporting until removed from the console.
 - `POST /api/master/licenses/validate` `{token}` — signature + expiry +
   revocation + usage check.
 - `GET /api/master/public-key` — Ed25519 public key. Tokens verify
@@ -32,14 +32,42 @@ only ever see their own license, usage, downloads, and agent health
 - `GET /api/master/audit` (super-admin) — issue/revoke/overage/refusal/
   policy audit trail.
 
-**Enrollment enforcement:** a device that has never connected consumes a
-seat. At the limit, `refuse` licenses reject enrollment with 403 and the
-usage numbers; `allow_overage` licenses admit the device, flag it
-`licenseOverage`, audit it, and bill it at the license rate. Re-enrolling
-a known device never consumes a second seat. An instance with **no**
-license is explicitly `unconfigured` (evaluation / Gustavo's own
-instance) and is not gated — issue a license to gate it. Expired/revoked
-licenses refuse new devices.
+**Enrollment enforcement (Phase 14 hard cap):** a device that has never
+connected consumes a seat (admin pre-registration counts too). At the
+limit, `refuse` licenses reject enrollment with 403 and the usage
+numbers; `allow_overage` licenses admit the device, flag it
+`licenseOverage`, audit it, and bill it at the license rate.
+Re-enrolling a known device never consumes a second seat. **Without a
+valid signed license — unconfigured, expired, or revoked — an instance
+is hard-capped at 15 endpoints/devices total (enrolled agents + MDM
+devices); the 16th enrollment is refused with a clear message and
+existing devices keep working.** Only an Ed25519-signed license issued
+here raises the limit: the admin-editable suite assignment
+(`PUT /api/suites/license`) and any plain config/env value deliberately
+do not affect the cap, and there is no editable config file for it.
+`GET /api/master/license-status` reports count vs limit plus honest
+license/integrity state for the console UI.
+
+**Code protection (Phase 14):** shipped bundles contain minified
+production JS, no source maps, and no source tree; every protected
+file carries a proprietary banner with a per-release watermark
+(version + source commit), and `dist/integrity.json` records SHA-256
+hashes bound to the server bundle by a trailer digest
+(`scripts/protect-bundle.mjs`, verified by `server/integrity.ts`). A
+bundle that fails the integrity check is treated as **unlicensed**
+(15-device cap) and says so in the usage API/UI — existing devices
+keep working and nothing is deleted (no destructive traps). Honest
+limit: this is tamper-evidence/deterrence, not unbreakable protection;
+a host-level attacker can patch the checker or regenerate a consistent
+manifest. Code signing (Windows/macOS) remains pending.
+
+**Rate limiting (Phase 14):** per-IP and per-credential API buckets,
+failure-based brute-force lockouts on login (per IP+email and per IP)
+and on agent/MDM enrollment + installer credential guessing, tight
+buckets on session/command surfaces (login, MFA, change-password,
+SSO/LDAP login, command dispatch, live-query, agent unlock verify —
+Eyeofhorus has no SSH terminal), honest `429` + `Retry-After`, and
+audit-log entries for lockouts (`server/hardening.ts`).
 
 ## Client-bound agent distribution
 
