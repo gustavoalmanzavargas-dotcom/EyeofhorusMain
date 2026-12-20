@@ -260,7 +260,7 @@ async function localSummary(ctx: PlatformContext): Promise<any> {
     { getAgents: ctx.getAgents, getMdmDeviceCount: mdmDeviceCount } as SuitesContext, null);
   const license = await getLicense();
   return {
-    version: process.env.npm_package_version || '0.16.0',
+    version: process.env.npm_package_version || '0.17.0',
     generatedAt: nowIso(),
     instances: (ctx.getInstances() || []).length,
     agents: { total: agents.length, active, stale: agents.length - active },
@@ -326,19 +326,21 @@ const cefExtEsc = (s: any) => String(s ?? '').replace(/\\/g, '\\\\')
   .replace(/=/g, '\\=').replace(/\r?\n/g, ' ');
 export function auditToCef(entry: any): string {
   const sev = /delete|revoke|reset|void|suspend/i.test(String(entry.action || '')) ? 7 : 3;
-  return `CEF:0|Cyverax|Eyeofhorus|0.16.0|${cefEsc(entry.action || 'audit')}|` +
+  return `CEF:0|Cyverax|Eyeofhorus|0.17.0|${cefEsc(entry.action || 'audit')}|` +
     `${cefEsc(entry.action || 'audit')}|${sev}|` +
     `rt=${Date.parse(entry.timestamp || '') || Date.now()} ` +
     `suser=${cefExtEsc(entry.actor || '')} src=${cefExtEsc(entry.ip || '')} ` +
     `cs1Label=instance cs1=${cefExtEsc(entry.instanceId || 'default')} ` +
-    `msg=${cefExtEsc(entry.detail || '')} externalId=${cefExtEsc(entry.id || '')}`;
+    `msg=${cefExtEsc(entry.detail || '')} externalId=${cefExtEsc(entry.id || '')}` +
+    (entry.hash ? ` cn1Label=auditSeq cn1=${Number(entry.seq) || 0} cs2Label=auditHash cs2=${cefExtEsc(entry.hash)} cs3Label=auditPrevHash cs3=${cefExtEsc(entry.prevHash || '')}` : '');
 }
 export function auditToSyslog(entry: any, facility = 13): string {
   const pri = facility * 8 + 6; // informational
   const ts = entry.timestamp || nowIso();
   const sd = `[eyeofhorus@0 instance="${String(entry.instanceId || 'default').replace(/["\\\]]/g, '')}" ` +
     `actor="${String(entry.actor || '').replace(/["\\\]]/g, '')}" ` +
-    `action="${String(entry.action || '').replace(/["\\\]]/g, '')}"]`;
+    `action="${String(entry.action || '').replace(/["\\\]]/g, '')}"` +
+    (entry.hash ? ` seq="${Number(entry.seq) || 0}" hash="${String(entry.hash).replace(/["\\\]]/g, '')}" prevHash="${String(entry.prevHash || '').replace(/["\\\]]/g, '')}"` : '') + `]`;
   return `<${pri}>1 ${ts} ${os.hostname()} eyeofhorus - ${entry.id || '-'} ${sd} ` +
     `${entry.action || 'audit'} ${entry.detail || ''}`.trim();
 }

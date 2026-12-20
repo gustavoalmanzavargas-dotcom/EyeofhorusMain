@@ -31,6 +31,13 @@ import type { OidcDeps } from './oidc';
 //   SAML_EMAIL_ATTRIBUTE   attribute carrying the email (default: NameID,
 //                          then common mail claim URIs)
 //   SAML_NAME_ATTRIBUTE    attribute carrying the display name
+//   SAML_SP_PRIVATE_KEY    SP signing key (PEM or bare base64, literal
+//                          "\n" escapes accepted). When set, AuthnRequests
+//                          are signed (HTTP-Redirect binding, RSA-SHA256)
+//                          for IdPs that mandate signed requests.
+//   SAML_SP_CERT           SP signing certificate (PEM or bare base64);
+//                          advertised in SP metadata so the IdP can verify.
+//                          Required with SAML_SP_PRIVATE_KEY.
 //
 // Security properties:
 //   - Signed assertions are REQUIRED (wantAssertionsSigned); the audience
@@ -47,9 +54,10 @@ import type { OidcDeps } from './oidc';
 //   - Disabled local accounts stay disabled; ALLOWED_USER_EMAILS gating is
 //     applied exactly as for password/OIDC login.
 //   - SP metadata is served at GET /api/auth/saml/metadata for IdP setup.
-//   Honest limits: no encrypted assertions, no Single Logout, no signed
-//   AuthnRequests (most IdPs do not require them; add an SP keypair if a
-//   deployment's IdP mandates request signing).
+//   Honest limits: no encrypted assertions, no Single Logout. Signed
+//   AuthnRequests are supported when SAML_SP_PRIVATE_KEY + SAML_SP_CERT
+//   are configured (Phase 15); without them requests are unsigned, as
+//   most IdPs accept.
 // ---------------------------------------------------------------------------
 
 function isLoopback(hostname: string): boolean {
@@ -77,6 +85,8 @@ interface SamlConfig {
   groupsAttribute: string;
   emailAttribute: string;
   nameAttribute: string;
+  spPrivateKey: string;
+  spCert: string;
 }
 
 function samlConfig(): SamlConfig | null {
@@ -92,6 +102,12 @@ function samlConfig(): SamlConfig | null {
   const spEntityId = (process.env.SAML_SP_ENTITY_ID || '').trim() ||
     (base ? `${base}/api/auth/saml/metadata` : callbackUrl);
   const list = (v?: string) => (v || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  // Signing is all-or-nothing: a key without its cert (or vice versa)
+  // would silently produce unsigned/unverifiable requests, so the whole
+  // SAML config is refused until both are set.
+  const hasSpKey = !!(process.env.SAML_SP_PRIVATE_KEY || '').trim();
+  const hasSpCert = !!(process.env.SAML_SP_CERT || '').trim();
+  if (hasSpKey !== hasSpCert) return null;
   return {
     entryPoint, idpEntityId,
     idpCert: idpCert.replace(/\\n/g, '\n'),
@@ -103,6 +119,8 @@ function samlConfig(): SamlConfig | null {
     groupsAttribute: (process.env.SAML_GROUPS_ATTRIBUTE || 'groups').trim() || 'groups',
     emailAttribute: (process.env.SAML_EMAIL_ATTRIBUTE || '').trim(),
     nameAttribute: (process.env.SAML_NAME_ATTRIBUTE || '').trim(),
+    spPrivateKey: (process.env.SAML_SP_PRIVATE_KEY || '').trim().replace(/\\n/g, '\n'),
+    spCert: (process.env.SAML_SP_CERT || '').trim().replace(/\\n/g, '\n'),
   };
 }
 
@@ -155,6 +173,11 @@ function samlClient(cfg: SamlConfig): SAML {
     acceptedClockSkewMs: 60_000,
     identifierFormat: 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
     disableRequestedAuthnContext: true,
+    ...(cfg.spPrivateKey ? {
+      privateKey: cfg.spPrivateKey,
+      signatureAlgorithm: 'sha256',
+      digestAlgorithm: 'sha256',
+    } : {}),
   } as any);
 }
 
@@ -188,14 +211,14 @@ function attrValues(profile: any, names: string[]): string[] {
 export function registerSaml(app: any, deps: OidcDeps): void {
   app.get('/api/auth/saml/status', (_req: any, res: any) => {
     const cfg = samlConfig();
-    res.json({ configured: !!cfg, providerName: cfg?.providerName || null });
+    res.json({ configured: !!cfg, providerName: cfg?.providerName || null, signedAuthnRequests: !!cfg?.spPrivateKey });
   });
 
   app.get('/api/auth/saml/metadata', (_req: any, res: any) => {
     const cfg = samlConfig();
     if (!cfg) return res.status(501).json({ error: 'SAML SSO is not configured on this server (SAML_ENTRY_POINT / SAML_IDP_ENTITY_ID / SAML_IDP_CERT).' });
     try {
-      const xml = samlClient(cfg).generateServiceProviderMetadata(null);
+      const xml = samlClient(cfg).generateServiceProviderMetadata(null, cfg.spCert || null);
       res.setHeader('Content-Type', 'application/samlmetadata+xml');
       return res.send(xml);
     } catch (e: any) {

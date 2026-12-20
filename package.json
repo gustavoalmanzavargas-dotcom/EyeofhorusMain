@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.16.0",
+  "version": "0.17.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -49,7 +49,8 @@
     "test:phase13-reporting-oracle": "node scripts/phase13-reporting-oracle-e2e.mjs",
     "test:compliance-evidence": "node scripts/compliance-evidence-e2e.mjs",
     "test:phase13-threatmap": "node scripts/phase13-threatmap-e2e.mjs",
-    "test:phase14": "node scripts/phase14-license-protection-ratelimit-e2e.mjs"
+    "test:phase14": "node scripts/phase14-license-protection-ratelimit-e2e.mjs",
+    "test:phase15": "node scripts/phase15-audit-apikeys-saml-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",
