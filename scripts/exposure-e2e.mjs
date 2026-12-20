@@ -158,15 +158,21 @@ try {
     JSON.stringify(a?.sla));
   check('derived public-IP exposure labelled, criticality unknown',
     a.asset.internetExposure === 'public-ip-reported' &&
-    a.asset.criticality === 'unknown' && a.completenessPct === 80,
-    JSON.stringify(a?.asset));
+    a.asset.criticality === 'unknown' &&
+    // 6 factors now (Phase 12 EPSS): known = kev/severity/age/exposure
+    // plus EPSS only when FIRST returned a score for this CVE.
+    a.completenessPct === Math.round(((a.epss?.score !== null && a.epss?.score !== undefined ? 5 : 4) / 6) * 100) &&
+    a.factors.some((f) => f.key === 'epss' && f.max === 15) &&
+    q.weights?.epss === 15 && /EPSS 15/.test(q.scoring),
+    JSON.stringify({ asset: a?.asset, epss: a?.epss, completenessPct: a?.completenessPct }));
   check('non-KEV: not-in-catalog, no invented CVSS, word severity scored',
     b.kev.status === 'not-in-catalog' && b.severity.cvssScore === null &&
     b.severity.severityWord === 'HIGH' && b.sla.status === 'within-sla' &&
     b.score < a.score, JSON.stringify(b));
   check('unknown finding: honest unknowns, low completeness',
     c.kev.status === 'no-cve' && c.severity.cvssScore === null &&
-    !c.severity.severityWord && c.completenessPct === 20 && c.priority === 'P4',
+    !c.severity.severityWord && c.completenessPct === 17 && c.priority === 'P4' &&
+    c.epss?.status === 'no-cve' && c.epss?.score === null,
     JSON.stringify(c));
 
   // Asset profile raises score + completeness.
@@ -179,8 +185,9 @@ try {
     prof.json.profile.criticality === 'critical', prof.text.slice(0, 200));
   q = (await req('GET', '/api/exposure/queue', { token: admin })).json;
   const a2 = q.queue.find((i) => i.id === vulnA.json.id);
-  check('profile applied: 100% completeness, score up',
-    a2.completenessPct === 100 && a2.score > a.score &&
+  check('profile applied: completeness up (100% when EPSS known), score up',
+    a2.completenessPct === (a2.epss?.score !== null && a2.epss?.score !== undefined ? 100 : 83) &&
+    a2.score > a.score &&
     a2.asset.internetExposure === 'internet-facing',
     `${a.score} -> ${a2.score}`);
   const assets = (await req('GET', '/api/exposure/assets', { token: admin })).json;
