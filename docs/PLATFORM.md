@@ -54,9 +54,48 @@ usage). No tenant records leave a child.
    (key = SHA-256 of the secret, so the child verifies from its stored
    hash). Timestamps must be within 300 s; nonces are single-use.
 4. `GET /api/federation/dashboard` (admin) polls every enabled child and
-   returns per-child status plus totals. Unreachable children are excluded
-   and totals are flagged `partial:true`; a child's last summary is shown
-   marked `stale`. `?cached=1` skips polling.
+   returns per-child status plus totals. Only children whose latest
+   summary was **accepted** are counted; others are excluded and totals
+   are flagged `partial:true`. A child's last accepted summary is shown
+   marked `stale`. `?cached=1` skips polling and reports the last real
+   poll outcome (an old summary alone never counts as reporting).
+
+### Child health state machine + sync conflicts (phase 16C)
+
+Every child carries a persisted health state earned only from real polls
+(`GET /api/federation/health`, admin, returns states + thresholds):
+
+- `unknown` — never polled (or health tracking just started).
+- `healthy` — last poll returned a clean, accepted summary.
+- `degraded` — reachable but not cleanly syncing: HTTP/auth error,
+  rejected/conflicting summary, slow peer (`FEDERATION_SLOW_POLL_MS`,
+  default 3000), version regression, a healthy verdict gone stale
+  (`FEDERATION_STALE_AFTER_MS`, default 15 min), or the first clean poll
+  after an outage (recovery hysteresis: two consecutive clean polls are
+  required to leave `unreachable`).
+- `unreachable` — repeated **transport** failures only
+  (`FEDERATION_UNREACHABLE_AFTER`, default 3). A peer that answers with
+  an HTTP error is degraded, never unreachable.
+- `disabled` — operator-disabled; not polled, excluded from totals.
+
+Summaries are validated before they may replace the last accepted one.
+Fatal sync conflicts reject the summary (last accepted data is kept and
+marked stale): `identity_mismatch`, `instance_changed` (a different
+`instanceId` behind the same URL), `duplicate_summary`,
+`stale_summary` (out-of-order/replayed), `clock_skew` (>5 min future),
+`malformed_summary`, `inconsistent_summary` (e.g. active > total),
+`auth_rejected`, `peer_http_error`. Warnings accept the summary but
+degrade health: `version_regression`, `slow_peer`. Summaries now carry
+`summaryId` + `instanceId` so duplicates and instance swaps are
+detectable; older children without them are checked by `generatedAt`.
+
+Operator handling: `GET /api/federation/conflicts` lists conflicts;
+`POST /api/federation/children/:id/conflicts/ack` acknowledges them
+(awareness only — health improves only on a clean poll);
+`PATCH /api/federation/children/:id` fixes name/childId/baseUrl/secret,
+enables/disables, or `resetIdentity:true` after an intentional instance
+swap, then re-polls. Registering the same `baseUrl` twice is refused
+(`409 duplicate_peer`) because it would double-count federation totals.
 
 ## Audit-log export & forwarding
 
@@ -95,4 +134,7 @@ exploitation, brute force, or payloads.
 See [HA.md](HA.md). `GET /api/platform/ha-status` (admin) reports the
 primary DB and whether `DATABASE_REPLICA_URL` is configured;
 `?probe=1` live-probes a PostgreSQL replica (`pg_is_in_recovery`, replay
-lag). Writes always go to the primary.
+lag). Writes always go to the primary. The response includes the
+phase-16C `readiness` failover verdict (see HA.md): an honest readiness
+assessment only — `automaticFailover` is always `false`, because
+Eyeofhorus has no built-in automatic failover.

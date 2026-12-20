@@ -51,7 +51,8 @@
     "test:phase13-threatmap": "node scripts/phase13-threatmap-e2e.mjs",
     "test:phase14": "node scripts/phase14-license-protection-ratelimit-e2e.mjs",
     "test:phase15": "node scripts/phase15-audit-apikeys-saml-e2e.mjs",
-    "test:phase16": "node scripts/phase16-neural-persist-e2e.mjs"
+    "test:phase16": "node scripts/phase16-neural-persist-e2e.mjs",
+    "test:phase16-ha": "node scripts/phase16-ha-federation-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

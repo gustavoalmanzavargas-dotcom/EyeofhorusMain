@@ -200,11 +200,42 @@ export async function runDunning(actor = 'system'): Promise<any> {
 
 // --- Federation (master -> child instances) ---------------------------------
 
+// Phase 16C: child health state machine + federation sync conflicts.
+// States are earned only from real polls: unknown (never polled / tracking
+// just started), healthy (clean accepted summary), degraded (reachable but
+// slow / erroring / conflicting, or first success after an outage), and
+// unreachable (repeated transport failures only — a peer that answers with
+// an HTTP error is degraded, never "unreachable"). Recovery from
+// unreachable requires two consecutive clean polls (hysteresis), so a
+// flapping peer is not reported healthy on a single lucky response.
+export type ChildHealthState =
+  'unknown' | 'healthy' | 'degraded' | 'unreachable' | 'disabled';
+interface ChildHealth {
+  state: ChildHealthState;
+  consecutiveFailures: number; consecutiveSuccesses: number;
+  totalPolls: number; totalFailures: number; totalConflicts: number;
+  lastLatencyMs: number | null;
+  lastTransitionAt: string | null; lastTransitionReason: string;
+  history: Array<{ at: string; from: ChildHealthState;
+    to: ChildHealthState; reason: string }>;
+}
+interface SyncConflict {
+  id: string; type: string; detail: string; at: string; occurrences: number;
+  acknowledgedAt: string | null; acknowledgedBy: string;
+}
 interface ChildInstance {
   id: string; name: string; childId: string; baseUrl: string;
   secretEnc: string; enabled: boolean; createdAt: string; createdBy: string;
+  updatedAt?: string; updatedBy?: string;
   lastPollAt: string | null; lastOkAt: string | null; lastError: string;
   lastSummary: any | null;
+  // Phase 16C fields (optional so pre-16C stored records load unchanged;
+  // ensureChild() backfills them honestly as unknown/empty).
+  health?: ChildHealth; conflicts?: SyncConflict[];
+  lastPollOk?: boolean; lastReachable?: boolean;
+  lastReachableAt?: string | null; lastAcceptedAt?: string | null;
+  lastSummaryId?: string; lastSummaryGeneratedAt?: string | null;
+  knownInstanceId?: string;
 }
 interface FederationState {
   children: ChildInstance[];
@@ -247,6 +278,192 @@ export function federationSignature(secretOrHash: string, childId: string,
 }
 const seenNonces = new Map<string, number>();
 
+const envInt = (name: string, fallback: number, min: number, max: number) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0
+    ? Math.max(min, Math.min(max, Math.floor(n))) : fallback;
+};
+// Transport failures in a row before a child is called unreachable.
+const unreachableAfter = () => envInt('FEDERATION_UNREACHABLE_AFTER', 3, 1, 10);
+// Accepted-but-slow polls degrade health instead of claiming healthy.
+const slowPollMs = () => envInt('FEDERATION_SLOW_POLL_MS', 3000, 50, 30000);
+// A healthy verdict older than this is stale and reads as degraded.
+const staleAfterMs = () => envInt('FEDERATION_STALE_AFTER_MS', 15 * 60000, 1000, 86400000);
+
+function ensureChild(child: ChildInstance): ChildInstance {
+  if (!child.health) {
+    child.health = {
+      state: child.enabled === false ? 'disabled' : 'unknown',
+      consecutiveFailures: 0, consecutiveSuccesses: 0,
+      totalPolls: 0, totalFailures: 0, totalConflicts: 0,
+      lastLatencyMs: null, lastTransitionAt: null,
+      lastTransitionReason: 'Health tracking started; no poll recorded yet.',
+      history: [],
+    };
+  }
+  if (!Array.isArray(child.conflicts)) child.conflicts = [];
+  if (child.lastPollOk === undefined) child.lastPollOk = false;
+  if (child.lastReachable === undefined) child.lastReachable = false;
+  if (child.lastReachableAt === undefined) child.lastReachableAt = null;
+  if (child.lastAcceptedAt === undefined) child.lastAcceptedAt = child.lastOkAt;
+  if (child.lastSummaryId === undefined)
+    child.lastSummaryId = String(child.lastSummary?.summaryId || '');
+  if (child.lastSummaryGeneratedAt === undefined)
+    child.lastSummaryGeneratedAt = child.lastSummary?.generatedAt || null;
+  if (child.knownInstanceId === undefined)
+    child.knownInstanceId = String(child.lastSummary?.instanceId || '');
+  return child;
+}
+
+function transition(child: ChildInstance, to: ChildHealthState, reason: string): void {
+  const health = ensureChild(child).health!;
+  if (health.state === to) { health.lastTransitionReason = reason; return; }
+  const from = health.state;
+  health.state = to;
+  health.lastTransitionAt = nowIso();
+  health.lastTransitionReason = reason;
+  health.history.push({ at: health.lastTransitionAt, from, to, reason });
+  health.history = health.history.slice(-50);
+}
+
+/** Record a sync conflict. An unacknowledged conflict of the same type is
+ *  updated in place (occurrences++) instead of spamming the list. */
+function recordConflict(child: ChildInstance, type: string, detail: string): SyncConflict {
+  ensureChild(child);
+  child.health!.totalConflicts += 1;
+  const active = child.conflicts!.find(
+    (c) => c.type === type && !c.acknowledgedAt);
+  if (active) {
+    active.at = nowIso(); active.detail = detail; active.occurrences += 1;
+    return active;
+  }
+  const conflict: SyncConflict = {
+    id: uid('conflict'), type, detail, at: nowIso(), occurrences: 1,
+    acknowledgedAt: null, acknowledgedBy: '',
+  };
+  child.conflicts!.unshift(conflict);
+  child.conflicts = child.conflicts!.slice(0, 50);
+  return conflict;
+}
+
+function compareVersions(a: string, b: string): number | null {
+  const parse = (v: string) => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v || '').trim());
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const pa = parse(a); const pb = parse(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  return 0;
+}
+
+/** Validate a summary a child actually sent before it may replace the last
+ *  accepted one. Fatal conflicts reject the summary (last accepted data is
+ *  kept and shown stale); warnings accept it but degrade health. Nothing
+ *  here invents or repairs child numbers. */
+function validateSummary(child: ChildInstance, data: any):
+  { fatal: Array<{ type: string; detail: string }>;
+    warnings: Array<{ type: string; detail: string }> } {
+  const fatal: Array<{ type: string; detail: string }> = [];
+  const warnings: Array<{ type: string; detail: string }> = [];
+  const summary = data?.summary;
+  if (String(data?.childId || '') !== child.childId)
+    fatal.push({ type: 'identity_mismatch',
+      detail: `Peer answered as childId "${String(data?.childId || '(missing)')}" but is registered as "${child.childId}"; summary rejected.` });
+  if (!summary || typeof summary !== 'object' || Array.isArray(summary)) {
+    fatal.push({ type: 'malformed_summary',
+      detail: 'Peer response carried no summary object; nothing accepted.' });
+    return { fatal, warnings };
+  }
+  if (child.knownInstanceId && summary.instanceId &&
+      String(summary.instanceId) !== child.knownInstanceId)
+    fatal.push({ type: 'instance_changed',
+      detail: `Peer instanceId changed (${child.knownInstanceId} -> ${String(summary.instanceId)}); a different instance may now sit behind this URL. Summary rejected until an operator resets the known identity (PATCH resetIdentity:true).` });
+  const generatedAt = Date.parse(String(summary.generatedAt || ''));
+  if (!Number.isFinite(generatedAt)) {
+    fatal.push({ type: 'malformed_summary',
+      detail: 'Summary generatedAt is missing or unparseable; freshness cannot be verified, summary rejected.' });
+  } else if (generatedAt > Date.now() + 300000) {
+    fatal.push({ type: 'clock_skew',
+      detail: `Summary generatedAt ${summary.generatedAt} is more than 5 minutes in the future; peer clock skew suspected, summary rejected.` });
+  } else {
+    const summaryId = String(summary.summaryId || '');
+    if ((summaryId && child.lastSummaryId && summaryId === child.lastSummaryId) ||
+        (!summaryId && child.lastSummaryGeneratedAt &&
+         generatedAt === Date.parse(child.lastSummaryGeneratedAt)))
+      fatal.push({ type: 'duplicate_summary',
+        detail: 'Peer returned the same summary as last accepted (same summaryId/generatedAt); treated as stale, not counted as a fresh report.' });
+    else if (child.lastSummaryGeneratedAt &&
+        generatedAt < Date.parse(child.lastSummaryGeneratedAt))
+      fatal.push({ type: 'stale_summary',
+        detail: `Summary generatedAt ${summary.generatedAt} is older than the last accepted ${child.lastSummaryGeneratedAt}; out-of-order/replayed summary rejected.` });
+  }
+  const num = (v: any) => (typeof v === 'number' && Number.isFinite(v) && v >= 0
+    ? v : null);
+  const groups: Array<[string, any, string[]]> = [
+    ['agents', summary.agents, ['total', 'active', 'stale']],
+    ['alerts', summary.alerts, ['total', 'open', 'criticalOpen']],
+    ['cases', summary.cases, ['total', 'open']],
+  ];
+  for (const [name, group, fields] of groups) {
+    if (!group || typeof group !== 'object') {
+      fatal.push({ type: 'malformed_summary',
+        detail: `Summary is missing the "${name}" group; summary rejected.` });
+      continue;
+    }
+    for (const field of fields)
+      if (num(group[field]) === null)
+        fatal.push({ type: 'malformed_summary',
+          detail: `Summary ${name}.${field} is not a non-negative number (${JSON.stringify(group[field])}); summary rejected.` });
+  }
+  const a = summary.agents || {}; const al = summary.alerts || {};
+  const cs = summary.cases || {};
+  if (num(a.active) !== null && num(a.total) !== null && a.active > a.total)
+    fatal.push({ type: 'inconsistent_summary',
+      detail: `Summary agents.active (${a.active}) exceeds agents.total (${a.total}); summary rejected, last accepted data kept.` });
+  if (num(al.criticalOpen) !== null && num(al.open) !== null &&
+      al.criticalOpen > al.open)
+    fatal.push({ type: 'inconsistent_summary',
+      detail: `Summary alerts.criticalOpen (${al.criticalOpen}) exceeds alerts.open (${al.open}); summary rejected.` });
+  if (num(al.open) !== null && num(al.total) !== null && al.open > al.total)
+    fatal.push({ type: 'inconsistent_summary',
+      detail: `Summary alerts.open (${al.open}) exceeds alerts.total (${al.total}); summary rejected.` });
+  if (num(cs.open) !== null && num(cs.total) !== null && cs.open > cs.total)
+    fatal.push({ type: 'inconsistent_summary',
+      detail: `Summary cases.open (${cs.open}) exceeds cases.total (${cs.total}); summary rejected.` });
+  const lastVersion = String(child.lastSummary?.version || '');
+  const cmp = compareVersions(String(summary.version || ''), lastVersion);
+  if (cmp !== null && cmp < 0)
+    warnings.push({ type: 'version_regression',
+      detail: `Peer version went backwards (${lastVersion} -> ${String(summary.version)}); summary accepted but flagged — confirm this was an intentional rollback.` });
+  return { fatal, warnings };
+}
+
+function effectiveHealth(child: ChildInstance) {
+  ensureChild(child);
+  const health = child.health!;
+  const staleSeconds = child.lastOkAt
+    ? Math.max(0, Math.floor((Date.now() - Date.parse(child.lastOkAt)) / 1000))
+    : null;
+  let effectiveState: ChildHealthState = health.state;
+  let effectiveReason = health.lastTransitionReason;
+  if (child.enabled === false) {
+    effectiveState = 'disabled';
+    effectiveReason = 'Child is disabled by an operator; it is not polled.';
+  } else if (health.state === 'healthy' && staleSeconds !== null &&
+      staleSeconds * 1000 > staleAfterMs()) {
+    effectiveState = 'degraded';
+    effectiveReason = `Last accepted summary is ${staleSeconds}s old (stale after ${Math.round(staleAfterMs() / 1000)}s); health is unproven until the next poll.`;
+  }
+  const hourAgo = Date.now() - 3600000;
+  return {
+    ...health, effectiveState, effectiveReason, staleSeconds,
+    transitionsLastHour: health.history
+      .filter((h) => Date.parse(h.at) >= hourAgo).length,
+    activeConflicts: child.conflicts!.filter((c) => !c.acknowledgedAt).length,
+  };
+}
+
 async function localSummary(ctx: PlatformContext): Promise<any> {
   const agents = ctx.getAgents() || [];
   const alerts = ctx.getAlerts() || [];
@@ -261,6 +478,10 @@ async function localSummary(ctx: PlatformContext): Promise<any> {
   const license = await getLicense();
   return {
     version: process.env.npm_package_version || '0.17.0',
+    // Phase 16C: lets the master detect duplicate/stale summaries and a
+    // different instance answering behind a registered child's URL.
+    summaryId: uid('sum'),
+    instanceId: license.instanceId,
     generatedAt: nowIso(),
     instances: (ctx.getInstances() || []).length,
     agents: { total: agents.length, active, stale: agents.length - active },
@@ -278,12 +499,22 @@ async function localSummary(ctx: PlatformContext): Promise<any> {
 }
 
 async function pollChild(child: ChildInstance): Promise<any> {
+  ensureChild(child);
+  const health = child.health!;
   child.lastPollAt = nowIso();
+  health.totalPolls += 1;
+  const startedAt = Date.now();
+  const finish = (result: any) => ({
+    ...result,
+    health: effectiveHealth(child),
+    conflicts: (result.conflicts || []).map((c: SyncConflict) => ({ ...c })),
+  });
+  let res: Response;
   try {
     const secret = decryptSecret(child.secretEnc);
     const timestamp = String(Math.floor(Date.now() / 1000));
     const nonce = crypto.randomBytes(12).toString('base64url');
-    const res = await fetch(`${child.baseUrl}/api/federation/summary`, {
+    res = await fetch(`${child.baseUrl}/api/federation/summary`, {
       headers: {
         'x-eoh-federation-child': child.childId,
         'x-eoh-federation-timestamp': timestamp,
@@ -293,19 +524,112 @@ async function pollChild(child: ChildInstance): Promise<any> {
       },
       redirect: 'manual', signal: AbortSignal.timeout(6000),
     });
-    const data: any = await res.json().catch(() => null);
-    if (!res.ok || !data?.summary)
-      throw new Error(`child returned ${res.status}${data?.error ? `: ${data.error}` : ''}`);
-    child.lastOkAt = nowIso(); child.lastError = ''; child.lastSummary = data.summary;
-    return { ok: true, summary: data.summary };
   } catch (e: any) {
-    child.lastError = String(e?.message || e).slice(0, 300);
-    return { ok: false, error: child.lastError };
+    // Transport failure (refused/timeout/DNS/TLS): the only path to
+    // "unreachable", and only after repeated consecutive failures.
+    const latencyMs = Date.now() - startedAt;
+    health.lastLatencyMs = latencyMs;
+    health.consecutiveFailures += 1;
+    health.consecutiveSuccesses = 0;
+    health.totalFailures += 1;
+    child.lastPollOk = false; child.lastReachable = false;
+    child.lastError = String(e?.cause?.message || e?.message || e).slice(0, 300);
+    const threshold = unreachableAfter();
+    transition(child,
+      health.consecutiveFailures >= threshold ? 'unreachable' : 'degraded',
+      health.consecutiveFailures >= threshold
+        ? `${health.consecutiveFailures} consecutive transport failures (threshold ${threshold}); last error: ${child.lastError}`
+        : `Transport failure ${health.consecutiveFailures}/${threshold}: ${child.lastError}`);
+    return finish({ ok: false, reachable: false, accepted: false,
+      latencyMs, error: child.lastError, conflicts: [] });
   }
+  const latencyMs = Date.now() - startedAt;
+  health.lastLatencyMs = latencyMs;
+  child.lastReachable = true; child.lastReachableAt = nowIso();
+  const data: any = await res.json().catch(() => null);
+  if (!res.ok || !data?.summary) {
+    // The peer answered: reachable but not syncing (auth/config/server
+    // error). Degraded — never unreachable while it responds.
+    health.consecutiveFailures += 1;
+    health.consecutiveSuccesses = 0;
+    health.totalFailures += 1;
+    child.lastPollOk = false;
+    child.lastError = `child returned ${res.status}${data?.error ? `: ${data.error}` : ''}`;
+    const type = res.status === 401 || res.status === 403
+      ? 'auth_rejected' : 'peer_http_error';
+    const conflict = recordConflict(child, type,
+      `Peer is reachable but rejected the summary poll (${child.lastError}). ` +
+      (type === 'auth_rejected'
+        ? 'Check that the secret/childId on the master matches the child identity.'
+        : 'Check the child instance logs.'));
+    transition(child, 'degraded',
+      `Peer reachable but poll failed: ${child.lastError}`);
+    return finish({ ok: false, reachable: true, accepted: false,
+      latencyMs, error: child.lastError, conflicts: [conflict] });
+  }
+  const { fatal, warnings } = validateSummary(child, data);
+  if (fatal.length) {
+    health.consecutiveSuccesses = 0;
+    health.totalFailures += 1;
+    child.lastPollOk = false;
+    child.lastError = fatal.map((f) => `${f.type}: ${f.detail}`).join(' ');
+    const conflicts = fatal.map((f) => recordConflict(child, f.type, f.detail));
+    transition(child, 'degraded',
+      `Peer reachable but summary rejected (${fatal.map((f) => f.type).join(', ')}); last accepted summary kept and marked stale.`);
+    return finish({ ok: false, reachable: true, accepted: false,
+      latencyMs, error: child.lastError, conflicts });
+  }
+  // Accepted summary. Warnings (slow peer, version regression) still
+  // degrade health; recovery from unreachable needs a second clean poll.
+  const wasUnreachable = health.state === 'unreachable';
+  health.consecutiveFailures = 0;
+  health.consecutiveSuccesses += 1;
+  child.lastPollOk = true;
+  child.lastOkAt = nowIso(); child.lastAcceptedAt = child.lastOkAt;
+  child.lastError = ''; child.lastSummary = data.summary;
+  child.lastSummaryId = String(data.summary.summaryId || '');
+  child.lastSummaryGeneratedAt = data.summary.generatedAt || null;
+  if (data.summary.instanceId && !child.knownInstanceId)
+    child.knownInstanceId = String(data.summary.instanceId);
+  const conflicts = warnings.map((w) => recordConflict(child, w.type, w.detail));
+  if (latencyMs > slowPollMs()) {
+    conflicts.push(recordConflict(child, 'slow_peer',
+      `Summary poll took ${latencyMs}ms (slow threshold ${slowPollMs()}ms); summary accepted.`));
+    transition(child, 'degraded',
+      `Summary accepted but peer is slow (${latencyMs}ms > ${slowPollMs()}ms).`);
+  } else if (warnings.length) {
+    transition(child, 'degraded',
+      `Summary accepted with sync warning(s): ${warnings.map((w) => w.type).join(', ')}.`);
+  } else if (wasUnreachable && health.consecutiveSuccesses < 2) {
+    transition(child, 'degraded',
+      'First clean poll after unreachable; one more consecutive clean poll is required before healthy (recovery hysteresis).');
+  } else {
+    transition(child, 'healthy',
+      `Clean summary accepted in ${latencyMs}ms.`);
+  }
+  return finish({ ok: true, reachable: true, accepted: true,
+    latencyMs, summary: data.summary, conflicts });
 }
 function childView(c: ChildInstance) {
-  const { secretEnc: _drop, ...rest } = c;
-  return { ...rest, secretStored: 'aes-256-gcm-encrypted' };
+  ensureChild(c);
+  const { secretEnc: _drop, health: _health, ...rest } = c;
+  return { ...rest, health: effectiveHealth(c),
+    secretStored: 'aes-256-gcm-encrypted' };
+}
+function validateChildBaseUrl(raw: any, allowInsecureHttp: any):
+  { baseUrl: string } | { error: string } {
+  let url: URL;
+  try { url = new URL(String(raw || '')); } catch {
+    return { error: 'baseUrl must be a valid URL.' };
+  }
+  if (url.username || url.password)
+    return { error: 'baseUrl must not contain credentials.' };
+  if (url.hostname === '169.254.169.254' ||
+      url.hostname === 'metadata.google.internal')
+    return { error: 'baseUrl points at a cloud metadata endpoint; refused.' };
+  if (url.protocol !== 'https:' && allowInsecureHttp !== true)
+    return { error: 'Child baseUrl must be https. For a LAN-only child, pass allowInsecureHttp:true explicitly (summaries are HMAC-signed but not confidential over http).' };
+  return { baseUrl: `${url.origin}${url.pathname.replace(/\/+$/, '')}` };
 }
 
 // --- Audit export / forwarding (CEF + RFC 5424 syslog) -----------------------
@@ -374,6 +698,161 @@ export function forwardAuditEntry(entry: any): void {
     cfg.failed += 1; cfg.lastError = String(e?.message || e).slice(0, 300);
     await auditForwardStore.save().catch(() => {});
   });
+}
+
+// --- Failover readiness (phase 16C) ------------------------------------------
+// An honest readiness ASSESSMENT from evidence this instance can actually
+// see (DB client, replica configuration/probe, shared-secret presence,
+// recorded backup, federation child health). Eyeofhorus has NO built-in
+// automatic failover, consensus, or split-brain protection, and this
+// verdict never claims otherwise: the best possible outcome is "ready for
+// manual failover" pending an external failover manager / load balancer
+// that this process cannot detect or verify.
+
+type ReadinessStatus = 'pass' | 'warn' | 'fail' | 'unknown';
+interface ReadinessCheck {
+  id: string; label: string; status: ReadinessStatus;
+  detail: string; remediation: string;
+}
+export function failoverReadiness(input: {
+  primaryClient: string; replicaConfigured: boolean; probe: any;
+  children: ChildInstance[]; lastBackupAt: string | null;
+}): any {
+  const checks: ReadinessCheck[] = [];
+  const isPg = input.primaryClient === 'pg';
+  const isSqlite = input.primaryClient === 'better-sqlite3';
+  checks.push({
+    id: 'primary-db', label: 'Primary database can replicate',
+    status: isPg ? 'pass' : isSqlite ? 'fail' : 'warn',
+    detail: isPg
+      ? 'Primary is PostgreSQL, which supports streaming replication.'
+      : isSqlite
+        ? 'Primary is SQLite (single-host file); it cannot stream-replicate, so there is nothing to fail over to.'
+        : `Primary client "${input.primaryClient}" is not PostgreSQL; its replication/failover is external and is not probed by Eyeofhorus.`,
+    remediation: isPg ? '' : 'Run PostgreSQL as the primary for any HA deployment (docs/HA.md).',
+  });
+  checks.push({
+    id: 'replica-configured', label: 'Read replica configured',
+    status: input.replicaConfigured ? 'pass' : 'fail',
+    detail: input.replicaConfigured
+      ? 'DATABASE_REPLICA_URL is set.'
+      : 'DATABASE_REPLICA_URL is not set; no replica is known to this instance.',
+    remediation: input.replicaConfigured ? ''
+      : 'Provision a streaming replica and set DATABASE_REPLICA_URL so it can be probe-verified.',
+  });
+  const probe = input.probe;
+  checks.push({
+    id: 'replica-probe', label: 'Replica probe-verified in recovery',
+    status: !probe ? 'unknown'
+      : probe.ok && probe.inRecovery ? 'pass' : 'fail',
+    detail: !probe
+      ? 'Not probed in this request; a configured-but-unprobed replica is unproven. Re-request with ?probe=1.'
+      : probe.ok
+        ? probe.inRecovery
+          ? 'Probe connected and pg_is_in_recovery()=true: a real streaming replica answered.'
+          : 'Probe connected but pg_is_in_recovery()=false: that endpoint is NOT a replica (it may be another primary — split-brain risk).'
+        : `Replica probe failed: ${probe.error || 'unknown error'}`,
+    remediation: probe?.ok && probe.inRecovery ? ''
+      : 'Probe with ?probe=1 and confirm inRecovery=true before trusting this replica for failover.',
+  });
+  const lagLimit = envInt('HA_MAX_REPLAY_LAG_SECONDS', 60, 1, 86400);
+  const lag = probe?.ok ? probe.replayLagSeconds : null;
+  checks.push({
+    id: 'replica-lag', label: 'Replica replay lag within RPO',
+    status: lag === null || lag === undefined ? 'unknown'
+      : lag <= lagLimit ? 'pass' : lag <= lagLimit * 5 ? 'warn' : 'fail',
+    detail: lag === null || lag === undefined
+      ? 'Replay lag unknown (no successful probe with a replay timestamp).'
+      : `Replay lag is ${Math.round(lag)}s (pass threshold ${lagLimit}s, HA_MAX_REPLAY_LAG_SECONDS).`,
+    remediation: lag !== null && lag !== undefined && lag <= lagLimit ? ''
+      : 'Investigate replication lag; data written inside the lag window would be lost in a failover.',
+  });
+  const sharedSecrets = ['JWT_SECRET', 'AGENT_ENROLLMENT_KEY',
+    ...(input.children.length ? ['FEDERATION_ENCRYPTION_KEY'] : [])];
+  const missingSecrets = sharedSecrets
+    .filter((name) => !(process.env[name] || '').trim());
+  checks.push({
+    id: 'shared-secrets', label: 'Shared secrets set for console replicas',
+    status: missingSecrets.length ? 'warn' : 'pass',
+    detail: missingSecrets.length
+      ? `Not set on this instance: ${missingSecrets.join(', ')}. Every console replica must share identical values or sessions/enrollment/federation decryption will fail per-replica. (Presence only is checked; values are never exposed.)`
+      : `Set on this instance: ${sharedSecrets.join(', ')}. They must be identical on every console replica (presence only is checked; values are never exposed).`,
+    remediation: missingSecrets.length
+      ? `Set ${missingSecrets.join(', ')} identically on all console replicas.` : '',
+  });
+  const backupAgeDays = input.lastBackupAt
+    ? (Date.now() - Date.parse(input.lastBackupAt)) / 86400000 : null;
+  checks.push({
+    id: 'backup-evidence', label: 'Recent recorded backup',
+    status: backupAgeDays === null || !Number.isFinite(backupAgeDays)
+      ? 'unknown' : backupAgeDays <= 7 ? 'pass' : 'warn',
+    detail: backupAgeDays === null || !Number.isFinite(backupAgeDays)
+      ? 'No backup is recorded in compliance settings on this instance; an external backup may exist but is not evidence here.'
+      : `Last recorded backup ${input.lastBackupAt} (${backupAgeDays.toFixed(1)} days ago). Replication copies deletions/corruption too, so restore-tested backups remain required.`,
+    remediation: backupAgeDays !== null && backupAgeDays <= 7 ? ''
+      : 'Run a Tier-3 backup and a restore test; keep backups off-host.',
+  });
+  const enabledChildren = input.children.filter((c) => c.enabled);
+  const childStates = enabledChildren.map(
+    (c) => effectiveHealth(c).effectiveState);
+  const unhealthy = childStates.filter((s) => s !== 'healthy').length;
+  checks.push({
+    id: 'federation-children', label: 'Federation child instances healthy',
+    status: !enabledChildren.length ? 'unknown'
+      : unhealthy ? 'warn' : 'pass',
+    detail: !enabledChildren.length
+      ? 'No enabled federation children are registered; federation health does not apply (federation is aggregation, not HA).'
+      : unhealthy
+        ? `${unhealthy}/${enabledChildren.length} enabled child instance(s) are not healthy (${childStates.join(', ')}); see GET /api/federation/health.`
+        : `All ${enabledChildren.length} enabled child instance(s) are healthy.`,
+    remediation: unhealthy
+      ? 'Resolve degraded/unreachable children before relying on federation totals during an incident.' : '',
+  });
+  checks.push({
+    id: 'external-failover-manager',
+    label: 'External failover manager + load balancer',
+    status: 'unknown',
+    detail: 'Eyeofhorus cannot detect Patroni/repmgr/cloud HA or the load balancer from inside the process, so their presence is never assumed. Automatic failover does not exist in Eyeofhorus itself.',
+    remediation: 'Operator must confirm: failover manager elects/promotes primaries, console replicas sit behind a TLS load balancer using GET /api/ready, and the primary connection string points at the manager endpoint.',
+  });
+
+  const blockers = checks.filter((c) =>
+    c.status === 'fail' &&
+    ['primary-db', 'replica-configured', 'replica-probe', 'replica-lag']
+      .includes(c.id));
+  const warnings = checks.filter((c) => c.status === 'warn');
+  const unknowns = checks.filter((c) => c.status === 'unknown');
+  const replicaProven = checks.find((c) => c.id === 'replica-probe')
+    ?.status === 'pass';
+  const verdict = blockers.length ? 'not_ready'
+    : !replicaProven ? 'partially_ready'
+    : 'ready_for_manual_failover';
+  return {
+    assessedAt: nowIso(),
+    verdict,
+    verdictDetail: verdict === 'not_ready'
+      ? `Not ready to fail over: ${blockers.map((b) => b.label).join('; ')}. Fix the blockers, then re-probe.`
+      : verdict === 'partially_ready'
+        ? 'Partially ready: a replica is configured but has not been probe-verified in recovery with acceptable lag in this assessment. Probe with ?probe=1 before trusting it.'
+        : 'Ready for MANUAL failover as far as this instance can verify: PostgreSQL primary, probe-verified replica in recovery within the lag threshold. This is not automatic failover — promotion and traffic switching remain with your external failover manager/load balancer, which Eyeofhorus cannot detect.',
+    automaticFailover: false,
+    automaticFailoverNote: 'Eyeofhorus has no built-in automatic failover, primary election, consensus, or split-brain protection. Failover is external (Patroni/repmgr/cloud managed HA) plus operator action.',
+    estimatedDataLossSeconds: lag === undefined ? null : lag,
+    estimatedDataLossNote: lag === null || lag === undefined
+      ? 'Unknown: no successful replica probe measured replay lag.'
+      : 'Approximate RPO from measured replay lag at probe time; it changes with load.',
+    recoveryTimeObjective: null,
+    recoveryTimeNote: 'Unknown: RTO depends on the external failover manager, DNS/LB behavior, and operator response — none of which this instance can measure.',
+    counts: {
+      pass: checks.filter((c) => c.status === 'pass').length,
+      warn: warnings.length,
+      fail: checks.filter((c) => c.status === 'fail').length,
+      unknown: unknowns.length,
+    },
+    blockers: blockers.map((b) => ({ id: b.id, label: b.label,
+      detail: b.detail, remediation: b.remediation })),
+    checks,
+  };
 }
 
 // --- Routes ------------------------------------------------------------------
@@ -678,37 +1157,38 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     const name = cleanStr(req.body?.name, 200);
     const childId = cleanStr(req.body?.childId, 100);
     const secret = typeof req.body?.secret === 'string' ? req.body.secret : '';
-    let url: URL;
-    try { url = new URL(String(req.body?.baseUrl || '')); } catch {
-      res.status(400).json({ error: 'baseUrl must be a valid URL.' }); return;
-    }
     if (!name || !childId) { res.status(400).json({ error: 'name and childId are required.' }); return; }
     if (secret.length < 24) {
       res.status(400).json({ error: 'Federation secret must be at least 24 characters (same secret set on the child).' }); return;
     }
-    if (url.username || url.password) {
-      res.status(400).json({ error: 'baseUrl must not contain credentials.' }); return;
-    }
-    if (url.hostname === '169.254.169.254' || url.hostname === 'metadata.google.internal') {
-      res.status(400).json({ error: 'baseUrl points at a cloud metadata endpoint; refused.' }); return;
-    }
-    if (url.protocol !== 'https:' && req.body?.allowInsecureHttp !== true) {
-      res.status(400).json({ error: 'Child baseUrl must be https. For a LAN-only child, pass allowInsecureHttp:true explicitly (summaries are HMAC-signed but not confidential over http).' }); return;
+    const checked = validateChildBaseUrl(req.body?.baseUrl,
+      req.body?.allowInsecureHttp);
+    if ('error' in checked) {
+      res.status(400).json({ error: checked.error }); return;
     }
     const state = await federationStore.load();
     if (state.children.some((c) => c.childId === childId)) {
-      res.status(409).json({ error: `A child with childId "${childId}" is already registered.` }); return;
+      res.status(409).json({ error: `A child with childId "${childId}" is already registered.`,
+        conflict: 'duplicate_child_id' }); return;
+    }
+    // Same peer registered twice would double-count its agents/alerts in
+    // federation totals — refuse it as a sync conflict, not silently merge.
+    const samePeer = state.children.find((c) => c.baseUrl === checked.baseUrl);
+    if (samePeer) {
+      res.status(409).json({
+        error: `baseUrl ${checked.baseUrl} is already registered as child "${samePeer.childId}" (${samePeer.name}); registering the same peer twice would double-count federation totals. PATCH that child instead.`,
+        conflict: 'duplicate_peer', existingChildId: samePeer.id });
+      return;
     }
     let secretEnc: string;
     try { secretEnc = encryptSecret(secret); } catch (e: any) {
       res.status(e?.status || 500).json({ error: e.message }); return;
     }
-    const child: ChildInstance = {
-      id: uid('child'), name, childId,
-      baseUrl: `${url.origin}${url.pathname.replace(/\/+$/, '')}`,
+    const child: ChildInstance = ensureChild({
+      id: uid('child'), name, childId, baseUrl: checked.baseUrl,
       secretEnc, enabled: true, createdAt: nowIso(), createdBy: actorOf(req),
       lastPollAt: null, lastOkAt: null, lastError: '', lastSummary: null,
-    };
+    });
     await federationStore.mutate((s) => { s.children.push(child); });
     const poll = await pollChild(child);
     await federationStore.save();
@@ -718,9 +1198,137 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     const state = await federationStore.load();
     const child = state.children.find((c) => c.id === String(req.params.id));
     if (!child) { res.status(404).json({ error: 'Child instance not found.' }); return; }
+    if (!child.enabled) {
+      res.status(409).json({ error: 'Child is disabled; enable it (PATCH enabled:true) before polling.',
+        child: childView(child) }); return;
+    }
     const poll = await pollChild(child);
     await federationStore.save();
     res.json({ child: childView(child), poll });
+  }));
+  // Operator conflict resolution: fix name/URL/secret, enable/disable, or
+  // reset the known peer identity after an intentional instance swap —
+  // without deleting the child and losing its health/conflict history.
+  // Health state/counters are NOT reset by an edit; the follow-up poll
+  // earns the next state honestly.
+  app.patch('/api/federation/children/:id', requireAdmin, asyncRoute(async (req, res) => {
+    const state = await federationStore.load();
+    const child = state.children.find((c) => c.id === String(req.params.id));
+    if (!child) { res.status(404).json({ error: 'Child instance not found.' }); return; }
+    ensureChild(child);
+    if (req.body?.name !== undefined) {
+      const name = cleanStr(req.body.name, 200);
+      if (!name) { res.status(400).json({ error: 'name must not be empty.' }); return; }
+      child.name = name;
+    }
+    if (req.body?.childId !== undefined) {
+      const childId = cleanStr(req.body.childId, 100);
+      if (!childId) { res.status(400).json({ error: 'childId must not be empty.' }); return; }
+      if (state.children.some((c) => c.id !== child.id && c.childId === childId)) {
+        res.status(409).json({ error: `A child with childId "${childId}" is already registered.`,
+          conflict: 'duplicate_child_id' }); return;
+      }
+      child.childId = childId;
+    }
+    if (req.body?.baseUrl !== undefined) {
+      const checked = validateChildBaseUrl(req.body.baseUrl,
+        req.body?.allowInsecureHttp);
+      if ('error' in checked) {
+        res.status(400).json({ error: checked.error }); return;
+      }
+      const samePeer = state.children.find(
+        (c) => c.id !== child.id && c.baseUrl === checked.baseUrl);
+      if (samePeer) {
+        res.status(409).json({
+          error: `baseUrl ${checked.baseUrl} is already registered as child "${samePeer.childId}"; the same peer must not be counted twice.`,
+          conflict: 'duplicate_peer', existingChildId: samePeer.id });
+        return;
+      }
+      child.baseUrl = checked.baseUrl;
+    }
+    if (req.body?.secret !== undefined) {
+      const secret = typeof req.body.secret === 'string' ? req.body.secret : '';
+      if (secret.length < 24) {
+        res.status(400).json({ error: 'Federation secret must be at least 24 characters (same secret set on the child).' }); return;
+      }
+      try { child.secretEnc = encryptSecret(secret); } catch (e: any) {
+        res.status(e?.status || 500).json({ error: e.message }); return;
+      }
+    }
+    if (req.body?.resetIdentity === true) {
+      child.knownInstanceId = '';
+      child.lastSummary = null; child.lastSummaryId = '';
+      child.lastSummaryGeneratedAt = null; child.lastAcceptedAt = null;
+      child.lastOkAt = null; child.lastPollOk = false;
+    }
+    if (req.body?.enabled !== undefined) {
+      child.enabled = req.body.enabled === true;
+      if (!child.enabled)
+        transition(child, 'disabled', 'Disabled by an operator; not polled.');
+      else if (child.health!.state === 'disabled')
+        transition(child, 'unknown', 'Re-enabled by an operator; awaiting poll.');
+    }
+    child.updatedAt = nowIso(); child.updatedBy = actorOf(req);
+    const poll = child.enabled && req.body?.poll !== false
+      ? await pollChild(child) : null;
+    await federationStore.save();
+    res.json({ child: childView(child), poll });
+  }));
+  // Acknowledge sync conflicts (one by id, or all active). Acknowledging
+  // records operator awareness only — it never upgrades health; the next
+  // clean poll does that.
+  app.post('/api/federation/children/:id/conflicts/ack', requireAdmin, asyncRoute(async (req, res) => {
+    const state = await federationStore.load();
+    const child = state.children.find((c) => c.id === String(req.params.id));
+    if (!child) { res.status(404).json({ error: 'Child instance not found.' }); return; }
+    ensureChild(child);
+    const wanted = cleanStr(req.body?.conflictId, 100);
+    let acknowledged = 0;
+    for (const conflict of child.conflicts!) {
+      if (conflict.acknowledgedAt) continue;
+      if (wanted && conflict.id !== wanted) continue;
+      conflict.acknowledgedAt = nowIso();
+      conflict.acknowledgedBy = actorOf(req);
+      acknowledged += 1;
+    }
+    if (wanted && acknowledged === 0) {
+      res.status(404).json({ error: 'Active conflict not found on this child.' }); return;
+    }
+    await federationStore.save();
+    res.json({ acknowledged, child: childView(child),
+      note: 'Acknowledgement records operator awareness only; health improves only on a clean accepted poll.' });
+  }));
+  app.get('/api/federation/conflicts', requireAdmin, asyncRoute(async (req, res) => {
+    const state = await federationStore.load();
+    const activeOnly = String(req.query.active || '') !== '0';
+    const conflicts = state.children.flatMap((child) => {
+      ensureChild(child);
+      return child.conflicts!
+        .filter((c) => !activeOnly || !c.acknowledgedAt)
+        .map((c) => ({ ...c, childRecordId: child.id,
+          childId: child.childId, childName: child.name,
+          health: effectiveHealth(child).effectiveState }));
+    }).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+    res.json({ generatedAt: nowIso(), activeOnly,
+      active: conflicts.filter((c) => !c.acknowledgedAt).length, conflicts });
+  }));
+  app.get('/api/federation/health', requireAdmin, asyncRoute(async (_req, res) => {
+    const state = await federationStore.load();
+    const children = state.children.map((child) => ({
+      id: child.id, name: child.name, childId: child.childId,
+      baseUrl: child.baseUrl, enabled: child.enabled,
+      lastPollAt: child.lastPollAt, lastOkAt: child.lastOkAt,
+      lastReachableAt: child.lastReachableAt, lastError: child.lastError,
+      health: effectiveHealth(child),
+    }));
+    const counts: Record<ChildHealthState, number> = {
+      unknown: 0, healthy: 0, degraded: 0, unreachable: 0, disabled: 0 };
+    for (const c of children) counts[c.health.effectiveState] += 1;
+    res.json({ generatedAt: nowIso(), counts, children,
+      thresholds: { unreachableAfterConsecutiveTransportFailures: unreachableAfter(),
+        slowPollMs: slowPollMs(), staleAfterMs: staleAfterMs(),
+        recoveryCleanPollsRequired: 2 },
+      note: 'Health is earned from real polls only. A peer that answers with an HTTP error or a conflicting summary is degraded, not unreachable; unreachable requires repeated transport failures.' });
   }));
   app.delete('/api/federation/children/:id', requireAdmin, asyncRoute(async (req, res) => {
     const state = await federationStore.load();
@@ -737,26 +1345,49 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     const cached = String(req.query.cached || '') === '1';
     const children: any[] = [];
     for (const child of state.children.filter((c) => c.enabled)) {
+      ensureChild(child);
+      // Cached mode reports the last real poll outcome — a child whose
+      // last poll failed is NOT reporting just because an old summary
+      // exists; that summary is shown per-child, marked stale.
       const poll = cached
-        ? { ok: !!child.lastSummary, summary: child.lastSummary, error: child.lastError }
+        ? { ok: child.lastPollOk === true && !!child.lastSummary,
+            reachable: child.lastReachable === true,
+            accepted: child.lastPollOk === true,
+            summary: child.lastSummary, error: child.lastError,
+            conflicts: [] as any[] }
         : await pollChild(child);
+      const health = effectiveHealth(child);
       children.push({ id: child.id, name: child.name, childId: child.childId,
-        baseUrl: child.baseUrl, reachable: poll.ok, error: poll.ok ? '' : (poll as any).error,
-        lastOkAt: child.lastOkAt, summary: poll.ok ? (poll as any).summary : child.lastSummary,
+        baseUrl: child.baseUrl, reachable: poll.reachable,
+        reporting: poll.ok, error: poll.ok ? '' : (poll as any).error,
+        lastPollAt: child.lastPollAt, lastOkAt: child.lastOkAt,
+        lastReachableAt: child.lastReachableAt,
+        health, conflicts: (poll as any).conflicts || [],
+        activeConflicts: health.activeConflicts,
+        summary: poll.ok ? (poll as any).summary : child.lastSummary,
         stale: !poll.ok && !!child.lastSummary });
     }
     if (!cached) await federationStore.save();
     const local = await localSummary(ctx);
-    const reporting = children.filter((c) => c.reachable && c.summary);
+    const reporting = children.filter((c) => c.reporting && c.summary);
     const sum = (fn: (s: any) => number) =>
       fn(local) + reporting.reduce((a, c) => a + fn(c.summary), 0);
+    const countState = (s: ChildHealthState) =>
+      children.filter((c) => c.health.effectiveState === s).length;
+    const partial = reporting.length < children.length ||
+      children.some((c) => c.health.effectiveState !== 'healthy');
     res.json({
-      generatedAt: nowIso(), local, children,
+      generatedAt: nowIso(), cached, local, children,
       totals: {
         instancesReporting: 1 + reporting.length,
         childrenRegistered: children.length,
-        childrenUnreachable: children.length - reporting.length,
-        partial: reporting.length < children.length,
+        childrenReporting: reporting.length,
+        childrenHealthy: countState('healthy'),
+        childrenDegraded: countState('degraded'),
+        childrenUnreachable: countState('unreachable'),
+        childrenUnknown: countState('unknown'),
+        activeConflicts: children.reduce((a, c) => a + c.activeConflicts, 0),
+        partial,
         agentsTotal: sum((s) => s.agents?.total || 0),
         agentsActive: sum((s) => s.agents?.active || 0),
         alertsOpen: sum((s) => s.alerts?.open || 0),
@@ -765,8 +1396,8 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
         billableEndpoints: sum((s) => s.suite?.billableEndpoints || 0),
         monthlyTotalUsd: sum((s) => s.suite?.monthlyTotalUsd || 0),
       },
-      note: reporting.length < children.length
-        ? 'Totals are PARTIAL: unreachable children are excluded (their last summary, if any, is shown per-child and marked stale).'
+      note: partial
+        ? 'Totals are PARTIAL: only children whose latest summary was accepted are counted. Degraded/unreachable/conflicting children are excluded; their last accepted summary, if any, is shown per-child and marked stale.'
         : 'Totals include this instance plus every registered child that reported just now.',
     });
   }));
@@ -888,6 +1519,8 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
         }
       }
     }
+    const federation = await federationStore.load();
+    const compliance = getComplianceState();
     res.json({
       primary: { client: cfg.client, description: cfg.description },
       replica: { configured: replicaConfigured,
@@ -896,6 +1529,13 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
           ? 'A replica URL is configured. Eyeofhorus writes always go to the primary; use the replica for reporting/backup reads. Probe with ?probe=1.'
           : 'No read replica configured. Single-primary deployment: HA requires external PostgreSQL streaming replication + a load balancer / failover manager (see docs/HA.md).' },
       probe,
+      // Phase 16C: evidence-based readiness verdict. Never claims
+      // automatic failover (automaticFailover is always false).
+      readiness: failoverReadiness({
+        primaryClient: cfg.client, replicaConfigured, probe,
+        children: federation.children,
+        lastBackupAt: compliance.settings?.lastBackupAt || null,
+      }),
       guidance: [
         'Run PostgreSQL (not SQLite) for any HA deployment; SQLite is single-host only.',
         'Streaming replication: primary wal_level=replica, replica pg_basebackup + standby.signal; monitor replay lag.',
