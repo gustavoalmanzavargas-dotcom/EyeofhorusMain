@@ -24,11 +24,54 @@
 // expiry, dead log source, neural drift) stay non-suppressible. IP
 // conditions accept IPv4 and IPv6, exact (canonical, so spelling
 // variants and IPv4-mapped forms match) or CIDR.
+// Phase 16B: IPv4-mapped IPv6 CIDRs (::ffff:192.0.2.0/120) match their
+// IPv4 range; exact-IP conditions/targets are validated (a garbage
+// "IP" is rejected at request time and never string-matches at
+// enforcement time); legacy status spellings ("approved", "pending",
+// "Active ", "pending_approval", ...) canonicalize so the sweep and
+// the approve/reject/revoke transitions can reach those records
+// instead of leaving them stuck forever; the whole validity window
+// (validFrom/approval -> expiration) is capped at 366 days, not just
+// expiration-from-now, so a backdated validFrom cannot create a
+// multi-year window; and an Active record without approval provenance
+// (approvedBy + approvedAt, approver != requester) suppresses nothing
+// and is expired by the migration sweep -- no silent grandfathering.
 import { parseIp, parseIpCidr, ipInRange } from './ipUtil';
 
 export const EXCEPTION_STATUSES = [
   'Pending Approval', 'Active', 'Rejected', 'Revoked', 'Expired',
 ] as const;
+export type ExceptionStatus = typeof EXCEPTION_STATUSES[number];
+
+/** Canonical lifecycle status for a stored record (phase 16B). Records
+ *  written by the current workflow always carry an EXCEPTION_STATUSES
+ *  value; pre-workflow/hand-edited records may carry spelling variants
+ *  ("Active ", "ACTIVE", "pending_approval", "PendingApproval") or
+ *  legacy synonyms ("approved"/"enabled" for Active, "pending"/
+ *  "requested" for Pending Approval, "denied", "disabled"). Those used
+ *  to fall through every exact-status check: never suppressing (safe)
+ *  but also never expiring and impossible to approve/reject/revoke via
+ *  the API (409) -- stuck records an operator could neither use nor
+ *  clear. Canonicalizing makes them reachable by the sweep and the
+ *  transitions; it does not grandfather them, because enforcement and
+ *  the legacy sweep still demand expiration, window, IP-matcher, and
+ *  approval-provenance conformance (below). Unknown statuses return
+ *  null: they never suppress and are left for an operator edit, which
+ *  returns the record to Pending Approval under full validation. */
+export function canonicalExceptionStatus(raw: any): ExceptionStatus | null {
+  const s = String(raw || '').trim()
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .toLowerCase().replace(/[_\-\s]+/g, ' ').trim();
+  switch (s) {
+    case 'active': case 'approved': case 'enabled': return 'Active';
+    case 'pending approval': case 'pending': case 'awaiting approval':
+    case 'requested': case 'in review': return 'Pending Approval';
+    case 'rejected': case 'denied': return 'Rejected';
+    case 'revoked': case 'disabled': case 'inactive': return 'Revoked';
+    case 'expired': return 'Expired';
+    default: return null;
+  }
+}
 
 export const EXCEPTION_SCOPES = [
   'Endpoint', 'Detection Rule', 'Trusted App', 'Trusted Hash',
@@ -60,8 +103,12 @@ export function parseExceptionTime(value: any, kind: 'expiration' | 'validFrom')
 }
 
 /** Exact IP or CIDR containment (IPv4 and IPv6, canonical comparison so
- *  spelling variants / IPv4-mapped forms of one address match; families
- *  never cross-match). Non-IP values compare as strings. */
+ *  spelling variants / IPv4-mapped forms of one address match, incl.
+ *  mapped CIDRs and a v6 range covering the mapped block). Phase 16B:
+ *  no string fallback -- an IP condition matches only real IP
+ *  addresses, so a legacy record whose "IP" is garbage ("999.1.1.1",
+ *  "not-an-ip") can never suppress an event whose source field carries
+ *  the same garbage string. */
 export function ipMatches(actual: any, expected: string): boolean {
   const a = String(actual || '').trim();
   const e = String(expected || '').trim();
@@ -72,8 +119,29 @@ export function ipMatches(actual: any, expected: string): boolean {
     return !!range && !!ip && ipInRange(ip, range);
   }
   const pa = parseIp(a), pe = parseIp(e);
-  if (pa && pe) return pa.family === pe.family && pa.canonical === pe.canonical;
-  return a.toLowerCase() === e.toLowerCase();
+  return !!pa && !!pe && pa.family === pe.family && pa.canonical === pe.canonical;
+}
+
+/** Canonical form of an exact-IP-or-CIDR matcher value, or null when it
+ *  is neither (phase 16B validation/canonicalization). */
+export function canonicalIpMatcher(value: string): string | null {
+  const v = String(value || '').trim();
+  if (!v) return null;
+  return v.includes('/') ? parseIpCidr(v)?.canonical ?? null
+    : parseIp(v)?.canonical ?? null;
+}
+
+const IP_MATCHER_FIELDS = new Set([
+  'srcip', 'source_ip', 'sourceIp', 'ip',
+  'dstip', 'destination_ip', 'destinationIp',
+]);
+
+/** True when any IP matcher stated on the record is not a valid exact
+ *  IP or CIDR (legacy/hand-edited records; new requests are rejected
+ *  by validateExceptionInput instead). */
+export function hasInvalidIpMatcher(exc: any): boolean {
+  return exceptionMatchers(exc).some((m) =>
+    IP_MATCHER_FIELDS.has(m.field) && !canonicalIpMatcher(m.value));
 }
 
 function eventField(event: any, field: string): any {
@@ -141,16 +209,50 @@ export function exceptionHasRuleCondition(exc: any): boolean {
   return exceptionMatchers(exc).some((m) => m.field === 'ruleId' || m.field === 'rule');
 }
 
+/** Approval provenance (phase 16B): an Active record must show who
+ *  approved it and when, and the approver must not be the requester
+ *  (separation of duties). The approve route has always written
+ *  approvedBy/approvedById/approvedAt, so a record without them was
+ *  never approved through the workflow -- it is a pre-workflow or
+ *  hand-edited record and must not suppress anything. Returns the
+ *  legacy reason, or null when provenance is sound. */
+export function approvalProvenanceReason(exc: any): string | null {
+  const approvedBy = String(exc?.approvedBy || '').trim();
+  const approvedById = String(exc?.approvedById || '').trim();
+  const approvedAt = Date.parse(String(exc?.approvedAt || ''));
+  if ((!approvedBy && !approvedById) || !Number.isFinite(approvedAt))
+    return 'no-approval-provenance';
+  if (isSelfApproval(exc, approvedBy, approvedById)) return 'self-approved';
+  return null;
+}
+
+/** Start of the validity window for duration purposes: explicit
+ *  validFrom when stated, else the approval time. NaN when a stated
+ *  validFrom is unparseable; null when neither is recorded. */
+function windowStartMs(exc: any): number | null {
+  const fromRaw = exc?.validFrom || exc?.startsAt;
+  if (fromRaw) return parseExceptionTime(fromRaw, 'validFrom');
+  const approvedAt = Date.parse(String(exc?.approvedAt || ''));
+  return Number.isFinite(approvedAt) ? approvedAt : null;
+}
+
 /** True when the record is Active and `atMs` is inside its validity
  *  window. A parseable expiration is mandatory for enforcement. */
 export function exceptionActiveAt(exc: any, atMs: number): boolean {
-  if (!/^active$/i.test(String(exc?.status || ''))) return false;
+  if (canonicalExceptionStatus(exc?.status) !== 'Active') return false;
   // Phase 8A: no silent grandfathering. An Active record without a
   // parseable expiration (legacy, pre-workflow) suppresses nothing, even
   // before the migration sweep flips it to Expired; same for an
   // unparseable validFrom. Every enforceable exception is time-bound.
   const until = parseExceptionTime(exc?.expiration, 'expiration');
   if (!Number.isFinite(until) || atMs > until) return false;
+  // Phase 16B: same for approval provenance and for a validity window
+  // longer than 366 days (backdated validFrom / ancient approval with
+  // a far expiration): suppresses nothing even before the sweep.
+  if (approvalProvenanceReason(exc)) return false;
+  const start = windowStartMs(exc);
+  if (start !== null && (!Number.isFinite(start) || until - start > MAX_DURATION_MS))
+    return false;
   const fromRaw = exc?.validFrom || exc?.startsAt;
   if (fromRaw) {
     const from = parseExceptionTime(fromRaw, 'validFrom');
@@ -162,11 +264,16 @@ export function exceptionActiveAt(exc: any, atMs: number): boolean {
 /** Why an Active/Pending record is a legacy record the migration sweep
  *  must expire instead of grandfathering, or null when it conforms to
  *  the current governance rules (parseable expiration at most 366 days
- *  out, parseable validFrom before expiration). New requests can never
- *  produce these states (validateExceptionInput), so a hit here is a
- *  pre-workflow or hand-edited record. */
+ *  out, validity window at most 366 days, parseable validFrom before
+ *  expiration, valid IP matchers, and -- for Active -- approval
+ *  provenance with separation of duties). New requests can never
+ *  produce these states (validateExceptionInput + the approve route),
+ *  so a hit here is a pre-workflow or hand-edited record. Status
+ *  spelling variants canonicalize first (phase 16B), so an "approved"
+ *  or "pending_approval" record is swept like any other. */
 export function legacyExceptionReason(exc: any, nowMs = Date.now()): string | null {
-  if (!/^(active|pending approval)$/i.test(String(exc?.status || ''))) return null;
+  const status = canonicalExceptionStatus(exc?.status);
+  if (status !== 'Active' && status !== 'Pending Approval') return null;
   const until = parseExceptionTime(exc?.expiration, 'expiration');
   if (!Number.isFinite(until))
     return String(exc?.expiration || '').trim()
@@ -177,6 +284,14 @@ export function legacyExceptionReason(exc: any, nowMs = Date.now()): string | nu
     const from = parseExceptionTime(fromRaw, 'validFrom');
     if (!Number.isFinite(from)) return 'invalid-validFrom';
     if (from >= until) return 'invalid-window';
+  }
+  const start = windowStartMs(exc);
+  if (start !== null && Number.isFinite(start) && until - start > MAX_DURATION_MS)
+    return 'window-beyond-366-days';
+  if (hasInvalidIpMatcher(exc)) return 'invalid-ip-matcher';
+  if (status === 'Active') {
+    const provenance = approvalProvenanceReason(exc);
+    if (provenance) return provenance;
   }
   return null;
 }
@@ -259,15 +374,28 @@ export function validateExceptionInput(body: any, nowMs = Date.now()):
       if (s) conditions[k] = s;
     }
   }
+  // Phase 16B: IP matchers must be a valid exact IP or CIDR (previously
+  // only CIDR-shaped values were checked, so an exact "999.1.1.1" or
+  // "not-an-ip" was accepted and stored). Valid values are stored
+  // canonicalized (spelling variants, IPv4-mapped forms, and CIDR host
+  // bits normalized) so the record shows exactly what will match.
   for (const key of ['sourceIp', 'destinationIp'] as const) {
     const v = conditions[key];
-    if (v && v.includes('/') && !parseIpCidr(v))
-      return { error: `Condition ${key} "${v}" is not a valid IPv4 or IPv6 CIDR.` };
+    if (!v) continue;
+    const canonical = canonicalIpMatcher(v);
+    if (!canonical)
+      return { error: `Condition ${key} "${v}" is not a valid IPv4 or IPv6 address or CIDR.` };
+    conditions[key] = canonical;
   }
-  if (scope === 'Network Excluded' && targetValue.includes('/') &&
-      !parseIpCidr(targetValue))
-    return { error: `Target "${targetValue}" is not a valid IPv4 or IPv6 CIDR.` };
-  const probe = { scope, targetValue, field, conditions };
+  let canonicalTarget = targetValue;
+  const targetField = field || SCOPE_FIELD[scope] || '';
+  if (targetValue && IP_MATCHER_FIELDS.has(targetField)) {
+    const canonical = canonicalIpMatcher(targetValue);
+    if (!canonical)
+      return { error: `Target "${targetValue}" is not a valid IPv4 or IPv6 address or CIDR.` };
+    canonicalTarget = canonical;
+  }
+  const probe = { scope, targetValue: canonicalTarget, field, conditions };
   if (!exceptionMatchers(probe).length)
     return { error: 'At least one matcher is required: targetValue (with scope/field) or a conditions entry.' };
   const expiration = String(body?.expiration || '').trim();
@@ -283,10 +411,15 @@ export function validateExceptionInput(body: any, nowMs = Date.now()):
     const from = parseExceptionTime(validFrom, 'validFrom');
     if (!Number.isFinite(from)) return { error: `validFrom "${validFrom}" is not a valid date/time.` };
     if (from >= until) return { error: 'validFrom must be before expiration.' };
+    // Phase 16B: the whole window is capped, not just expiration-from-
+    // now -- a validFrom years in the past plus an expiration 300 days
+    // out used to pass, creating a multi-year (retroactive) window.
+    if (until - from > MAX_DURATION_MS)
+      return { error: 'Validity window (validFrom to expiration) is more than 366 days: exceptions must be re-approved at least yearly.' };
   }
   return {
     value: {
-      title, scope, targetValue, field, conditions,
+      title, scope, targetValue: canonicalTarget, field, conditions,
       owner: String(body?.owner || '').trim().slice(0, 200),
       reason, validFrom, expiration,
     },
@@ -299,15 +432,24 @@ export function validateExceptionInput(body: any, nowMs = Date.now()):
 export function expireSecurityExceptions(list: any[], nowMs = Date.now()): any[] {
   const newly: any[] = [];
   for (const exc of list || []) {
-    if (!/^(active|pending approval)$/i.test(String(exc?.status || ''))) continue;
-    // Legacy migration (Phase 8A): Active/Pending records that do not
-    // conform to current governance (no/invalid expiration, expiration
-    // more than 366 days out, invalid window) are expired by the sweep
-    // with the reason recorded -- never silently grandfathered. Renewal
-    // is an edit (full validation) plus approval by a different admin.
+    const status = canonicalExceptionStatus(exc?.status);
+    if (status !== 'Active' && status !== 'Pending Approval') continue;
+    // Legacy migration (Phase 8A + 16B): Active/Pending records (incl.
+    // status spelling variants) that do not conform to current
+    // governance (no/invalid expiration, expiration or whole window
+    // more than 366 days, invalid window/IP matcher, Active without
+    // approval provenance) are expired by the sweep with the reason
+    // recorded -- never silently grandfathered. Renewal is an edit
+    // (full validation) plus approval by a different admin.
     const legacy = legacyExceptionReason(exc, nowMs);
     const until = parseExceptionTime(exc?.expiration, 'expiration');
-    if (!legacy && (!Number.isFinite(until) || until > nowMs)) continue;
+    if (!legacy && (!Number.isFinite(until) || until > nowMs)) {
+      // Conforming record with a legacy status spelling: normalize the
+      // stored status so the console/API show the canonical lifecycle
+      // state (enforcement already canonicalizes on every match).
+      if (exc.status !== status) exc.status = status;
+      continue;
+    }
     exc.expiredFromStatus = exc.status;
     exc.status = 'Expired';
     exc.expiredAt = new Date(nowMs).toISOString();

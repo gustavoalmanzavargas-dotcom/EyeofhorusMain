@@ -75,6 +75,7 @@ import { listDeliveries, getDelivery } from './server/alertDeliveries';
 import {
   validateExceptionInput, expireSecurityExceptions, matchSecurityException,
   recordExceptionSuppression, parseExceptionTime, isSelfApproval,
+  canonicalExceptionStatus,
 } from './server/securityExceptions';
 import { registerOidc } from './server/oidc';
 import { registerSaml } from './server/saml';
@@ -1087,7 +1088,7 @@ function sweepExpiredExceptions(): { expired: any[]; alertsCreated: any[] } {
       legacy
         ? `${exc.title || exc.id}: ${exc.expiredFromStatus} -> Expired by legacy migration policy (${legacy}; expiration ${exc.expiration || 'none'}, suppressed ${exc.suppressedCount || 0} event(s) while active; no silent grandfathering)`
         : `${exc.title || exc.id}: ${exc.expiredFromStatus} -> Expired (expiration ${exc.expiration}, suppressed ${exc.suppressedCount || 0} event(s) while active)`);
-    if (!/^active$/i.test(exc.expiredFromStatus || '')) continue;
+    if (canonicalExceptionStatus(exc.expiredFromStatus) !== 'Active') continue;
     const event: any = {
       id: `hsc-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
       instanceId: recordInstance(exc), ingestionSource: 'security-exceptions',
@@ -5048,9 +5049,12 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   app.get('/api/exceptions', (req: any, res) => {
     sweepExpiredExceptions();
     let list = scoped(req, securityExceptions);
-    if (req.query?.status)
-      list = list.filter((e: any) =>
-        String(e.status || '').toLowerCase() === String(req.query.status).toLowerCase());
+    if (req.query?.status) {
+      const want = canonicalExceptionStatus(req.query.status);
+      list = list.filter((e: any) => want
+        ? canonicalExceptionStatus(e.status) === want
+        : String(e.status || '').toLowerCase() === String(req.query.status).toLowerCase());
+    }
     res.json(list);
   });
   app.post('/api/exceptions', (req: any, res) => {
@@ -5102,7 +5106,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     sweepExpiredExceptions();
     const exc = findException(req);
     if (!exc) return res.status(404).json({ error: 'Exception not found' });
-    if (!/^pending approval$/i.test(exc.status || ''))
+    if (canonicalExceptionStatus(exc.status) !== 'Pending Approval')
       return res.status(409).json({ error: `Exception is ${exc.status}; only Pending Approval requests can be approved.` });
     // Separation of duties (Phase 8A): requester/last editor cannot
     // approve their own exception; a different administrator must.
@@ -5132,7 +5136,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       return res.status(403).json({ error: 'Forbidden: administrator role required to reject a security exception' });
     const exc = findException(req);
     if (!exc) return res.status(404).json({ error: 'Exception not found' });
-    if (!/^pending approval$/i.test(exc.status || ''))
+    if (canonicalExceptionStatus(exc.status) !== 'Pending Approval')
       return res.status(409).json({ error: `Exception is ${exc.status}; only Pending Approval requests can be rejected (revoke an Active one).` });
     exc.status = 'Rejected';
     exc.rejectedBy = req.auth?.email || '';
@@ -5147,7 +5151,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       return res.status(403).json({ error: 'Forbidden: administrator role required to revoke a security exception' });
     const exc = findException(req);
     if (!exc) return res.status(404).json({ error: 'Exception not found' });
-    if (!/^(active|pending approval)$/i.test(exc.status || ''))
+    if (!['Active', 'Pending Approval'].includes(canonicalExceptionStatus(exc.status) || ''))
       return res.status(409).json({ error: `Exception is ${exc.status}; only Active or Pending Approval records can be revoked.` });
     exc.status = 'Revoked';
     exc.revokedBy = req.auth?.email || '';
@@ -5161,7 +5165,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   app.put('/api/exceptions/:id', (req: any, res) => {
     const exc = findException(req);
     if (!exc) return res.status(404).json({ error: 'Exception not found' });
-    if (/^revoked$/i.test(exc.status || ''))
+    if (canonicalExceptionStatus(exc.status) === 'Revoked')
       return res.status(409).json({ error: 'Revoked exceptions cannot be edited; submit a new request.' });
     // Merge editable fields only; lifecycle fields are never client-set.
     const merged = {

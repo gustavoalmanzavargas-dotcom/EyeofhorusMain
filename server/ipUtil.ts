@@ -120,10 +120,26 @@ export function parseIpCidr(raw: string): ParsedCidr | null {
   const v = String(raw || '').trim();
   const slash = v.lastIndexOf('/');
   if (slash < 0) return null;
-  const addr = parseIp(v.slice(0, slash));
+  const addrRaw = v.slice(0, slash);
   const bitsRaw = v.slice(slash + 1);
-  if (!addr || !/^\d{1,3}$/.test(bitsRaw)) return null;
-  const bits = Number(bitsRaw);
+  if (!/^\d{1,3}$/.test(bitsRaw)) return null;
+  let bits = Number(bitsRaw);
+  // IPv4-mapped IPv6 CIDR (phase 16B): "::ffff:192.0.2.0/120" is the
+  // mapped spelling of 192.0.2.0/24. parseIp() unwraps the address to
+  // IPv4, so a v6 prefix length (>32) used to be rejected outright and
+  // the range never matched anything. Prefix lengths >= 96 convert to
+  // the IPv4 range (bits - 96); <= 32 keep the legacy interpretation
+  // already-stored records were written under (mapped address, IPv4
+  // prefix length). 33..95 would straddle the mapped boundary and
+  // silently widen past the IPv4 space the operator named, so it is
+  // refused (fail closed) rather than guessed.
+  const hextets = addrRaw.includes(':') ? parseIpv6Hextets(addrRaw) : null;
+  if (hextets && hextets.slice(0, 5).every((h) => h === 0) && hextets[5] === 0xffff) {
+    if (bits >= 96) bits -= 96;
+    else if (bits > 32) return null;
+  }
+  const addr = parseIp(addrRaw);
+  if (!addr) return null;
   const total = addr.family === 4 ? 32 : 128;
   if (bits > total) return null;
   const hostBits = BigInt(total - bits);
@@ -154,11 +170,31 @@ export function ipOrCidrRange(raw: string):
   return ip ? { family: ip.family, start: ip.value, end: ip.value } : null;
 }
 
+/** An IPv4 range embedded in IPv6 space (::ffff:a.b.c.d), so a v6 range
+ *  that covers the mapped block (e.g. ::/0) also covers the IPv4 and
+ *  IPv4-mapped addresses parseIp() unwraps to family 4. The reverse
+ *  never holds: a non-mapped IPv6 address is not inside any IPv4 range. */
+const MAPPED_BASE = 0xffffn << 32n;
+const asMapped = (r: { start: bigint; end: bigint }) =>
+  ({ start: MAPPED_BASE | r.start, end: MAPPED_BASE | r.end });
+
 export const rangesOverlap = (
   a: { family: number; start: bigint; end: bigint },
   b: { family: number; start: bigint; end: bigint },
-) => a.family === b.family && a.start <= b.end && b.start <= a.end;
+) => {
+  const [x, y] = a.family === b.family ? [a, b]
+    : a.family === 4 ? [asMapped(a), b] : [a, asMapped(b)];
+  return x.start <= y.end && y.start <= x.end;
+};
 
 export const ipInRange = (
   ip: ParsedIp, range: { family: number; start: bigint; end: bigint },
-) => ip.family === range.family && ip.value >= range.start && ip.value <= range.end;
+) => {
+  if (ip.family === range.family)
+    return ip.value >= range.start && ip.value <= range.end;
+  if (ip.family === 4 && range.family === 6) {
+    const mapped = MAPPED_BASE | ip.value;
+    return mapped >= range.start && mapped <= range.end;
+  }
+  return false;
+};
