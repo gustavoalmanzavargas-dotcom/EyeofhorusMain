@@ -260,7 +260,7 @@ async function localSummary(ctx: PlatformContext): Promise<any> {
     { getAgents: ctx.getAgents, getMdmDeviceCount: mdmDeviceCount } as SuitesContext, null);
   const license = await getLicense();
   return {
-    version: process.env.npm_package_version || '0.14.0',
+    version: process.env.npm_package_version || '0.15.0',
     generatedAt: nowIso(),
     instances: (ctx.getInstances() || []).length,
     agents: { total: agents.length, active, stale: agents.length - active },
@@ -326,7 +326,7 @@ const cefExtEsc = (s: any) => String(s ?? '').replace(/\\/g, '\\\\')
   .replace(/=/g, '\\=').replace(/\r?\n/g, ' ');
 export function auditToCef(entry: any): string {
   const sev = /delete|revoke|reset|void|suspend/i.test(String(entry.action || '')) ? 7 : 3;
-  return `CEF:0|Cyverax|Eyeofhorus|0.14.0|${cefEsc(entry.action || 'audit')}|` +
+  return `CEF:0|Cyverax|Eyeofhorus|0.15.0|${cefEsc(entry.action || 'audit')}|` +
     `${cefEsc(entry.action || 'audit')}|${sev}|` +
     `rt=${Date.parse(entry.timestamp || '') || Date.now()} ` +
     `suser=${cefExtEsc(entry.actor || '')} src=${cefExtEsc(entry.ip || '')} ` +
