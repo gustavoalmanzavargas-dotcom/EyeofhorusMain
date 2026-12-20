@@ -167,6 +167,13 @@ function upsertIocs(s: FeedState, incoming: Array<Partial<Ioc> & { type: IocType
       if (inc.geo) existing.geo = inc.geo;
       if (inc.kev) existing.kev = inc.kev;
       if (inc.malwareFamily) existing.malwareFamily = inc.malwareFamily;
+      // Latest assertion wins for descriptive fields; firstSeenAt, hits
+      // and the original primary source are provenance and never move.
+      if (inc.severity) existing.severity = inc.severity;
+      if (inc.threatType) existing.threatType = inc.threatType;
+      if (inc.referenceUrl) existing.referenceUrl = inc.referenceUrl;
+      if (inc.port !== undefined && inc.port !== null) existing.port = inc.port;
+      if (inc.reporter) existing.reporter = inc.reporter;
       updated++;
     } else {
       const ioc: Ioc = {
@@ -698,7 +705,43 @@ function recordMatchesInto(s: FeedState, event: any, hits: Ioc[]) {
   }
 }
 
-export async function threatFeedStatus() {
+// Phase 13: the IOC store is deployment-global by design (shared feed
+// intelligence), but telemetry-derived data -- match log, hit counts,
+// observed-in-telemetry -- is tenant data and is always scoped to the
+// caller's instance(s). A tenant must never learn that another tenant's
+// telemetry touched an IOC.
+export interface IocScope { instanceId?: string; allowedInstances?: string[] }
+export function scopeOfReq(req: any): IocScope {
+  return { instanceId: req?.instanceId || 'default',
+    allowedInstances: Array.isArray(req?.allowedInstances) ? req.allowedInstances : undefined };
+}
+function scopedMatches(s: FeedState, scope: IocScope = {}): any[] {
+  if (scope.instanceId && scope.instanceId !== 'all')
+    return s.matches.filter((m) => (m.instanceId || 'default') === scope.instanceId);
+  if (scope.allowedInstances)
+    return s.matches.filter((m) => scope.allowedInstances!.includes(m.instanceId || 'default'));
+  return s.matches;
+}
+function scopedHitStats(s: FeedState, scope: IocScope = {}) {
+  const byIoc = new Map<string, { hits: number; lastHitAt: string | null }>();
+  for (const m of scopedMatches(s, scope)) {
+    const cur = byIoc.get(m.iocId) || { hits: 0, lastHitAt: null };
+    cur.hits++;
+    if (!cur.lastHitAt || String(m.at) > cur.lastHitAt) cur.lastHitAt = m.at;
+    byIoc.set(m.iocId, cur);
+  }
+  return byIoc;
+}
+export const MATCH_LOG_CAP = 1000;
+export const iocExpired = (i: Ioc, nowMs = Date.now()) =>
+  !!(i.expiresAt && Date.parse(i.expiresAt) <= nowMs);
+export function iocFreshness(i: Ioc, nowMs = Date.now()): string {
+  if (iocExpired(i, nowMs)) return 'expired';
+  const ageDays = Math.max(0, (nowMs - Date.parse(i.lastSeenAt || i.firstSeenAt)) / 864e5);
+  return ageDays <= 1 ? 'fresh' : ageDays <= 7 ? 'aging' : 'stale';
+}
+
+export async function threatFeedStatus(scope: IocScope = {}) {
   const s = await loadIndex();
   const byType: Record<string, number> = {};
   const bySource: Record<string, number> = {};
@@ -720,7 +763,12 @@ export async function threatFeedStatus() {
   }
   return {
     totalIocs: s.iocs.length, byType, bySource, feeds: s.feeds,
-    matches: s.matches.length,
+    iocScope: 'deployment-global (shared feed intelligence)',
+    expiredIocs: s.iocs.filter((i) => iocExpired(i, nowMs)).length,
+    // Scoped: only this caller's tenant match count, never a global total.
+    matches: scopedMatches(s, scope).length,
+    matchesScope: scope.instanceId || 'default',
+    matchLogCap: MATCH_LOG_CAP,
     abuseChConfigured: !!(process.env.ABUSE_CH_AUTH_KEY || s.config.abuseChAuthKey),
     ttlDays: s.config.ttlDays,
     decayHalfLifeDays: Number(s.config.decayHalfLifeDays) || 14,
@@ -733,94 +781,200 @@ export async function threatFeedStatus() {
 export interface AttackFilters {
   severity?: string; source?: string; country?: string; q?: string;
   minConfidence?: number; observedOnly?: boolean; geoOnly?: boolean;
+  offset?: number; includeExpired?: boolean; maxAgeHours?: number;
+  sort?: 'lastSeen' | 'confidence' | 'hits' | 'severity';
+  scope?: IocScope;
 }
+export const ATTACK_LIMIT_MAX = 500;
+const SEVERITY_RANK: Record<string, number> = { CRITICAL: 3, HIGH: 2, MEDIUM: 1 };
 
-/** Map-shaped view of persisted IP IOCs (existing console contract),
- *  with server-side filters and the real decayed confidence score. */
-export async function persistedAttacks(limit = 40, filters: AttackFilters = {}) {
+/** Map-shaped page of persisted IP IOCs (existing console contract) with
+ *  server-side filters, real decayed confidence, provenance/freshness,
+ *  tenant-scoped observed/hits, and stated totals/caps. Expired IOCs are
+ *  excluded unless includeExpired; non-IP IOCs are counted, not hidden.
+ *  These are observed feed indicators only -- this console applies no
+ *  perimeter enforcement for them, and no field claims otherwise. */
+export async function persistedAttacksPage(limit = 40, filters: AttackFilters = {}) {
   const s = await loadIndex();
+  const nowMs = Date.now();
+  const scope = filters.scope || {};
+  const hitStats = scopedHitStats(s, scope);
   const q = (filters.q || '').toLowerCase();
-  return s.iocs.filter((i) => i.type === 'ip')
+  const excludedNonIp: Record<string, number> = {};
+  let excludedExpired = 0;
+  const rows = s.iocs.filter((i) => {
+    if (i.type !== 'ip') { excludedNonIp[i.type] = (excludedNonIp[i.type] || 0) + 1; return false; }
+    if (!filters.includeExpired && iocExpired(i, nowMs)) { excludedExpired++; return false; }
+    return true;
+  })
     .filter((i) => !filters.severity || i.severity === filters.severity)
     .filter((i) => !filters.source ||
       (i.sources || [i.source]).some((x) => x.toLowerCase().includes(filters.source!.toLowerCase())))
     .filter((i) => !filters.country ||
       (i.geo?.countryCode || '').toUpperCase() === filters.country!.toUpperCase() ||
       (i.geo?.country || '').toLowerCase() === filters.country!.toLowerCase())
-    .filter((i) => !q || i.value.includes(q) ||
+    .filter((i) => !filters.maxAgeHours ||
+      nowMs - Date.parse(i.lastSeenAt || i.firstSeenAt) <= filters.maxAgeHours * 36e5)
+    .filter((i) => !q || i.value.toLowerCase().includes(q) ||
       (i.malwareFamily || '').toLowerCase().includes(q) ||
       (i.threatType || '').toLowerCase().includes(q) ||
+      (i.source || '').toLowerCase().includes(q) ||
+      (i.sources || []).some((x) => x.toLowerCase().includes(q)) ||
+      (i.severity || '').toLowerCase().includes(q) ||
       (i.geo?.country || '').toLowerCase().includes(q) ||
+      (i.geo?.countryCode || '').toLowerCase().includes(q) ||
+      (i.geo?.asn || '').toLowerCase().includes(q) ||
       (i.geo?.org || '').toLowerCase().includes(q))
-    .filter((i) => !filters.observedOnly || (i.hits || 0) > 0)
+    .filter((i) => !filters.observedOnly || (hitStats.get(i.id)?.hits || 0) > 0)
     .filter((i) => !filters.geoOnly || (i.geo?.lat != null && i.geo?.lng != null))
-    .map((i) => ({ ioc: i, confidence: iocConfidence(i).confidence }))
-    .filter((x) => !filters.minConfidence || x.confidence >= filters.minConfidence)
-    .sort((a, b) => Date.parse(b.ioc.lastSeenAt) - Date.parse(a.ioc.lastSeenAt))
-    .slice(0, limit)
-    .map(({ ioc: i, confidence }) => ({
-      id: `IOC-${i.value.replace(/\./g, '-')}`, timestamp: i.lastSeenAt,
-      sourceIp: i.value, sourceCountry: i.geo?.country || '', sourceCountryCode: i.geo?.countryCode || '',
-      sourceCity: i.geo?.city || '', sourceLat: i.geo?.lat ?? null, sourceLng: i.geo?.lng ?? null,
-      sourceAsn: i.geo?.asn || '', sourceOrg: i.geo?.org || '',
-      geoSource: i.geo?.source || (i.geo ? 'ip-api.com (keyless)' : ''),
-      geoAccuracy: i.geo?.accuracy || (i.geo?.lat != null ? 'city' : 'none'),
-      targetNode: '', targetCountry: '', targetCountryCode: '', targetCity: '',
-      targetLat: null, targetLng: null,
-      threatType: i.threatType || 'Botnet C2', malwareFamily: i.malwareFamily,
-      severity: i.severity, protocol: i.port === 443 ? 'HTTPS' : i.port === 80 ? 'HTTP' : i.port === 22 ? 'SSH' : i.port ? 'TCP' : '',
-      port: i.port ?? null,
-      mitreTactic: 'Command and Control', mitreTechnique: 'T1071.001',
-      confidence, status: 'OBSERVED', reporter: i.reporter,
-      observedInTelemetry: (i.hits || 0) > 0, sources: i.sources || [i.source],
-      referenceUrl: i.referenceUrl, attackReportsCount: i.attackReportsCount,
-      feedSource: i.source, hits: i.hits, firstSeenAt: i.firstSeenAt, expiresAt: i.expiresAt,
-    }));
+    .map((i) => ({ ioc: i, conf: iocConfidence(i, nowMs),
+      scoped: hitStats.get(i.id) || { hits: 0, lastHitAt: null as string | null } }))
+    .filter((x) => !filters.minConfidence || x.conf.confidence >= filters.minConfidence);
+  const byLastSeen = (a: any, b: any) =>
+    Date.parse(b.ioc.lastSeenAt) - Date.parse(a.ioc.lastSeenAt);
+  rows.sort(filters.sort === 'confidence'
+    ? (a, b) => b.conf.confidence - a.conf.confidence || byLastSeen(a, b)
+    : filters.sort === 'hits'
+    ? (a, b) => b.scoped.hits - a.scoped.hits || byLastSeen(a, b)
+    : filters.sort === 'severity'
+    ? (a, b) => (SEVERITY_RANK[b.ioc.severity] || 0) - (SEVERITY_RANK[a.ioc.severity] || 0) || byLastSeen(a, b)
+    : byLastSeen);
+  const total = rows.length;
+  const offset = Math.max(0, Math.floor(filters.offset || 0));
+  const cappedLimit = Math.min(ATTACK_LIMIT_MAX, Math.max(1, Math.floor(limit) || 40));
+  const attacks = rows.slice(offset, offset + cappedLimit)
+    .map(({ ioc: i, conf, scoped }) => {
+      const expired = iocExpired(i, nowMs);
+      const observed = scoped.hits > 0;
+      return {
+        id: `IOC-${i.value.replace(/[^A-Za-z0-9]+/g, '-')}`, iocId: i.id,
+        timestamp: i.lastSeenAt, lastSeenAt: i.lastSeenAt,
+        sourceIp: i.value, sourceCountry: i.geo?.country || '', sourceCountryCode: i.geo?.countryCode || '',
+        sourceCity: i.geo?.city || '', sourceLat: i.geo?.lat ?? null, sourceLng: i.geo?.lng ?? null,
+        sourceAsn: i.geo?.asn || '', sourceOrg: i.geo?.org || '',
+        geoAssessed: !!(i.geo && (i.geo.lat != null || i.geo.country || i.geo.countryCode)),
+        geoSource: i.geo?.source || (i.geo ? 'ip-api.com (keyless)' : ''),
+        geoAccuracy: i.geo?.accuracy || (i.geo?.lat != null ? 'city' : 'none'),
+        targetNode: '', targetCountry: '', targetCountryCode: '', targetCity: '',
+        targetLat: null, targetLng: null,
+        // Honest: exactly what the feed asserted; '' = not provided.
+        // No default threat type and no invented MITRE mapping.
+        threatType: i.threatType || '', malwareFamily: i.malwareFamily,
+        severity: i.severity, protocol: i.port === 443 ? 'HTTPS' : i.port === 80 ? 'HTTP' : i.port === 22 ? 'SSH' : i.port ? 'TCP' : '',
+        port: i.port ?? null,
+        mitreTactic: '', mitreTechnique: '',
+        confidence: conf.confidence,
+        confidenceBreakdown: { base: conf.base, corroborations: conf.corroborations,
+          decayFactor: conf.decayFactor, ageDays: conf.ageDays },
+        ageDays: conf.ageDays, freshness: iocFreshness(i, nowMs), expired,
+        status: expired ? 'EXPIRED' : observed ? 'OBSERVED' : 'FEED-ONLY',
+        enforcement: 'none',
+        reporter: i.reporter,
+        observedInTelemetry: observed, sources: i.sources || [i.source],
+        provenance: { primarySource: i.source, sources: i.sources || [i.source],
+          corroborations: conf.corroborations, referenceUrl: i.referenceUrl || null,
+          firstSeenAt: i.firstSeenAt, lastSeenAt: i.lastSeenAt,
+          expiresAt: i.expiresAt, reporter: i.reporter || null },
+        referenceUrl: i.referenceUrl, attackReportsCount: i.attackReportsCount,
+        feedSource: i.source,
+        // Tenant-scoped from the retained match log (cap stated in the
+        // envelope); never another tenant's telemetry.
+        hits: scoped.hits, lastHitAt: scoped.lastHitAt,
+        hitsScope: scope.instanceId || 'default',
+        firstSeenAt: i.firstSeenAt, expiresAt: i.expiresAt,
+      };
+    });
+  return {
+    attacks, total, limit: cappedLimit, offset, returned: attacks.length,
+    truncated: offset + attacks.length < total,
+    includeExpired: !!filters.includeExpired, excludedExpired, excludedNonIp,
+    sort: filters.sort || 'lastSeen',
+    scope: { instanceId: scope.instanceId || 'default',
+      iocScope: 'deployment-global', hitsScope: 'tenant (retained match log)' },
+    caps: { limitMax: ATTACK_LIMIT_MAX, matchLogRetained: MATCH_LOG_CAP,
+      iocStoreMax: MAX_IOCS },
+    enforcementNote: 'Observed feed indicators only; this console applies no perimeter enforcement for them.',
+    generatedAt: new Date(nowMs).toISOString(),
+  };
+}
+export async function persistedAttacks(limit = 40, filters: AttackFilters = {}) {
+  return (await persistedAttacksPage(limit, filters)).attacks;
 }
 
-export async function persistedStats() {
+export async function persistedStats(scope: IocScope = {}) {
   const s = await loadIndex();
-  const attacks = await persistedAttacks(100000);
+  const nowMs = Date.now();
+  const live = s.iocs.filter((i) => !iocExpired(i, nowMs));
+  const liveIp = live.filter((i) => i.type === 'ip');
   const countryCounts: Record<string, { name: string; code: string; count: number }> = {};
   const threatCounts: Record<string, number> = {};
-  for (const a of attacks as any[]) {
-    if (a.sourceCountryCode) {
-      countryCounts[a.sourceCountryCode] ||= { name: a.sourceCountry, code: a.sourceCountryCode, count: 0 };
-      countryCounts[a.sourceCountryCode].count++;
+  for (const i of liveIp) {
+    if (i.geo?.countryCode) {
+      countryCounts[i.geo.countryCode] ||= { name: i.geo.country || '', code: i.geo.countryCode, count: 0 };
+      countryCounts[i.geo.countryCode].count++;
     }
-    threatCounts[a.threatType] = (threatCounts[a.threatType] || 0) + 1;
+    const t = i.threatType || '(unspecified)';
+    threatCounts[t] = (threatCounts[t] || 0) + 1;
   }
-  const lastOk = Object.values(s.feeds).map((f) => f.lastOkAt).filter(Boolean).sort().pop() || null;
-  const errors = Object.entries(s.feeds).filter(([, f]) => f.lastError)
-    .map(([n, f]) => `${n}: ${f.lastError}`);
-  const dayAgo = Date.now() - 864e5;
-  const matches24h = s.matches.filter((m: any) =>
+  const feedFreshness: Record<string, any> = {};
+  let lastOk: string | null = null;
+  const errors: string[] = [];
+  for (const [name, f] of Object.entries(s.feeds)) {
+    const ageHours = f.lastOkAt
+      ? Math.round((nowMs - Date.parse(f.lastOkAt)) / 36e3) / 100 : null;
+    feedFreshness[name] = { lastRefreshAt: f.lastRefreshAt, lastOkAt: f.lastOkAt,
+      lastError: f.lastError, count: f.count, ageHours,
+      // Stale = attempted but no success in 24h (threshold stated).
+      stale: ageHours === null ? !!f.lastRefreshAt : ageHours > 24 };
+    if (f.lastOkAt && (!lastOk || f.lastOkAt > lastOk)) lastOk = f.lastOkAt;
+    if (f.lastError) errors.push(`${name}: ${f.lastError}`);
+  }
+  const dayAgo = nowMs - 864e5;
+  const mine = scopedMatches(s, scope);
+  const matches24h = mine.filter((m: any) =>
     Date.parse(m.at || m.timestamp || '') >= dayAgo).length;
-  const ipIocs = s.iocs.filter((i) => i.type === 'ip');
   const bySeverity: Record<string, number> = {};
-  for (const i of s.iocs) bySeverity[i.severity] = (bySeverity[i.severity] || 0) + 1;
+  for (const i of live) bySeverity[i.severity] = (bySeverity[i.severity] || 0) + 1;
+  const freshness = { fresh0to1d: 0, aging1to7d: 0, staleOver7d: 0, expired: 0 };
+  for (const i of s.iocs) {
+    const f = iocFreshness(i, nowMs);
+    if (f === 'expired') freshness.expired++;
+    else if (f === 'fresh') freshness.fresh0to1d++;
+    else if (f === 'aging') freshness.aging1to7d++;
+    else freshness.staleOver7d++;
+  }
+  const sourcesPresent = [...new Set(live.flatMap((i) => i.sources || [i.source]))].sort();
   return {
     totalRealThreatsIndexed: s.iocs.length,
-    // Counted from the match log / IOC store; "blocked" and "sensors"
-    // stay 0 because feed IOCs are observed, not perimeter-enforced.
+    liveIocs: live.length, expiredIocs: s.iocs.length - live.length,
+    liveIpIocs: liveIp.length,
+    iocScope: 'deployment-global (shared feed intelligence)',
+    // Tenant-scoped telemetry figures; "blocked"/"sensors" stay 0
+    // because feed IOCs are observed, not perimeter-enforced.
     currentThreatVelocityEps: (matches24h / 86400).toFixed(4),
     iocMatches24h: matches24h,
-    observedIocs: s.iocs.filter((i) => (i.hits || 0) > 0).length,
-    geoCoverage: ipIocs.length
-      ? Math.round(1000 * ipIocs.filter((i) => i.geo?.lat != null).length / ipIocs.length) / 10
-      : 0,
-    bySeverity,
+    observedIocs: new Set(mine.map((m: any) => m.iocId)).size,
+    matchesScope: scope.instanceId || 'default',
+    matchLogCap: MATCH_LOG_CAP,
+    // null = not assessed (no live IP IOCs), never a fake 0%.
+    geoCoverage: liveIp.length
+      ? Math.round(1000 * liveIp.filter((i) => i.geo?.lat != null).length / liveIp.length) / 10
+      : null,
+    geoAssessedIocs: liveIp.filter((i) => i.geo?.lat != null).length,
+    bySeverity, freshness, feedFreshness,
+    staleFeeds: Object.entries(feedFreshness).filter(([, f]) => f.stale).map(([n]) => n),
     attacksBlocked24h: 0, activeSensorsOnline: 0,
+    enforcement: 'none — observed indicators only; no perimeter rule applied by this console',
     topOriginCountries: Object.values(countryCounts).sort((a, b) => b.count - a.count).slice(0, 5),
     topTargetNodes: [] as any[], threatBreakdown: threatCounts,
-    source: s.iocs.length ? 'persisted IOC store (abuse.ch/SANS ISC/manual)' : 'none',
+    source: s.iocs.length ? 'persisted IOC store' : 'none',
+    sourcesPresent,
+    // Only sources actually present in the live store -- not a catalog
+    // of feeds that may never have been configured or fetched.
+    verifiedSources: sourcesPresent,
     configured: true, lastFetchedAt: lastOk,
     error: errors.length ? errors.join('; ') : null,
-    verifiedSources: ['abuse.ch Feodo Tracker', 'abuse.ch URLhaus', 'SANS Internet Storm Center (DShield)',
-      'abuse.ch URLhaus (Auth-Key)', 'abuse.ch ThreatFox (Auth-Key)', 'abuse.ch MalwareBazaar (Auth-Key)',
-      'Emerging Threats compromised-ips', 'blocklist.de', 'OpenPhish',
-      'Spamhaus DROP', 'ipsum (level 3)', 'Tor Project exit list', 'CISA KEV'],
-    iocMatches: s.matches.length,
+    iocMatches: mine.length,
   };
 }
 
@@ -989,23 +1143,68 @@ export function registerThreatFeedRoutes(app: any, ctx: {
   const requireOperator = (req: any, res: any) =>
     req.auth?.role === 'viewer' ? (res.status(403).json({ error: 'Forbidden: viewer role is read-only' }), false) : true;
 
-  app.get('/api/threat-feed/status', async (_req: any, res: any) => res.json(await threatFeedStatus()));
+  const intParam = (raw: any, name: string, min: number, max: number, dflt: number) => {
+    if (raw === undefined || raw === '') return { value: dflt };
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min || n > max)
+      return { error: `${name} must be an integer between ${min} and ${max}.` };
+    return { value: n };
+  };
+  app.get('/api/threat-feed/status', async (req: any, res: any) =>
+    res.json(await threatFeedStatus(scopeOfReq(req))));
   app.get('/api/threat-feed/iocs', async (req: any, res: any) => {
     const s = await loadIndex();
-    const type = cleanStr(req.query?.type, 20); const q = cleanStr(req.query?.q, 200).toLowerCase();
-    const limit = Math.min(1000, Math.max(1, Number(req.query?.limit) || 200));
+    const type = cleanStr(req.query?.type, 20);
+    if (type && !['ip', 'domain', 'url', 'sha256', 'md5', 'cidr', 'cve'].includes(type))
+      return res.status(400).json({ error: 'type must be one of: ip, domain, url, sha256, md5, cidr, cve.' });
+    const severity = cleanStr(req.query?.severity, 20);
+    if (severity && !['CRITICAL', 'HIGH', 'MEDIUM'].includes(severity))
+      return res.status(400).json({ error: 'severity must be CRITICAL, HIGH or MEDIUM.' });
+    const lim = intParam(req.query?.limit, 'limit', 1, 1000, 200);
+    if (lim.error) return res.status(400).json({ error: lim.error });
+    const off = intParam(req.query?.offset, 'offset', 0, 1000000, 0);
+    if (off.error) return res.status(400).json({ error: off.error });
+    const includeExpiredRaw = String(req.query?.includeExpired ?? 'true');
+    if (!/^(true|false|1|0)$/i.test(includeExpiredRaw))
+      return res.status(400).json({ error: 'includeExpired must be true or false.' });
+    const includeExpired = /^(true|1)$/i.test(includeExpiredRaw);
+    const q = cleanStr(req.query?.q, 200).toLowerCase();
+    const nowMs = Date.now();
+    const hitStats = scopedHitStats(s, scopeOfReq(req));
     const list = s.iocs
-      .filter((i) => (!type || i.type === type) && (!q || i.value.toLowerCase().includes(q) || i.malwareFamily.toLowerCase().includes(q)))
+      .filter((i) => (!type || i.type === type) && (!severity || i.severity === severity) &&
+        (includeExpired || !iocExpired(i, nowMs)) &&
+        (!q || i.value.toLowerCase().includes(q) ||
+          (i.malwareFamily || '').toLowerCase().includes(q) ||
+          (i.threatType || '').toLowerCase().includes(q) ||
+          (i.sources || [i.source]).some((x) => x.toLowerCase().includes(q))))
       .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
-    res.json({ total: list.length, iocs: list.slice(0, limit).map((i) => ({
-      ...i, ...iocConfidence(i),
-    })) });
+    const page = list.slice(off.value, off.value + lim.value);
+    res.json({ total: list.length, limit: lim.value, offset: off.value,
+      returned: page.length, truncated: off.value + page.length < list.length,
+      includeExpired, iocScope: 'deployment-global',
+      caps: { limitMax: 1000, matchLogRetained: MATCH_LOG_CAP },
+      iocs: page.map((i) => {
+        const scoped = hitStats.get(i.id) || { hits: 0, lastHitAt: null };
+        return { ...i, ...iocConfidence(i, nowMs),
+          expired: iocExpired(i, nowMs), freshness: iocFreshness(i, nowMs),
+          // Tenant-scoped hits replace the global counter in this view.
+          hits: scoped.hits, lastHitAt: scoped.lastHitAt,
+          observedInTelemetry: scoped.hits > 0 };
+      }) });
   });
   app.get('/api/threat-feed/matches', async (req: any, res: any) => {
+    const lim = intParam(req.query?.limit, 'limit', 1, MATCH_LOG_CAP, 200);
+    if (lim.error) return res.status(400).json({ error: lim.error });
+    const off = intParam(req.query?.offset, 'offset', 0, MATCH_LOG_CAP, 0);
+    if (off.error) return res.status(400).json({ error: off.error });
     const s = await loadIndex();
-    const list = req.instanceId === 'all' ? s.matches
-      : s.matches.filter((m) => (m.instanceId || 'default') === (req.instanceId || 'default'));
-    res.json(list.slice(0, 200));
+    // Tenant-scoped, including 'all' bounded by allowedInstances.
+    const list = scopedMatches(s, scopeOfReq(req));
+    const page = list.slice(off.value, off.value + lim.value);
+    res.json({ total: list.length, limit: lim.value, offset: off.value,
+      returned: page.length, truncated: off.value + page.length < list.length,
+      matchLogCap: MATCH_LOG_CAP, matches: page });
   });
   app.post('/api/threat-feed/refresh', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
@@ -1016,30 +1215,54 @@ export function registerThreatFeedRoutes(app: any, ctx: {
   });
   app.post('/api/threat-feed/config', async (req: any, res: any) => {
     if (req.auth?.role !== 'admin') return res.status(403).json({ error: 'Forbidden: administrator role required' });
+    for (const [field, min, max] of [['ttlDays', 1, 365],
+        ['decayHalfLifeDays', 1, 365], ['minConfidence', 0, 100]] as const) {
+      if (req.body?.[field] === undefined) continue;
+      const n = Number(req.body[field]);
+      if (!Number.isFinite(n) || n < min || n > max)
+        return res.status(400).json({ error: `${field} must be a number between ${min} and ${max}.` });
+    }
     await store.mutate((s) => {
       if (typeof req.body?.abuseChAuthKey === 'string') s.config.abuseChAuthKey = req.body.abuseChAuthKey.trim();
-      if (Number(req.body?.ttlDays) > 0) s.config.ttlDays = Math.min(365, Number(req.body.ttlDays));
-      if (Number(req.body?.decayHalfLifeDays) > 0)
-        s.config.decayHalfLifeDays = Math.min(365, Number(req.body.decayHalfLifeDays));
+      if (req.body?.ttlDays !== undefined) s.config.ttlDays = Number(req.body.ttlDays);
+      if (req.body?.decayHalfLifeDays !== undefined)
+        s.config.decayHalfLifeDays = Number(req.body.decayHalfLifeDays);
       if (req.body?.minConfidence !== undefined)
-        s.config.minConfidence = Math.max(0, Math.min(100, Number(req.body.minConfidence) || 0));
+        s.config.minConfidence = Number(req.body.minConfidence);
     });
     ctx.audit(req, 'threat-feed.config', 'updated (secret value not logged)');
-    res.json(await threatFeedStatus());
+    res.json(await threatFeedStatus(scopeOfReq(req)));
   });
   // Manual add / bulk import (JSON array or newline/CSV text). Manual IOCs
   // have no expiry unless ttlDays is supplied.
   app.post('/api/threat-feed/iocs', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
+    if (req.body?.severity !== undefined &&
+        !['CRITICAL', 'HIGH', 'MEDIUM'].includes(req.body.severity))
+      return res.status(400).json({ error: 'severity must be CRITICAL, HIGH or MEDIUM.' });
+    if (req.body?.ttlDays !== undefined &&
+        (!Number.isFinite(Number(req.body.ttlDays)) ||
+         Number(req.body.ttlDays) <= 0 || Number(req.body.ttlDays) > 365))
+      return res.status(400).json({ error: 'ttlDays must be a number between 1 and 365.' });
     const items: Array<Partial<Ioc> & { type: IocType; value: string }> = [];
     const rejected: string[] = [];
     const addOne = (rawValue: any, rawType?: any, extra: any = {}) => {
       const type = (['ip', 'domain', 'url', 'sha256', 'md5', 'cidr', 'cve'].includes(rawType) ? rawType : detectIocType(String(rawValue || ''))) as IocType | null;
       const value = type ? normalizeIocValue(type, String(rawValue || '')) : null;
       if (!type || !value) { rejected.push(String(rawValue).slice(0, 120)); return; }
-      items.push({ type, value, source: extra.source || 'manual',
+      if (extra.severity !== undefined &&
+          !['CRITICAL', 'HIGH', 'MEDIUM'].includes(extra.severity)) {
+        rejected.push(`${String(rawValue).slice(0, 100)} (invalid severity)`); return;
+      }
+      // Provenance: an operator import can never claim to BE a feed
+      // (that would inflate the confidence base). A supplied label is
+      // kept, namespaced under manual.
+      const label = cleanStr(extra.source, 60);
+      items.push({ type, value,
+        source: label && !/^manual$/i.test(label) ? `manual (${label})` : 'manual',
         threatType: cleanStr(extra.threatType, 60), malwareFamily: cleanStr(extra.malwareFamily, 120),
-        severity: ['CRITICAL', 'HIGH', 'MEDIUM'].includes(extra.severity) ? extra.severity : 'HIGH',
+        severity: ['CRITICAL', 'HIGH', 'MEDIUM'].includes(extra.severity)
+          ? extra.severity : (req.body?.severity || 'HIGH'),
         referenceUrl: cleanStr(extra.referenceUrl, 500),
         expiresAt: Number(req.body?.ttlDays) > 0
           ? new Date(Date.now() + Number(req.body.ttlDays) * 864e5).toISOString() : null,
@@ -1070,6 +1293,7 @@ export function registerThreatFeedRoutes(app: any, ctx: {
       rebuildIndex(s);
     });
     if (!removed) return res.status(404).json({ error: 'IOC not found' });
+    ctx.audit(req, 'threat-feed.iocs.delete', req.params.id);
     res.json({ success: true });
   });
   // STIX 2.1 sharing export (real IOCs only; ?minConfidence=&type=&limit=).

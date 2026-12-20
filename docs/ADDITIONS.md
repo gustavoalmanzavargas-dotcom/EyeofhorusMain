@@ -172,8 +172,14 @@ not-configured / NOT ASSESSED / failed state.
   fresh round budget once SMTP is fixed. Every attempt is kept in the
   schedule `deliveryHistory` and on the report's `deliveries`, labelled
   `delivered` / `failed` / `not_configured` / `dead_letter` with the
-  attachment filename/size; not-configured SMTP is reported honestly
-  and stays pending until configured. Concurrent run/retry of one
+  attachment filename/size plus `attachmentOutcome`
+  (`attached` only when the email was actually accepted, `not_sent`
+  on failure/not-configured — Phase 13); not-configured SMTP is
+  reported honestly and stays pending until configured. Subjects are
+  RFC 2047 encoded (accented client names survive strict SMTP
+  servers; no raw 8-bit headers) and bodies base64. A PDF rendering
+  failure is recorded as an honest failed attempt with nothing sent
+  instead of throwing and losing the delivery record. Concurrent run/retry of one
   schedule is refused (409). Report retention is 50 per client
   instance (500 total), so one tenant cannot evict another's history.
 - Limits: real SMTP delivery needs operator SMTP credentials (mock-

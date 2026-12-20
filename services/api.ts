@@ -1019,9 +1019,11 @@ export const api = {
   // =========================================================================
   // REAL-TIME WORLD ATTACK MAP & LIVE THREAT INTELLIGENCE
   // =========================================================================
-  async getRealtimeAttacks(limit: number = 40, filters: Record<string, string> = {}): Promise<any[]> {
+  // Envelope: { attacks, total, limit, offset, returned, truncated,
+  // excludedExpired, excludedNonIp, caps, enforcementNote, ... }.
+  async getRealtimeAttacks(limit: number = 40, filters: Record<string, string> = {}): Promise<any> {
     const qs = new URLSearchParams({ limit: String(limit), ...filters });
-    return handleResponse<any[]>(await authFetch(`${API_BASE}/threats/realtime-attacks?${qs}`));
+    return handleResponse<any>(await authFetch(`${API_BASE}/threats/realtime-attacks?${qs}`));
   },
 
   async getThreatStats(): Promise<any> {

@@ -636,7 +636,28 @@ function reportPdfAttachment(record: any) {
 async function deliverReportEmail(record: any, to: string, trigger: string) {
   const attempts: any[] = [];
   let delivery: any = null;
-  const attachment = reportPdfAttachment(record);
+  let attachment: any;
+  try {
+    attachment = reportPdfAttachment(record);
+  } catch (e: any) {
+    // PDF rendering failed: record an honest failed attempt (nothing
+    // was sent, no attachment exists) instead of throwing -- a throw
+    // here would lose the delivery record, leave the schedule period
+    // unmarked, and regenerate a duplicate report on the next tick.
+    // The pending/dead-letter machinery retries/redrives as usual.
+    delivery = { channel: 'email', ok: false, configured: true,
+      statusLabel: 'failed', attachment: null, attachmentOutcome: 'not_sent',
+      error: `Report PDF rendering failed, email not sent: ${e?.message || e}` };
+    attempts.push({ at: nowIso(), channel: 'email', to, trigger, attempt: 1,
+      ok: false, configured: true, statusLabel: 'failed',
+      attachment: null, attachmentOutcome: 'not_sent',
+      error: delivery.error, status: null });
+    await store.mutate((st) => {
+      const r = st.reports.generated.find((x) => x.id === record.id);
+      if (r) { r.deliveries = [...(r.deliveries || []), ...attempts].slice(-30); }
+    });
+    return { delivery, attempts };
+  }
   const body = `The Security Value Report for ${record.client} is attached ` +
     `as ${attachment.filename} (PDF).\n\n${record.markdown}`;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -649,12 +670,21 @@ async function deliverReportEmail(record: any, to: string, trigger: string) {
         : delivery?.configured ? 'failed' : 'not_configured',
       attachment: { filename: attachment.filename,
         contentType: attachment.contentType, bytes: attachment.bytes },
+      // The attachment meta above is what the email carries; the
+      // outcome says whether it actually went out. A failed or
+      // not-configured attempt sent nothing, attachment included.
+      attachmentOutcome: delivery?.ok ? 'attached' : 'not_sent',
       error: delivery?.error || null, status: delivery?.status || null });
     if (delivery?.ok || !delivery?.configured) break; // retrying unconfigured SMTP cannot help in-run
     if (attempt < 3) await sleep(deliveryRetryMs() * attempt);
   }
-  if (delivery) delivery.attachment = { filename: attachment.filename,
-    contentType: attachment.contentType, bytes: attachment.bytes };
+  if (delivery) {
+    delivery.attachment = { filename: attachment.filename,
+      contentType: attachment.contentType, bytes: attachment.bytes };
+    delivery.attachmentOutcome = delivery.ok ? 'attached' : 'not_sent';
+    delivery.statusLabel = delivery.ok ? 'delivered'
+      : delivery.configured ? 'failed' : 'not_configured';
+  }
   await store.mutate((st) => {
     const r = st.reports.generated.find((x) => x.id === record.id);
     if (r) { r.deliveries = [...(r.deliveries || []), ...attempts].slice(-30); }
@@ -688,6 +718,7 @@ function settlePendingDelivery(sc: any, record: any, to: string, delivery: any, 
       failedAt: nowIso(), configured: !!delivery?.configured,
       lastError: delivery?.error || 'unknown error',
       attachment: delivery?.attachment || null,
+      attachmentOutcome: delivery?.attachmentOutcome || 'not_sent',
     };
     appendDeliveryHistory(sc, [{ at: nowIso(), channel: 'email', to, trigger,
       ok: false, configured: !!delivery?.configured, gaveUp: true, rounds,

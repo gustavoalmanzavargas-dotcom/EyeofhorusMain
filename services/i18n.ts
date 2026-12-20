@@ -729,6 +729,8 @@ const ES: Record<string, string> = {
   'GAPS TO CLOSE': 'BRECHAS POR CERRAR',
   'NO AUTOMATED GAPS': 'SIN BRECHAS AUTOMATIZADAS',
   'NOT ASSESSED': 'SIN EVALUAR',
+  'PASS result(s) rest on expired evidence — re-run the scan':
+    'resultado(s) PASS se basan en evidencia vencida: vuelva a ejecutar el escaneo',
   '2. What must be done — gap list': '2. Qué debe hacerse: lista de brechas',
   'No automated gaps in the selected frameworks. Manual-only controls below still require human evidence.':
     'No hay brechas automatizadas en los marcos seleccionados. Los controles manuales siguientes aún requieren evidencia humana.',
@@ -1461,6 +1463,15 @@ const ES: Record<string, string> = {
   'maintenance': 'en mantenimiento',
   'retired': 'retirado',
   'decommissioned': 'dado de baja',
+  'truncated at limit': 'truncado en el límite',
+  'expired excluded': 'vencidos excluidos',
+  'Threat type not provided by feed': 'Tipo de amenaza no proporcionado por la fuente',
+  'Last seen in feed': 'Visto por última vez en la fuente',
+  'Freshness': 'Actualidad',
+  'not assessed': 'no evaluado',
+  'hits in our telemetry': 'coincidencias en nuestra telemetría',
+  'Protected events kept:': 'Eventos protegidos conservados:',
+  'Expires:': 'Vence:',
 };
 
 /** Translate an English UI string; untranslated strings stay English. */

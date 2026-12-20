@@ -208,17 +208,27 @@ export function allDocs(scan: any, org: any, audit: any[], remediations: any[]):
   return [readinessReport(scan, org), gapReport(scan, org, remediations), evidencePack(scan, org, audit), ...policyDocs(scan, org)];
 }
 
-export function gapsCsv(scan: any): string {
+export function gapsCsv(scan: any, now = new Date()): string {
   const cell = csvCell;
-  const rows = [['framework', 'control', 'check_id', 'check', 'severity', 'status', 'evidence', 'remediation_kind', 'remediation'].join(',')];
+  const rows = [['framework', 'control', 'check_id', 'check', 'severity', 'status',
+    'evidence', 'collected_at', 'evidence_expires_at', 'remediation_kind', 'remediation'].join(',')];
   for (const fw of scan.frameworks) {
     for (const c of scan.checks) {
       if (!c.mappings[fw]) continue;
-      rows.push([frameworkName(fw), (c.mappings[fw] || []).join(' '), c.id, c.title, c.severity, c.status, c.evidence, c.remediation.kind, c.remediation.description].map(cell).join(','));
+      const stale = c.status === 'PASS' && c.evidenceExpiresAt
+        && now.getTime() > Date.parse(c.evidenceExpiresAt);
+      rows.push([frameworkName(fw), (c.mappings[fw] || []).join(' '), c.id, c.title, c.severity,
+        stale ? 'PASS (STALE EVIDENCE - re-collect)' : c.status, c.evidence,
+        c.collectedAt || scan.finishedAt || '', c.evidenceExpiresAt || '',
+        c.remediation.kind, c.remediation.description].map(cell).join(','));
     }
     for (const m of MANUAL_CONTROLS[fw as FrameworkId]) {
       const att = (scan.attestations || []).find((a: any) => a.framework === fw && a.controlId === m.id);
-      rows.push([frameworkName(fw), m.id, '', m.title, '', att ? 'SELF-ATTESTED (unverified)' : 'NOT ASSESSED', att ? att.note : 'Manual-only control; no automated evidence', 'manual', m.guidance].map(cell).join(','));
+      const expired = att && att.expiresAt && now.getTime() > Date.parse(att.expiresAt);
+      rows.push([frameworkName(fw), m.id, '', m.title, '',
+        !att ? 'NOT ASSESSED' : expired ? 'SELF-ATTESTED (EXPIRED - re-attest)' : 'SELF-ATTESTED (unverified)',
+        att ? att.note : 'Manual-only control; no automated evidence',
+        att?.at || '', att?.expiresAt || '', 'manual', m.guidance].map(cell).join(','));
     }
   }
   return rows.join('\n') + '\n';

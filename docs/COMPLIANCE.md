@@ -87,3 +87,50 @@ attestations.
   triage + dispatch/escalation) and are audit-logged.
 Scans/remediations/audit/attestations persist in the database
 (write-through state, `kv.compliance`); the 20 most recent scans are kept.
+
+## Evidence depth (phase 13)
+
+- **Tenant-scoped evidence**: a scan's tenant records (agents,
+  vulnerabilities, cases, alerts, FIM, API keys, IP lists, attestations,
+  compliance audit/settings) are filtered to the scanned instance;
+  console-host and console-global checks (auth DB, directory roles,
+  detection rules, system config) are labelled in `scan.evidenceScope`.
+  Retention caps (20 scans, 20 doc packs, 100 regression records, 500
+  audit/remediation/attestation records) are **per instance**, so one
+  tenant's volume cannot evict another's evidence history.
+- **Attestation lifecycle**: attestations carry `expiresAt` (365d TTL),
+  optional `evidenceRef`, and a state — `current`, `superseded` (kept
+  when re-attested, never deleted), `revoked`
+  (`POST /api/compliance/attest/revoke`, admin-only, reason recorded),
+  or `expired`. Only current+unexpired attestations count toward
+  coverage, POA&M closure, CSV/doc-pack credit, or the console's
+  attested display; expired ones return the control to NOT ASSESSED.
+- **Stale evidence at the point of reliance**: framework status is
+  `STALE` (with `stalePass`/`readinessReliable`) when PASS evidence has
+  expired; CSV rows read `PASS (STALE EVIDENCE - re-collect)` with
+  collected/expires columns; framework depth counts stale controls as
+  not assessed (not passing) and POA&M gains a re-collect item;
+  cross-mapping leverage includes stale PASS checks; doc packs and
+  evidence ZIPs carry a stale warning. Per-framework status/depth use
+  the latest scan that actually assessed that framework — a framework
+  never selected is NOT ASSESSED, with no mapping arithmetic invented
+  from another framework's scan.
+- **History + integrity**: every scan records a SHA-256 `contentHash`
+  over its results/evidence, chained via `previousScanHash` to the
+  previous scan of the instance. `GET /api/compliance/scans/:id/verify`
+  recomputes it (legacy unhashed scans verify as unhashed, never valid;
+  a previous scan aged out of retention yields `chainValid: null`, not
+  a tamper claim). `GET /api/compliance/history[?checkId=]` returns the
+  retained readiness trend, per-check timeline, attestation history,
+  regressions (improvements are recorded too, not only regressions),
+  and remediations. `export.csv`/`evidence.zip` accept `?scanId=` for a
+  specific retained scan (tenant-scoped, 404 out of scope); the ZIP
+  also bundles history/remediations/audit/regressions and the manifest
+  carries the scan hash + stale list.
+- **Collector honesty fixes**: IP-list maintenance alone is NOT
+  ASSESSED (enforcement unverified), not PASS; agent-reported AV must
+  state enabled/healthy (disabled = FAIL, unrecognized = NOT
+  ASSESSED); `TRUST_PROXY` alone is not TLS evidence; API-key hygiene
+  reads the console's `created` field and ignores revoked/disabled
+  keys; remediation responses carry `verifiedPass` (executing a change
+  ≠ the check passing) and verification re-runs tenant-scoped.

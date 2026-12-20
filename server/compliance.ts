@@ -23,7 +23,8 @@ import {
 import { allDocs, gapsCsv, markdownToHtml } from './complianceDocs';
 import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
 import { getDb, getDbConfig } from './db/index';
-import { crossMapping, evidenceFreshness, evidenceTtlDays, scanRegressions } from './complianceDepth';
+import { crossMapping, evidenceFreshness, evidenceTtlDays, scanRegressions,
+  attestationState, currentAttestations, stalePassChecks, ATTESTATION_TTL_DAYS } from './complianceDepth';
 import { buildZip } from './zip';
 
 export interface ComplianceContext {
@@ -46,11 +47,12 @@ const na = (evidence: string, detail = ''): CheckResult => ({ status: 'NOT_ASSES
 interface ComplianceState {
   scans: any[]; remediations: any[]; audit: any[]; attestations: any[];
   docPacks: any[]; regressions: any[];
-  settings: { passwordMinLength: number; lastDocPackAt: string | null; lastBackupAt: string | null };
+  settings: { passwordMinLength: number; lastDocPackAt: string | null; lastBackupAt: string | null;
+    perInstance?: Record<string, { lastDocPackAt: string | null; lastBackupAt: string | null }> };
 }
 const freshState = (): ComplianceState => ({
   scans: [], remediations: [], audit: [], attestations: [], docPacks: [], regressions: [],
-  settings: { passwordMinLength: 8, lastDocPackAt: null, lastBackupAt: null },
+  settings: { passwordMinLength: 8, lastDocPackAt: null, lastBackupAt: null, perInstance: {} },
 });
 let state: ComplianceState = freshState();
 export function getComplianceState(): ComplianceState { return state; }
@@ -62,9 +64,75 @@ export function setComplianceState(v: any): void {
 export function clearComplianceState(): void { state = freshState(); }
 export function getPasswordMinLength(): number { return state.settings.passwordMinLength || 8; }
 
-function audit(actor: string, action: string, detail: string) {
-  state.audit.push({ id: crypto.randomUUID(), at: new Date().toISOString(), actor, action, detail });
-  if (state.audit.length > 500) state.audit = state.audit.slice(-500);
+function audit(actor: string, action: string, detail: string, instanceId = 'default') {
+  state.audit.push({ id: crypto.randomUUID(), instanceId, at: new Date().toISOString(), actor, action, detail });
+  state.audit = capPerInstance(state.audit, 500, false);
+}
+
+/** Retention caps are PER INSTANCE: one tenant's scan/doc/attestation
+ *  volume must never evict another tenant's evidence history.
+ *  newestFirst lists (scans/docPacks/regressions) keep the first N per
+ *  instance; chronological lists keep the last N. */
+function capPerInstance(list: any[], per: number, newestFirst: boolean): any[] {
+  const counts = new Map<string, number>();
+  const kept: any[] = [];
+  const seq = newestFirst ? list : [...list].reverse();
+  for (const r of seq) {
+    const inst = recInstance(r);
+    const n = counts.get(inst) || 0;
+    if (n >= per) continue;
+    counts.set(inst, n + 1);
+    kept.push(r);
+  }
+  return newestFirst ? kept : kept.reverse();
+}
+
+/** Doc-pack/backup timestamps are per instance; the legacy global fields
+ *  remain as the 'default' instance's values for old state. */
+function instanceSettings(instanceId: string) {
+  state.settings.perInstance ||= {};
+  if (!state.settings.perInstance[instanceId]) {
+    state.settings.perInstance[instanceId] = instanceId === 'default'
+      ? { lastDocPackAt: state.settings.lastDocPackAt, lastBackupAt: state.settings.lastBackupAt }
+      : { lastDocPackAt: null, lastBackupAt: null };
+  }
+  return state.settings.perInstance[instanceId];
+}
+
+/** Canonical content hash of a scan record, computed at scan time and
+ *  chained to the previous scan of the same instance. Tampering with a
+ *  stored scan (status/evidence/frameworks/host) after the fact breaks
+ *  verification; legacy scans without a hash verify as unhashed, never
+ *  as valid. */
+export function scanContentHash(scan: any): string {
+  const canonical = JSON.stringify({
+    id: scan.id, instanceId: recInstance(scan), startedAt: scan.startedAt,
+    finishedAt: scan.finishedAt, frameworks: scan.frameworks,
+    previousScanHash: scan.previousScanHash || null,
+    host: scan.host,
+    checks: (scan.checks || []).map((c: any) => ({
+      id: c.id, status: c.status, evidence: c.evidence, detail: c.detail || '',
+      collectedAt: c.collectedAt, evidenceExpiresAt: c.evidenceExpiresAt,
+    })),
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+export function verifyScan(scan: any, allScans: any[] = []) {
+  if (!scan?.contentHash) return { hashed: false, valid: false, chainValid: null,
+    note: 'Legacy scan recorded before content hashing; integrity cannot be verified.' };
+  const valid = scanContentHash(scan) === scan.contentHash;
+  let chainValid: boolean | null = null;
+  if (scan.previousScanHash) {
+    const prev = allScans.find((s) => recInstance(s) === recInstance(scan)
+      && s.contentHash === scan.previousScanHash);
+    // Previous scan may have aged out of retention; that is stated, not
+    // treated as tampering.
+    chainValid = prev ? verifyScan(prev, allScans).valid : null;
+  }
+  return { hashed: true, valid, chainValid, contentHash: scan.contentHash,
+    previousScanHash: scan.previousScanHash || null,
+    note: valid ? 'Stored scan matches the hash recorded when it ran.'
+      : 'Stored scan does NOT match its recorded hash; evidence was altered after the scan.' };
 }
 
 // --- host evidence helpers (read-only; whitelisted commands, no shell) ---
@@ -158,8 +226,24 @@ async function collectAuth() {
 }
 
 // --- the checks ------------------------------------------------------------
-async function runChecks(ctx: ComplianceContext): Promise<{ results: Map<string, CheckResult>; host: Host; snap: any; auth: any }> {
-  const snap = ctx.getSnapshot();
+async function runChecks(ctx: ComplianceContext, instanceId = 'default'): Promise<{ results: Map<string, CheckResult>; host: Host; snap: any; auth: any }> {
+  const raw = ctx.getSnapshot();
+  // Evidence is tenant-scoped: another instance's agents/vulns/cases/
+  // FIM/alerts/API keys must never inflate (or sink) this instance's
+  // scan. Unstamped records belong to 'default' only, as everywhere else.
+  // Console-global structure (users/roles/rules/system config + the
+  // console host itself) is shared by design and labelled as such in
+  // scan.evidenceScope.
+  const mine = (list: any) => (Array.isArray(list) ? list : []).filter((r: any) => recInstance(r) === instanceId);
+  const snap = { ...raw,
+    agents: mine(raw.agents), vulnerabilities: mine(raw.vulnerabilities),
+    cases: mine(raw.cases), securityAlerts: mine(raw.securityAlerts),
+    fimEvents: mine(raw.fimEvents), inventories: mine(raw.inventories),
+    apiKeys: mine(raw.apiKeys),
+    ipLists: instanceId === 'default'
+      ? { blacklist: raw.ipLists?.blacklist || [], whitelist: raw.ipLists?.whitelist || [] }
+      : (raw.ipLists?.byInstance?.[instanceId] || { blacklist: [], whitelist: [] }),
+  };
   const [host, auth] = await Promise.all([collectHost(), collectAuth()]);
   const r = new Map<string, CheckResult>();
   const agents: any[] = snap.agents || [];
@@ -225,9 +309,10 @@ async function runChecks(ctx: ComplianceContext): Promise<{ results: Map<string,
     ? (ttl <= 24 ? pass(`JWT_SECRET explicitly configured; token TTL ${ttl}h.`) : fail(`JWT_SECRET set but token TTL ${ttl}h > 24h.`))
     : fail(`JWT_SECRET not set (DB-generated fallback secret in use); token TTL ${ttl}h.`));
 
-  const apiKeys: any[] = snap.apiKeys || [];
+  const apiKeys: any[] = (snap.apiKeys || [])
+    .filter((k) => !/revoked|disabled/i.test(String(k.status || 'Active')));
   const staleKeys = apiKeys.filter((k) => {
-    const created = k.createdAt || k.created_at || k.dateCreated;
+    const created = k.createdAt || k.created_at || k.dateCreated || k.created;
     if (!created) return false;
     const age = daysSince(new Date(created));
     const unused = !k.lastUsed || k.lastUsed === 'Never';
@@ -302,16 +387,22 @@ async function runChecks(ctx: ComplianceContext): Promise<{ results: Map<string,
 
   const bl = snap.ipLists?.blacklist?.length || 0; const wl = snap.ipLists?.whitelist?.length || 0;
   r.set('network-access-control', bl + wl > 0
-    ? pass(`${bl} blacklist / ${wl} whitelist entr(ies) maintained.`, 'Enforcement at firewall/agent must be verified separately; a console list alone blocks nothing.')
-    : fail('No IP blacklist/whitelist entries maintained.'));
+    ? na(`${bl} blacklist / ${wl} whitelist entr(ies) maintained for this instance, but this collector cannot verify enforcement at the firewall/agent; a console list alone blocks nothing.`, 'Verify enforcement (agent block_ip / firewall feed) and evidence it; list maintenance alone is not a PASS.')
+    : fail('No IP blacklist/whitelist entries maintained for this instance.'));
 
   const clamInstalled = host.clamWhich.ok && /clamscan/.test(host.clamWhich.out);
-  const agentAv = agents.some((a) => a.antivirus || a.avStatus || a.protectionStatus);
+  const avValues = agents.map((a) => String(a.antivirus ?? a.avStatus ?? a.protectionStatus ?? '').trim().toLowerCase()).filter(Boolean);
+  const avEnabled = avValues.filter((v) => /^(enabled|active|protected|healthy|running|on|true|ok)$/.test(v)).length;
+  const avDisabled = avValues.filter((v) => /disabled|inactive|off|unprotected|stopped|expired/.test(v)).length;
   r.set('malware-protection', clamInstalled
     ? pass(`ClamAV present on console host (${host.clamWhich.out.split('\n')[0]}).`, agents.length ? 'Endpoint AV state assessed only where agents report it.' : 'No agents enrolled; endpoints not assessed.')
-    : agentAv
-      ? pass('Agents report anti-malware status.')
-      : fail('No anti-malware engine detected on the console host (ClamAV not found) and no agent reports AV status.'));
+    : avDisabled > 0
+      ? fail(`${avDisabled} agent(s) report anti-malware disabled/inactive (${avEnabled} report enabled).`)
+      : avEnabled > 0
+        ? pass(`${avEnabled} agent(s) report anti-malware enabled/healthy.`)
+        : avValues.length
+          ? na(`Agents report an AV field (${[...new Set(avValues)].join(', ')}) that does not state enabled/healthy; protection cannot be confirmed.`)
+          : fail('No anti-malware engine detected on the console host (ClamAV not found) and no agent reports AV status.'));
 
   r.set('signature-freshness', !clamInstalled
     ? na('No ClamAV installation, so signature freshness cannot be assessed.')
@@ -367,10 +458,10 @@ async function runChecks(ctx: ComplianceContext): Promise<{ results: Map<string,
       : fail(`Server database without TLS configured: ${dbInfo}.`));
 
   const tlsEvidence = process.env.TLS_CERT_FILE || process.env.HTTPS === 'true' ||
-    /^(1|true|yes)$/i.test(process.env.BEHIND_TLS_PROXY || '') || process.env.TRUST_PROXY;
+    /^(1|true|yes)$/i.test(process.env.BEHIND_TLS_PROXY || '');
   r.set('encryption-in-transit', tlsEvidence
-    ? pass('TLS termination indicated by deployment configuration (TLS_CERT_FILE/HTTPS/BEHIND_TLS_PROXY/TRUST_PROXY).', 'Certificate validity/expiry must be monitored at the proxy.')
-    : fail('No TLS termination evidence in deployment configuration; console may be served over plain HTTP.'));
+    ? pass('TLS termination indicated by deployment configuration (TLS_CERT_FILE/HTTPS/BEHIND_TLS_PROXY).', 'Certificate validity/expiry must be monitored at the proxy.')
+    : fail(`No TLS termination evidence in deployment configuration${process.env.TRUST_PROXY ? ' (TRUST_PROXY alone only trusts proxy headers; it does not prove TLS)' : ''}; console may be served over plain HTTP.`));
 
   const secretsSet = [process.env.JWT_SECRET || process.env.AUTH_SECRET, process.env.AGENT_ENROLLMENT_KEY].filter(Boolean).length;
   r.set('secrets-management', secretsSet === 2
@@ -386,8 +477,9 @@ async function runChecks(ctx: ComplianceContext): Promise<{ results: Map<string,
     : pass(`.env ${envMode === null ? 'absent' : 'mode ' + modeStr(envMode)}; data/ ${dataMode === null ? 'absent' : 'mode ' + modeStr(dataMode)}.`));
 
   const alerts: any[] = snap.securityAlerts || [];
-  r.set('audit-logging', state.audit.length > 0 || host.authLog || host.journalDir
-    ? pass(`Compliance audit entries: ${state.audit.length}; host auth log: ${host.authLog ? 'present' : 'absent'}; systemd journal dir: ${host.journalDir ? 'present' : 'absent'}; stored security alerts: ${alerts.length}.`)
+  const myAudit = state.audit.filter((a) => recInstance(a) === instanceId);
+  r.set('audit-logging', myAudit.length > 0 || host.authLog || host.journalDir
+    ? pass(`Compliance audit entries (this instance): ${myAudit.length}; host auth log: ${host.authLog ? 'present' : 'absent'}; systemd journal dir: ${host.journalDir ? 'present' : 'absent'}; stored security alerts (this instance): ${alerts.length}.`)
     : fail('No audit trail or host auth/system log evidence found.'));
 
   const retention = Number(cfg.logRetentionDays || 0);
@@ -413,23 +505,27 @@ async function runChecks(ctx: ComplianceContext): Promise<{ results: Map<string,
     ? pass(`FIM events recorded: ${fim.length}${host.aideWhich.out ? `; FIM tooling: ${host.aideWhich.out.split('\n')[0]}` : ''}.`)
     : fail('No FIM events and no AIDE/Tripwire detected.'));
 
-  const backupAt = host.newestBackup || (state.settings.lastBackupAt ? new Date(state.settings.lastBackupAt) : null);
+  const instSettings = instanceSettings(instanceId);
+  // A backup snapshot file on the console host is the default instance's
+  // evidence; other instances rely on their own recorded snapshot time.
+  const backupAt = instSettings.lastBackupAt ? new Date(instSettings.lastBackupAt)
+    : instanceId === 'default' ? host.newestBackup : null;
   r.set('backup-freshness', backupAt && daysSince(backupAt) <= 7
     ? pass(`Newest console backup snapshot ${backupAt.toISOString()} (${Math.floor(daysSince(backupAt))}d ago).`, 'Off-host copy + restore test still required (manual control).')
     : fail(backupAt ? `Newest backup snapshot ${backupAt.toISOString()} is stale (>7d).` : 'No backup snapshot found in data/compliance-backups.'));
 
   const cases: any[] = snap.cases || [];
-  r.set('incident-response', cases.length && state.settings.lastDocPackAt
-    ? pass(`${cases.length} case(s) tracked; IR documentation generated ${state.settings.lastDocPackAt}.`)
-    : fail(`Cases tracked: ${cases.length}; IR documentation ${state.settings.lastDocPackAt ? 'generated ' + state.settings.lastDocPackAt : 'not generated yet'}.`));
+  r.set('incident-response', cases.length && instSettings.lastDocPackAt
+    ? pass(`${cases.length} case(s) tracked for this instance; IR documentation generated ${instSettings.lastDocPackAt}.`)
+    : fail(`Cases tracked (this instance): ${cases.length}; IR documentation ${instSettings.lastDocPackAt ? 'generated ' + instSettings.lastDocPackAt : 'not generated yet'}.`));
 
-  r.set('policy-documentation', state.settings.lastDocPackAt
-    ? pass(`Compliance documentation pack generated ${state.settings.lastDocPackAt} (drafts pending human approval).`)
-    : fail('No compliance documentation pack generated yet.'));
+  r.set('policy-documentation', instSettings.lastDocPackAt
+    ? pass(`Compliance documentation pack generated ${instSettings.lastDocPackAt} for this instance (drafts pending human approval).`)
+    : fail('No compliance documentation pack generated yet for this instance.'));
 
-  r.set('change-management', state.audit.length
-    ? pass(`${state.audit.length} compliance action(s) in audit trail with actor/timestamp.`, 'Full change-approval workflow remains organizational.')
-    : fail('No recorded change/audit evidence yet; run scans/remediations through the console to build the trail.'));
+  r.set('change-management', myAudit.length
+    ? pass(`${myAudit.length} compliance action(s) in this instance's audit trail with actor/timestamp.`, 'Full change-approval workflow remains organizational.')
+    : fail('No recorded change/audit evidence yet for this instance; run scans/remediations through the console to build the trail.'));
 
   r.set('data-retention-privacy', retention > 0 && cfg.adminEmail
     ? pass(`Retention configured (${retention}d) and privacy/security contact ${cfg.adminEmail}.`)
@@ -438,7 +534,7 @@ async function runChecks(ctx: ComplianceContext): Promise<{ results: Map<string,
   return { results: r, host, snap, auth };
 }
 
-function summarize(frameworks: FrameworkId[], checks: any[]) {
+function summarize(frameworks: FrameworkId[], checks: any[], instanceId = 'default') {
   const summary: Record<string, any> = {};
   for (const fw of frameworks) {
     const mapped = checks.filter((c) => c.mappings[fw]);
@@ -446,13 +542,17 @@ function summarize(frameworks: FrameworkId[], checks: any[]) {
     const failN = mapped.filter((c) => c.status === 'FAIL').length;
     const naN = mapped.filter((c) => c.status === 'NOT_ASSESSED').length;
     const manualControls = MANUAL_CONTROLS[fw].length;
-    const attested = state.attestations.filter((a) => a.framework === fw).length;
+    const mine = state.attestations.filter((a) => a.framework === fw && recInstance(a) === instanceId);
+    const attested = new Set(currentAttestations(mine).map((a) => a.controlId)).size;
+    const attestedExpired = new Set(mine.filter((a) => attestationState(a) === 'expired')
+      .map((a) => a.controlId)).size;
     const assessed = passN + failN;
     summary[fw] = {
       mappedChecks: mapped.length, pass: passN, fail: failN, notAssessed: naN,
-      manualControls, attested,
+      manualControls, attested, attestedExpired,
       readinessPercent: assessed ? Math.round((passN / assessed) * 100) : null,
-      coveragePercent: Math.round(((assessed + attested) / (mapped.length + manualControls)) * 100),
+      coveragePercent: Math.min(100,
+        Math.round(((assessed + attested) / (mapped.length + manualControls)) * 100)),
     };
   }
   return summary;
@@ -460,7 +560,7 @@ function summarize(frameworks: FrameworkId[], checks: any[]) {
 
 export async function runComplianceScan(ctx: ComplianceContext, frameworks: FrameworkId[], actor: string, instanceId = 'default') {
   const startedAt = new Date().toISOString();
-  const { results, host, snap } = await runChecks(ctx);
+  const { results, host, snap } = await runChecks(ctx, instanceId);
   const agents: any[] = snap.agents || [];
   const recent = agents.filter((a) => a.lastSeen && Date.now() - new Date(a.lastSeen).getTime() < 7 * 86400000).length;
   const finishedAt = new Date().toISOString();
@@ -482,35 +582,48 @@ export async function runComplianceScan(ctx: ComplianceContext, frameworks: Fram
         ? 'Console host scanned locally (whole-host config checks) + agent-reported inventory for enrolled endpoints. Endpoints without a reporting agent are NOT ASSESSED.'
         : 'Console host scanned locally (whole-host config checks). No agents enrolled, so no other endpoint was assessed.',
     },
-    attestations: state.attestations.filter((a) => frameworks.includes(a.framework) && recInstance(a) === instanceId),
+    attestations: currentAttestations(state.attestations
+      .filter((a) => frameworks.includes(a.framework) && recInstance(a) === instanceId)),
+    evidenceScope: {
+      instanceId,
+      tenantScoped: ['agents', 'vulnerabilities', 'cases', 'securityAlerts', 'fimEvents',
+        'apiKeys', 'ipLists', 'attestations', 'compliance audit/settings'],
+      consoleGlobal: ['console host configuration', 'operator accounts/auth DB',
+        'directory users/roles', 'detection rules', 'system/integrations config'],
+      note: 'Tenant records are filtered to this instance; console-host and ' +
+        'console-global checks describe the shared console, not a tenant-private estate.',
+    },
   };
-  scan.summary = summarize(frameworks, checks);
+  scan.summary = summarize(frameworks, checks, instanceId);
   scan.gaps = checks.filter((c) => c.status !== 'PASS' && frameworks.some((fw) => c.mappings[fw]));
   // Regression detection vs the previous scan of this instance: PASS->FAIL
   // is recorded, audit-logged, and alert-worthy regressions (critical/high)
   // are handed to the console alert path -- compliance going backwards
   // must page someone, not just change a dashboard number.
   const previous = state.scans.find((x) => recInstance(x) === instanceId);
+  scan.previousScanHash = previous?.contentHash || null;
+  scan.contentHash = scanContentHash(scan);
   const diff = scanRegressions(previous, scan);
   scan.regressions = diff.comparable ? diff.regressions : [];
   scan.improvements = diff.comparable ? diff.improvements : [];
-  if (diff.comparable && diff.regressions.length) {
+  if (diff.comparable && (diff.regressions.length || diff.improvements.length)) {
     const record = { id: crypto.randomUUID(), instanceId, at: finishedAt, actor,
       scanId: scan.id, previousScanId: previous.id,
       regressions: diff.regressions, improvements: diff.improvements,
       frameworkDeltas: diff.frameworkDeltas };
     state.regressions.unshift(record);
-    state.regressions = state.regressions.slice(0, 100);
+    state.regressions = capPerInstance(state.regressions, 100, true);
     audit(actor, 'compliance.regression',
-      `${diff.regressions.length} regression(s) vs scan ${previous.id}: ` +
-      diff.regressions.map((r) => `${r.checkId} ${r.from}->${r.to}`).join(', '));
+      `${diff.regressions.length} regression(s), ${diff.improvements.length} improvement(s) vs scan ${previous.id}: ` +
+      [...diff.regressions, ...diff.improvements].map((r) => `${r.checkId} ${r.from}->${r.to}`).join(', '),
+      instanceId);
     if (diff.alertWorthy.length && ctx.onRegression) {
       try { ctx.onRegression(diff.alertWorthy, scan); } catch { /* alert path must not fail the scan */ }
     }
   }
   state.scans.unshift(scan);
-  state.scans = state.scans.slice(0, 20);
-  audit(actor, 'compliance.scan', `Scanned ${frameworks.join(', ')} on ${scan.host.hostname}: ${checks.filter((c) => c.status === 'PASS').length} PASS, ${checks.filter((c) => c.status === 'FAIL').length} FAIL, ${checks.filter((c) => c.status === 'NOT_ASSESSED').length} NOT ASSESSED.`);
+  state.scans = capPerInstance(state.scans, 20, true);
+  audit(actor, 'compliance.scan', `Scanned ${frameworks.join(', ')} on ${scan.host.hostname}: ${checks.filter((c) => c.status === 'PASS').length} PASS, ${checks.filter((c) => c.status === 'FAIL').length} FAIL, ${checks.filter((c) => c.status === 'NOT_ASSESSED').length} NOT ASSESSED. Content hash ${scan.contentHash}.`, instanceId);
   return scan;
 }
 
@@ -539,9 +652,15 @@ export function generateDocPack(ctx: ComplianceContext, frameworks: FrameworkId[
   // underlying scan assessed a superset.
   const scan = {
     ...found, frameworks,
-    summary: Object.fromEntries(frameworks.map((fw) => [fw, found.summary[fw]]).filter(([, v]) => v)),
-    attestations: state.attestations.filter((a) => frameworks.includes(a.framework) && recInstance(a) === instanceId),
+    // Recomputed at generation time: attestations that expired since the
+    // scan no longer count toward coverage in the generated pack.
+    summary: summarize(frameworks, found.checks, instanceId),
+    attestations: currentAttestations(state.attestations
+      .filter((a) => frameworks.includes(a.framework) && recInstance(a) === instanceId)),
   };
+  const stale = stalePassChecks(found, new Date(),
+    frameworks.length === 1 ? frameworks[0] : undefined)
+    .filter((c: any) => frameworks.some((fw) => c.mappings?.[fw]));
   const snap = ctx.getSnapshot();
   const org = { serverName: snap.systemConfig?.serverName || '', adminEmail: snap.systemConfig?.adminEmail || '' };
   const docs = allDocs(scan, org, state.audit.filter((a) => recInstance(a) === instanceId), state.remediations.filter((r) => recInstance(r) === instanceId));
@@ -553,18 +672,25 @@ export function generateDocPack(ctx: ComplianceContext, frameworks: FrameworkId[
     fs.writeFileSync(path.join(dir, d.filename.replace(/\.md$/, '.html')), markdownToHtml(d.markdown, d.title), { mode: 0o600 });
   }
   fs.writeFileSync(path.join(dir, 'gap-register.csv'), gapsCsv(scan), { mode: 0o600 });
-  state.settings.lastDocPackAt = new Date().toISOString();
+  const generatedAt = new Date().toISOString();
+  instanceSettings(instanceId).lastDocPackAt = generatedAt;
+  if (instanceId === 'default') state.settings.lastDocPackAt = generatedAt;
   const pack = {
-    id: packId, instanceId, generatedAt: state.settings.lastDocPackAt, scanId: scan.id, frameworks,
+    id: packId, instanceId, generatedAt, scanId: scan.id, frameworks,
+    scanContentHash: found.contentHash || null,
+    stalePassChecks: stale.map((c: any) => c.id),
+    staleWarning: stale.length
+      ? `${stale.length} PASS result(s) in the source scan rest on expired evidence (${stale.map((c: any) => c.id).join(', ')}); re-run the scan before showing this pack to an auditor.`
+      : null,
     files: [...docs.flatMap((d) => [d.filename, d.filename.replace(/\.md$/, '.html')]), 'gap-register.csv'],
   };
   state.docPacks.unshift(pack);
-  state.docPacks = state.docPacks.slice(0, 20);
-  audit(actor, 'compliance.docs.generate', `Generated documentation pack ${packId} (${pack.files.length} files) from scan ${scan.id}.`);
+  state.docPacks = capPerInstance(state.docPacks, 20, true);
+  audit(actor, 'compliance.docs.generate', `Generated documentation pack ${packId} (${pack.files.length} files) from scan ${scan.id}.${pack.staleWarning ? ' ' + pack.staleWarning : ''}`, instanceId);
   return pack;
 }
 
-async function executeRemediation(ctx: ComplianceContext, checkId: string, actor: string): Promise<string> {
+async function executeRemediation(ctx: ComplianceContext, checkId: string, actor: string, instanceId = 'default'): Promise<string> {
   const def = CHECK_BY_ID.get(checkId);
   if (!def) throw Object.assign(new Error(`Unknown check: ${checkId}`), { status: 404 });
   if (def.remediation.kind !== 'automated' || !def.remediation.action) {
@@ -588,8 +714,11 @@ async function executeRemediation(ctx: ComplianceContext, checkId: string, actor
       return `Log retention configuration set ${before ?? '(unset)'} -> 365 days. Host storage/rotation must actually retain them.`;
     }
     case 'revoke-stale-api-keys': {
-      const stale = (snap.apiKeys || []).filter((k: any) => {
-        const created = k.createdAt || k.created_at || k.dateCreated;
+      const stale = (snap.apiKeys || [])
+        .filter((k: any) => recInstance(k) === instanceId
+          && !/revoked|disabled/i.test(String(k.status || 'Active')))
+        .filter((k: any) => {
+        const created = k.createdAt || k.created_at || k.dateCreated || k.created;
         if (!created) return false;
         const age = daysSince(new Date(created));
         return ((!k.lastUsed || k.lastUsed === 'Never') && age > 90) || age > 365;
@@ -621,12 +750,14 @@ async function executeRemediation(ctx: ComplianceContext, checkId: string, actor
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const file = path.join(dir, `eyeofhorus-state-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
       fs.writeFileSync(file, JSON.stringify({ exportedAt: new Date().toISOString(), note: 'Secret-redacted console state snapshot. Copy off-host and restore-test.', state: redactedSnapshot(ctx) }, null, 2), { mode: 0o600 });
-      state.settings.lastBackupAt = new Date().toISOString();
+      instanceSettings(instanceId).lastBackupAt = new Date().toISOString();
+      if (instanceId === 'default') state.settings.lastBackupAt = instanceSettings(instanceId).lastBackupAt;
       return `Wrote secret-redacted backup snapshot ${path.basename(file)} to data/compliance-backups (0600). Off-host copy + restore test remain manual.`;
     }
     case 'generate-policy-pack': {
-      const frameworks = (state.scans[0]?.frameworks || ['soc2']) as FrameworkId[];
-      const pack = generateDocPack(ctx, frameworks, actor);
+      const frameworks = (state.scans.find((s) => recInstance(s) === instanceId)?.frameworks
+        || ['soc2']) as FrameworkId[];
+      const pack = generateDocPack(ctx, frameworks, actor, instanceId);
       return `Generated documentation pack ${pack.id} (${pack.files.length} files: policies, evidence pack, gap & readiness reports, CSV). Drafts pending human approval.`;
     }
     default:
@@ -648,25 +779,50 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
   });
 
   app.get('/api/compliance/status', (req: any, res: any) => {
-    const latest = scopedAdd(req, state.scans)[0] || null;
+    const scans = scopedAdd(req, state.scans);
+    const latest = scans[0] || null;
+    const now = new Date();
+    const myAttestations = scopedAdd(req, state.attestations);
+    const inst = req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default';
     res.json({
       assessed: !!latest,
-      latestScan: latest ? { id: latest.id, finishedAt: latest.finishedAt, frameworks: latest.frameworks, summary: latest.summary, host: latest.host } : null,
-      frameworks: FRAMEWORKS.map((f) => ({
-        ...f,
-        status: latest && latest.frameworks.includes(f.id) ? 'ASSESSED' : 'NOT ASSESSED',
-        summary: latest?.summary?.[f.id] || null,
-      })),
-      settings: state.settings,
+      latestScan: latest ? { id: latest.id, instanceId: recInstance(latest),
+        finishedAt: latest.finishedAt, frameworks: latest.frameworks,
+        summary: latest.summary, host: latest.host,
+        contentHash: latest.contentHash || null,
+        stalePass: stalePassChecks(latest, now).map((c: any) => c.id) } : null,
+      // Per-framework state comes from the latest scan that actually
+      // assessed that framework -- a SOC 2-only scan must not erase an
+      // earlier ISO assessment, and expired PASS evidence is STALE,
+      // never presented as current assurance.
+      frameworks: FRAMEWORKS.map((f) => {
+        const scan = scans.find((s) => s.frameworks?.includes(f.id)) || null;
+        const stale = scan ? stalePassChecks(scan, now, f.id) : [];
+        const summary = scan?.summary?.[f.id]
+          ? { ...scan.summary[f.id], stalePass: stale.length,
+              readinessReliable: stale.length === 0 } : null;
+        return { ...f,
+          status: !scan ? 'NOT ASSESSED' : stale.length ? 'STALE' : 'ASSESSED',
+          summary, scanId: scan?.id || null,
+          scanFinishedAt: scan?.finishedAt || null,
+          instanceId: scan ? recInstance(scan) : null };
+      }),
+      settings: { passwordMinLength: state.settings.passwordMinLength,
+        ...instanceSettings(inst) },
       freshness: evidenceFreshness({ latestScan: latest,
-        attestations: scopedAdd(req, state.attestations),
+        attestations: myAttestations,
         docPacks: scopedAdd(req, state.docPacks) }),
       regressions: scopedAdd(req, state.regressions).slice(0, 20),
       aiConfigured: !!process.env.GEMINI_API_KEY,
       audit: scopedAdd(req, state.audit).slice(-50).reverse(),
       remediations: scopedAdd(req, state.remediations).slice(-50).reverse(),
       docPacks: scopedAdd(req, state.docPacks),
-      attestations: scopedAdd(req, state.attestations),
+      // Only current, unexpired attestations are presented as coverage;
+      // superseded/revoked/expired records are history below.
+      attestations: currentAttestations(myAttestations, now),
+      expiredAttestations: myAttestations.filter((a) => attestationState(a, now) === 'expired'),
+      attestationHistory: [...myAttestations].reverse().slice(0, 100)
+        .map((a) => ({ ...a, state: attestationState(a, now) })),
     });
   });
 
@@ -680,7 +836,49 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
   });
 
   app.get('/api/compliance/scans', (req: any, res: any) => {
-    res.json(scopedAdd(req, state.scans).map((s) => ({ id: s.id, startedAt: s.startedAt, finishedAt: s.finishedAt, frameworks: s.frameworks, summary: s.summary, host: s.host })));
+    res.json(scopedAdd(req, state.scans).map((s) => ({ id: s.id, instanceId: recInstance(s),
+      startedAt: s.startedAt, finishedAt: s.finishedAt, frameworks: s.frameworks,
+      summary: s.summary, host: s.host, contentHash: s.contentHash || null,
+      previousScanHash: s.previousScanHash || null,
+      stalePass: stalePassChecks(s).map((c: any) => c.id) })));
+  });
+
+  // Evidence history: retained scan trend (readiness per framework over
+  // time), optional per-check timeline, attestation + regression history.
+  // Everything here traces to a stored record; nothing is interpolated.
+  app.get('/api/compliance/history', (req: any, res: any) => {
+    const scans = scopedAdd(req, state.scans);
+    const checkId = String(req.query?.checkId || '');
+    if (checkId && !CHECK_BY_ID.has(checkId))
+      return res.status(400).json({ error: `Unknown check: ${checkId}` });
+    const now = new Date();
+    res.json({
+      instanceId: req.instanceId || 'default',
+      retainedScans: scans.length,
+      retentionNote: 'The 20 most recent scans per instance are retained; older evidence ages out and is not reconstructed.',
+      trend: [...scans].reverse().map((s) => ({ scanId: s.id, instanceId: recInstance(s),
+        finishedAt: s.finishedAt, frameworks: s.frameworks, summary: s.summary,
+        contentHash: s.contentHash || null })),
+      checkTimeline: checkId ? [...scans].reverse().map((s) => {
+        const c = (s.checks || []).find((x: any) => x.id === checkId);
+        return { scanId: s.id, finishedAt: s.finishedAt,
+          status: c?.status || 'NOT_ASSESSED', evidence: c?.evidence || null,
+          evidenceExpiresAt: c?.evidenceExpiresAt || null,
+          stale: !!c && c.status === 'PASS' && c.evidenceExpiresAt
+            && now.getTime() > Date.parse(c.evidenceExpiresAt) };
+      }) : null,
+      attestationHistory: [...scopedAdd(req, state.attestations)].reverse().slice(0, 100)
+        .map((a) => ({ ...a, state: attestationState(a, now) })),
+      regressions: scopedAdd(req, state.regressions).slice(0, 50),
+      remediations: scopedAdd(req, state.remediations).slice(-50).reverse(),
+    });
+  });
+
+  app.get('/api/compliance/scans/:id/verify', (req: any, res: any) => {
+    const scan = state.scans.find((s) => s.id === req.params.id && inScopeAdd(req, s));
+    if (!scan) return res.status(404).json({ error: 'Scan not found (only the 20 most recent scans per instance are retained).' });
+    res.json({ scanId: scan.id, instanceId: recInstance(scan),
+      finishedAt: scan.finishedAt, ...verifyScan(scan, state.scans) });
   });
 
   app.get('/api/compliance/scans/:id', (req: any, res: any) => {
@@ -695,18 +893,22 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
       return res.status(400).json({ error: 'Remediation changes system/console configuration and requires explicit approval: send { checkId, confirm: true }.' });
     }
     try {
-      const detail = await executeRemediation(ctx, checkId, actorOf(req));
-      // Re-run collectors and verify this check's new state honestly.
-      const { results } = await runChecks(ctx);
+      const instanceId = createInstanceAdd(req, req.body?.instanceId);
+      const detail = await executeRemediation(ctx, checkId, actorOf(req), instanceId);
+      // Re-run collectors (tenant-scoped) and verify honestly: executing
+      // a change is not the same as the check now passing.
+      const { results } = await runChecks(ctx, instanceId);
       const verification = results.get(checkId) || na('Verification collector did not run.');
       const record = {
-        id: crypto.randomUUID(), instanceId: createInstanceAdd(req, req.body?.instanceId),
+        id: crypto.randomUUID(), instanceId,
         at: new Date().toISOString(), actor: actorOf(req),
-        checkId, detail, verification: { status: verification.status, evidence: verification.evidence },
+        checkId, detail, verifiedPass: verification.status === 'PASS',
+        verification: { status: verification.status, evidence: verification.evidence },
       };
       state.remediations.push(record);
-      audit(actorOf(req), 'compliance.remediate', `${checkId}: ${detail} Verification: ${verification.status} — ${verification.evidence}`);
-      res.json({ success: true, remediation: record });
+      state.remediations = capPerInstance(state.remediations, 500, false);
+      audit(actorOf(req), 'compliance.remediate', `${checkId}: ${detail} Verification: ${verification.status} — ${verification.evidence}`, instanceId);
+      res.json({ success: true, verifiedPass: record.verifiedPass, remediation: record });
     } catch (e: any) {
       res.status(e?.status || 500).json({ error: e?.message || 'Remediation failed.' });
     }
@@ -745,11 +947,46 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     if (!MANUAL_CONTROLS[framework].some((m) => m.id === controlId)) return res.status(400).json({ error: 'Control is not a manual-only control for that framework.' });
     if (note.length < 10) return res.status(400).json({ error: 'Attestation requires a note (≥10 chars) describing the evidence (e.g. where the training records live).' });
     if (req.body?.confirm !== true) return res.status(400).json({ error: 'Send { confirm: true } to record a self-attestation. It is labelled self-reported/unverified in all reports.' });
-    const att = { framework, controlId, note, instanceId: createInstanceAdd(req, req.body?.instanceId), actor: actorOf(req), at: new Date().toISOString() };
-    state.attestations = state.attestations.filter((a) => !(a.framework === framework && a.controlId === controlId && recInstance(a) === att.instanceId));
+    const instanceId = createInstanceAdd(req, req.body?.instanceId);
+    const at = new Date();
+    const att = { id: crypto.randomUUID(), framework, controlId, note,
+      evidenceRef: String(req.body?.evidenceRef || '').trim().slice(0, 500) || null,
+      instanceId, actor: actorOf(req), at: at.toISOString(), status: 'current',
+      expiresAt: new Date(at.getTime() + ATTESTATION_TTL_DAYS() * 86400000).toISOString() };
+    // Re-attesting supersedes the prior record; it never deletes it.
+    // Auditors can see who attested what, when, and what replaced it.
+    for (const a of state.attestations) {
+      if (a.framework === framework && a.controlId === controlId
+        && recInstance(a) === instanceId && attestationState(a) !== 'superseded'
+        && attestationState(a) !== 'revoked') {
+        a.status = 'superseded'; a.supersededAt = att.at; a.supersededBy = att.id;
+      }
+    }
     state.attestations.push(att);
-    audit(actorOf(req), 'compliance.attest', `${framework} ${controlId} self-attested (unverified): ${note}`);
-    res.status(201).json({ success: true, attestation: att, note: 'Self-attested and unverified; auditors will still request the underlying evidence.' });
+    state.attestations = capPerInstance(state.attestations, 500, false);
+    audit(actorOf(req), 'compliance.attest', `${framework} ${controlId} self-attested (unverified, expires ${att.expiresAt}): ${note}`, instanceId);
+    res.status(201).json({ success: true, attestation: att, note: 'Self-attested and unverified; auditors will still request the underlying evidence. It expires and must be re-attested with current evidence.' });
+  });
+
+  app.post('/api/compliance/attest/revoke', (req: any, res: any) => {
+    const framework = String(req.body?.framework || '') as FrameworkId;
+    const controlId = String(req.body?.controlId || '');
+    if (req.body?.confirm !== true)
+      return res.status(400).json({ error: 'Send { framework, controlId, confirm: true } to revoke the current attestation.' });
+    const instanceId = createInstanceAdd(req, req.body?.instanceId);
+    const current = state.attestations.find((a) => a.framework === framework
+      && a.controlId === controlId && recInstance(a) === instanceId
+      && attestationState(a) === 'current');
+    if (!current) return res.status(404).json({ error: 'No current attestation for that control in this instance.' });
+    current.status = 'revoked';
+    current.revokedAt = new Date().toISOString();
+    current.revokedBy = actorOf(req);
+    current.revokeReason = String(req.body?.reason || '').trim().slice(0, 500) || null;
+    audit(actorOf(req), 'compliance.attest.revoke',
+      `${framework} ${controlId} attestation revoked${current.revokeReason ? ': ' + current.revokeReason : ''}. Control returns to NOT ASSESSED.`,
+      instanceId);
+    res.json({ success: true, attestation: current,
+      note: 'Revoked attestations remain in history and no longer count toward coverage.' });
   });
 
   app.post('/api/compliance/docs/generate', (req: any, res: any) => {
@@ -798,8 +1035,13 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
   // Real CSV export from the latest scan (replaces the old hardcoded
   // NOT ASSESSED export). 409 until a scan exists — never fabricated rows.
   app.get('/api/compliance/export.csv', (req: any, res: any) => {
-    const scan = scopedAdd(req, state.scans)[0];
-    if (!scan) return res.status(409).json({ error: 'No compliance scan has run yet; there is no evidence to export.' });
+    const scanId = String(req.query?.scanId || '');
+    const scan = scanId
+      ? state.scans.find((s) => s.id === scanId && inScopeAdd(req, s))
+      : scopedAdd(req, state.scans)[0];
+    if (!scan) return res.status(scanId ? 404 : 409).json({ error: scanId
+      ? 'Scan not found in this instance (only the 20 most recent scans per instance are retained).'
+      : 'No compliance scan has run yet; there is no evidence to export.' });
     res.setHeader('Content-Disposition', 'attachment; filename="compliance-gap-register.csv"');
     res.type('text/csv').send(gapsCsv(scan));
   });
@@ -812,7 +1054,13 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     const fw = String(req.params.id) as FrameworkId;
     const framework = FRAMEWORKS.find((f) => f.id === fw);
     if (!framework) return res.status(404).json({ error: 'Unknown framework.' });
-    const scan = scopedAdd(req, state.scans)[0] || null;
+    // Depth is derived from the latest scan that actually assessed this
+    // framework. A framework never selected for scanning is NOT
+    // ASSESSED here too -- mapping arithmetic over another framework's
+    // scan would invent an assessment that never happened.
+    const scan = scopedAdd(req, state.scans)
+      .find((s) => s.frameworks?.includes(fw)) || null;
+    const staleIds = new Set(stalePassChecks(scan, new Date(), fw).map((c: any) => c.id));
     const familyOf = (control: string): string => {
       if (fw === 'cmmc') return control.split('.')[0]; // AC, AT, AU, CA, ...
       if (fw === 'pci-dss') {
@@ -840,11 +1088,12 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     const poam: any[] = [];
     let mappedControls = 0, passingControls = 0;
     const seenControls = new Map<string, string>(); // control -> worst status
-    const rank: Record<string, number> = { PASS: 0, NOT_ASSESSED: 1, FAIL: 2 };
+    const rank: Record<string, number> = { PASS: 0, STALE: 1, NOT_ASSESSED: 1, FAIL: 2 };
     for (const check of scan?.checks || []) {
+      const effective = staleIds.has(check.id) ? 'STALE' : check.status;
       for (const control of check.mappings?.[fw] || []) {
         const prev = seenControls.get(control);
-        if (!prev || rank[check.status] > rank[prev]) seenControls.set(control, check.status);
+        if (!prev || rank[effective] > rank[prev]) seenControls.set(control, effective);
       }
     }
     for (const [control, status] of seenControls) {
@@ -853,32 +1102,37 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
       const fam = familyOf(control);
       const row = families.get(fam) || { family: fam,
         title: (fw === 'cmmc' ? CMMC_DOMAINS[fam] : PCI_REQS[fam]) || fam,
-        controls: 0, pass: 0, fail: 0, notAssessed: 0, controlIds: [] as string[] };
+        controls: 0, pass: 0, fail: 0, notAssessed: 0, stale: 0, controlIds: [] as string[] };
       row.controls += 1; row.controlIds.push(control);
       if (status === 'PASS') row.pass += 1;
       else if (status === 'FAIL') row.fail += 1;
+      else if (status === 'STALE') { row.stale += 1; row.notAssessed += 1; }
       else row.notAssessed += 1;
       families.set(fam, row);
     }
     const sevDays: Record<string, number> = { critical: 30, high: 60, medium: 90, low: 180 };
     for (const check of scan?.checks || []) {
-      if (!(check.mappings?.[fw]?.length) || check.status === 'PASS') continue;
+      if (!(check.mappings?.[fw]?.length)) continue;
+      const stale = staleIds.has(check.id);
+      if (check.status === 'PASS' && !stale) continue;
       poam.push({
         id: `POAM-${fw}-${check.id}`, framework: fw, controls: check.mappings[fw],
         checkId: check.id, weakness: check.title, severity: check.severity,
-        status: check.status, evidence: check.evidence,
+        status: stale ? 'PASS (stale evidence)' : check.status, evidence: check.evidence,
         remediation: check.remediation?.description || '',
         remediationKind: check.remediation?.kind || 'manual',
-        milestone: check.status === 'NOT_ASSESSED'
-          ? 'Collect evidence (enroll host / configure collector), then re-scan'
-          : 'Remediate, then re-scan to verify PASS',
+        milestone: stale
+          ? `Evidence expired ${check.evidenceExpiresAt}; re-run the scan to re-collect before relying on this PASS`
+          : check.status === 'NOT_ASSESSED'
+            ? 'Collect evidence (enroll host / configure collector), then re-scan'
+            : 'Remediate, then re-scan to verify PASS',
         targetDate: new Date(Date.now() + (sevDays[check.severity] || 90) * 86400000)
           .toISOString().slice(0, 10),
         owner: 'unassigned - assign an accountable owner',
       });
     }
     for (const m of MANUAL_CONTROLS[fw]) {
-      const att = scopedAdd(req, state.attestations)
+      const att = currentAttestations(scopedAdd(req, state.attestations))
         .find((a: any) => a.framework === fw && a.controlId === m.id);
       if (!att) poam.push({
         id: `POAM-${fw}-manual-${m.id}`, framework: fw, controls: [m.id],
@@ -895,8 +1149,10 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
       scanId: scan?.id || null, scanFinishedAt: scan?.finishedAt || null,
       summary: scan?.summary?.[fw] || null,
       families: [...families.values()].sort((a, b) => a.family.localeCompare(b.family, undefined, { numeric: true })),
+      stalePassChecks: [...staleIds],
       mappedControlScore: mappedControls
         ? { passing: passingControls, mapped: mappedControls,
+            staleControls: [...seenControls.values()].filter((s) => s === 'STALE').length,
             percent: Math.round((passingControls / mappedControls) * 1000) / 10,
             note: fw === 'cmmc'
               ? 'Mapped-control pass rate only. This is NOT an official SPRS score (which weights all 110 NIST SP 800-171 requirements) and not a CMMC certification.'
@@ -904,8 +1160,8 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
         : null,
       poam,
       assessorNote: framework.assessorNote,
-      note: scan ? 'Family rollup uses the worst check status per mapped control from the latest scan.'
-        : 'No scan yet: run POST /api/compliance/scan. POA&M lists manual controls only until then.',
+      note: scan ? 'Family rollup uses the worst check status per mapped control from the latest scan assessing this framework; stale PASS evidence counts as not assessed, not passing.'
+        : `No scan assessing ${framework.name} yet: run POST /api/compliance/scan with this framework selected. POA&M lists manual controls only until then.`, 
     });
   });
 
@@ -913,30 +1169,57 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
   // attestations, freshness, and a SHA-256 manifest. 409 until a scan
   // exists - an empty/fabricated bundle would be worse than none.
   app.get('/api/compliance/evidence.zip', (req: any, res: any) => {
-    const scan = scopedAdd(req, state.scans)[0];
-    if (!scan) return res.status(409).json({ error: 'No compliance scan has run yet; there is no evidence to bundle.' });
+    const scanId = String(req.query?.scanId || '');
+    const scan = scanId
+      ? state.scans.find((s) => s.id === scanId && inScopeAdd(req, s))
+      : scopedAdd(req, state.scans)[0];
+    if (!scan) return res.status(scanId ? 404 : 409).json({ error: scanId
+      ? 'Scan not found in this instance (only the 20 most recent scans per instance are retained).'
+      : 'No compliance scan has run yet; there is no evidence to bundle.' });
     const attestations = scopedAdd(req, state.attestations);
+    const now = new Date();
+    const stale = stalePassChecks(scan, now);
     const files: Array<{ name: string; data: string }> = [
       { name: 'README.txt', data:
         `Eyeofhorus compliance evidence bundle\nGenerated: ${new Date().toISOString()}\n` +
         `Scan: ${scan.id} finished ${scan.finishedAt} on ${scan.host?.hostname || 'unknown host'}\n` +
-        `Frameworks: ${scan.frameworks.join(', ')}\n\n` +
-        'Contents: scan.json (full check results + evidence), gap-register.csv,\n' +
-        'attestations.json (self-reported/unverified where present), freshness.json,\n' +
-        'manifest.json (SHA-256 of every other file).\n\n' +
+        `Instance: ${recInstance(scan)}  Content hash: ${scan.contentHash || '(legacy scan, unhashed)'}\n` +
+        `Frameworks: ${scan.frameworks.join(', ')}\n` +
+        (stale.length ? `WARNING: ${stale.length} PASS result(s) rest on EXPIRED evidence (${stale.map((c: any) => c.id).join(', ')}); re-run the scan before relying on them.\n` : '') +
+        '\nContents: scan.json (full check results + evidence), gap-register.csv,\n' +
+        'attestations.json (current + history, self-reported/unverified), freshness.json,\n' +
+        'history.json (retained scan trend + hashes), remediations.json, audit.json,\n' +
+        'regressions.json, cross-mapping.json, manifest.json (SHA-256 of every other file).\n\n' +
         'This bundle is readiness evidence, not a certification: SOC 2 / ISO 27001 /\n' +
         'PCI DSS / CMMC still require their respective auditors/assessors.\n' },
       { name: 'scan.json', data: JSON.stringify(scan, null, 2) },
       { name: 'gap-register.csv', data: gapsCsv(scan) },
       { name: 'attestations.json', data: JSON.stringify({
-        note: 'Self-attested by operators; unverified until an assessor reviews the underlying evidence.',
-        attestations }, null, 2) },
+        note: 'Self-attested by operators; unverified until an assessor reviews the underlying evidence. Only state=current counts toward coverage; superseded/revoked/expired are history.',
+        current: currentAttestations(attestations, now),
+        history: attestations.map((a) => ({ ...a, state: attestationState(a, now) })) }, null, 2) },
+      { name: 'history.json', data: JSON.stringify({
+        note: 'Retained scans for this instance (20 most recent), oldest first, with content hashes for tamper verification.',
+        scans: scopedAdd(req, state.scans)
+          .filter((s) => recInstance(s) === recInstance(scan)).reverse()
+          .map((s) => ({ scanId: s.id, finishedAt: s.finishedAt, frameworks: s.frameworks,
+            summary: s.summary, contentHash: s.contentHash || null,
+            previousScanHash: s.previousScanHash || null })) }, null, 2) },
+      { name: 'remediations.json', data: JSON.stringify(
+        scopedAdd(req, state.remediations).filter((r) => recInstance(r) === recInstance(scan)), null, 2) },
+      { name: 'audit.json', data: JSON.stringify(
+        scopedAdd(req, state.audit).filter((a) => recInstance(a) === recInstance(scan)), null, 2) },
+      { name: 'regressions.json', data: JSON.stringify(
+        scopedAdd(req, state.regressions).filter((r) => recInstance(r) === recInstance(scan)), null, 2) },
       { name: 'freshness.json', data: JSON.stringify(evidenceFreshness({
         latestScan: scan, attestations, docPacks: scopedAdd(req, state.docPacks) }), null, 2) },
       { name: 'cross-mapping.json', data: JSON.stringify(crossMapping(scan), null, 2) },
     ];
     const manifest = {
       generatedAt: new Date().toISOString(), scanId: scan.id,
+      instanceId: recInstance(scan), scanContentHash: scan.contentHash || null,
+      previousScanHash: scan.previousScanHash || null,
+      stalePassChecks: stale.map((c: any) => c.id),
       files: files.map((f) => ({ name: f.name, bytes: Buffer.byteLength(f.data),
         sha256: crypto.createHash('sha256').update(f.data).digest('hex') })),
     };

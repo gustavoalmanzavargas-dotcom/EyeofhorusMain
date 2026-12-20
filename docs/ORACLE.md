@@ -148,7 +148,7 @@ nothing. SOAR playbooks can also target both explicitly with
 `{type:'pagerduty'}` / `{type:'jira'}` actions (recorded in the
 same delivery history; see `docs/INTEGRATIONS.md`).
 
-## Delivery history + dead letters (Phase 11A)
+## Delivery history + dead letters (Phase 11A, hardening 13)
 
 Every *configured* briefing/handover dispatch (scheduled, run-now, or
 re-deliver) is recorded in the same persistent delivery store as alert
@@ -168,6 +168,16 @@ nothing and says so (501). Unconfigured channels are never recorded as
 attempted — they report `not_configured` on the summary/schedule
 instead of inventing history. Retention is 200 records per kind-group,
 so Oracle briefings cannot evict the alert dead-letter queue.
+Phase 13: redrives of one record are serialized in-process — concurrent
+redrives send exactly once and the rest are refused 409 (no duplicate
+Jira issues/emails); webhook/Slack/Teams destination URLs (themselves
+secrets) and the SMTP password are redacted from results/history when
+a destination echoes them; email subjects are RFC 2047 encoded and
+plain bodies base64; a redrive of a snapshot whose text was capped
+when recorded says so in the delivered text (EN/ES) instead of
+silently sending a truncated briefing as whole. Mock-verified by
+`scripts/phase13-reporting-oracle-e2e.mjs`
+(`npm run test:phase13-reporting-oracle`).
 
 ## Console
 

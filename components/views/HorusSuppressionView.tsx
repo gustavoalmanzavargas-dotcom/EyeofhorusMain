@@ -337,7 +337,7 @@ export const HorusSuppressionView: React.FC = () => {
                     f.status === 'Active' ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400'
                     : f.status === 'Simulating' ? 'bg-amber-100 dark:bg-amber-950 text-amber-600 dark:text-amber-400'
                     : 'bg-slate-100 dark:bg-gray-800 text-slate-500'}`}>
-                    {t(f.status)}
+                    {t(f.effectiveStatus || f.status)}
                   </span>
                 </div>
                 <h4 className="text-xs font-bold text-slate-900 dark:text-white">{f.name}</h4>
@@ -346,7 +346,11 @@ export const HorusSuppressionView: React.FC = () => {
                 </div>
                 <div className="text-[11px] text-slate-500 font-mono space-y-0.5">
                   <div>{t('Filtered:')} {(f.filteredCount || 0).toLocaleString()} {t('events')} · {((f.filteredBytes || 0) / 1024).toFixed(1)} KB</div>
-                  <div>{t('Simulated would-drop:')} {(f.simulatedCount || 0).toLocaleString()}</div>
+                  <div>{t('Simulated would-drop:')} {(f.simulatedCount || 0).toLocaleString()} · {((f.simulatedBytes || 0) / 1024).toFixed(1)} KB</div>
+                  {(f.protectedBypassCount || 0) > 0 && (
+                    <div>{t('Protected events kept:')} {(f.protectedBypassCount || 0).toLocaleString()}</div>
+                  )}
+                  {f.expiresAt && <div>{t('Expires:')} {new Date(f.expiresAt).toLocaleString()}</div>}
                   {f.measuredReductionGbDay != null && (
                     <div>{t('Measured reduction:')} {f.measuredReductionGbDay} GB/{t('day')}</div>
                   )}

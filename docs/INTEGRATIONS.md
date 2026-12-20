@@ -202,9 +202,14 @@ stay visible, and nothing is silently dropped or double-executed.
   /api/alerting/deliveries/:id/redrive` (admin) re-sends it against the
   channel's *current* configuration (destination secrets are never
   stored in the history). Re-driving an already-delivered record is
-  refused (409) so recovery cannot double-send; if the channel is no
+  refused (409) so recovery cannot double-send — including concurrent
+  redrives of the same record, which are serialized so exactly one
+  sends (Phase 13); if the channel is no
   longer configured the redrive sends nothing and says so (501).
-  Unconfigured channels are never recorded as attempted.
+  Unconfigured channels are never recorded as attempted. Destination
+  secrets echoed back by a receiver (webhook/Slack/Teams URLs,
+  PagerDuty routing key, Jira token, SMTP password) are redacted from
+  results and history.
 - **Ticket sync dead-letter:** Horus Support ticket sync retries with
   jittered exponential backoff (`HORUS_SUPPORT_SYNC_RETRY_BASE_MS`,
   default 30s, capped 30m) and dead-letters after
