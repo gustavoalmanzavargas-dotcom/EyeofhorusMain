@@ -157,10 +157,17 @@ export const api = {
     }));
   },
 
-  // Exposure risk prioritization queue (KEV/CVSS/SLA/criticality/exposure)
+  // Exposure risk prioritization queue (KEV/CVSS/FIRST EPSS/SLA/criticality/exposure)
   async getExposureQueue(query = ''): Promise<any> {
     return handleResponse<any>(await authFetch(
       `${API_BASE}/exposure/queue${query ? `?${query}` : ''}`));
+  },
+
+  async refreshExposureEpss(cves?: string[]): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/exposure/epss/refresh`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cves ? { cves } : {}),
+    }));
   },
 
   async runExposureSlaCheck(): Promise<any> {

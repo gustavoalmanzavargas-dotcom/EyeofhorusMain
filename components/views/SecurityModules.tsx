@@ -197,14 +197,17 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
         loadQueue();
     };
 
-    // Exposure risk prioritization queue (Phase 7B): server-scored from
-    // CISA KEV presence, recorded CVSS/severity, age vs SLA clock, asset
-    // criticality, and internet exposure. Unknown inputs stay unknown.
+    // Exposure risk prioritization queue (Phase 7B + Phase 12 EPSS):
+    // server-scored from CISA KEV presence, recorded CVSS/severity, FIRST
+    // EPSS exploit probability, age vs SLA clock, asset criticality, and
+    // internet exposure. Unknown inputs stay unknown / not available.
     const [queueData, setQueueData] = useState<any>(null);
     const [queueError, setQueueError] = useState('');
     const [priorityFilter, setPriorityFilter] = useState('');
     const [kevOnly, setKevOnly] = useState(false);
     const [breachedOnly, setBreachedOnly] = useState(false);
+    const [highEpssOnly, setHighEpssOnly] = useState(false);
+    const [epssMsg, setEpssMsg] = useState('');
     const [slaMsg, setSlaMsg] = useState('');
     const loadQueue = async () => {
         try {
@@ -212,11 +215,12 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
             if (priorityFilter) params.set('priority', priorityFilter);
             if (kevOnly) params.set('kev', 'true');
             if (breachedOnly) params.set('breached', 'true');
+            if (highEpssOnly) params.set('minEpss', '0.1');
             setQueueData(await api.getExposureQueue(params.toString()));
             setQueueError('');
         } catch (e: any) { setQueueError(e.message || 'Failed to load exposure queue'); }
     };
-    useEffect(() => { loadQueue(); }, [priorityFilter, kevOnly, breachedOnly, data.length]);
+    useEffect(() => { loadQueue(); }, [priorityFilter, kevOnly, breachedOnly, highEpssOnly, data.length]);
 
     const runSlaCheck = async () => {
         setSlaMsg(t('Checking SLA clocks…'));
@@ -224,6 +228,15 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
             const r = await api.runExposureSlaCheck();
             setSlaMsg(`${t('SLA check complete')}: ${r.created?.length || 0} ${t('new alert(s)')}, ${r.alreadyAlerted || 0} ${t('already alerted')}.`);
         } catch (e: any) { setSlaMsg(`${t('SLA check failed')}: ${e.message}`); }
+        loadQueue();
+    };
+    const refreshEpss = async () => {
+        setEpssMsg(t('Refreshing FIRST EPSS scores…'));
+        try {
+            const r = await api.refreshExposureEpss();
+            setEpssMsg(`${t('EPSS refresh complete')}: ${r.epss?.available || 0}/${r.epss?.requested || 0} ${t('CVE(s) with an EPSS score')}` +
+                (r.epss?.fetchFailed ? `, ${r.epss.fetchFailed} ${t('not available (lookup failed)')}` : '') + '.');
+        } catch (e: any) { setEpssMsg(`${t('EPSS refresh failed')}: ${e.message}`); }
         loadQueue();
     };
     const setAssetProfile = async (item: any, patch: any) => {
@@ -246,14 +259,20 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
             <div className="space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <h2 className="text-lg font-bold text-slate-900 dark:text-white">{t('Prioritized Exposure Queue')}</h2>
-                    <button onClick={runSlaCheck} className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-xs transition-colors">
-                        {t('Run SLA Check')}
-                    </button>
+                    <div className="flex gap-2">
+                        <button onClick={refreshEpss} className="bg-slate-100 hover:bg-slate-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-slate-800 dark:text-white text-xs font-bold px-4 py-2 rounded-xl shadow-xs transition-colors">
+                            {t('Refresh EPSS')}
+                        </button>
+                        <button onClick={runSlaCheck} className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-xs transition-colors">
+                            {t('Run SLA Check')}
+                        </button>
+                    </div>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-gray-400">
-                    {t('Scored from CISA KEV presence, recorded CVSS/severity, age against the remediation SLA clock, asset criticality, and internet exposure. Unknown inputs score zero and are shown as unknown — nothing is invented.')}
+                    {t('Scored from CISA KEV presence (25), recorded CVSS/severity (25), FIRST EPSS exploit probability (15), age against the remediation SLA clock (15), asset criticality (10), and internet exposure (10). Unknown inputs score zero and are shown as unknown or not available — nothing is invented, and a missing EPSS score is not zero risk.')}
                 </p>
                 {slaMsg && <div className="text-sm text-slate-600 dark:text-gray-300">{slaMsg}</div>}
+                {epssMsg && <div className="text-sm text-slate-600 dark:text-gray-300">{epssMsg}</div>}
                 {queueError && <div className="text-sm text-red-600 dark:text-red-400">{queueError}</div>}
                 {summary && (
                     <div className="flex flex-wrap gap-2 text-xs font-bold">
@@ -264,6 +283,15 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                         <span className="px-2.5 py-1 rounded-full bg-red-100 dark:bg-red-950/40 text-red-800 dark:text-red-300">{t('Known exploited (KEV)')}: {summary.kevKnownExploited}</span>
                         <span className="px-2.5 py-1 rounded-full bg-red-100 dark:bg-red-950/40 text-red-800 dark:text-red-300">{t('SLA breached')}: {summary.slaBreached}</span>
                         <span className="px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300">{t('SLA at risk')}: {summary.slaAtRisk}</span>
+                        <span className="px-2.5 py-1 rounded-full bg-orange-100 dark:bg-orange-950/40 text-orange-800 dark:text-orange-300" title={t('FIRST EPSS exploit probability at or above 10%')}>{t('High EPSS (≥10%)')}: {summary.epssHigh ?? 0}</span>
+                        <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-gray-700 text-slate-700 dark:text-gray-300">{t('EPSS not available')}: {summary.epssNotAvailable ?? 0}</span>
+                    </div>
+                )}
+                {queueData?.epss && (queueData.epss.disabled || queueData.epss.fetchFailed > 0) && (
+                    <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl px-3 py-2">
+                        {queueData.epss.disabled
+                            ? t('FIRST EPSS lookup is disabled by operator configuration. EPSS below is not available, not zero risk.')
+                            : t('FIRST EPSS lookup failed for some CVEs (offline or API unreachable). Those EPSS values are not available, not zero risk; cached scores are labelled stale.')}
                     </div>
                 )}
                 {queueData && !queueData.kevCatalog?.loaded && (
@@ -285,9 +313,13 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                         <input type="checkbox" checked={breachedOnly} onChange={(e) => setBreachedOnly(e.target.checked)} />
                         {t('SLA breached only')}
                     </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={highEpssOnly} onChange={(e) => setHighEpssOnly(e.target.checked)} />
+                        {t('High EPSS only')}
+                    </label>
                 </div>
                 <Table<any>
-                    headers={['Priority', 'Score', 'Finding', 'Asset', 'KEV', 'CVSS / Severity', 'Age / SLA', 'Asset Criticality', 'Internet Exposure', 'Why This Score']}
+                    headers={['Priority', 'Score', 'Finding', 'Asset', 'KEV', 'EPSS', 'CVSS / Severity', 'Age / SLA', 'Asset Criticality', 'Internet Exposure', 'Why This Score']}
                     data={queueData?.queue || []}
                     renderRow={(item: any) => (
                         <tr key={`${item.kind}-${item.id}`} className={`border-b border-slate-100 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-700/50 transition-colors ${focusId === item.id ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
@@ -304,6 +336,16 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
                                     : item.kev.status === 'not-in-catalog'
                                         ? <span className="text-slate-500 dark:text-gray-400">{t('Not in catalog')}</span>
                                         : <span className="text-amber-600 dark:text-amber-400">{t('Unknown')}</span>}
+                            </td>
+                            <td className="p-3 text-xs" title={item.epss?.detail || ''}>
+                                {item.epss?.score !== null && item.epss?.score !== undefined ? (
+                                    <span className={item.epss.score >= 0.1 ? 'font-mono font-bold text-orange-700 dark:text-orange-300' : 'font-mono text-slate-700 dark:text-gray-300'}>
+                                        {(item.epss.score * 100).toFixed(item.epss.score >= 0.01 ? 1 : 3)}%
+                                        {item.epss.percentile !== null && item.epss.percentile !== undefined &&
+                                            <span className="block text-[10px] font-normal text-slate-400 dark:text-gray-500">{t('percentile')} {(item.epss.percentile * 100).toFixed(1)}</span>}
+                                        {item.epss.stale && <span className="block text-[10px] font-normal text-amber-600 dark:text-amber-400">{t('stale cache')}</span>}
+                                    </span>
+                                ) : <span className="text-amber-600 dark:text-amber-400">{item.cve ? t('Not available') : t('Unknown')}</span>}
                             </td>
                             <td className="p-3 text-xs text-slate-700 dark:text-gray-300">
                                 {item.severity.cvssScore !== null

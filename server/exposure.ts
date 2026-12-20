@@ -5,13 +5,17 @@
 //   * open penetration-test findings (suite entitlement respected),
 //   * unmanaged shadow-IT assets with open ports.
 // Each finding is scored 0-100 from evidence only:
-//   * CISA KEV presence (30) -- matched against the KEV catalog already
+//   * CISA KEV presence (25) -- matched against the KEV catalog already
 //     ingested by the threat feed (server/threatFeed.ts), including the
 //     catalog's own due date and known-ransomware-campaign flag;
-//   * CVSS / severity (30) -- a recorded numeric CVSS score, a CVSS v2/v3
+//   * CVSS / severity (25) -- a recorded numeric CVSS score, a CVSS v2/v3
 //     vector (base score computed from the vector, never guessed), or the
 //     recorded severity word;
-//   * age vs remediation SLA clock (20) -- per-instance SLA policy in days,
+//   * FIRST EPSS exploit probability (15) -- keyless api.first.org score
+//     fetched/cached per CVE (server/epss.ts); points = EPSS x 15, the
+//     percentile is shown for context but not double-scored. No published
+//     score / offline with no cache = unknown, never zero risk;
+//   * age vs remediation SLA clock (15) -- per-instance SLA policy in days,
 //     with the CISA KEV due date capping the clock for KEV findings;
 //   * asset criticality (10) -- operator-set per agent;
 //   * internet exposure (10) -- operator-set per agent, or derived signals
@@ -19,8 +23,8 @@
 //     open ports, pentest target is a public host).
 //
 // Honesty rules: unknown inputs score 0 and are reported as unknown with a
-// completeness percentage -- no CVSS, criticality, or exposure value is ever
-// invented. If the KEV catalog has not been loaded yet, KEV status is
+// completeness percentage -- no CVSS, EPSS, criticality, or exposure value
+// is ever invented. If the KEV catalog has not been loaded yet, KEV status is
 // "catalog-not-loaded", not "not exploited". Reading the queue creates no
 // alerts; SLA breach/at-risk alerts are created by the explicit check
 // endpoint and a background sweep, idempotently per finding+stage+due date.
@@ -31,6 +35,7 @@ import {
   store as additionsStore, recInstance, inScopeAdd, scopedAdd,
 } from './additionsShared';
 import { isPublicIp } from './siem/scaleDepth';
+import { getEpssScores, epssNoCve, normalizeCve, type EpssInfo } from './epss';
 
 export interface ExposureContext {
   getAgents: () => any[];
@@ -189,8 +194,14 @@ const CRITICALITY_POINTS: Record<string, number> = {
   critical: 10, high: 7, medium: 4, low: 1,
 };
 const SEVERITY_WORD_POINTS: Record<string, number> = {
-  CRITICAL: 30, HIGH: 24, MEDIUM: 15, LOW: 7, NONE: 0,
+  CRITICAL: 25, HIGH: 20, MEDIUM: 13, LOW: 6, NONE: 0,
 };
+// Transparent factor weights (sum 100). EPSS joined in Phase 12 by
+// rebalancing KEV 30->25, CVSS/severity 30->25, age/SLA 20->15.
+export const EXPOSURE_WEIGHTS = {
+  kev: 25, severity: 25, epss: 15, ageSla: 15,
+  assetCriticality: 10, internetExposure: 10,
+} as const;
 function slaDaysFor(policy: SlaPolicy, sev: SeverityInfo, kev: boolean): number {
   if (kev) return policy.kevDays;
   switch (sev.severityWord) {
@@ -213,6 +224,7 @@ export interface QueueItem {
     knownRansomwareCampaignUse: boolean | null;
     vendorProject: string | null; product: string | null };
   severity: SeverityInfo & { recorded: string };
+  epss: EpssInfo;
   firstSeenAt: string | null; ageDays: number | null;
   sla: { policyDays: number; dueAt: string | null; dueBasis: string;
     status: 'breached' | 'at-risk' | 'within-sla' | 'unknown-age';
@@ -284,44 +296,79 @@ async function buildQueue(ctx: ExposureContext, opts: BuildOpts) {
     };
   };
 
+  // FIRST EPSS for every CVE in scope (vulns + pentest findings), one
+  // batched cached lookup. Failure degrades to honest not-available.
+  const pentestScopeOkEarly = !req || !req.instanceId ||
+    req.instanceId === 'default' || req.instanceId === 'all';
+  const candidateCves: string[] = [];
+  for (const v of ctx.getVulns().filter(inScope)) {
+    if (!opts.includeClosed && /^(patched|fixed|closed|resolved)/i.test(String(v.status || ''))) continue;
+    const c = normalizeCve(v.cve); if (c) candidateCves.push(c);
+  }
+  if (pentest.entitled && pentestScopeOkEarly) {
+    for (const f of pentest.findings) {
+      const open = f.status === 'open' || f.status === 'in_progress';
+      if (!opts.includeClosed && !open) continue;
+      const m = /CVE-\d{4}-\d{4,}/i.exec(`${f.title} ${f.evidence || ''}`);
+      const c = normalizeCve(m?.[0]); if (c) candidateCves.push(c);
+    }
+  }
+  const epssLookup = await getEpssScores(candidateCves);
+  const epssFor = (cve: string | null): EpssInfo =>
+    cve ? (epssLookup.byCve.get(cve) || epssNoCve()) : epssNoCve();
+
   const finish = (base: Omit<QueueItem, 'score' | 'priority' | 'completenessPct' | 'factors' | 'sla'> & {
     kevEntry: KevEntry | null; policy: SlaPolicy;
   }): QueueItem => {
     const { kevEntry, policy, ...rest } = base;
     const factors: Factor[] = [];
-    // KEV (30)
+    // KEV (25)
     if (rest.kev.status === 'known-exploited') {
       const ransomware = kevEntry?.knownRansomwareCampaignUse === true;
-      factors.push({ key: 'kev', max: 30, known: true,
-        points: ransomware ? 30 : 25,
+      factors.push({ key: 'kev', max: 25, known: true,
+        points: ransomware ? 25 : 21,
         detail: `In CISA KEV catalog (added ${kevEntry?.dateAdded || 'date not recorded'}, due ${kevEntry?.dueDate || 'not recorded'})` +
           (ransomware ? '; known ransomware campaign use' : '') });
     } else if (rest.kev.status === 'not-in-catalog') {
-      factors.push({ key: 'kev', max: 30, known: true, points: 0,
+      factors.push({ key: 'kev', max: 25, known: true, points: 0,
         detail: `Not in the loaded CISA KEV catalog (${kevCatalog.total} entries)` });
     } else if (rest.kev.status === 'catalog-not-loaded') {
-      factors.push({ key: 'kev', max: 30, known: false, points: 0,
+      factors.push({ key: 'kev', max: 25, known: false, points: 0,
         detail: 'KEV catalog not loaded yet (refresh the threat feed); absence is not evidence' });
     } else {
-      factors.push({ key: 'kev', max: 30, known: false, points: 0,
+      factors.push({ key: 'kev', max: 25, known: false, points: 0,
         detail: 'Finding has no CVE id to match against KEV' });
     }
-    // CVSS / severity (30)
+    // CVSS / severity (25)
     const sev = rest.severity;
     if (sev.cvssScore !== null) {
-      factors.push({ key: 'severity', max: 30, known: true,
-        points: Math.round((sev.cvssScore / 10) * 30 * 10) / 10,
+      factors.push({ key: 'severity', max: 25, known: true,
+        points: Math.round((sev.cvssScore / 10) * 25 * 10) / 10,
         detail: `CVSS ${sev.cvssScore} (${sev.cvssSource === 'computed-from-vector'
           ? `computed from recorded vector ${sev.cvssVector}` : 'recorded score'})` });
     } else if (sev.severityWord) {
-      factors.push({ key: 'severity', max: 30, known: true,
+      factors.push({ key: 'severity', max: 25, known: true,
         points: SEVERITY_WORD_POINTS[sev.severityWord] ?? 0,
         detail: `Recorded severity ${sev.severityWord}; no CVSS score/vector recorded (none invented)` });
     } else {
-      factors.push({ key: 'severity', max: 30, known: false, points: 0,
+      factors.push({ key: 'severity', max: 25, known: false, points: 0,
         detail: 'No CVSS score, vector, or severity word recorded (none invented)' });
     }
-    // Age / SLA (20)
+    // FIRST EPSS exploit probability (15): points = EPSS x 15 exactly.
+    // Percentile is context only (not double-scored). Unknown scores 0
+    // and lowers completeness; it is never read as zero risk.
+    if (rest.epss.score !== null) {
+      factors.push({ key: 'epss', max: 15, known: true,
+        points: Math.round(rest.epss.score * 15 * 10) / 10,
+        detail: `FIRST EPSS ${rest.epss.score} (${(rest.epss.score * 100).toFixed(2)}% exploit probability` +
+          `${rest.epss.percentile !== null ? `, percentile ${(rest.epss.percentile * 100).toFixed(1)}` : ''}` +
+          `${rest.epss.date ? `, dated ${rest.epss.date}` : ''}) x 15` +
+          (rest.epss.stale ? `; cached ${rest.epss.fetchedAt?.slice(0, 10) || ''} (stale)` : '') });
+    } else {
+      factors.push({ key: 'epss', max: 15, known: false, points: 0,
+        detail: `EPSS not available: ${rest.epss.detail}` });
+    }
+    // Age / SLA (15)
     const policyDays = slaDaysFor(policy, sev, rest.kev.status === 'known-exploited');
     let dueAt: string | null = null;
     let dueBasis = 'unknown first-seen time';
@@ -342,15 +389,15 @@ async function buildQueue(ctx: ExposureContext, opts: BuildOpts) {
         : remainingHours <= policy.atRiskHours ? 'at-risk' : 'within-sla';
     }
     if (slaStatus === 'unknown-age') {
-      factors.push({ key: 'age-sla', max: 20, known: false, points: 0,
+      factors.push({ key: 'age-sla', max: 15, known: false, points: 0,
         detail: 'First-seen time not recorded; SLA clock cannot start' });
     } else {
       const elapsedRatio = rest.ageDays !== null && policyDays > 0
         ? rest.ageDays / policyDays : 0;
-      const points = slaStatus === 'breached' ? 20
-        : slaStatus === 'at-risk' ? 15
-        : elapsedRatio >= 0.5 ? 10 : elapsedRatio >= 0.25 ? 5 : 2;
-      factors.push({ key: 'age-sla', max: 20, known: true, points,
+      const points = slaStatus === 'breached' ? 15
+        : slaStatus === 'at-risk' ? 11
+        : elapsedRatio >= 0.5 ? 8 : elapsedRatio >= 0.25 ? 4 : 2;
+      factors.push({ key: 'age-sla', max: 15, known: true, points,
         detail: slaStatus === 'breached'
           ? `SLA breached by ${Math.abs(Math.round((remainingHours || 0) / 24 * 10) / 10)} day(s); age ${rest.ageDays} day(s)`
           : `${slaStatus}; ${Math.round((remainingHours || 0) / 24 * 10) / 10} day(s) left; age ${rest.ageDays} day(s)` });
@@ -431,7 +478,7 @@ async function buildQueue(ctx: ExposureContext, opts: BuildOpts) {
       agentName: agent?.name || v.agentName || null,
       target: null, instanceId: recInstance(v),
       status: String(v.status || 'Open'), source: String(v.source || 'operator-entered'),
-      kev, severity: { ...sev, recorded: String(v.severity || '') },
+      kev, epss: epssFor(cve), severity: { ...sev, recorded: String(v.severity || '') },
       firstSeenAt, ageDays, asset: assetFor(agent),
       fixedVersion: v.fixedVersion || null, summary: String(v.summary || ''),
       kevEntry: entry, policy: policyFor(recInstance(v)),
@@ -465,7 +512,7 @@ async function buildQueue(ctx: ExposureContext, opts: BuildOpts) {
         agentName: agent?.name || null, target: f.target || null,
         instanceId: 'default', status: String(f.status || 'open'),
         source: `penetration test (${f.source || 'manual'})`,
-        kev, severity: { ...sev, recorded: String(f.severity || '') },
+        kev, epss: epssFor(cve), severity: { ...sev, recorded: String(f.severity || '') },
         firstSeenAt, ageDays, asset: assetFor(agent, f.target),
         fixedVersion: null, summary: String(f.remediation || ''),
         kevEntry: entry, policy: policyFor('default'),
@@ -485,7 +532,7 @@ async function buildQueue(ctx: ExposureContext, opts: BuildOpts) {
       cve: null, package: null, agentId: null, agentName: null,
       target: String(a.ip || ''), instanceId: recInstance(a),
       status: 'Open', source: 'shadow-IT discovery scan',
-      kev: kevFor(null).kev, severity: { ...sev, recorded: '' },
+      kev: kevFor(null).kev, epss: epssNoCve(), severity: { ...sev, recorded: '' },
       firstSeenAt, ageDays,
       asset: {
         criticality: 'unknown', criticalitySource: 'unmanaged asset; no profile',
@@ -504,7 +551,7 @@ async function buildQueue(ctx: ExposureContext, opts: BuildOpts) {
   items.sort((x, y) => y.score - x.score ||
     (x.sla.remainingHours ?? Infinity) - (y.sla.remainingHours ?? Infinity) ||
     String(x.id).localeCompare(String(y.id)));
-  return { items, notes, kevCatalog, state };
+  return { items, notes, kevCatalog, state, epssMeta: epssLookup.meta };
 }
 
 function summarize(items: QueueItem[]) {
@@ -528,13 +575,19 @@ function summarize(items: QueueItem[]) {
     unknownCvss: count((i) => i.severity.cvssScore === null && !i.severity.severityWord),
     unknownCriticality: count((i) => i.asset.criticality === 'unknown'),
     unknownExposure: count((i) => i.asset.internetExposure === 'unknown'),
+    epssAvailable: count((i) => i.epss.score !== null),
+    epssNotAvailable: count((i) => i.cve !== null && i.epss.score === null),
+    epssHigh: count((i) => (i.epss.score ?? 0) >= 0.1),
+    epssStale: count((i) => i.epss.stale && i.epss.score !== null),
   };
 }
 
-const LIMITS = 'Scores use only recorded evidence: CISA KEV catalog presence (threat-feed ingestion), ' +
-  'recorded CVSS score/vector or severity word, first-seen age against the SLA policy, ' +
+const LIMITS = 'Scores use only recorded/fetched evidence: CISA KEV catalog presence (threat-feed ingestion), ' +
+  'recorded CVSS score/vector or severity word, FIRST EPSS exploit probability fetched keyless from api.first.org ' +
+  'and cached (stale values labelled), first-seen age against the SLA policy, ' +
   'operator-set asset criticality, and operator-set or derived internet-exposure signals. ' +
-  'Unknown inputs score 0 and lower completeness; no CVSS, criticality, or exposure value is invented. ' +
+  'Unknown inputs score 0 and lower completeness; no CVSS, EPSS, criticality, or exposure value is invented, ' +
+  'and a missing EPSS score means not available, never zero risk. EPSS is a probability estimate, not proof of exploitation. ' +
   'A public IP reported by an agent does not prove inbound internet reachability (NAT/firewall posture is not verified). ' +
   'KEV absence means "not in the loaded catalog", never "not exploited".';
 
@@ -571,7 +624,8 @@ export async function runExposureSlaCheck(
         `${item.agentName ? ` on ${item.agentName}` : item.target ? ` (${item.target})` : ''} ` +
         `is ${breached ? `past its remediation due date ${item.sla.dueAt}` : `due ${item.sla.dueAt} (at risk)`} ` +
         `(${item.sla.dueBasis}; age ${item.ageDays} day(s); priority ${item.priority}, score ${item.score}` +
-        `${item.kev.status === 'known-exploited' ? '; CISA KEV known-exploited' : ''}). ` +
+        `${item.kev.status === 'known-exploited' ? '; CISA KEV known-exploited' : ''}` +
+        `${item.epss.score !== null ? `; FIRST EPSS ${item.epss.score}` : '; EPSS not available'}). ` +
         `Work it from the HORUS EXPOSURE prioritized queue.`,
       level: breached ? 13 : 11,
       exceptionContext: { source: 'exposure', host: item.agentName || '',
@@ -634,7 +688,7 @@ export function registerExposureRoutes(app: any, ctx: ExposureContext) {
 
   app.get('/api/exposure/queue', wrap(async (req, res) => {
     const includeClosed = req.query?.includeClosed === 'true';
-    const { items, notes, kevCatalog, state } =
+    const { items, notes, kevCatalog, state, epssMeta } =
       await buildQueue(ctx, { req, includeClosed });
     const priority = cleanStr(req.query?.priority, 4).toUpperCase();
     const kind = cleanStr(req.query?.kind, 30);
@@ -647,6 +701,9 @@ export function registerExposureRoutes(app: any, ctx: ExposureContext) {
       filtered = filtered.filter((i) => i.kev.status === 'known-exploited');
     if (req.query?.breached === 'true')
       filtered = filtered.filter((i) => i.sla.status === 'breached');
+    const minEpss = Number(req.query?.minEpss);
+    if (req.query?.minEpss !== undefined && Number.isFinite(minEpss))
+      filtered = filtered.filter((i) => i.epss.score !== null && i.epss.score >= minEpss);
     if (q) filtered = filtered.filter((i) =>
       `${i.title} ${i.cve || ''} ${i.package || ''} ${i.agentName || ''} ${i.target || ''}`
         .toLowerCase().includes(q));
@@ -666,12 +723,50 @@ export function registerExposureRoutes(app: any, ctx: ExposureContext) {
           ? 'KEV presence is matched against the catalog ingested by the threat feed.'
           : 'KEV catalog not loaded yet; refresh the threat feed (POST /api/threat-feed/refresh). KEV status is unknown, not negative.',
       },
+      epss: epssMeta,
+      weights: EXPOSURE_WEIGHTS,
       slaPolicy: { ...DEFAULT_SLA_POLICY, ...(state.slaPolicies[instanceId] || {}) },
       slaPolicyInstanceId: instanceId,
-      scoring: 'KEV 30 + CVSS/severity 30 + age/SLA 20 + asset criticality 10 + internet exposure 10 = 100. ' +
+      scoring: 'KEV 25 + CVSS/severity 25 + FIRST EPSS 15 (EPSS x 15; percentile shown, not double-scored) + age/SLA 15 + asset criticality 10 + internet exposure 10 = 100. ' +
         'P1 >= 75 (or KEV + SLA breached), P2 >= 55, P3 >= 35, else P4.',
       notes, limits: LIMITS,
     });
+  }));
+
+  // FIRST EPSS lookup / operator refresh. Read is queue-scoped by CVE id
+  // only (EPSS itself is public data); refresh forces a re-fetch past TTL.
+  app.get('/api/exposure/epss', wrap(async (req, res) => {
+    const cves = cleanStr(req.query?.cve, 2000).split(',').map((c) => c.trim()).filter(Boolean);
+    if (!cves.length || cves.length > 200)
+      return res.status(400).json({ error: 'Provide ?cve=CVE-YYYY-NNNN[,CVE-...] (max 200)' });
+    const invalid = cves.filter((c) => !normalizeCve(c));
+    if (invalid.length)
+      return res.status(400).json({ error: `Invalid CVE id(s): ${invalid.slice(0, 5).join(', ')}` });
+    const lookup = await getEpssScores(cves);
+    res.json({ generatedAt: nowIso(), epss: lookup.meta,
+      results: cves.map((c) => ({ cve: normalizeCve(c), ...lookup.byCve.get(normalizeCve(c)!) })),
+      limits: LIMITS });
+  }));
+
+  app.post('/api/exposure/epss/refresh', wrap(async (req, res) => {
+    if (!requireOperator(req, res)) return;
+    const supplied = Array.isArray(req.body?.cves) ? req.body.cves.slice(0, 500) : null;
+    let cves: string[];
+    if (supplied) {
+      cves = supplied.map((c: any) => normalizeCve(c)).filter(Boolean) as string[];
+      if (!cves.length)
+        return res.status(400).json({ error: 'cves must contain at least one valid CVE id' });
+    } else {
+      // Refresh every CVE currently in the caller's queue scope.
+      const { items } = await buildQueue(ctx, { req, includeClosed: false });
+      cves = [...new Set(items.map((i) => i.cve).filter(Boolean) as string[])];
+    }
+    const lookup = await getEpssScores(cves, { force: true });
+    ctx.audit(req, 'exposure.epss-refresh',
+      `${lookup.meta.requested} CVE(s), ${lookup.meta.available} with EPSS, ${lookup.meta.fetchFailed} fetch-failed`);
+    res.json({ success: true, epss: lookup.meta,
+      results: cves.map((c) => ({ cve: c, ...lookup.byCve.get(c) })),
+      note: 'Scores are exactly what FIRST EPSS returned; CVEs with no published score stay not-available.' });
   }));
 
   app.get('/api/exposure/assets', wrap(async (req, res) => {
