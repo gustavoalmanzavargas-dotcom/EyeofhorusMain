@@ -76,6 +76,13 @@ const store = new KvStore<ExposureState>('exposure_v1', () => ({
   assetProfiles: {}, slaPolicies: {}, breachAlerts: {},
 }));
 
+/** Operator asset profiles by agent id, for the asset register (Phase 12)
+ *  to inherit criticality instead of forking a second profile store. */
+export async function listExposureAssetProfiles():
+  Promise<Record<string, AssetProfile>> {
+  return (await store.load()).assetProfiles || {};
+}
+
 // ---------------------------------------------------------------------------
 // CVSS parsing. Numeric score if recorded; otherwise compute the base score
 // from a recorded v3.x / v2 vector (deterministic FIRST formulas). A

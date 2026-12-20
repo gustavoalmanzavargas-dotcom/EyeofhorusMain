@@ -184,6 +184,41 @@ export const api = {
       }));
   },
 
+  // Asset register (agents + MDM + shadow-IT unified, Phase 12)
+  async getAssetRegister(query = ''): Promise<any> {
+    return handleResponse<any>(await authFetch(
+      `${API_BASE}/assets-register${query ? `?${query}` : ''}`));
+  },
+
+  async updateAssetRegisterProfile(id: string, patch: any): Promise<any> {
+    return handleResponse<any>(await authFetch(
+      `${API_BASE}/assets-register/${encodeURIComponent(id)}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      }));
+  },
+
+  async createAssetRegisterRecord(record: any): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/assets-register`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(record),
+    }));
+  },
+
+  async importAssetRegisterCsv(csv: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/assets-register/import`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ csv }),
+    }));
+  },
+
+  async setAssetRegisterStaleDays(staleAfterDays: number): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/assets-register/settings`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ staleAfterDays }),
+    }));
+  },
+
   // FIM
   async getFimEvents(): Promise<FimEvent[]> {
     return handleResponse<FimEvent[]>(await authFetch(`${API_BASE}/fim`));

@@ -108,6 +108,7 @@ import {
   registerAdditionsRoutes, canaryListHandler, canaryTriggerTestHandler,
 } from './server/additions';
 import { registerExposureRoutes } from './server/exposure';
+import { registerAssetsRegisterRoutes } from './server/assetsRegister';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
   resetAgentChannel, enrichAgent, queueCommand, hasPendingCommand,
@@ -2191,7 +2192,7 @@ async function startServer() {
       if (role === 'viewer' && method !== 'GET' && !selfService)
         return res.status(403).json({ error: 'Forbidden: viewer role is read-only' });
       if (role === 'viewer' && (
-        path.startsWith('/archive/messages') || path === '/compliance/export.csv' ||
+        path.startsWith('/archive/messages') || path === '/compliance/export.csv' || path === '/assets-register/export.csv' ||
         path === '/compliance/evidence.zip' ||
         path.startsWith('/compliance/docs/') ||
         path === '/perimeter/blocklist/export' || path.startsWith('/perimeter/blocklist/feeds') ||
@@ -5688,6 +5689,15 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     // normalized fields supplied by server/exposure.ts).
     createAlert: createAlertUnlessExcepted,
     saveState, audit,
+  });
+
+  // Asset register (server/assetsRegister.ts): agents + MDM + shadow-IT
+  // unified live with manual/CSV records, identity-signal dedupe,
+  // owner/criticality/tags/lifecycle profiles, stale flagging.
+  registerAssetsRegisterRoutes(app, {
+    getAgents: () => agents,
+    getInventories: () => inventories,
+    inScope, scoped, audit,
   });
 
   // Behavioral prevention (NGAV depth): agent process-behavior events,

@@ -458,6 +458,36 @@ function makeCommand(device: MdmDevice, type: CommandType, body: any,
   };
 }
 
+// Sanitized device identity for the asset register (Phase 12): only the
+// fields dedupe/profile need -- never secrets, attestation keys, or the
+// full self-reported inventory (which can carry location/app data).
+export async function listMdmDevicesForAssets(): Promise<any[]> {
+  const state = await loadState();
+  return state.devices.map((d) => {
+    const inv = d.inventory || {};
+    const pick = (...keys: string[]) => {
+      for (const k of keys) if (typeof inv[k] === 'string' && inv[k]) return inv[k];
+      return '';
+    };
+    return {
+      id: d.id, instanceId: recInstance(d), name: d.name,
+      platform: d.platform, model: d.model, osVersion: d.osVersion,
+      serial: d.serial, owner: d.owner, enrolledAt: d.enrolledAt,
+      lastCheckinAt: d.lastCheckinAt, retired: d.retired,
+      compliant: d.compliance?.compliant ?? null,
+      identity: {
+        hostname: pick('hostname', 'hostName', 'deviceName'),
+        ip: pick('ip', 'ipAddress'), ipAddress: pick('ipAddress'),
+        mac: pick('mac', 'macAddress'), macAddress: pick('macAddress'),
+        wifiMac: pick('wifiMac', 'wifiMacAddress'),
+        ethernetMac: pick('ethernetMac', 'ethernetMacAddress'),
+        serial: pick('serial', 'serialNumber'),
+        machineId: pick('machineId'), deviceId: pick('deviceId'),
+      },
+    };
+  });
+}
+
 export async function mdmDeviceCount(instanceIds?: string[] | null): Promise<number> {
   const state = await loadState();
   return state.devices.filter((d) => !d.retired &&
