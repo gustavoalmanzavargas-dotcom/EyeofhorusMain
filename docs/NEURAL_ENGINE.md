@@ -140,7 +140,14 @@ snapshots + samples + action log persist in the database — split since
 phase 8C so hot records don't rewrite the model blob: cold
 models/samples/snapshots and tiny runtime counters in KV, action/
 escalation/drift-observation records as per-record diffed collections
-(legacy single-blob state migrates on load). Drift reporting
+(legacy single-blob state migrates on load). Since phase 16 the triage
+hot path persists **incrementally**: `POST /api/neural/triage` (and
+`/batch`, one write for the whole batch however many items escalate)
+awaits a partial persist of only the neural collections/KV before
+responding, scoring coalesces through a 250 ms window, and escalation
+delivery receipts upsert onto their alert by id — an escalating alert
+no longer triggers a full-state diff of every stored alert/case. See
+`docs/SCALE_AND_OPERATIONS.md`. Drift reporting
 adds per-feature PSI vs the training baseline, prediction-above-threshold
 rate vs training positive rate, and **concept drift** (performance on labels
 recorded *after* the champion trained — never in-sample).

@@ -37,7 +37,7 @@ import { normalizeIp, parseIp, ipOrCidrRange, ipInRange } from './server/ipUtil'
 import { AUDIT_GENESIS, chainAuditEntry, isChained, verifyAuditChain, type AuditChainAnchor } from './server/auditChain';
 import { soarLibraryCatalog, LIBRARY_PLAYBOOKS } from './server/soarLibrary';
 import { initDb } from './server/db/index';
-import { isRestorePendingRestart, loadState, persistState, getPersistMetrics, type StateSnapshot } from './server/db/stateStore';
+import { isRestorePendingRestart, loadState, persistState, persistPartialState, hasPersistBaseline, getPersistMetrics, type StateSnapshot } from './server/db/stateStore';
 import {
   acquireIngestSlot, releaseIngestSlot, ingestQueueMetrics,
   recordIngestLatency, ingestLatencyMetrics, archiveEvents, archiveStatus,
@@ -729,6 +729,131 @@ function scheduleSaveState(): void {
   saveTimer.unref?.();
 }
 
+// --- Incremental persistence for the neural/audit hot paths (phase 16) ---
+// A full saveState() diff-scans every collection (measured ~33 ms of
+// collections diff at 5,000 alerts/events, writing ~1 row, growing
+// linearly with stored state). Escalating alerts paid that per alert:
+// ingest write-through + a duplicate handler save + the audit trail's
+// coalesced full save + the escalation-completion full save. Now:
+//  - neural triage/score/escalation state persists incrementally: only
+//    the neural action/escalation/drift collections and neural KV are
+//    diffed, plus a record-level upsert for an alert whose delivery
+//    receipts landed after its ingest write-through;
+//  - escalation completions batch through a 250 ms coalescing window
+//    (flush early at 50 pending alerts), so a burst is one merged
+//    incremental write, not one persist per escalation;
+//  - the audit trail's post-response save is incremental (auditLog +
+//    chain anchor only) for requests whose own changes already went
+//    through write-through.
+// Until a full persist has established the diff baseline in this
+// process (first mutation after a restart), incremental saves fall
+// back to the full save -- same cost as before, once.
+function neuralPartial(alerts: any[] = []) {
+  const neural = getNeuralPersistParts();
+  return {
+    collections: {
+      neuralActions: neural.actions,
+      neuralEscalations: neural.escalations,
+      neuralDriftMalware: neural.driftMalware,
+      neuralDriftTriage: neural.driftTriage,
+    },
+    kv: { neural: neural.cold, neuralRuntime: neural.runtime },
+    upserts: alerts.filter((a) => a && a.id)
+      .map((record) => ({ collection: 'securityAlerts', record })),
+  };
+}
+let neuralSaveTimer: any = null;
+const neuralPendingAlerts = new Set<any>();
+function flushNeuralSave(): Promise<void> {
+  if (neuralSaveTimer) { clearTimeout(neuralSaveTimer); neuralSaveTimer = null; }
+  const alerts = [...neuralPendingAlerts];
+  neuralPendingAlerts.clear();
+  if (!hasPersistBaseline()) return saveState();
+  return persistPartialState(neuralPartial(alerts));
+}
+/** Awaitable incremental neural persist (triage endpoints: the
+ *  escalation record is durable before the response, as it was under
+ *  write-through, without diffing the whole state). */
+function saveNeuralIncremental(): Promise<void> {
+  return flushNeuralSave();
+}
+/** Coalesced incremental save for escalation/dispatch completions and
+ *  scoring. `alert` (optional) is upserted by id so its delivery
+ *  receipts persist without scanning the alerts collection. */
+function scheduleNeuralSave(alert?: any): void {
+  if (alert) neuralPendingAlerts.add(alert);
+  if (neuralPendingAlerts.size >= 50) { flushNeuralSave().catch(() => {}); return; }
+  if (neuralSaveTimer) return;
+  neuralSaveTimer = setTimeout(() => {
+    neuralSaveTimer = null;
+    flushNeuralSave().catch(() => {});
+  }, 250);
+  neuralSaveTimer.unref?.();
+}
+let auditSaveTimer: any = null;
+function scheduleAuditSave(): void {
+  if (auditSaveTimer) return;
+  auditSaveTimer = setTimeout(() => {
+    auditSaveTimer = null;
+    if (!hasPersistBaseline()) { saveState().catch(() => {}); return; }
+    persistPartialState({
+      collections: { auditLog },
+      kv: { auditChain: { anchor: auditChainAnchor, seq: auditSeq } },
+    }).catch(() => {});
+  }, 1000);
+  auditSaveTimer.unref?.();
+}
+
+/** Incremental persist for one REST ingest request (phase 16). The
+ *  ingest pipeline's synchronous mutations are exactly: HSC events
+ *  (append-only), created/deduped alerts and auto-cases (record
+ *  upserts, newest-first so sort order matches the in-memory list),
+ *  event-filter / suppression-rule / security-exception counters
+ *  (operator-sized collections), audit entries from exception
+ *  suppression, neural triage state, ingestion counters and IP lists
+ *  (auto-remediation). Anything asynchronous the pipeline kicked off
+ *  (escalation/dispatch delivery, SOAR playbooks) persists through
+ *  its own completion save, as before. Falls back to a full persist
+ *  until the baseline exists, and after a retention prune (deletions
+ *  are not incremental). Awaited before the ingest response, so an
+ *  acknowledged alert/event is durable exactly as under write-through
+ *  -- without diff-scanning every stored alert/case per escalating
+ *  alert. */
+function saveIngestIncremental(touched: {
+  newAlerts: any[]; dedupedAlerts: any[]; newCases: any[];
+}): Promise<void> {
+  if (!hasPersistBaseline() || retentionPrunedPendingFullPersist) {
+    retentionPrunedPendingFullPersist = false;
+    return saveState();
+  }
+  const neural = getNeuralPersistParts();
+  return persistPartialState({
+    collections: {
+      hscEvents,
+      auditLog,
+      eventFilters,
+      suppressionRules,
+      securityExceptions,
+      neuralActions: neural.actions,
+      neuralEscalations: neural.escalations,
+      neuralDriftMalware: neural.driftMalware,
+      neuralDriftTriage: neural.driftTriage,
+    },
+    kv: {
+      ingestionCounters,
+      ipLists,
+      neural: neural.cold,
+      neuralRuntime: neural.runtime,
+      auditChain: { anchor: auditChainAnchor, seq: auditSeq },
+    },
+    upserts: [
+      ...touched.newAlerts.map((record) => ({ collection: 'securityAlerts', record })),
+      ...touched.dedupedAlerts.map((record) => ({ collection: 'securityAlerts', record })),
+      ...touched.newCases.map((record) => ({ collection: 'cases', record })),
+    ],
+  });
+}
+
 async function initStateFromDb() {
   await initDb();
   const stored = await loadState();
@@ -1303,6 +1428,10 @@ function registerCorrelationClusters(
 // and the prune itself is a single partition pass.
 let lastRetentionRunAt = 0;
 let lastRetentionResult: any = null;
+// Set when retention actually removed records: incremental persists
+// upsert/diff named state but do not delete pruned alert rows, so the
+// next ingest persist must be a full one (phase 16).
+let retentionPrunedPendingFullPersist = false;
 function pruneRetention(force = false): any {
   const days = Number(systemConfig.logRetentionDays) || 0;
   if (!days || days <= 0)
@@ -1337,6 +1466,8 @@ function pruneRetention(force = false): any {
   securityAlerts = securityAlerts.filter((a) =>
     Date.parse(String(a.timestamp || '').replace(' ', 'T')) >= cutoff ||
     !/closed|resolved/i.test(a.status || ''));
+  if (pruned.length || beforeA !== securityAlerts.length)
+    retentionPrunedPendingFullPersist = true;
   lastRetentionResult = {
     at: new Date().toISOString(), retentionDays: days,
     eventsRemoved: pruned.length, alertsRemoved: beforeA - securityAlerts.length,
@@ -1448,7 +1579,7 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
       const decision = triageAlert(existing, event);
       if (decision.action === 'escalate') {
         escalate(existing, decision, { dedupedCount: existing.count })
-          .then((rec) => { existing.deliveries = rec.deliveries; scheduleSaveState(); })
+          .then((rec) => { existing.deliveries = rec.deliveries; scheduleNeuralSave(existing); })
           .catch(() => {});
       }
     }
@@ -1498,23 +1629,24 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
   // auto-handled by the AI with audit (no outbound noise), 7+ escalates to
   // Gustavo with full context over every configured channel. With
   // NEURAL_ENABLED=false the pre-neural dispatch behavior is preserved.
-  // Escalation/dispatch completion persists via the coalesced scheduled
-  // save (<=1s), not an immediate full-state write per alert: the alert
-  // itself is already persisted by the ingest request's write-through,
-  // and a burst of 7+ escalations otherwise queues a full persist each
-  // (the phase-8B 5k-seeding bottleneck). A crash inside that second
-  // can lose delivery receipts/escalation records, never the alert.
+  // Escalation/dispatch completion persists via the coalesced
+  // incremental neural save (phase 16, <=250 ms), not a full-state
+  // write per alert: the alert itself is already persisted by the
+  // ingest request's write-through, and a burst of 7+ escalations
+  // otherwise queues a full persist each (the phase-8B 5k-seeding
+  // bottleneck). A crash inside that window can lose delivery
+  // receipts/escalation records, never the alert.
   if (neuralEnabled()) {
     const decision = triageAlert(alert, event);
     if (decision.action === 'escalate') {
       escalate(alert, decision, { eventId: event.id })
-        .then((rec) => { alert.deliveries = rec.deliveries; scheduleSaveState(); })
-        .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; scheduleSaveState(); });
+        .then((rec) => { alert.deliveries = rec.deliveries; scheduleNeuralSave(alert); })
+        .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; scheduleNeuralSave(alert); });
     }
   } else {
     dispatchAlert(alert, systemConfig, integrationsConfig)
-      .then((results) => { alert.deliveries = results; if (results.length) scheduleSaveState(); })
-      .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; scheduleSaveState(); });
+      .then((results) => { alert.deliveries = results; if (results.length) scheduleNeuralSave(alert); })
+      .catch((e) => { alert.deliveries = [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]; scheduleNeuralSave(alert); });
   }
   // SOAR auto-triggers: playbooks with trigger {type:'alert',...} fire on
   // matching alerts. SOAR-created alerts never re-trigger (recursion guard).
@@ -2072,6 +2204,22 @@ async function startServer() {
     }
     if (req.method === 'POST' && (READ_ONLY_POSTS.has(req.path) ||
         /^\/horus-detections\/[^/]+\/test$/.test(req.path))) return next();
+    // Neural triage/score hot paths (phase 16): these mutate only neural
+    // state (actions/escalations/drift/counters), which the handlers
+    // persist incrementally -- triage awaits its incremental write
+    // before responding, scoring coalesces through the 250 ms window.
+    // Waiting for a full-state diff here made every escalating alert
+    // pay O(stored state) before its response flushed. Training,
+    // feedback, rollback and drift-check keep full write-through:
+    // they mutate models/samples/alerts and are admin-paced.
+    if (req.method === 'POST' && /^\/neural\/(triage(\/batch)?|score\/(event|file|batch)|explain)$/.test(req.path))
+      return next();
+    // REST ingest (phase 16): the handler awaits an incremental persist
+    // of exactly what the pipeline mutated (saveIngestIncremental)
+    // before responding, so the full-state write-through would only
+    // re-diff every stored alert/case per escalating alert.
+    if (req.method === 'POST' && (req.path === '/security-events' || req.path === '/ingest/events'))
+      return next();
     // Heartbeats are high-frequency liveness only: persisting the whole
     // state diff before every heartbeat response was the fleet-scale
     // bottleneck (120 agents: p50 ~100ms+). Heartbeat state persists via
@@ -2383,8 +2531,19 @@ async function startServer() {
         // Audit entries persist asynchronously and coalesced: a burst of
         // requests (ingest, queries) must not queue a state write each.
         // Mutating requests already persisted their own changes before
-        // responding; this only carries the audit trail (<=1s behind).
-        res.on('finish', () => { audit(req, `${method} ${path}`, `status ${res.statusCode}`); scheduleSaveState(); });
+        // responding (write-through, or the neural incremental write);
+        // this only carries the audit trail (<=1s behind), so it is an
+        // incremental audit-only persist (phase 16), not a second
+        // full-state diff per burst. Read-only POSTs and heartbeats
+        // are exempt from write-through and may carry other state, so
+        // they keep the full coalesced save.
+        const auditOnly = !(method === 'POST' && (READ_ONLY_POSTS.has(path) ||
+          /^\/agents\/[^/]+\/heartbeat$/.test(path) ||
+          /^\/horus-detections\/[^/]+\/test$/.test(path)));
+        res.on('finish', () => {
+          audit(req, `${method} ${path}`, `status ${res.statusCode}`);
+          if (auditOnly) scheduleAuditSave(); else scheduleSaveState();
+        });
       }
       return next();
     } catch {
@@ -2917,14 +3076,30 @@ async function startServer() {
       throw e;
     }
   };
-  const ingestHandlerInner = (source: string, req: any, res: any, body: any, items: any[]) => {
+  const ingestHandlerInner = async (source: string, req: any, res: any, body: any, items: any[]) => {
+    const alertsBefore = securityAlerts.length;
+    const casesBefore = cases.length;
     const results = items.map((item: any) => ingestEvent(sanitizeValue(item, 0), {
       source,
       instanceId: req.auth?.apiKey ? (req.instanceId || 'default')
         : createInstanceId(req, item?.instanceId),
       remoteIp: req.ip, explicitAlert: source === 'rest',
     }));
-    saveState();
+    // Incremental persist awaited before responding (phase 16): the
+    // synchronous pipeline only prepends alerts/cases, so the deltas
+    // at the list heads are exactly the new records (newest-first);
+    // touched alerts that are not new are dedupe mutations. This
+    // replaces both the old handler saveState() and the write-through
+    // full-state diff per ingest.
+    const newAlerts = securityAlerts.slice(0,
+      Math.max(0, securityAlerts.length - alertsBefore));
+    const newAlertIds = new Set(newAlerts.map((a) => a.id));
+    const dedupedAlerts = [...new Map(results.flatMap((r) => r.alerts)
+      .filter((a: any) => a && !newAlertIds.has(a.id))
+      .map((a: any) => [a.id, a])).values()];
+    const newCases = cases.slice(0, Math.max(0, cases.length - casesBefore));
+    await saveIngestIncremental({ newAlerts, dedupedAlerts, newCases })
+      .catch((e) => console.error('[Eyeofhorus] Ingest persistence failed:', e));
     const first = results[0];
     if (Array.isArray(body.events))
       return res.status(201).json({ ingested: results.length,
@@ -6011,6 +6186,8 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getSystemConfig: () => systemConfig,
     getIntegrations: () => integrationsConfig,
     saveState,
+    saveNeuralIncremental,
+    scheduleNeuralSave: () => scheduleNeuralSave(),
     dispatchAlert,
     sendWebhook,
     getAiClient,

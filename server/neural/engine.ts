@@ -41,6 +41,11 @@ export interface NeuralContext {
   getSystemConfig(): any;
   getIntegrations(): any;
   saveState(): Promise<void> | void;
+  /** Phase 16 incremental neural persist (see server.ts): triage awaits
+   *  it so the escalation record is durable before responding, without
+   *  a full-state diff per alert. Optional for embedders/tests. */
+  saveNeuralIncremental?: () => Promise<void>;
+  scheduleNeuralSave?: () => void;
   dispatchAlert(alert: any, systemConfig: any, integrations: any): Promise<any[]>;
   sendWebhook(url: string, alert: any): Promise<any>;
   getAiClient(): any | null;
