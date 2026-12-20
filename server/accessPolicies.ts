@@ -111,6 +111,7 @@ const READ_EVENTS = [
 ];
 const READ_AGENTS = [
   /^\/agents$/, /^\/agents\/[^/]+\/inventory$/, /^\/inventory(\/|$)/,
+  /^\/assets-register(\/|$)/,
   /^\/huntress\/(footholds|canaries)$/, /^\/wazuh\/sca(\/|$)/,
   /^\/webroot\/threat-intel(\/|$)/,
 ];
@@ -120,6 +121,7 @@ const WRITE_REMEDIATION = [
   /^\/soar\/playbooks\/[^/]+\/execute$/, /^\/live-query\/execute$/,
   /^\/huntress\/footholds\/[^/]+\/quarantine$/,
   /^\/exposure\/(sla\/check|sla-policy|assets\/[^/]+)$/,
+  /^\/assets-register(\/(import|settings|[^/]+))?$/,
 ];
 
 /** Permission a route category requires, or null when the coarse RBAC

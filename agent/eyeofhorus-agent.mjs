@@ -2696,6 +2696,64 @@ async function flushTamperQueue(cfg) {
   // Remove only what was delivered from the current file contents.
   writeJson(file, readJson(file, []).filter((e) => !delivered.has(e?._qid)));
 }
+// Uninstall directory guard: recursive deletion is only allowed for a
+// dedicated EyeofHorus directory (installer layouts: eyeofhorus-agent /
+// EyeOfHorusAgent / eyeofhorus) or a directory whose every entry is a
+// known agent-owned name. A shared directory (e.g. a manual run with the
+// agent file sitting in $HOME, so installDir/configDir resolve to the
+// home tree) must never be removed wholesale — only the known
+// agent-owned entries inside it are removed. System roots and the home
+// directory (or any ancestor of it) are always refused.
+const AGENT_OWNED_ENTRIES = new Set([
+  'eyeofhorus-agent.mjs', 'eyeofhorus-tray.sh', 'eyeofhorus-tray.ps1',
+  'config.json', 'agent-config.json', 'agent.log', 'state', 'runtime',
+  'yara', 'updates', 'signatures', 'quarantine-vault', 'snapshots',
+  'foothold-backups', 'authorized-shutdown.json', 'watchdog.json',
+  'update-pending.json', 'tamper-queue.json', 'dns-events-queue.json',
+  'canaries.json', 'install', 'node', 'LICENSE',
+]);
+function uninstallDirVerdict(dir) {
+  if (!dir || typeof dir !== 'string') return { ok: false, reason: 'empty path' };
+  let resolved = path.resolve(dir);
+  try { resolved = fs.realpathSync(resolved); } catch { /* may not exist */ }
+  const root = path.parse(resolved).root;
+  if (resolved === root) return { ok: false, reason: 'filesystem root' };
+  const home = (() => { try { return fs.realpathSync(os.homedir()); } catch { return os.homedir(); } })();
+  if (home && resolved === home)
+    return { ok: false, selective: true, reason: 'home directory', resolved };
+  if (home && home.startsWith(resolved + path.sep))
+    return { ok: false, reason: 'ancestor of home directory', resolved };
+  const systemDirs = ['/tmp', '/etc', '/usr', '/opt', '/home', '/var', '/Library',
+    '/Applications', '/bin', '/sbin', '/System', '/Users', '/root'];
+  if (systemDirs.includes(resolved)) return { ok: false, reason: 'system directory', resolved };
+  if (/eyeofhorus/i.test(path.basename(resolved))) return { ok: true, resolved };
+  let entries = [];
+  try { entries = fs.readdirSync(resolved); } catch { return { ok: true, resolved }; }
+  const foreign = entries.filter((e) => !AGENT_OWNED_ENTRIES.has(e)
+    && !/eyeofhorus/i.test(e) && !e.endsWith('.tmp') && !/\.tmp-\d+$/.test(e));
+  if (!foreign.length) return { ok: true, resolved };
+  return { ok: false, selective: true, resolved,
+    reason: `shared directory (${foreign.length} non-agent entries, e.g. ${foreign[0]})` };
+}
+function removeUninstallDir(dir, notes) {
+  const verdict = uninstallDirVerdict(dir);
+  if (verdict.ok) {
+    try { fs.rmSync(verdict.resolved, { recursive: true, force: true }); notes.push(`removed ${verdict.resolved}`); }
+    catch (e) { notes.push(`could not remove ${verdict.resolved}: ${e.message}`); }
+    return;
+  }
+  notes.push(`refused recursive removal of ${dir}: ${verdict.reason}`);
+  if (!verdict.selective || !verdict.resolved) return;
+  // Shared directory: remove only known agent-owned entries inside it.
+  let entries = [];
+  try { entries = fs.readdirSync(verdict.resolved); } catch { return; }
+  for (const entry of entries) {
+    if (!AGENT_OWNED_ENTRIES.has(entry) && !/eyeofhorus/i.test(entry)) continue;
+    const target = path.join(verdict.resolved, entry);
+    try { fs.rmSync(target, { recursive: true, force: true }); notes.push(`removed ${target}`); }
+    catch (e) { notes.push(`could not remove ${target}: ${e.message}`); }
+  }
+}
 // Removes service + files. Only reached via console uninstall command or a
 // verified console-issued unlock token (or the break-glass in docs/AGENT.md).
 async function performUninstall(cfg) {
@@ -2753,11 +2811,7 @@ async function performUninstall(cfg) {
   // Release isolation/block rules the agent created, if any.
   try { await isolateHost(cfg, false); } catch { /* none active */ }
   const dirs = new Set([cfg.installDir, path.dirname(cfg.configPath), cfg.stateDir]);
-  for (const dir of dirs) {
-    if (!dir || dir.length < 4 || ['/','/tmp','/etc','/usr','/opt','/home','/var','/Library'].includes(dir)) continue;
-    try { fs.rmSync(dir, { recursive: true, force: true }); notes.push(`removed ${dir}`); }
-    catch (e) { notes.push(`could not remove ${dir}: ${e.message}`); }
-  }
+  for (const dir of dirs) removeUninstallDir(dir, notes);
   return notes;
 }
 function spawnUninstallHelper(cfg) {

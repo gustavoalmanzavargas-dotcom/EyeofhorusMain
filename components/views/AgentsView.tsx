@@ -6,6 +6,7 @@ import { Table } from '../Table';
 import { getAgentStatusColor } from '../../constants';
 import { Agent } from '../../types';
 import { api, authFetch } from '../../services/api';
+import AssetRegisterPanel from './AssetRegisterPanel';
 
 interface AgentsViewProps {
   data: Agent[];
@@ -340,6 +341,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                     </tr>
                 )} 
             />
+
+            <AssetRegisterPanel />
 
             <AgentCreationModal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} onDeploy={handleDeployAgent} onRefresh={onRefresh} />
         </div>
