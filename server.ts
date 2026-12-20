@@ -33,7 +33,8 @@ import {
   type FirewallFormat,
 } from './server/siem/scaleDepth';
 import { libraryCatalog, LIBRARY_DECODERS, LIBRARY_RULES } from './server/siem/packs';
-import { normalizeIp } from './server/ipUtil';
+import { normalizeIp, parseIp, ipOrCidrRange, ipInRange } from './server/ipUtil';
+import { AUDIT_GENESIS, chainAuditEntry, isChained, verifyAuditChain, type AuditChainAnchor } from './server/auditChain';
 import { soarLibraryCatalog, LIBRARY_PLAYBOOKS } from './server/soarLibrary';
 import { initDb } from './server/db/index';
 import { isRestorePendingRestart, loadState, persistState, getPersistMetrics, type StateSnapshot } from './server/db/stateStore';
@@ -424,6 +425,9 @@ let apiKeys: any[] = [];
 // instanceId; 'default' is the original single-instance deployment.
 let instances: any[] = [{ id: 'default', name: 'Default Instance', description: 'Primary instance', createdAt: new Date().toISOString(), status: 'Active' }];
 let auditLog: any[] = [];
+// Phase 15 audit hash-chain state: eviction anchor + next seq (kv-persisted).
+let auditChainAnchor: AuditChainAnchor | null = null;
+let auditSeq = 0;
 let notificationReads: any[] = [];
 let ingestionCounters: any = { total: 0, bytes: 0, suppressed: 0, filtered: 0, parserErrors: 0, bySource: {}, startedAt: new Date().toISOString(), lastEventAt: null };
 
@@ -561,6 +565,7 @@ function snapshotState(): StateSnapshot {
       neural: neural.cold,
       neuralRuntime: neural.runtime,
       blocklistFeed: getBlocklistFeedState(),
+      auditChain: { anchor: auditChainAnchor, seq: auditSeq },
     },
   };
 }
@@ -700,6 +705,16 @@ function applyState(snapshot: StateSnapshot) {
     runtime: kv.neuralRuntime,
   });
   if (kv.blocklistFeed) setBlocklistFeedState(kv.blocklistFeed);
+  // Phase 15 audit chain: restore anchor/seq; derive seq from the retained
+  // head too so a lost kv row can never reuse a sequence number.
+  if (kv.auditChain && typeof kv.auditChain === 'object') {
+    const a = kv.auditChain.anchor;
+    auditChainAnchor = (a && Number.isInteger(a.seq) && typeof a.hash === 'string')
+      ? { seq: a.seq, hash: a.hash, evicted: Number(a.evicted) || 0 } : null;
+    auditSeq = Number(kv.auditChain.seq) || 0;
+  }
+  for (const e of auditLog) if (isChained(e)) auditSeq = Math.max(auditSeq, e.seq);
+  if (auditChainAnchor) auditSeq = Math.max(auditSeq, auditChainAnchor.seq);
 }
 
 /** Write the current in-memory state through to the database. */
@@ -763,13 +778,32 @@ const inScope = (req: any, r: any) =>
 const scoped = (req: any, list: any[]) => list.filter((r) => inScope(req, r));
 
 function audit(req: any, action: string, detail = '') {
-  auditLog.unshift({
+  const entry: any = {
     id: `audit-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
     actor: req?.auth?.email || (req?.auth?.feedToken ? `blocklist-feed:${req.auth.feedTokenName || req.auth.feedTokenId || ''}` : req?.auth?.apiKey ? `api-key:${req.auth.apiKeyName || ''}` : req?.auth?.agent ? 'agent' : 'system'),
     role: req?.auth?.role || '', action, detail,
     method: req?.method || '', path: req?.path || '', instanceId: req?.instanceId || 'default',
-  });
-  if (auditLog.length > 2000) auditLog.length = 2000;
+  };
+  // Phase 15 hash chain: link to the current head (or the eviction anchor,
+  // or a marker over the pre-chain legacy head, or genesis).
+  const head = auditLog[0];
+  const prevHash = head && isChained(head) ? head.hash
+    : auditChainAnchor ? auditChainAnchor.hash
+    : head ? `LEGACY:${head.id}` : AUDIT_GENESIS;
+  auditSeq += 1;
+  chainAuditEntry(entry, auditSeq, prevHash);
+  auditLog.unshift(entry);
+  if (auditLog.length > 2000) {
+    // Fold evicted chained entries into the persisted anchor so the
+    // retained window still verifies from a known point.
+    const evictedChained = auditLog.slice(2000).filter(isChained);
+    if (evictedChained.length) {
+      const newest = evictedChained.reduce((a, b) => (b.seq > a.seq ? b : a));
+      auditChainAnchor = { seq: newest.seq, hash: newest.hash,
+        evicted: (auditChainAnchor?.evicted || 0) + evictedChained.length };
+    }
+    auditLog.length = 2000;
+  }
   // Optional CEF/syslog forwarding to an operator collector (phase 6).
   try { forwardAuditEntry(auditLog[0]); } catch { /* forwarding never breaks auditing */ }
 }
@@ -2166,6 +2200,21 @@ async function startServer() {
       if (!record || /revoked|disabled/i.test(record.status || '')) {
         return res.status(401).json({ error: 'Unauthorized: invalid or revoked API key' });
       }
+      // Phase 15 key lifecycle: expiry + source-IP allowlist are enforced
+      // on every use, not just displayed. Expired is a distinct 401 so
+      // operators can tell rotation-due from a wrong/revoked key.
+      if (record.expiresAt && Date.parse(record.expiresAt) <= Date.now()) {
+        return res.status(401).json({ error: 'Unauthorized: API key expired; rotate or reissue it' });
+      }
+      if (Array.isArray(record.ipAllowlist) && record.ipAllowlist.length) {
+        const clientIp = parseIp(String(req.ip || '').replace(/^::ffff:/, ''));
+        const allowed = !!clientIp && record.ipAllowlist.some((entry: string) => {
+          const range = ipOrCidrRange(String(entry));
+          return !!range && ipInRange(clientIp, range);
+        });
+        if (!allowed)
+          return res.status(403).json({ error: 'Forbidden: source IP is not on this API key allowlist' });
+      }
       const scopes: string[] = record.scopes?.length ? record.scopes : ['ingest'];
       const isIngestRoute = req.method === 'POST' &&
         ['/security-events', '/wazuh/ingest', '/ingest/events'].includes(req.path);
@@ -2179,6 +2228,7 @@ async function startServer() {
       if (isNeuralRoute && !scopes.includes('neural') && !scopes.includes('ingest') && !scopes.includes('*'))
         return res.status(403).json({ error: 'Forbidden: API key lacks the neural scope' });
       record.lastUsed = new Date().toISOString();
+      record.useCount = (Number(record.useCount) || 0) + 1;
       req.auth = { apiKey: true, apiKeyName: record.name, scopes, role: 'api-key' };
       req.instanceId = record.instanceId || 'default';
       return next();
@@ -3913,37 +3963,97 @@ async function startServer() {
   app.post('/api/integrations/test', alertingTest);
   app.post('/api/integrations/test/:channel', alertingTest);
 
-  // API Keys
-  app.get('/api/api-keys', (req, res) => res.json(apiKeys.map(sanitizeApiKey)));
+  // API Keys (Phase 15 lifecycle: optional expiry + IP allowlist enforced
+  // at use, rotation, usage count, instance scoping, audit trail).
+  const parseKeyExpiry = (v: any): string | null | undefined => {
+    if (v === undefined) return undefined;
+    if (v === null || v === '') return null;
+    const t = Date.parse(String(v));
+    return Number.isFinite(t) && t > Date.now() ? new Date(t).toISOString() : undefined;
+  };
+  const parseKeyAllowlist = (v: any): string[] | undefined => {
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v) || v.length > 32) return undefined;
+    const out: string[] = [];
+    for (const entry of v) {
+      const raw = String(entry || '').trim();
+      if (!raw || !ipOrCidrRange(raw)) return undefined;
+      out.push(raw);
+    }
+    return out;
+  };
+  const keyInScope = (req: any, k: any) => inScope(req, k);
+  app.get('/api/api-keys', (req: any, res) =>
+    res.json(apiKeys.filter((k) => keyInScope(req, k)).map(sanitizeApiKey)));
   app.post('/api/api-keys', (req: any, res) => {
+    const expiresAt = parseKeyExpiry(req.body?.expiresAt);
+    if (req.body?.expiresAt !== undefined && expiresAt === undefined)
+      return res.status(400).json({ error: 'expiresAt must be a future ISO date/time, or null for no expiry' });
+    const ipAllowlist = parseKeyAllowlist(req.body?.ipAllowlist);
+    if (req.body?.ipAllowlist !== undefined && ipAllowlist === undefined)
+      return res.status(400).json({ error: 'ipAllowlist must be an array of up to 32 valid IPs/CIDRs (IPv4 or IPv6)' });
     const rawToken = generateSecret('eoh_live_', 32);
-    const newKey = {
+    const newKey: any = {
       id: `key-${crypto.randomUUID()}`,
-      name: req.body.name || 'New API Key',
+      name: String(req.body?.name || 'New API Key').slice(0, 200),
       prefix: `${rawToken.substring(0, 12)}...`,
       created: new Date().toISOString().split('T')[0],
       lastUsed: 'Never',
+      useCount: 0,
       status: 'Active',
-      scopes: Array.isArray(req.body.scopes) ? req.body.scopes.filter((x: string) => ['ingest', 'neural'].includes(x)) : ['ingest'],
-      instanceId: createInstanceId(req, instances.some((i) => i.id === req.body.instanceId) ? req.body.instanceId : undefined),
+      scopes: Array.isArray(req.body?.scopes) ? req.body.scopes.filter((x: string) => ['ingest', 'neural'].includes(x)) : ['ingest'],
+      instanceId: createInstanceId(req, instances.some((i) => i.id === req.body?.instanceId) ? req.body.instanceId : undefined),
+      expiresAt: expiresAt ?? null,
+      ipAllowlist: ipAllowlist ?? [],
       // Only the hash is stored; the plaintext below is shown once.
       tokenHash: crypto.createHash('sha256').update(rawToken).digest('hex')
     };
     apiKeys.unshift(newKey);
+    audit(req, 'api-key.create', `${newKey.name} (${newKey.prefix}) scopes=${newKey.scopes.join(',')}${newKey.expiresAt ? ` expires=${newKey.expiresAt}` : ''}${newKey.ipAllowlist.length ? ` allowlist=${newKey.ipAllowlist.join(',')}` : ''}`);
     res.status(201).json({ ...sanitizeApiKey(newKey), token: rawToken });
   });
 
   app.put('/api/api-keys/:id', (req: any, res) => {
-    const key = apiKeys.find(k => k.id === req.params.id);
+    const key = apiKeys.find(k => k.id === req.params.id && keyInScope(req, k));
     if (!key) return res.status(404).json({ error: 'API key not found' });
+    if (req.body?.expiresAt !== undefined) {
+      const expiresAt = parseKeyExpiry(req.body.expiresAt);
+      if (expiresAt === undefined)
+        return res.status(400).json({ error: 'expiresAt must be a future ISO date/time, or null for no expiry' });
+      key.expiresAt = expiresAt;
+    }
+    if (req.body?.ipAllowlist !== undefined) {
+      const ipAllowlist = parseKeyAllowlist(req.body.ipAllowlist);
+      if (ipAllowlist === undefined)
+        return res.status(400).json({ error: 'ipAllowlist must be an array of up to 32 valid IPs/CIDRs (IPv4 or IPv6)' });
+      key.ipAllowlist = ipAllowlist;
+    }
     if (['Active', 'Revoked', 'Disabled'].includes(req.body?.status)) key.status = req.body.status;
     if (Array.isArray(req.body?.scopes))
       key.scopes = req.body.scopes.filter((x: string) => ['ingest', 'neural'].includes(x));
     if (req.body?.name) key.name = String(req.body.name).slice(0, 200);
+    audit(req, 'api-key.update', `${key.name} status=${key.status} scopes=${(key.scopes || []).join(',')}${key.expiresAt ? ` expires=${key.expiresAt}` : ''}`);
     res.json(sanitizeApiKey(key));
   });
-  app.delete('/api/api-keys/:id', (req, res) => {
+  // Rotation: mint a replacement secret for the same key record (scopes,
+  // instance, expiry, allowlist preserved); the old secret stops working
+  // immediately -- there is no overlap window to leak through.
+  app.post('/api/api-keys/:id/rotate', (req: any, res) => {
+    const key = apiKeys.find(k => k.id === req.params.id && keyInScope(req, k));
+    if (!key) return res.status(404).json({ error: 'API key not found' });
+    const rawToken = generateSecret('eoh_live_', 32);
+    key.tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    key.prefix = `${rawToken.substring(0, 12)}...`;
+    key.rotatedAt = new Date().toISOString();
+    if (/revoked|disabled/i.test(key.status || '')) key.status = 'Active';
+    audit(req, 'api-key.rotate', `${key.name} (${key.prefix})`);
+    res.json({ ...sanitizeApiKey(key), token: rawToken });
+  });
+  app.delete('/api/api-keys/:id', (req: any, res) => {
+    const key = apiKeys.find(k => k.id === req.params.id && keyInScope(req, k));
+    if (!key) return res.status(404).json({ error: 'API key not found' });
     apiKeys = apiKeys.filter(k => k.id !== req.params.id);
+    audit(req, 'api-key.delete', `${key.name} (${key.prefix || ''})`);
     res.json({ success: true });
   });
 
@@ -5836,6 +5946,19 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   app.get('/api/audit-log', (req: any, res) => {
     const limit = Math.min(1000, Number(req.query.limit) || 200);
     res.json((req.instanceId === 'all' ? auditLog : auditLog.filter((a) => recordInstance(a) === req.instanceId)).slice(0, Math.min(1000, Math.max(1, limit))));
+  });
+  // Phase 15: hash-chain verification over the FULL retained log (the chain
+  // is deployment-global; per-instance filtering would break linkage).
+  // Admin-only via the audit-log RBAC prefix above.
+  app.get('/api/audit-log/verify', (_req: any, res) => {
+    const result = verifyAuditChain(auditLog, auditChainAnchor);
+    res.status(result.ok ? 200 : 409).json({
+      ...result,
+      retained: auditLog.length,
+      note: result.legacyUnchained
+        ? 'Pre-chain legacy entries are counted, not verified; chained entries verify from the anchor/genesis.'
+        : 'All retained entries are hash-chained. Tamper-evidence only: a database attacker can recompute a consistent chain; exported/forwarded copies carry seq+hash for comparison.',
+    });
   });
   // Cyverax suites: licensing, MDM, email archiving, Tier 3 backup,
   // penetration testing (server/suites*.ts, mdm.ts, archive.ts, backup.ts,

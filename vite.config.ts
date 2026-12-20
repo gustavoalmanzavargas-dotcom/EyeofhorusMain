@@ -17,7 +17,7 @@ export default defineConfig(() => {
         // Phase 14 code protection: minified client, no source maps
         // in shipped bundles (scripts/protect-bundle.mjs adds the
         // watermark banner + integrity manifest at packaging time).
-        minify: 'esbuild',
+        minify: 'esbuild' as const,
         sourcemap: false,
       },
       resolve: {
