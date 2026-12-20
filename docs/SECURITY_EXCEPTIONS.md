@@ -35,14 +35,21 @@ request (operator or admin) ──► Pending Approval ──approve (admin)─�
   window on every event.
 - **Legacy migration (no silent grandfathering)**: Active/Pending
   records that do not conform to current governance — no expiration,
-  an unparseable expiration, an expiration more than 366 days out, or
-  an invalid validity window — are expired by the same sweep with
-  `legacyMigration.reason` recorded, an `exception.legacy-expire`
-  audit entry, and (if the record was Active) the rule-`90630` alert.
-  An Active record without a parseable expiration suppresses nothing
-  even before the sweep runs. Renewal is an edit with a valid
-  expiration (full validation) plus approval by a different
-  administrator.
+  an unparseable expiration, an expiration more than 366 days out, an
+  invalid validity window, a whole validity window (validFrom or
+  approval → expiration) longer than 366 days, an invalid IP matcher,
+  or (Active only) missing approval provenance / self-approval — are
+  expired by the same sweep with `legacyMigration.reason` recorded,
+  an `exception.legacy-expire` audit entry, and (if the record was
+  Active) the rule-`90630` alert. A non-conforming Active record
+  suppresses nothing even before the sweep runs. Renewal is an edit
+  with a valid expiration (full validation) plus approval by a
+  different administrator. Legacy status spellings (`approved`,
+  `enabled`, `pending`, `pending_approval`, `Active `, …) canonicalize
+  to the lifecycle statuses above, so those records are reachable by
+  the sweep and by approve/reject/revoke instead of being stuck;
+  conforming ones are normalized to the canonical spelling, unknown
+  statuses never suppress and are left for an operator edit.
 - **Rejected / Revoked** never suppress. Revoked records cannot be
   edited; submit a new request.
 - **Editing** an Active, Expired, or Rejected record returns it to
@@ -55,12 +62,20 @@ Every stated condition must match (AND):
 
 - Legacy scope/target: `Endpoint` (host), `Detection Rule` (rule name),
   `Trusted App` (process), `Trusted Hash` (file hash),
-  `Network Excluded` (source IP or IPv4 CIDR), `Path Excluded`
+  `Network Excluded` (source IP or CIDR, IPv4 or IPv6), `Path Excluded`
   (file path), `User` — or an explicit `field` + `targetValue`.
 - Optional `conditions`: `ruleId`, `rule`, `host`, `user`, `sourceIp`
-  (exact or CIDR, IPv4 or IPv6; exact addresses compare canonically, so
-  spelling variants and IPv4-mapped forms match), `destinationIp`
-  (exact or CIDR), `process`, `hash`, `path`, `domain`, `technique`.
+  (exact or CIDR, IPv4 or IPv6; addresses compare canonically, so
+  spelling variants and IPv4-mapped forms match — including mapped
+  CIDRs such as `::ffff:192.0.2.0/120` for `192.0.2.0/24`, and a v6
+  range covering the mapped block such as `::/0` also covers IPv4
+  sources), `destinationIp` (exact or CIDR), `process`, `hash`,
+  `path`, `domain`, `technique`. IP matchers must be valid addresses
+  or CIDRs: an invalid exact IP (`999.1.1.1`, `not-an-ip`, a zone id)
+  is rejected at request time, valid values are stored canonicalized,
+  and enforcement never falls back to string comparison for IP fields.
+  An ambiguous mapped CIDR prefix (33–95) is refused rather than
+  widened past the IPv4 space it names.
 
 Enforcement points, in order:
 
@@ -121,8 +136,14 @@ suppresses another instance's events.
 
 - Title, business justification (`reason`), at least one matcher, and a
   future `expiration` are required. Expiration may be at most 366 days
-  out — exceptions are re-approved at least yearly. A bare date
-  (`YYYY-MM-DD`) means end of that UTC day.
+  out and the whole validity window (`validFrom` → `expiration`) at
+  most 366 days — a backdated `validFrom` cannot create a multi-year
+  or retroactive window. Exceptions are re-approved at least yearly.
+  A bare date (`YYYY-MM-DD`) means end of that UTC day.
+- **Approval provenance**: an Active record must carry `approvedBy` +
+  `approvedAt` from the approve route, with approver ≠ requester.
+  Active records without that provenance (pre-workflow or hand-edited)
+  suppress nothing and are expired by the migration sweep.
 - Operators may request and edit; **only administrators** approve,
   reject, revoke, delete, or force an expiry check. Viewers are
   read-only.
@@ -177,7 +198,11 @@ AV/FIM/persistence/tamper/prevention alerts with no case/auto-isolate
 side effects; SOAR suppression incl. originating-alert context; legacy
 no-expiration/far-future records seeded in the DB and expired by the
 migration sweep with audit + alert, then renewed).
-`npm run test:direct-exceptions` covers every Phase 9B direct-alert
+`npm run test:phase16-exceptions` covers the Phase 16B gaps: mapped
+CIDR matching/canonicalization, invalid exact-IP rejection,
+multi-year-window rejection, legacy status variants, and
+no-provenance/self-approved/multi-year/invalid-IP legacy records
+expired by the sweep. `npm run test:direct-exceptions` covers every Phase 9B direct-alert
 path suppressed vs non-matching still alerting (incl. identity
 user/host non-conflation, shadow-IT per-asset, DNS dedupe, IPv6
 CIDR/canonical-exact blacklist notices), evidence retention, counters,
