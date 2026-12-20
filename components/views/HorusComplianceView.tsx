@@ -180,6 +180,11 @@ export const HorusComplianceView: React.FC = () => {
               <span className={`inline-block px-3 py-1 rounded-full text-[10px] font-black border ${statusBadge(assessed ? (s.fail ? 'FAIL' : 'PASS') : 'NOT_ASSESSED')}`}>
                 {assessed ? (s.fail ? `${s.fail} ${t('GAPS TO CLOSE')}` : t('NO AUTOMATED GAPS')) : t('NOT ASSESSED')}
               </span>
+              {assessed && s.stalePass > 0 && (
+                <span className="block text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                  {s.stalePass} {t('PASS result(s) rest on expired evidence — re-run the scan')}
+                </span>
+              )}
             </div>
           );
         })}

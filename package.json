@@ -45,7 +45,10 @@
     "test:assets-register": "node scripts/assets-register-e2e.mjs",
     "test:oracle-pagerduty-jira": "node scripts/oracle-pagerduty-jira-e2e.mjs",
     "test:epss": "node scripts/epss-e2e.mjs",
-    "test:uninstall-guard": "node scripts/uninstall-guard-e2e.mjs"
+    "test:uninstall-guard": "node scripts/uninstall-guard-e2e.mjs",
+    "test:phase13-reporting-oracle": "node scripts/phase13-reporting-oracle-e2e.mjs",
+    "test:compliance-evidence": "node scripts/compliance-evidence-e2e.mjs",
+    "test:phase13-threatmap": "node scripts/phase13-threatmap-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

@@ -499,12 +499,18 @@ export interface EventFilterPolicy {
   dataSource: string;
   condition: string;
   conditions?: Array<{ field: string; operator: string; value?: string }>;
-  estimatedReductionGbDay: number;
+  estimatedReductionGbDay: number | null;
   measuredReductionGbDay?: number | null;
   filteredCount?: number;
   filteredBytes?: number;
   simulatedCount?: number;
+  simulatedBytes?: number;
+  protectedBypassCount?: number;
   lastFilteredAt?: string | null;
+  lastSimulatedAt?: string | null;
+  lastProtectedBypassAt?: string | null;
+  expiresAt?: string | null;
+  effectiveStatus?: string;
   status: 'Active' | 'Simulating' | 'Disabled';
 }
 

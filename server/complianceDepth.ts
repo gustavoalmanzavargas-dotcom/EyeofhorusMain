@@ -8,6 +8,28 @@ import {
 
 const SEV_WEIGHT: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1 };
 
+/** An attestation only counts while it is the current record for its
+ *  control AND inside its TTL. Superseded/revoked/expired attestations are
+ *  history, never coverage. Legacy records (no status/expiresAt) are
+ *  treated as current with expiry derived from `at` + TTL. */
+export function attestationState(a: any, now = new Date()): 'current' | 'expired' | 'superseded' | 'revoked' {
+  if (a?.status === 'superseded' || a?.status === 'revoked') return a.status;
+  const expires = a?.expiresAt ? Date.parse(a.expiresAt)
+    : Date.parse(a?.at || '') + ATTESTATION_TTL_DAYS() * 86400000;
+  return Number.isFinite(expires) && now.getTime() > expires ? 'expired' : 'current';
+}
+export const currentAttestations = (list: any[] = [], now = new Date()) =>
+  list.filter((a) => attestationState(a, now) === 'current');
+
+/** PASS checks in a scan whose evidence TTL has elapsed. A stale PASS is
+ *  historical fact, not current assurance: it must not be relied on,
+ *  counted as passing, or hidden from the gap list. */
+export function stalePassChecks(scan: any, now = new Date(), framework?: string): any[] {
+  return (scan?.checks || []).filter((c: any) => c.status === 'PASS'
+    && (!framework || c.mappings?.[framework])
+    && c.evidenceExpiresAt && now.getTime() > Date.parse(c.evidenceExpiresAt));
+}
+
 /** Evidence time-to-live by check severity: how long a PASS may be relied
  *  on before it must be re-collected. Policy, stated openly; overridable
  *  per severity via COMPLIANCE_EVIDENCE_TTL_<SEVERITY>_DAYS. */
@@ -27,13 +49,16 @@ export function crossMapping(latestScan?: any) {
     const frameworks = Object.keys(c.mappings) as FrameworkId[];
     const controls = Object.values(c.mappings).reduce((a, v) => a + (v?.length || 0), 0);
     const scanCheck = latestScan?.checks?.find((x: any) => x.id === c.id);
+    const stale = !!scanCheck && scanCheck.status === 'PASS' && scanCheck.evidenceExpiresAt
+      && Date.now() > Date.parse(scanCheck.evidenceExpiresAt);
     return {
       checkId: c.id, title: c.title, category: c.category, severity: c.severity,
-      status: scanCheck?.status || 'NOT_ASSESSED',
+      status: stale ? 'PASS (stale evidence)' : (scanCheck?.status || 'NOT_ASSESSED'),
+      staleEvidence: stale,
       frameworks, frameworkCount: frameworks.length, controlCount: controls,
       mappings: c.mappings,
       remediationKind: c.remediation.kind,
-      leverage: scanCheck && scanCheck.status !== 'PASS'
+      leverage: scanCheck && (scanCheck.status !== 'PASS' || stale)
         ? SEV_WEIGHT[c.severity] * frameworks.length : 0,
     };
   });
@@ -73,7 +98,9 @@ export function crossMapping(latestScan?: any) {
     .map((c) => ({ checkId: c.checkId, title: c.title, severity: c.severity,
       status: c.status, leverage: c.leverage, frameworksImproved: c.frameworks,
       remediationKind: c.remediationKind,
-      note: `Fixing this one check evidences controls in ${c.frameworkCount} framework(s) at once.` }));
+      note: c.staleEvidence
+        ? 'PASS evidence has expired; re-run the scan to re-collect it before relying on this check.'
+        : `Fixing this one check evidences controls in ${c.frameworkCount} framework(s) at once.` }));
   return {
     checks: perCheck, frameworks: perFramework, overlap,
     leverageRanking,
@@ -112,9 +139,12 @@ export function evidenceFreshness(input: {
   const expiringSoon = checks.filter((c: any) => c.freshness === 'expiring-soon');
   const attestations = (input.attestations || []).map((a: any) => {
     const age = Math.max(0, (now.getTime() - Date.parse(a.at)) / 86400000);
+    const st = attestationState(a, now);
     return { framework: a.framework, controlId: a.controlId, at: a.at,
+      expiresAt: a.expiresAt || new Date(Date.parse(a.at) + ATTESTATION_TTL_DAYS() * 86400000).toISOString(),
+      state: st,
       ageDays: Math.round(age * 10) / 10, ttlDays: ATTESTATION_TTL_DAYS(),
-      freshness: age > ATTESTATION_TTL_DAYS() ? 'expired' : 'fresh',
+      freshness: st === 'current' ? 'fresh' : 'expired',
       note: 'Self-attested/unverified; expired attestations should be re-attested with current evidence.' };
   });
   const latestPack = (input.docPacks || [])[0] || null;

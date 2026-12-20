@@ -20,7 +20,13 @@
 // create, basic auth email/token) are also Oracle summary channels;
 // destination secrets are redacted from every result/detail/error this
 // module returns, so they are never echoed to API callers, persisted
-// in delivery history, or mirrored onto summary records.
+// in delivery history, or mirrored onto summary records. Phase 13:
+// webhook-family destination URLs (Slack/Teams webhook URLs and
+// token-bearing generic webhook URLs are secrets themselves) and the
+// SMTP password are redacted the same way when a destination echoes
+// them, email subjects are RFC 2047 encoded, plain bodies are base64
+// (UTF-8 + SMTP line limits), and dead-letter redrives are serialized
+// per record so concurrent redrives cannot double-send.
 import net from 'net';
 import tls from 'tls';
 import crypto from 'crypto';
@@ -46,6 +52,9 @@ export interface DeliveryResult {
   statusLabel?: 'delivered' | 'failed' | 'not_configured' | 'dead_letter';
   /** Attachment actually carried by an email delivery, if any. */
   attachment?: { filename: string; contentType: string; bytes: number };
+  /** Redrive only: a concurrent redrive already delivered this record;
+   *  nothing was sent by this call. Routes answer 409. */
+  alreadyDelivered?: boolean;
 }
 
 export interface EmailAttachment {
@@ -88,6 +97,26 @@ export function redactSecrets(text: string, secrets: Array<string | undefined>):
     if (encoded !== secret) out = out.split(encoded).join('[redacted]');
   }
   return out;
+}
+
+/** Secret-bearing parts of a destination URL: the full URL, its path
+ *  (Slack/Teams webhook tokens live there) and any query values. A
+ *  destination that echoes its own URL back in an error body must not
+ *  get the token persisted in delivery history or returned to callers. */
+export function urlSecrets(url: string): string[] {
+  const out = new Set<string>();
+  if (!url) return [];
+  out.add(url);
+  try {
+    const u = new URL(url);
+    if (u.pathname.length > 1) out.add(u.pathname);
+    for (const seg of u.pathname.split('/'))
+      if (seg.length >= 8) out.add(seg);
+    for (const v of u.searchParams.values())
+      if (v.length >= 8) out.add(v);
+    if (u.password) out.add(u.password);
+  } catch { /* unparseable URL: full string still redacted */ }
+  return [...out];
 }
 
 async function postJson(channel: string, url: string, body: any, headers: any = {},
@@ -144,17 +173,19 @@ export const alertText = (a: any) =>
   `${a.agentName ? ` (host: ${a.agentName})` : ''}${a.technique ? ` [${a.technique}]` : ''}`;
 
 export function sendWebhook(url: string, alert: any) {
-  return postJson('webhook', url, { source: 'eyeofhorus', alert });
+  return postJson('webhook', url, { source: 'eyeofhorus', alert },
+    {}, { redact: urlSecrets(url) });
 }
 export function sendSlack(url: string, alert: any) {
-  return postJson('slack', url, { text: alertText(alert) });
+  return postJson('slack', url, { text: alertText(alert) },
+    {}, { redact: urlSecrets(url) });
 }
 export function sendTeams(url: string, alert: any) {
   return postJson('teams', url, {
     '@type': 'MessageCard', '@context': 'https://schema.org/extensions',
     summary: alert.rule || 'Eyeofhorus alert', themeColor: Number(alert.level) >= 12 ? 'FF0000' : 'FFA500',
     title: `Eyeofhorus: ${alert.rule || 'Alert'} (level ${alert.level})`, text: alertText(alert),
-  });
+  }, {}, { redact: urlSecrets(url) });
 }
 /** PagerDuty Events API v2 enqueue endpoint. Env override exists for
  *  the EU service region (https://events.eu.pagerduty.com/v2/enqueue)
@@ -284,20 +315,57 @@ export async function sendJiraSummary(cfg: any, summary: any): Promise<DeliveryR
  *  text message it always was; with attachments it is multipart/mixed
  *  with a base64 text part and base64 attachment parts (76-char lines),
  *  so binary payloads (report PDFs) survive byte-for-byte. */
+/** RFC 2047 encoded-word subject: ASCII words stay readable, runs of
+ *  non-ASCII words (accented client names, Spanish Oracle titles, the
+ *  em dash in report subjects) are UTF-8/base64 encoded in <=72-char
+ *  encoded-words folded across lines. Raw 8-bit headers are mangled
+ *  or rejected by strict SMTP servers, so they are never emitted. */
+export function encodeSubject(subject: string): string {
+  const clean = String(subject).replace(/[\r\n]+/g, ' ').slice(0, 500);
+  if (!/[^\x00-\x7F]/.test(clean)) return clean;
+  const encodePhrase = (phrase: string): string => {
+    const words: string[] = [];
+    let chunk = '';
+    for (const ch of phrase) {
+      if (chunk && Buffer.byteLength(chunk + ch, 'utf8') > 45) {
+        words.push(chunk); chunk = ch;
+      } else chunk += ch;
+    }
+    if (chunk) words.push(chunk);
+    return words.map((w) =>
+      `=?UTF-8?B?${Buffer.from(w, 'utf8').toString('base64')}?=`).join('\r\n ');
+  };
+  const tokens = clean.split(' ');
+  const out: string[] = [];
+  let phrase: string[] = [];
+  const flush = () => {
+    if (phrase.length) { out.push(encodePhrase(phrase.join(' '))); phrase = []; }
+  };
+  for (const token of tokens) {
+    if (/[^\x00-\x7F]/.test(token)) phrase.push(token);
+    else { flush(); out.push(token); }
+  }
+  flush();
+  return out.join(' ');
+}
+
 function buildEmailMessage(from: string, to: string, subject: string,
   body: string, attachments: EmailAttachment[]): string {
-  const cleanHeader = (v: string) => String(v).replace(/[\r\n]+/g, ' ').slice(0, 500);
   const base64Lines = (buf: Buffer) =>
     buf.toString('base64').replace(/(.{76})/g, '$1\r\n');
   const headers = [
-    `From: ${from}`, `To: ${to}`, `Subject: ${cleanHeader(subject)}`,
+    `From: ${from}`, `To: ${to}`, `Subject: ${encodeSubject(subject)}`,
     `Date: ${new Date().toUTCString()}`,
     `Message-ID: <${crypto.randomUUID()}@eyeofhorus>`,
     'MIME-Version: 1.0',
   ];
   if (!attachments.length) {
-    return [...headers, 'Content-Type: text/plain; charset=utf-8', '',
-      body.replace(/\r?\n/g, '\r\n')].join('\r\n');
+    // Base64 even without attachments: the body is UTF-8 (Spanish
+    // summaries, accented names) and can contain lines past the SMTP
+    // 1000-octet limit; raw 8-bit/long lines are mangled or refused.
+    return [...headers, 'Content-Type: text/plain; charset=utf-8',
+      'Content-Transfer-Encoding: base64', '',
+      base64Lines(Buffer.from(body, 'utf8'))].join('\r\n');
   }
   const boundary = `eyeofhorus-${crypto.randomUUID()}`;
   const parts = [
@@ -360,7 +428,11 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
     let socket: net.Socket | tls.TLSSocket;
     let buffer = ''; let step = 0; let done = false;
     const finish = (r: DeliveryResult) => { if (!done) { done = true; try { socket?.destroy(); } catch {} resolve(r); } };
-    const fail = (e: string) => finish({ channel: 'email', ok: false, configured: true, error: e, ...(attachmentMeta ? { attachment: attachmentMeta } : {}) });
+    // A misbehaving/echoing SMTP server must not get the AUTH password
+    // (or its base64 form) into results, history, or API responses.
+    const cleanSmtp = (v: string) => redactSecrets(v,
+      [password, password ? Buffer.from(password).toString('base64') : '']);
+    const fail = (e: string) => finish({ channel: 'email', ok: false, configured: true, error: cleanSmtp(e), ...(attachmentMeta ? { attachment: attachmentMeta } : {}) });
     const send = (line: string) => socket.write(line + '\r\n');
     const onData = (data: Buffer) => {
       buffer += data.toString();
@@ -406,7 +478,7 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
             .replace(/^\./gm, '..');
           socket.write(`${message}\r\n.\r\n`);
         } else if (step === 8) {
-          if (code >= 200 && code < 300) { send('QUIT'); finish({ channel: 'email', ok: true, configured: true, status: code, detail: last, ...(attachmentMeta ? { attachment: attachmentMeta } : {}) }); }
+          if (code >= 200 && code < 300) { send('QUIT'); finish({ channel: 'email', ok: true, configured: true, status: code, detail: cleanSmtp(last), ...(attachmentMeta ? { attachment: attachmentMeta } : {}) }); }
           else fail(`SMTP message rejected (${code}: ${last})`);
         }
       } catch (e: any) { fail(`SMTP error: ${e.message}`); }
@@ -543,6 +615,14 @@ export function registerAlertDeliveryRoutes(app: Express, ctx: {
     }
     const { result, delivery: updated } = await redriveDelivery(
       record, ctx.getSystemConfig(), ctx.getIntegrations());
+    if (result.alreadyDelivered) {
+      res.status(409).json({
+        error: 'Delivery already succeeded; refusing to send a duplicate. ' +
+          'Use a test-send if you only want to verify the channel.',
+        delivery: updated,
+      });
+      return;
+    }
     ctx.onRedrive?.(record, result, updated);
     ctx.audit?.(req, 'alerting.delivery.redrive',
       `${record.channel} ${record.id}: ${result.ok ? 'delivered'
@@ -629,14 +709,21 @@ export async function sendSummaryToChannel(channel: string, summary: any,
     return { channel, ok: false, configured: false, statusLabel: 'not_configured',
       error: `Not delivered: ${st.detail}` };
   const title = String(summary?.title || 'Eyeofhorus Oracle summary').slice(0, 300);
-  const text = String(summary?.text || '');
+  // A redrive re-sends the stored snapshot; if that snapshot was capped
+  // when recorded, say so in the delivered text instead of silently
+  // sending a truncated briefing as if it were whole.
+  const text = String(summary?.text || '') + (summary?.textTruncated
+    ? (summary?.lang === 'es'
+      ? `\n… (texto truncado en el registro de entrega; resumen completo ${summary?.id || ''} en el historial del Oráculo)`
+      : `\n… (text truncated in the delivery record; full summary ${summary?.id || ''} in Oracle history)`)
+    : '');
   if (channel === 'webhook') return postJson('webhook', systemConfig.webhookUrl, {
     source: 'eyeofhorus', type: 'oracle-summary',
     summary: { id: summary.id || null, kind: summary.kind, title,
       generatedAt: summary.generatedAt, lang: summary.lang,
       instanceId: summary.instanceId || 'default', empty: !!summary.empty,
       facts: summary.facts || {}, citations: summary.citations || [], text },
-  });
+  }, {}, { redact: urlSecrets(systemConfig.webhookUrl) });
   if (channel === 'email') return sendEmail({
     ...(integrations?.email || {}), adminEmail: systemConfig.adminEmail,
     subject: `[Eyeofhorus Oracle] ${title}`, body: text,
@@ -644,7 +731,7 @@ export async function sendSummaryToChannel(channel: string, summary: any,
   if (channel === 'slack') return postJson('slack', integrations.chat.slackWebhook, {
     text: `*${title}*\n${text.slice(0, 3500)}` +
       (text.length > 3500 ? `\n\u2026 (truncated for Slack; full summary ${summary.id || ''} in Oracle history)` : ''),
-  });
+  }, {}, { redact: urlSecrets(integrations.chat.slackWebhook) });
   if (channel === 'pagerduty')
     return sendPagerDutySummary(integrations.chat.pagerdutyKey, summary);
   if (channel === 'jira') return sendJiraSummary(integrations.jira || {}, summary);
@@ -653,7 +740,7 @@ export async function sendSummaryToChannel(channel: string, summary: any,
     summary: title, themeColor: '4F46E5', title: `Eyeofhorus Oracle: ${title}`,
     text: text.slice(0, 3500) +
       (text.length > 3500 ? `\n\u2026 (truncated for Teams; full summary ${summary.id || ''} in Oracle history)` : ''),
-  });
+  }, {}, { redact: urlSecrets(integrations.chat.teamsWebhook) });
 }
 
 export async function dispatchSummary(summary: any, channels: string[],
@@ -689,18 +776,47 @@ export async function dispatchSummary(summary: any, channels: string[],
  *  through the summary channel rules (enabled/configured toggles
  *  honored); alerts re-send the stored alert snapshot. The outcome is
  *  appended to the same history record. */
+// One in-flight redrive per record: two operators (or a double-click)
+// redriving the same dead letter concurrently must not double-send --
+// for Jira/email there is no destination-side dedupe to save us. The
+// second caller waits, re-reads the record, and is refused as
+// already-delivered if the first one succeeded.
+const redrivesInFlight = new Map<string, Promise<any>>();
 export async function redriveDelivery(record: any, systemConfig: any,
   integrations: any): Promise<{ result: DeliveryResult; delivery: any }> {
-  const result = record.kind === 'oracle-summary'
-    ? await sendSummaryToChannel(record.channel, record.summary || {},
-        systemConfig, integrations)
-    : await sendToChannel(record.channel, record.alert, systemConfig, integrations);
-  const delivery = await applyRedriveResult(record.id, {
-    ok: result.ok, configured: result.configured, status: result.status,
-    error: result.error, attempts: result.attemptHistory,
-  });
-  result.deliveryRecordId = record.id;
-  result.deadLetter = delivery?.status === 'dead_letter';
-  result.statusLabel = statusLabelOf(result);
-  return { result, delivery };
+  // Loop, not a single wait: several queued callers wake together when
+  // one redrive finishes, and each must re-check for the next holder.
+  while (redrivesInFlight.has(record.id))
+    await redrivesInFlight.get(record.id)!.catch(() => {});
+  const run = (async () => {
+    const fresh = await getDelivery(record.id);
+    const current = fresh || record;
+    if (current.status === 'delivered') {
+      const result: DeliveryResult = {
+        channel: current.channel, ok: true, configured: true,
+        alreadyDelivered: true, deliveryRecordId: current.id,
+        deadLetter: false, statusLabel: 'delivered', attempts: 0,
+        error: 'Delivery already succeeded; nothing was sent again.',
+      };
+      return { result, delivery: current };
+    }
+    const result = current.kind === 'oracle-summary'
+      ? await sendSummaryToChannel(current.channel, current.summary || {},
+          systemConfig, integrations)
+      : await sendToChannel(current.channel, current.alert, systemConfig, integrations);
+    const delivery = await applyRedriveResult(current.id, {
+      ok: result.ok, configured: result.configured, status: result.status,
+      error: result.error, attempts: result.attemptHistory,
+    });
+    result.deliveryRecordId = current.id;
+    result.deadLetter = delivery?.status === 'dead_letter';
+    result.statusLabel = statusLabelOf(result);
+    return { result, delivery };
+  })();
+  redrivesInFlight.set(record.id, run);
+  try { return await run; }
+  finally {
+    if (redrivesInFlight.get(record.id) === run)
+      redrivesInFlight.delete(record.id);
+  }
 }

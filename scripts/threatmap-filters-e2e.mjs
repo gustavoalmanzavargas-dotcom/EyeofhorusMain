@@ -107,24 +107,24 @@ try {
     { type: 'ip', value, ...extra });
   await addIoc('203.0.113.10', { threatType: 'Botnet C2', malwareFamily: 'TestBot', severity: 'CRITICAL' });
   await addIoc('203.0.113.11', { threatType: 'Scanner', malwareFamily: '', severity: 'MEDIUM' });
-  const attacks = (await req('GET', '/api/threats/realtime-attacks?limit=50', admin)).json;
+  const attacks = (await req('GET', '/api/threats/realtime-attacks?limit=50', admin)).json.attacks;
   const mine = attacks.filter((a) => a.sourceIp.startsWith('203.0.113.'));
   check('map attacks carry real confidence (not null)',
     mine.length === 2 && mine.every((a) => typeof a.confidence === 'number' && a.confidence > 0),
     JSON.stringify(mine.map((a) => a.confidence)));
   check('observed flag present, false before telemetry match',
     mine.every((a) => a.observedInTelemetry === false));
-  const crit = (await req('GET', '/api/threats/realtime-attacks?severity=CRITICAL', admin)).json;
+  const crit = (await req('GET', '/api/threats/realtime-attacks?severity=CRITICAL', admin)).json.attacks;
   check('severity filter server-side',
     crit.some((a) => a.sourceIp === '203.0.113.10') &&
     !crit.some((a) => a.sourceIp === '203.0.113.11'));
-  const searched = (await req('GET', '/api/threats/realtime-attacks?q=testbot', admin)).json;
+  const searched = (await req('GET', '/api/threats/realtime-attacks?q=testbot', admin)).json.attacks;
   check('search filter server-side',
     searched.length >= 1 && searched.every((a) => a.sourceIp === '203.0.113.10'),
     JSON.stringify(searched.map((a) => a.sourceIp)));
-  const highConf = (await req('GET', '/api/threats/realtime-attacks?minConfidence=99', admin)).json;
+  const highConf = (await req('GET', '/api/threats/realtime-attacks?minConfidence=99', admin)).json.attacks;
   check('minConfidence filter', highConf.every((a) => a.confidence >= 99));
-  const observed = (await req('GET', '/api/threats/realtime-attacks?observedOnly=true', admin)).json;
+  const observed = (await req('GET', '/api/threats/realtime-attacks?observedOnly=true', admin)).json.attacks;
   check('observedOnly excludes unobserved IOCs',
     !observed.some((a) => a.sourceIp.startsWith('203.0.113.')));
 
@@ -135,7 +135,7 @@ try {
   });
   // Match recording is coalesced (2s) so intel matching never blocks ingest.
   await new Promise((r) => setTimeout(r, 2800));
-  const after = (await req('GET', '/api/threats/realtime-attacks?q=203.0.113.10', admin)).json;
+  const after = (await req('GET', '/api/threats/realtime-attacks?q=203.0.113.10', admin)).json.attacks;
   check('IOC observed after telemetry match',
     after[0]?.observedInTelemetry === true && after[0]?.hits >= 1,
     JSON.stringify(after[0]).slice(0, 200));

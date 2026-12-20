@@ -28,7 +28,7 @@ export interface AttackItem {
   targetCity: string;
   targetLat: number | null;
   targetLng: number | null;
-  threatType: 'Botnet C2' | 'Ransomware' | 'Trojan' | 'DDoS' | 'Exploit' | 'Brute Force' | 'Phishing' | 'InfoStealer';
+  threatType: string; // exactly as asserted by the feed; '' = not provided
   malwareFamily: string;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
   protocol: 'HTTPS' | 'TCP' | 'UDP' | 'DNS' | 'SSH' | 'RDP' | 'HTTP';
@@ -36,15 +36,23 @@ export interface AttackItem {
   mitreTactic: string;
   mitreTechnique: string;
   confidence: number | null;
-  status: 'OBSERVED' | 'BLOCKED' | 'MITIGATED' | 'INTERCEPTED' | 'ISOLATED';
+  status: 'OBSERVED' | 'FEED-ONLY' | 'EXPIRED';
   payloadUrl?: string;
   reporter?: string;
   referenceUrl?: string;
   attackReportsCount?: number;
   feedSource: string;
   hits?: number;
+  lastHitAt?: string | null;
   observedInTelemetry?: boolean;
   sources?: string[];
+  freshness?: string;
+  expired?: boolean;
+  ageDays?: number;
+  firstSeenAt?: string;
+  lastSeenAt?: string;
+  expiresAt?: string | null;
+  geoAssessed?: boolean;
 }
 
 interface ActiveArc {
@@ -161,6 +169,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
 
   // Data states
   const [attacks, setAttacks] = useState<AttackItem[]>([]);
+  const [mapMeta, setMapMeta] = useState<any>(null);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [isLiveStream, setIsLiveStream] = useState(true);
@@ -233,11 +242,12 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
   const loadRealAttackData = async (filters: Record<string, string> = {}) => {
     try {
       setLoading(true);
-      const [attackList, threatStats] = await Promise.all([
+      const [attackPage, threatStats] = await Promise.all([
         api.getRealtimeAttacks(100, filters),
         api.getThreatStats()
       ]);
-      setAttacks(attackList || []);
+      setAttacks(attackPage?.attacks || []);
+      setMapMeta(attackPage || null);
       setStats(threatStats || null);
     } catch (e) {
       console.error('Error fetching real attack feeds:', e);
@@ -708,7 +718,9 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             ...(mapObservedOnly ? { observedOnly: 'true' } : {}),
           })}>{t('Apply filters')}</button>
         <span className="text-slate-500 font-mono">
-          {attacks.length} {t('IOCs shown')}
+          {attacks.length}{mapMeta?.total != null ? ` / ${mapMeta.total}` : ''} {t('IOCs shown')}
+          {mapMeta?.truncated ? ` · ${t('truncated at limit')} ${mapMeta.limit}` : ''}
+          {mapMeta?.excludedExpired ? ` · ${mapMeta.excludedExpired} ${t('expired excluded')}` : ''}
           {stats?.geoCoverage != null ? ` · ${t('geo coverage')} ${stats.geoCoverage}%` : ''}
           {stats?.observedIocs != null ? ` · ${stats.observedIocs} ${t('observed in telemetry')}` : ''}
           {stats?.iocMatches24h != null ? ` · ${stats.iocMatches24h} ${t('IOC matches (24h)')}` : ''}
@@ -808,7 +820,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                     {atk.malwareFamily}
                   </span>
                   <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60 shrink-0 hidden md:inline">
-                    {atk.feedSource.includes('Feodo') ? 'abuse.ch Feodo' : atk.feedSource.includes('URLhaus') ? 'abuse.ch URLhaus' : 'SANS DShield'}
+                    {atk.feedSource}
                   </span>
                 </div>
 
@@ -902,7 +914,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
                 <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">{t('Malware Signature / Vector')}</span>
                 <p className="font-mono font-bold text-rose-600 dark:text-rose-400 truncate">{selectedAttack.malwareFamily}</p>
-                <p className="text-slate-600 dark:text-slate-400">{selectedAttack.threatType} ({selectedAttack.protocol} Port {selectedAttack.port})</p>
+                <p className="text-slate-600 dark:text-slate-400">{selectedAttack.threatType || t('Threat type not provided by feed')}{selectedAttack.protocol ? ` (${selectedAttack.protocol} Port ${selectedAttack.port})` : ''}</p>
                 {selectedAttack.payloadUrl && (
                   <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
                     Payload: {selectedAttack.payloadUrl}
@@ -914,7 +926,16 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">{t('Intelligence Feed')}</span>
                 <p className="font-mono font-bold text-indigo-600 dark:text-indigo-400 truncate">{selectedAttack.feedSource}</p>
                 <p className="text-slate-600 dark:text-slate-400 font-mono text-[11px]">
-                  Observed: {selectedAttack.timestamp}
+                  {t('Last seen in feed')}: {selectedAttack.lastSeenAt || selectedAttack.timestamp}
+                </p>
+                <p className="text-slate-600 dark:text-slate-400 font-mono text-[11px]">
+                  {t('Freshness')}: {selectedAttack.freshness || t('not assessed')}
+                  {selectedAttack.ageDays != null ? ` · ${selectedAttack.ageDays}d` : ''}
+                  {selectedAttack.expiresAt ? ` · ${t('expires')} ${selectedAttack.expiresAt}` : ''}
+                </p>
+                <p className="text-slate-600 dark:text-slate-400 font-mono text-[11px]">
+                  {t('Sources')}: {(selectedAttack.sources || [selectedAttack.feedSource]).join(', ')}
+                  {' · '}{t('hits in our telemetry')}: {selectedAttack.hits ?? 0}
                 </p>
                 {selectedAttack.referenceUrl && (
                   <a 
