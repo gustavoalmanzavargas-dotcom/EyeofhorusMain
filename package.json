@@ -42,6 +42,7 @@
     "test:reporting": "node scripts/reporting-depth-e2e.mjs",
     "test:phase11-depth": "node scripts/phase11-depth-e2e.mjs",
     "test:reporting-mail-oracle": "node scripts/reporting-mail-oracle-delivery-e2e.mjs",
+    "test:oracle-pagerduty-jira": "node scripts/oracle-pagerduty-jira-e2e.mjs",
     "test:epss": "node scripts/epss-e2e.mjs"
   },
   "dependencies": {

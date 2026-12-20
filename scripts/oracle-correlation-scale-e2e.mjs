@@ -140,7 +140,9 @@ try {
     status0.history.stored === 0 &&
     status0.deliveryChannels.webhook.configured === false &&
     status0.deliveryChannels.email.configured === false &&
-    status0.deliveryChannels.slack.configured === false,
+    status0.deliveryChannels.slack.configured === false &&
+    status0.deliveryChannels.pagerduty.configured === false &&
+    status0.deliveryChannels.jira.configured === false,
     JSON.stringify(status0.deliveryChannels));
 
   // Seed real records.
@@ -202,7 +204,7 @@ try {
     (await req('POST', '/api/oracle/schedules', { token: admin,
       body: { kind: 'weekly' } })).status === 400 &&
     (await req('POST', '/api/oracle/schedules', { token: admin,
-      body: { kind: 'daily-briefing', channels: ['pagerduty'] } })).status === 400 &&
+      body: { kind: 'daily-briefing', channels: ['carrier-pigeon'] } })).status === 400 &&
     (await req('POST', '/api/oracle/schedules', { token: admin,
       body: { kind: 'daily-briefing', timeUtc: '25:99' } })).status === 400 &&
     (await req('POST', '/api/oracle/schedules', { token: admin,
@@ -295,7 +297,15 @@ try {
     received.teams.some((t) => /Case summary/.test(t?.title || '')));
   check('deliver invalid channel 400',
     (await req('POST', `/api/oracle/history/${cs1.summaryId}/deliver`,
-      { token: admin, body: { channels: ['jira'] } })).status === 400);
+      { token: admin, body: { channels: ['carrier-pigeon'] } })).status === 400);
+  const jiraNc = (await req('POST',
+    `/api/oracle/history/${cs1.summaryId}/deliver`,
+    { token: admin, body: { channels: ['jira', 'pagerduty'] } })).json;
+  check('deliver via unconfigured jira/pagerduty honest not_configured',
+    jiraNc.delivery.results.length === 2 && jiraNc.delivery.results.every(
+      (r) => r.configured === false && r.statusLabel === 'not_configured'
+        && !r.deliveryRecordId),
+    JSON.stringify(jiraNc.delivery.results));
   const esSched = (await req('POST', '/api/oracle/schedules', { token: admin,
     body: { kind: 'shift-handover', everyMinutes: 720, lang: 'es',
       enabled: false, channels: [], name: 'P8B entrega ES' } })).json;

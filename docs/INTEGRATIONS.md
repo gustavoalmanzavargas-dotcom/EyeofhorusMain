@@ -168,8 +168,28 @@ stay visible, and nothing is silently dropped or double-executed.
   408/429) is not retried. Jira issue-create and SMTP email are
   deliberately not auto-retried (a retry can duplicate the ticket/mail
   and neither honors an idempotency key).
+- **PagerDuty/Jira Oracle + SOAR targets (Phase 12):** PagerDuty
+  (Events API v2 `trigger`, routing key from chat integrations;
+  `PAGERDUTY_EVENTS_URL` env-only endpoint override for the EU
+  region) and Jira (REST `POST /rest/api/3/issue`, basic auth user
+  email + API token, configured project/issue type) are Oracle
+  summary channels (`pagerduty`/`jira` on schedules and
+  `POST /api/oracle/history/:id/deliver`) and explicit SOAR playbook
+  actions (`{type:'pagerduty'}` / `{type:'jira'}`), alongside
+  webhook/SMTP/Slack/Teams. They only send when explicitly selected;
+  alert thresholds and Jira `autoTicket` do not gate an explicit
+  selection. PagerDuty summary severity derives from the summary
+  facts (7+ = critical, level-12+ = error, otherwise info) with a
+  stable per-summary `dedup_key`. Without credentials both report
+  honest `not_configured` (missing fields named, values never shown)
+  and send/record nothing. Routing key, API token, and the basic-auth
+  value are redacted from delivery results/history/API responses even
+  if the destination echoes them. Mock-verified by
+  `scripts/oracle-pagerduty-jira-e2e.mjs`; live delivery needs the
+  operator's PagerDuty routing key and Jira site/email/token/project.
 - **Delivery history + dead letters:** every configured alert dispatch,
-  test-send, and Oracle briefing/handover dispatch (kind
+  test-send, SOAR pagerduty/jira action, and Oracle briefing/handover
+  dispatch (kind
   `oracle-summary`, Phase 11A) is recorded persistently with
   per-attempt results (`GET /api/alerting/deliveries`, admin-only,
   `?status=&channel=&kind=&limit=`; Oracle records are also
