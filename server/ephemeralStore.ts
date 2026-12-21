@@ -1,0 +1,198 @@
+import crypto from 'crypto';
+import { getStateValue, setStateValue } from './db/stateStore';
+import { authSecretForDerivedKeys } from './auth';
+
+// ---------------------------------------------------------------------------
+// Phase 20: restart/replica-persisted ephemeral security state.
+//
+// Short-lived security state that used to live only in process memory --
+// SAML request/assertion replay IDs, OIDC pending flows (state/nonce/PKCE
+// verifier), SSO exchange codes, and brute-force failure-lockout buckets --
+// now persists in app_state, so a console restart (or a second replica)
+// neither invalidates an in-flight SSO login nor resets a lockout an
+// attacker had already earned.
+//
+// Storage shape per store key: [{ k, c, exp, createdAt }] where
+//   k   = SHA-256 of the raw key (state/exchange code/IP) -- the raw
+//         bearer value is never stored, so a database read alone cannot
+//         replay it;
+//   c   = AES-256-GCM ciphertext (iv.tag.data, base64url) of the JSON
+//         value, keyed by a key derived from the auth signing secret --
+//         exchange-code session tokens and PKCE verifiers are not stored
+//         in plaintext;
+//   exp = expiry epoch ms; expired entries are pruned on every access
+//         and never returned.
+// Mutations are serialized per store in-process and the list is capped
+// (oldest evicted). Concurrent replicas can last-write-wins a whole list
+// under simultaneous mutation; the entries are short-lived and the worst
+// case is an SSO flow restarting or a lockout count under-reading by the
+// concurrent writes -- never an acceptance of expired/replayed material,
+// because take/consume deletes before returning and expiry is checked on
+// the stored entry itself.
+// ---------------------------------------------------------------------------
+
+interface StoredEntry { k: string; c: string; exp: number; createdAt: number }
+
+const queues = new Map<string, Promise<unknown>>();
+
+function hashKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(String(rawKey)).digest('hex');
+}
+
+async function encryptionKey(): Promise<Buffer> {
+  const secret = await authSecretForDerivedKeys();
+  return crypto.createHash('sha256')
+    .update(`eyeofhorus-ephemeral-v1:${secret}`).digest();
+}
+
+async function encryptValue(value: any): Promise<string> {
+  const key = await encryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([
+    cipher.update(Buffer.from(JSON.stringify(value ?? null), 'utf8')),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return [iv, tag, data].map((b) => b.toString('base64url')).join('.');
+}
+
+async function decryptValue(c: string): Promise<any> {
+  const [ivB, tagB, dataB] = String(c).split('.');
+  if (!ivB || !tagB || !dataB) throw new Error('malformed ephemeral entry');
+  const key = await encryptionKey();
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm', key, Buffer.from(ivB, 'base64url'));
+  decipher.setAuthTag(Buffer.from(tagB, 'base64url'));
+  const plain = Buffer.concat([
+    decipher.update(Buffer.from(dataB, 'base64url')), decipher.final(),
+  ]);
+  return JSON.parse(plain.toString('utf8'));
+}
+
+function validEntry(v: any): v is StoredEntry {
+  return !!v && typeof v.k === 'string' && typeof v.c === 'string' &&
+    typeof v.exp === 'number' && v.exp > Date.now();
+}
+
+async function loadEntries(storeKey: string, cap: number): Promise<StoredEntry[]> {
+  const stored = await getStateValue<any>(storeKey);
+  const list = Array.isArray(stored) ? stored.filter(validEntry) : [];
+  return list.slice(-cap);
+}
+
+function mutate<T>(
+  storeKey: string, cap: number,
+  fn: (list: StoredEntry[]) => Promise<{ list: StoredEntry[]; result: T }>,
+): Promise<T> {
+  const run = async (): Promise<T> => {
+    const { list, result } = await fn(await loadEntries(storeKey, cap));
+    await setStateValue(storeKey, list.slice(-cap));
+    return result;
+  };
+  const prev = queues.get(storeKey) || Promise.resolve();
+  const p = prev.catch(() => undefined).then(run);
+  queues.set(storeKey, p);
+  return p;
+}
+
+/** Store value under rawKey for ttlMs. Throws if the database write fails. */
+export async function putEphemeral(
+  storeKey: string, rawKey: string, value: any, ttlMs: number, cap = 1000,
+): Promise<void> {
+  const k = hashKey(rawKey);
+  const c = await encryptValue(value);
+  const now = Date.now();
+  await mutate(storeKey, cap, async (list) => ({
+    list: [...list.filter((e) => e.k !== k),
+      { k, c, exp: now + ttlMs, createdAt: now }],
+    result: undefined,
+  }));
+}
+
+/** Store only if absent (replay guard). Returns false if already present
+ *  or if the database is unavailable -- fail closed, never accept. */
+export async function putEphemeralIfAbsent(
+  storeKey: string, rawKey: string, value: any, expiresAtMs: number,
+  cap = 5000,
+): Promise<boolean> {
+  const k = hashKey(rawKey);
+  const c = await encryptValue(value);
+  try {
+    return await mutate(storeKey, cap, async (list) => {
+      if (list.some((e) => e.k === k)) return { list, result: false };
+      return {
+        list: [...list, { k, c, exp: expiresAtMs, createdAt: Date.now() }],
+        result: true,
+      };
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** Read without consuming. Null when absent/expired/undecryptable/DB down. */
+export async function getEphemeral<T = any>(
+  storeKey: string, rawKey: string, cap = 1000,
+): Promise<T | null> {
+  try {
+    const k = hashKey(rawKey);
+    const entry = (await loadEntries(storeKey, cap)).find((e) => e.k === k);
+    if (!entry) return null;
+    return await decryptValue(entry.c) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** Single-use consume: delete first, then return. Null when
+ *  absent/expired/undecryptable/DB down (fail closed for bearer codes). */
+export async function takeEphemeral<T = any>(
+  storeKey: string, rawKey: string, cap = 1000,
+): Promise<T | null> {
+  const k = hashKey(rawKey);
+  try {
+    const entry = await mutate(storeKey, cap, async (list) => ({
+      list: list.filter((e) => e.k !== k),
+      result: list.find((e) => e.k === k) || null,
+    }));
+    if (!entry) return null;
+    return await decryptValue(entry.c) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function removeEphemeral(
+  storeKey: string, rawKey: string, cap = 1000,
+): Promise<void> {
+  const k = hashKey(rawKey);
+  await mutate(storeKey, cap, async (list) => ({
+    list: list.filter((e) => e.k !== k), result: undefined,
+  })).catch(() => { /* expiry prunes it */ });
+}
+
+/** Atomic-ish read-modify-write of one entry (lockout buckets).
+ *  fn receives the current value (or null) and returns the next value
+ *  plus its expiry; returning null deletes the entry. */
+export async function mutateEphemeral<T>(
+  storeKey: string, rawKey: string, cap: number,
+  fn: (current: T | null) => { value: T | null; expiresAtMs: number },
+): Promise<T | null> {
+  const k = hashKey(rawKey);
+  return mutate(storeKey, cap, async (list) => {
+    const entry = list.find((e) => e.k === k);
+    let current: T | null = null;
+    if (entry) {
+      try { current = await decryptValue(entry.c) as T; } catch { current = null; }
+    }
+    const { value, expiresAtMs } = fn(current);
+    const rest = list.filter((e) => e.k !== k);
+    if (value === null) return { list: rest, result: null };
+    const c = await encryptValue(value);
+    return {
+      list: [...rest, { k, c, exp: expiresAtMs, createdAt: entry?.createdAt ?? Date.now() }],
+      result: value,
+    };
+  });
+}

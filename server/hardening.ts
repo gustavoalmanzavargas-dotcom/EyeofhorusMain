@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { Server } from 'http';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { closeDb, getDb } from './db/index';
+import { getEphemeral, mutateEphemeral } from './ephemeralStore';
 
 // ---------------------------------------------------------------------------
 // Production hardening: security headers, request size limits, rate
@@ -12,11 +13,14 @@ import { closeDb, getDb } from './db/index';
 // one-line hooks (installHardening / validateProductionEnv /
 // readinessHandler / apiNotFound / errorHandler / installGracefulShutdown).
 // No new dependencies: the rate limiter and logger are intentionally small
-// in-process implementations suitable for the single-instance self-hosted
-// deployment this app targets. If Eyeofhorus is ever run as multiple
-// replicas behind a load balancer, move rate limiting to the reverse
-// proxy (or a shared store) -- per-process limits would multiply by the
-// replica count.
+// implementations suitable for the single-instance self-hosted deployment
+// this app targets. Phase 20: the failure-based brute-force lockouts
+// (login + enrollment) persist their buckets in the database, so a
+// restart or second replica does not hand an attacker a fresh guessing
+// budget; the general per-IP/per-credential request buckets stay
+// in-process (high-churn, and per-process limits multiplying by replica
+// count is the documented trade-off -- move those to the reverse proxy
+// for multi-replica deployments).
 // ---------------------------------------------------------------------------
 
 export function isProduction(): boolean {
@@ -302,17 +306,32 @@ function rateLimit({ windowMs, max, scope, skip, keyFn }: RateLimitOptions) {
  * behind NAT is unaffected until guessing starts.
  */
 function failureLockout({ windowMs, max, scope }: { windowMs: number; max: number; scope: string }) {
-  const buckets = new Map<string, { count: number; resetAt: number }>();
+  // Phase 20: buckets persist in app_state (hashed IP key, encrypted
+  // value; server/ephemeralStore.ts) and are read fresh on every
+  // attempt -- login/enrollment volume is low, and a restart or second
+  // replica must not reset an earned lockout. The in-memory mirror is
+  // the fallback if the database is briefly unavailable (the login /
+  // enrollment handlers themselves need the database, so a database
+  // outage already fails those requests; the mirror keeps counting).
+  const storeKey = `p20.lockout.${scope}`;
+  const mirror = new Map<string, { count: number; resetAt: number }>();
   const sweep = setInterval(() => {
     const now = Date.now();
-    for (const [key, bucket] of buckets) if (bucket.resetAt <= now) buckets.delete(key);
+    for (const [key, bucket] of mirror) if (bucket.resetAt <= now) mirror.delete(key);
   }, windowMs);
   sweep.unref?.();
-  return (req: Request, res: Response, next: NextFunction): void => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const key = req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
-    let bucket = buckets.get(key);
-    if (bucket && bucket.resetAt <= now) { buckets.delete(key); bucket = undefined; }
+    let bucket = mirror.get(key);
+    if (bucket && bucket.resetAt <= now) { mirror.delete(key); bucket = undefined; }
+    const persisted = await getEphemeral<{ count: number; resetAt: number }>(
+      storeKey, key, 5000).catch(() => null);
+    if (persisted && persisted.resetAt > now &&
+        (!bucket || persisted.count > bucket.count)) {
+      bucket = persisted;
+      mirror.set(key, bucket);
+    }
     if (bucket && bucket.count >= max) {
       const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
       res.setHeader('Retry-After', String(retryAfter));
@@ -326,10 +345,25 @@ function failureLockout({ windowMs, max, scope }: { windowMs: number; max: numbe
     res.on('finish', () => {
       if (res.statusCode !== 401 && res.statusCode !== 403) return;
       const t = Date.now();
-      let b = buckets.get(key);
-      if (!b || b.resetAt <= t) { b = { count: 0, resetAt: t + windowMs }; buckets.set(key, b); }
+      let b = mirror.get(key);
+      if (!b || b.resetAt <= t) { b = { count: 0, resetAt: t + windowMs }; mirror.set(key, b); }
       b.count += 1;
       if (b.count === max) auditRateLimited(req, `${scope}-lockout-engaged`, max, windowMs);
+      // Write through (serialized per store); the persisted count is
+      // the max of the stored and mirrored counts within the window,
+      // so concurrent replicas cannot under-count each other away.
+      const mirrorCount = b.count;
+      const mirrorResetAt = b.resetAt;
+      void mutateEphemeral<{ count: number; resetAt: number }>(
+        storeKey, key, 5000, (current) => {
+          const base = current && current.resetAt > t
+            ? current : { count: 0, resetAt: mirrorResetAt };
+          const nextBucket = {
+            count: Math.max(base.count + 1, mirrorCount),
+            resetAt: Math.max(base.resetAt, mirrorResetAt),
+          };
+          return { value: nextBucket, expiresAtMs: nextBucket.resetAt };
+        }).catch(() => { /* mirror keeps counting; see header note */ });
     });
     next();
   };
