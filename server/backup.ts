@@ -10,7 +10,7 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, uid, type SuitesContext,
 } from './suitesStore';
-import { safeFetch } from './security';
+import { privateOutboundAllowed, safeFetch } from './security';
 
 // ---------------------------------------------------------------------------
 // Tier 3 backup: scheduled, encrypted, retention-tiered, restore-tested.
@@ -45,6 +45,9 @@ interface BackupConfig {
 
 interface DrillReport {
   at: string; ok: boolean; detail: string;
+  /** Which copy was drilled (phase 17C): the local file or the remote
+   *  S3/LightNas object fetched back over the wire. */
+  source?: 'local' | 'remote';
   mode: 'scratch-db' | 'validation-only';
   checks: Array<{ name: string; ok: boolean; detail: string }>;
   warnings: string[];
@@ -60,6 +63,14 @@ interface BackupRecord {
   status: 'complete' | 'failed'; error: string;
   restoreTest: { at: string; ok: boolean; detail: string } | null;
   lastDrill?: DrillReport | null;
+  /** Offsite upload outcome (phase 17C). 'verified' means the object was
+   *  read back from the remote target and its SHA-256 matched; a local
+   *  backup whose upload failed stays 'complete' locally with
+   *  offsite.status 'failed' instead of masquerading as offsite-safe. */
+  offsite?: { status: 'verified' | 'failed' | 'not_configured';
+    at: string; key: string; detail: string } | null;
+  /** Set when retention could not delete this backup everywhere. */
+  pruneError?: string;
   importedAt?: string; importedFrom?: string;
 }
 
@@ -69,8 +80,11 @@ interface BackupState {
   lastRunAt: string | null;
   lastError: string;
   drillHistory: Array<{ backupId: string; fileName: string; at: string;
-    ok: boolean; mode: string; detail: string; trigger: string }>;
+    ok: boolean; mode: string; detail: string; trigger: string;
+    source?: string }>;
   lastDrillAt: string | null;
+  retentionStatus?: { lastPruneAt: string | null; lastPruned: string[];
+    lastPruneError: string };
 }
 
 const defaultDir = process.env.BACKUP_DIR || path.join(process.cwd(), 'data', 'backups');
@@ -94,6 +108,8 @@ function ensureState(state: BackupState): BackupState {
   if (!Array.isArray(state.drillHistory)) state.drillHistory = [];
   if (state.lastDrillAt === undefined) state.lastDrillAt = null;
   if (!Array.isArray(state.backups)) state.backups = [];
+  if (!state.retentionStatus)
+    state.retentionStatus = { lastPruneAt: null, lastPruned: [], lastPruneError: '' };
   return state;
 }
 
@@ -162,6 +178,50 @@ function decryptBackup(file: Buffer, key: Buffer): Buffer {
 
 // --- S3-compatible target (SigV4, no SDK) -----------------------------------
 
+/** Shared S3 endpoint rule (config PUT and the LightNas preset alike):
+ *  https anywhere; http only for loopback or a host the operator has
+ *  explicitly allowlisted for private egress (OUTBOUND_ALLOW_HOSTS /
+ *  ALLOW_PRIVATE_OUTBOUND) -- the LAN LightNas case. Anything else would
+ *  send SigV4-signed backup ciphertext over plaintext to a public host. */
+export function validateS3Endpoint(endpoint: string): { ok: boolean; error: string } {
+  let u: URL;
+  try { u = new URL(endpoint); } catch {
+    return { ok: false, error: 'S3 endpoint must be a valid URL.' };
+  }
+  if (u.protocol === 'https:') return { ok: true, error: '' };
+  if (u.protocol === 'http:' &&
+      (['localhost', '127.0.0.1', '::1'].includes(u.hostname) ||
+       privateOutboundAllowed(u.hostname)))
+    return { ok: true, error: '' };
+  return { ok: false, error: 'S3 endpoint must be an https URL (http only for ' +
+    'loopback, or a LAN host allowlisted via OUTBOUND_ALLOW_HOSTS).' };
+}
+
+/** Honest offsite state: never report an S3 target as usable when it is
+ *  disabled/unset or its env credentials are missing (phase 17C). */
+export function offsiteStatus(cfg: BackupConfig): {
+  state: 'not_configured' | 'missing_credentials' | 'ready';
+  configured: boolean; credentialsConfigured: boolean;
+  endpoint: string; bucket: string; region: string; prefix: string;
+  detail: string;
+} {
+  const credentialsConfigured = !!s3Credentials();
+  const base = { credentialsConfigured, endpoint: cfg.s3.endpoint,
+    bucket: cfg.s3.bucket, region: cfg.s3.region, prefix: cfg.s3.prefix };
+  if (!cfg.s3.enabled || !cfg.s3.endpoint || !cfg.s3.bucket)
+    return { ...base, state: 'not_configured', configured: false,
+      detail: 'No S3-compatible offsite target is configured; backups are ' +
+        'local-only. Configure an endpoint + bucket (or apply the LightNas ' +
+        'preset) and set BACKUP_S3_ACCESS_KEY / BACKUP_S3_SECRET_KEY.' };
+  if (!credentialsConfigured)
+    return { ...base, state: 'missing_credentials', configured: true,
+      detail: 'S3 target is configured but BACKUP_S3_ACCESS_KEY / ' +
+        'BACKUP_S3_SECRET_KEY are not set in the server environment; ' +
+        'offsite uploads will fail until they are.' };
+  return { ...base, state: 'ready', configured: true,
+    detail: `Offsite target ready: ${cfg.s3.endpoint}/${cfg.s3.bucket}/${cfg.s3.prefix}` };
+}
+
 function s3Credentials(): { accessKey: string; secretKey: string } | null {
   const accessKey = process.env.BACKUP_S3_ACCESS_KEY || '';
   const secretKey = process.env.BACKUP_S3_SECRET_KEY || '';
@@ -174,7 +234,9 @@ async function s3Request(
   const creds = s3Credentials();
   if (!creds) throw new Error('BACKUP_S3_ACCESS_KEY / BACKUP_S3_SECRET_KEY are not set.');
   const endpoint = cfg.endpoint.replace(/\/$/, '');
-  const url = new URL(`${endpoint}/${cfg.bucket}/${key.split('/').map(encodeURIComponent).join('/')}`);
+  const seg = (v: string) => encodeURIComponent(v)
+    .replace(/[!\'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const url = new URL(`${endpoint}/${seg(cfg.bucket)}/${key.split('/').map(seg).join('/')}`);
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
   const dateStamp = amzDate.slice(0, 8);
@@ -200,6 +262,9 @@ async function s3Request(
         `SignedHeaders=${signedHeaders}, Signature=${signature}`,
     },
     body: body ? new Uint8Array(body) : undefined,
+    // A hung endpoint must not wedge the scheduler/in-flight guard forever.
+    signal: AbortSignal.timeout(
+      Math.max(5_000, Number(process.env.BACKUP_S3_TIMEOUT_MS) || 300_000)),
   }, 512_000_000);
   return { status: res.status, body: Buffer.from(await res.arrayBuffer()) };
 }
@@ -438,14 +503,34 @@ async function runBackupInner(createdBy: string,
       throw new Error('Backup read-back hash mismatch after write.');
     record.targets.push('local');
 
-    if (cfg.s3.enabled) {
-      const res = await s3Request(cfg.s3, 'PUT', `${cfg.s3.prefix}${fileName}`, encrypted);
-      if (res.status < 200 || res.status >= 300) {
-        throw new Error(`S3 upload failed with HTTP ${res.status}: ${res.body.toString('utf8').slice(0, 300)}`);
-      }
-      record.targets.push('s3');
-    }
     record.status = 'complete';
+    if (cfg.s3.enabled) {
+      // Encrypted upload, then read the object back and hash-verify it:
+      // a 200 from PUT alone does not prove the remote copy is intact.
+      // Upload failure does not invalidate the verified local backup --
+      // it is recorded honestly as offsite 'failed' (phase 17C).
+      const key = `${cfg.s3.prefix}${fileName}`;
+      try {
+        const res = await s3Request(cfg.s3, 'PUT', key, encrypted);
+        if (res.status < 200 || res.status >= 300)
+          throw new Error(`S3 upload failed with HTTP ${res.status}: ${res.body.toString('utf8').slice(0, 300)}`);
+        const back = await s3Request(cfg.s3, 'GET', key);
+        if (back.status !== 200)
+          throw new Error(`S3 read-back verification failed with HTTP ${back.status}.`);
+        if (sha256Hex(back.body) !== record.sha256)
+          throw new Error('S3 read-back hash mismatch: remote copy does not match the local backup.');
+        record.targets.push('s3');
+        record.offsite = { status: 'verified', at: nowIso(), key,
+          detail: `Uploaded to ${cfg.s3.endpoint}/${cfg.s3.bucket}/${key} and read back; SHA-256 verified.` };
+      } catch (e) {
+        record.offsite = { status: 'failed', at: nowIso(), key,
+          detail: e instanceof Error ? e.message : String(e) };
+        record.error = `Offsite upload failed: ${record.offsite.detail}`;
+      }
+    } else {
+      record.offsite = { status: 'not_configured', at: nowIso(), key: '',
+        detail: 'No offsite target configured; this backup is local-only.' };
+    }
   } catch (e) {
     record.error = e instanceof Error ? e.message : String(e);
   }
@@ -453,7 +538,7 @@ async function runBackupInner(createdBy: string,
     ensureState(s);
     s.backups.push(record);
     s.lastRunAt = record.createdAt;
-    s.lastError = record.status === 'failed' ? record.error : '';
+    s.lastError = record.error || '';
   });
   if (record.status === 'complete') {
     await pruneRetention();
@@ -461,7 +546,10 @@ async function runBackupInner(createdBy: string,
     // not when it is needed. Drill failure is recorded on the record
     // and in drill history; the backup file itself remains.
     if (opts.autoDrill !== false && cfg.drillEnabled && cfg.autoDrillOnBackup) {
-      const drill = await drillBackupRecord(record, 'auto-after-backup').catch((e) => null);
+      // Drill the remote copy when one was just verified, so the copy
+      // that survives losing this server is the one proven restorable.
+      const drill = await drillBackupRecord(record, 'auto-after-backup',
+        record.targets.includes('s3') ? 'remote' : 'local').catch((e) => null);
       if (drill) { record.lastDrill = drill; record.restoreTest =
         { at: drill.at, ok: drill.ok, detail: drill.detail }; }
     }
@@ -470,7 +558,8 @@ async function runBackupInner(createdBy: string,
 }
 
 /** Retention tiers: keep newest N daily + one per week/month beyond that. */
-async function pruneRetention(): Promise<{ pruned: string[] }> {
+async function pruneRetention(): Promise<{ pruned: string[];
+  kept: Array<{ fileName: string; error: string }> }> {
   const state = await store.load();
   const { keepDaily, keepWeekly, keepMonthly } = state.config.retention;
   const complete = state.backups.filter((b) => b.status === 'complete')
@@ -493,26 +582,72 @@ async function pruneRetention(): Promise<{ pruned: string[] }> {
     else if (!seenMonths.has(monthKey) && seenMonths.size < keepMonthly) { seenMonths.add(monthKey); keep.add(b.id); }
   });
   const pruned: string[] = [];
+  const prunedIds = new Set<string>();
+  const kept: Array<{ fileName: string; error: string }> = [];
   for (const b of complete) {
     if (keep.has(b.id)) continue;
-    pruned.push(b.fileName);
-    try { fs.unlinkSync(path.join(state.config.localDir, b.fileName)); } catch { /* already gone */ }
-    if (b.targets.includes('s3') && state.config.s3.enabled) {
-      await s3Request(state.config.s3, 'DELETE', `${state.config.s3.prefix}${b.fileName}`).catch(() => null);
+    // Remote first: if the offsite object cannot be deleted (target
+    // deconfigured, credentials gone, endpoint error), keep the record
+    // and the local file and say so -- silently dropping the record
+    // would orphan the remote object forever (phase 17C).
+    if (b.targets.includes('s3')) {
+      const off = offsiteStatus(state.config);
+      let error = '';
+      if (off.state !== 'ready') {
+        error = `retention kept ${b.fileName}: it has an offsite copy but the ` +
+          `S3 target is ${off.state}, so the remote object cannot be deleted.`;
+      } else {
+        try {
+          const res = await s3Request(state.config.s3, 'DELETE',
+            `${state.config.s3.prefix}${b.fileName}`);
+          if (![200, 204, 404].includes(res.status))
+            error = `retention kept ${b.fileName}: S3 DELETE returned HTTP ${res.status}.`;
+        } catch (e) {
+          error = `retention kept ${b.fileName}: S3 DELETE failed (${e instanceof Error ? e.message : String(e)}).`;
+        }
+      }
+      if (error) { kept.push({ fileName: b.fileName, error }); continue; }
     }
+    try { fs.unlinkSync(path.join(state.config.localDir, b.fileName)); } catch { /* already gone */ }
+    pruned.push(b.fileName);
+    prunedIds.add(b.id);
   }
-  if (pruned.length) {
-    await store.mutate((s) => {
-      s.backups = s.backups.filter((b) => b.status !== 'complete' || keep.has(b.id));
-    });
-  }
-  return { pruned };
+  await store.mutate((s) => {
+    ensureState(s);
+    if (prunedIds.size)
+      s.backups = s.backups.filter((b) => !prunedIds.has(b.id));
+    for (const k of kept) {
+      const r = s.backups.find((b) => b.fileName === k.fileName);
+      if (r) r.pruneError = k.error;
+    }
+    s.retentionStatus = { lastPruneAt: nowIso(), lastPruned: pruned,
+      lastPruneError: kept.map((k) => k.error).join(' ') };
+    if (kept.length) s.lastError = kept.map((k) => k.error).join(' ');
+  });
+  return { pruned, kept };
 }
 
-async function readBackupFile(record: BackupRecord): Promise<Buffer> {
-  const state = await store.load();
+async function readBackupFile(record: BackupRecord,
+  source: 'auto' | 'local' | 'remote' = 'auto'): Promise<Buffer> {
+  const state = ensureState(await store.load());
   const localPath = path.join(state.config.localDir, record.fileName);
+  if (source === 'remote') {
+    // Forced remote read (remote restore drill): the local file must
+    // not mask a corrupt/missing offsite object.
+    if (!record.targets.includes('s3'))
+      throw new Error('This backup has no offsite (S3) copy to drill.');
+    const off = offsiteStatus(state.config);
+    if (off.state !== 'ready')
+      throw new Error(`Cannot fetch the remote copy: S3 target is ${off.state}. ${off.detail}`);
+    const res = await s3Request(state.config.s3, 'GET',
+      `${state.config.s3.prefix}${record.fileName}`);
+    if (res.status !== 200)
+      throw new Error(`Remote copy fetch failed: S3 GET returned HTTP ${res.status}.`);
+    return res.body;
+  }
   if (fs.existsSync(localPath)) return fs.readFileSync(localPath);
+  if (source === 'local')
+    throw new Error('Local backup file not found.');
   if (record.targets.includes('s3') && state.config.s3.enabled) {
     const res = await s3Request(state.config.s3, 'GET', `${state.config.s3.prefix}${record.fileName}`);
     if (res.status === 200) return res.body;
@@ -522,12 +657,23 @@ async function readBackupFile(record: BackupRecord): Promise<Buffer> {
 }
 
 /** Full restore drill for one stored backup; records history. */
-async function drillBackupRecord(record: BackupRecord, trigger: string): Promise<DrillReport> {
+async function drillBackupRecord(record: BackupRecord, trigger: string,
+  source: 'auto' | 'local' | 'remote' = 'auto'): Promise<DrillReport> {
   const started = Date.now();
   const state = ensureState(await store.load());
+  // 'auto' proves the strongest copy available: the remote object when
+  // one exists and the target is usable, otherwise the local file with
+  // an explicit warning that the remote copy was not drilled.
+  let resolved: 'local' | 'remote' = source === 'auto' ? 'local' : source;
+  let remoteWarning = '';
+  if (source === 'auto' && record.targets.includes('s3')) {
+    if (offsiteStatus(state.config).state === 'ready') resolved = 'remote';
+    else remoteWarning = 'remote copy NOT drilled: S3 target is ' +
+      `${offsiteStatus(state.config).state}; local copy drilled instead`;
+  }
   let report: DrillReport;
   try {
-    const file = await readBackupFile(record);
+    const file = await readBackupFile(record, resolved);
     if (sha256Hex(file) !== record.sha256)
       throw new Error('Encrypted file hash does not match the recorded SHA-256.');
     const { key } = resolveKey(state.config.localDir);
@@ -541,9 +687,12 @@ async function drillBackupRecord(record: BackupRecord, trigger: string): Promise
         detail: 'Row counts inside the backup differ from counts recorded at backup time.' });
       drill.detail = 'Restore drill FAILED: recorded counts do not match payload.';
     }
-    report = { ...drill, at: nowIso(), durationMs: Date.now() - started };
+    if (remoteWarning) drill.warnings.push(remoteWarning);
+    report = { ...drill, source: resolved, at: nowIso(),
+      durationMs: Date.now() - started };
   } catch (e) {
     report = { at: nowIso(), ok: false, mode: 'validation-only',
+      source: resolved,
       detail: e instanceof Error ? e.message : String(e),
       checks: [{ name: 'read-decrypt', ok: false,
         detail: e instanceof Error ? e.message : String(e) }],
@@ -559,7 +708,7 @@ async function drillBackupRecord(record: BackupRecord, trigger: string): Promise
     s.lastDrillAt = report.at;
     s.drillHistory.unshift({ backupId: record.id, fileName: record.fileName,
       at: report.at, ok: report.ok, mode: report.mode,
-      detail: report.detail, trigger });
+      detail: report.detail, trigger, source: report.source });
     if (s.drillHistory.length > 50) s.drillHistory.length = 50;
   });
   return report;
@@ -582,7 +731,9 @@ function startScheduler(): void {
         if (Date.now() - last >= state.config.intervalHours * 3600_000)
           await runBackup('scheduler');
       }
-      if (state.config.drillEnabled) {
+      const fresh = ensureState(await store.load());
+      if (fresh.config.drillEnabled) {
+        const state = fresh;
         const complete = state.backups.filter((b) => b.status === 'complete');
         const latest = complete[complete.length - 1];
         const lastDrill = state.lastDrillAt ? Date.parse(state.lastDrillAt) : 0;
@@ -625,12 +776,30 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
         latestOk: state.drillHistory[0]?.ok ?? null,
       },
       s3CredentialsConfigured: !!s3Credentials(),
+      offsite: offsiteStatus(state.config),
+      retention: state.retentionStatus,
+      schedule: {
+        enabled: state.config.enabled,
+        intervalHours: state.config.intervalHours,
+        lastRunAt: state.lastRunAt,
+        // Enabled with no prior run is due on the next scheduler tick,
+        // not "not scheduled" (phase 17C).
+        nextScheduledAt: !state.config.enabled ? null
+          : state.lastRunAt
+            ? new Date(new Date(state.lastRunAt).getTime() +
+                state.config.intervalHours * 3600_000).toISOString()
+            : nowIso(),
+        dueNow: state.config.enabled && (!state.lastRunAt ||
+          Date.now() - Date.parse(state.lastRunAt) >=
+            state.config.intervalHours * 3600_000),
+      },
       lastRunAt: state.lastRunAt, lastError: state.lastError,
       backupCount: complete.length,
       latest: complete[complete.length - 1] || null,
-      nextScheduledAt: state.config.enabled && state.lastRunAt
-        ? new Date(new Date(state.lastRunAt).getTime() + state.config.intervalHours * 3600_000).toISOString()
-        : null,
+      nextScheduledAt: !state.config.enabled ? null
+        : state.lastRunAt
+          ? new Date(new Date(state.lastRunAt).getTime() + state.config.intervalHours * 3600_000).toISOString()
+          : nowIso(),
       // Health summary for the console: every figure is counted from the
       // stored backup records, never estimated.
       health: (() => {
@@ -650,6 +819,15 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
             ? { at: latestTest.restoreTest!.at, ok: latestTest.restoreTest!.ok,
                 fileName: latestTest.fileName } : null,
           offsiteCount: complete.filter((b) => b.targets.includes('s3')).length,
+          offsiteVerifiedCount: complete.filter(
+            (b) => b.offsite?.status === 'verified').length,
+          offsiteFailedCount: complete.filter(
+            (b) => b.offsite?.status === 'failed').length,
+          latestRemoteDrill: (() => {
+            const h = state.drillHistory.find((d) => d.source === 'remote');
+            return h ? { at: h.at, ok: h.ok, fileName: h.fileName,
+              detail: h.detail } : null;
+          })(),
         };
       })(),
     });
@@ -659,14 +837,9 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
     if (req.body?.s3?.enabled === true) {
       const endpoint = cleanStr(req.body.s3.endpoint, 500);
       const bucket = cleanStr(req.body.s3.bucket, 200);
-      let endpointOk = false;
-      try {
-        const u = new URL(endpoint);
-        endpointOk = u.protocol === 'https:' ||
-          (u.protocol === 'http:' && ['localhost', '127.0.0.1', '::1'].includes(u.hostname));
-      } catch { endpointOk = false; }
-      if (!endpointOk) {
-        res.status(400).json({ error: 'S3 endpoint must be an https URL (http only for loopback).' });
+      const v = validateS3Endpoint(endpoint);
+      if (!v.ok) {
+        res.status(400).json({ error: v.error });
         return;
       }
       if (!bucket) {
@@ -687,7 +860,9 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
           c.drillIntervalHours = Math.min(Math.max(v, 0.001), 24 * 365);
       }
       if (req.body?.intervalHours !== undefined) {
-        c.intervalHours = Math.min(Math.max(Number(req.body.intervalHours) || 24, 1), 24 * 30);
+        // Fractional hours allowed (sub-hour schedules for small
+        // consoles / verification); the console UI still offers >= 1h.
+        c.intervalHours = Math.min(Math.max(Number(req.body.intervalHours) || 24, 0.001), 24 * 30);
       }
       if (req.body?.localDir !== undefined && cleanStr(req.body.localDir, 500)) {
         c.localDir = cleanStr(req.body.localDir, 500);
@@ -702,15 +877,23 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
         };
       }
       if (req.body?.retention && typeof req.body.retention === 'object') {
+        // 0 is a real value for weekly/monthly (tier disabled); the old
+        // `Number(x) || default` parsing silently re-enabled them.
+        const tier = (v: any, dflt: number, min: number, max: number) => {
+          const n = Number(v);
+          return Math.min(Math.max(Number.isFinite(n) ? n : dflt, min), max);
+        };
         c.retention = {
-          keepDaily: Math.min(Math.max(Number(req.body.retention.keepDaily) || 7, 1), 365),
-          keepWeekly: Math.min(Math.max(Number(req.body.retention.keepWeekly) || 4, 0), 104),
-          keepMonthly: Math.min(Math.max(Number(req.body.retention.keepMonthly) || 6, 0), 120),
+          keepDaily: tier(req.body.retention.keepDaily, 7, 1, 365),
+          keepWeekly: tier(req.body.retention.keepWeekly, 4, 0, 104),
+          keepMonthly: tier(req.body.retention.keepMonthly, 6, 0, 120),
         };
       }
       return c;
     });
-    res.json({ config, s3CredentialsConfigured: !!s3Credentials() });
+    const offsite = offsiteStatus(config);
+    res.json({ config, s3CredentialsConfigured: !!s3Credentials(), offsite,
+      warning: offsite.state === 'missing_credentials' ? offsite.detail : null });
   }));
 
   app.post('/api/backup/run', gate, requireAdmin, asyncRoute(async (req, res) => {
@@ -792,10 +975,15 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
     const state = ensureState(await store.load());
     const record = state.backups.find((b) => b.id === req.params.id);
     if (!record) { res.status(404).json({ error: 'Backup not found.' }); return; }
-    const drill = await drillBackupRecord(record, `manual:${actorOf(req)}`);
+    const source = req.body?.source === undefined ? 'auto' : req.body.source;
+    if (!['auto', 'local', 'remote'].includes(source)) {
+      res.status(400).json({ error: 'source must be "auto", "local" or "remote".' });
+      return;
+    }
+    const drill = await drillBackupRecord(record, `manual:${actorOf(req)}`, source);
     res.json({ backupId: record.id, fileName: record.fileName,
       testedAt: drill.at, ok: drill.ok, detail: drill.detail,
-      counts: drill.counts, drill });
+      source: drill.source, counts: drill.counts, drill });
   }));
 
   // Real restore: replaces database contents. Admin + explicit confirmation.
@@ -883,15 +1071,45 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
   }));
 
   app.delete('/api/backup/backups/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
-    const state = await store.load();
+    const state = ensureState(await store.load());
     const record = state.backups.find((b) => b.id === req.params.id);
     if (!record) { res.status(404).json({ error: 'Backup not found.' }); return; }
-    try { fs.unlinkSync(path.join(state.config.localDir, record.fileName)); } catch { /* gone */ }
-    if (record.targets.includes('s3') && state.config.s3.enabled) {
-      await s3Request(state.config.s3, 'DELETE', `${state.config.s3.prefix}${record.fileName}`).catch(() => null);
+    const force = req.query?.force === 'true' || req.body?.force === true;
+    let remoteDeleted = false;
+    if (record.targets.includes('s3')) {
+      const off = offsiteStatus(state.config);
+      if (off.state !== 'ready' && !force) {
+        res.status(409).json({ error: 'This backup has an offsite copy but the ' +
+          `S3 target is ${off.state}, so the remote object cannot be deleted. ` +
+          'Fix the target, or resend with ?force=true to delete the local ' +
+          'copy and record only (the remote object will be orphaned).',
+          offsite: off });
+        return;
+      }
+      if (off.state === 'ready') {
+        try {
+          const del = await s3Request(state.config.s3, 'DELETE',
+            `${state.config.s3.prefix}${record.fileName}`);
+          if (![200, 204, 404].includes(del.status)) {
+            if (!force) {
+              res.status(502).json({ error: `S3 DELETE returned HTTP ${del.status}; ` +
+                'backup kept. Resend with ?force=true to delete local-only.' });
+              return;
+            }
+          } else remoteDeleted = true;
+        } catch (e) {
+          if (!force) {
+            res.status(502).json({ error: `S3 DELETE failed (${e instanceof Error ? e.message : String(e)}); ` +
+              'backup kept. Resend with ?force=true to delete local-only.' });
+            return;
+          }
+        }
+      }
     }
+    try { fs.unlinkSync(path.join(state.config.localDir, record.fileName)); } catch { /* gone */ }
     await store.mutate((s) => { s.backups = s.backups.filter((b) => b.id !== record.id); });
-    res.json({ success: true, deleted: record.fileName });
+    res.json({ success: true, deleted: record.fileName, remoteDeleted,
+      remoteOrphaned: record.targets.includes('s3') && !remoteDeleted });
   }));
 }
 
@@ -902,7 +1120,12 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
 
 export async function applyBackupS3Preset(preset: {
   endpoint: string; bucket: string; region?: string; prefix?: string;
-}): Promise<{ config: BackupConfig; credentialsConfigured: boolean }> {
+}): Promise<{ config: BackupConfig; credentialsConfigured: boolean;
+  offsite: ReturnType<typeof offsiteStatus> }> {
+  const v = validateS3Endpoint(preset.endpoint);
+  if (!v.ok) throw Object.assign(new Error(v.error), { status: 400 });
+  if (!preset.bucket)
+    throw Object.assign(new Error('S3 bucket is required.'), { status: 400 });
   const config = await store.mutate((s) => {
     s.config.s3 = {
       enabled: true,
@@ -913,7 +1136,8 @@ export async function applyBackupS3Preset(preset: {
     };
     return s.config;
   });
-  return { config, credentialsConfigured: !!s3Credentials() };
+  return { config, credentialsConfigured: !!s3Credentials(),
+    offsite: offsiteStatus(config) };
 }
 
 export async function testBackupS3Connection(): Promise<{
@@ -952,11 +1176,22 @@ export async function testBackupS3Connection(): Promise<{
           put.body.toString('utf8').slice(0, 300),
       };
     }
+    const back = await s3Request(cfg, 'GET', probeKey).catch(() => null);
+    if (!back || back.status !== 200 ||
+        back.body.toString('utf8') !== 'eyeofhorus lightnas connection test\n') {
+      await s3Request(cfg, 'DELETE', probeKey).catch(() => null);
+      return {
+        ok: false, status: 'verify_failed', httpStatus: back?.status,
+        detail: 'Probe object was written but could not be read back ' +
+          'intact; backups to this target would not be verifiable.',
+      };
+    }
     const del = await s3Request(cfg, 'DELETE', probeKey).catch(() => null);
     return {
       ok: true, status: 'healthy', httpStatus: put.status,
       detail: `Probe object written to ${cfg.endpoint}/${cfg.bucket}/${probeKey} ` +
-        `(HTTP ${put.status}) and ${del && del.status < 300 ? 'deleted' : 'delete not confirmed'}. ` +
+        `(HTTP ${put.status}), read back intact, and ` +
+        `${del && del.status < 300 ? 'deleted' : 'delete not confirmed'}. ` +
         'Tier 3 backups can use this target.',
     };
   } catch (e: any) {

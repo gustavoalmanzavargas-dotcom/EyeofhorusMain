@@ -1179,13 +1179,20 @@ export function registerCyveraxNovaIntegrations(
         region: cleanStr(req.body?.region, 100) || 'us-east-1',
         prefix: cleanStr(req.body?.prefix, 200) || 'eyeofhorus/',
       };
-      const applied = await applyBackupS3Preset(preset);
+      let applied;
+      try {
+        applied = await applyBackupS3Preset(preset);
+      } catch (e: any) {
+        res.status(e?.status || 400).json({ error: e?.message || 'Preset refused.' });
+        return;
+      }
       const record = { ...preset, appliedAt: nowIso(), appliedBy: actorOf(req),
         target: 'lightnas-s3', credentialsConfigured: applied.credentialsConfigured };
       await store.mutate((s) => { s.lightnasBackupPreset = record; });
       res.json({
         ok: true, preset: record, backupConfig: applied.config,
         credentialsConfigured: applied.credentialsConfigured,
+        offsite: applied.offsite,
         note: applied.credentialsConfigured
           ? 'Tier 3 backup now targets this LightNas S3 endpoint. Run ' +
             'POST /api/integrations/lightnas/backup-test, then POST /api/backup/run.'

@@ -160,7 +160,7 @@ function isPrivateIp(ip: string): boolean {
     v.startsWith('ff') || v.startsWith('::ffff:127.') || v.startsWith('::ffff:10.') ||
     v.startsWith('::ffff:192.168.') || v.startsWith('::ffff:169.254.');
 }
-function privateOutboundAllowed(hostname: string): boolean {
+export function privateOutboundAllowed(hostname: string): boolean {
   if (/^(1|true|yes)$/i.test(process.env.ALLOW_PRIVATE_OUTBOUND || '')) return true;
   const allow = (process.env.OUTBOUND_ALLOW_HOSTS || '')
     .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
