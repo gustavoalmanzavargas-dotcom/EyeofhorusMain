@@ -59,7 +59,8 @@
     "test:phase18": "node scripts/phase18-native-scan-e2e.mjs",
     "test:phase19": "node scripts/phase19-native-hash-restart-e2e.mjs",
     "bench:native-scan": "node scripts/native-scan-bench.mjs",
-    "test:phase20": "node scripts/phase20-persisted-auth-state-e2e.mjs"
+    "test:phase20": "node scripts/phase20-persisted-auth-state-e2e.mjs",
+    "test:phase21": "node scripts/phase21-persisted-login-lockout-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

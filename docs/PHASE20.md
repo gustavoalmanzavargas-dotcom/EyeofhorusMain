@@ -73,3 +73,18 @@ logins lock the IP, correct login 429 before and after a restart; SAML
 status flag; raw state/exchange code/session token absent from the
 database file bytes. Plus the existing OIDC, SAML, phase-17, phase-19,
 first-run-setup, and security-regression suites.
+
+## Phase 21 follow-on (merged after v0.22.0, ships next release)
+
+The remaining in-memory auth buckets now persist the same way: the
+per-IP+email login pair lockout (`p21.lockout.login-pair`, 5 failures /
+15 min, cleared on success) and the first-run setup attempt limit
+(`p21.lockout.setup`, 10 attempts / 15 min per IP), via
+`getPersistedBucket`/`hitPersistedBucket`/`clearPersistedBucket` in
+`server/ephemeralStore.ts`. In-memory mirrors remain as fallback.
+Verified by `scripts/phase21-persisted-login-lockout-e2e.mjs`: success
+clears the pair bucket, 5 failures lock the pair, the lockout and the
+setup limit both survive a restart, and a different email pair from the
+same IP is not locked. The general request rate buckets and the
+blocklist-feed poll buckets stay in-process (high-churn polling;
+documented replica trade-off).
