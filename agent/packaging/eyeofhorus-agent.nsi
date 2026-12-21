@@ -13,7 +13,7 @@ Unicode True
 !insertmacro GetParameters
 !insertmacro GetOptions
 !ifndef VERSION
-  !define VERSION "0.24.1"
+  !define VERSION "0.25.0"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "."

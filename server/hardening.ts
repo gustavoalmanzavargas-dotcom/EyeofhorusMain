@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import type { Server } from 'http';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { closeDb, getDb } from './db/index';
-import { getEphemeral, mutateEphemeral } from './ephemeralStore';
+import { getEphemeral, hitPersistedBucket, mutateEphemeral } from './ephemeralStore';
 
 // ---------------------------------------------------------------------------
 // Production hardening: security headers, request size limits, rate
@@ -17,10 +17,14 @@ import { getEphemeral, mutateEphemeral } from './ephemeralStore';
 // this app targets. Phase 20: the failure-based brute-force lockouts
 // (login + enrollment) persist their buckets in the database, so a
 // restart or second replica does not hand an attacker a fresh guessing
-// budget; the general per-IP/per-credential request buckets stay
-// in-process (high-churn, and per-process limits multiplying by replica
-// count is the documented trade-off -- move those to the reverse proxy
-// for multi-replica deployments).
+// budget. Phase 24: the tight credential/session/command buckets
+// (auth, sso, command) persist the same way -- they are low-volume, so
+// a database write per hit is cheap, and a restart no longer resets
+// them either. Only the general per-IP/per-credential API buckets stay
+// in-process (high-churn: persisting every API request would serialize
+// all traffic through one app_state row; per-process limits multiplying
+// by replica count is the documented trade-off -- move those to the
+// reverse proxy for multi-replica deployments).
 // ---------------------------------------------------------------------------
 
 export function isProduction(): boolean {
@@ -220,7 +224,7 @@ function requestLogger(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-// --- Rate limiting (in-process fixed window) ---------------------------------
+// --- Rate limiting (fixed window; tight buckets persisted, phase 24) --------
 //
 // Phase 14: limits are per-IP AND per-credential (a hash fingerprint of
 // the presented bearer/API/agent token -- never the raw token), with
@@ -231,8 +235,10 @@ function requestLogger(req: Request, res: Response, next: NextFunction): void {
 // Eyeofhorus has no SSH/remote-terminal surface; the equivalent session
 // surfaces (login, MFA, change-password, SSO/LDAP login, agent unlock
 // verify, operator command dispatch, live-query execute) get the tight
-// buckets below. In-process only: multi-replica deployments must also
-// limit at the reverse proxy (see header note).
+// buckets below. Phase 24 persists the tight auth/sso/command buckets
+// (and ldap.ts persists its per-IP+username attempts); only the
+// general API buckets remain in-process, so multi-replica deployments
+// must also limit those at the reverse proxy (see header note).
 
 type AuditHook = (req: Request, action: string, detail: string) => void;
 let rateLimitAuditHook: AuditHook | null = null;
@@ -262,9 +268,18 @@ interface RateLimitOptions {
   skip?: (req: Request) => boolean;
   /** Bucket key; default per-IP. */
   keyFn?: (req: Request) => string | null;
+  /**
+   * Phase 24: persist the bucket in app_state (store
+   * `p24.rate.<scope>`, SHA-256-hashed key, AES-256-GCM value via
+   * ephemeralStore) so a restart or second replica does not reset it.
+   * Only for low-volume tight buckets; the in-memory bucket remains
+   * the mirror/fallback if the database is briefly unavailable and
+   * the effective count is the max of both.
+   */
+  persist?: boolean;
 }
 
-function rateLimit({ windowMs, max, scope, skip, keyFn }: RateLimitOptions) {
+function rateLimit({ windowMs, max, scope, skip, keyFn, persist }: RateLimitOptions) {
   const buckets = new Map<string, { count: number; resetAt: number }>();
   const sweep = setInterval(() => {
     const now = Date.now();
@@ -272,7 +287,7 @@ function rateLimit({ windowMs, max, scope, skip, keyFn }: RateLimitOptions) {
   }, windowMs);
   sweep.unref?.();
 
-  return (req: Request, res: Response, next: NextFunction): void => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     if (skip?.(req)) return next();
     const key = keyFn ? keyFn(req) : (req.ip || req.socket.remoteAddress || 'unknown');
     if (!key) return next();
@@ -283,6 +298,22 @@ function rateLimit({ windowMs, max, scope, skip, keyFn }: RateLimitOptions) {
       buckets.set(key, bucket);
     }
     bucket.count += 1;
+    if (persist) {
+      // Write through before deciding: after a restart the mirror
+      // starts at 1 but the persisted count carries the earned
+      // budget. Count merges by max so concurrent replicas cannot
+      // under-count each other away (ephemeralStore). A database
+      // failure falls back to the mirror -- the handlers behind
+      // these buckets need the database anyway.
+      try {
+        const persisted = await hitPersistedBucket(
+          `p24.rate.${scope}`, key, windowMs, bucket.count, 5000);
+        if (persisted.count > bucket.count) bucket.count = persisted.count;
+        // The persisted window is authoritative (it may have started
+        // before this process did).
+        bucket.resetAt = persisted.resetAt;
+      } catch { /* mirror keeps counting; see header note */ }
+    }
     if (bucket.count > max) {
       const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
       res.setHeader('Retry-After', String(retryAfter));
@@ -412,13 +443,13 @@ export function installHardening(app: Express): void {
   app.use(
     ['/api/auth/login', '/api/auth/register', '/api/auth/setup',
      '/api/auth/mfa', '/api/auth/change-password', '/api/auth/ldap/login'],
-    rateLimit({ windowMs, max: intEnv('RATE_LIMIT_AUTH_MAX', 30), scope: 'auth' })
+    rateLimit({ windowMs, max: intEnv('RATE_LIMIT_AUTH_MAX', 30), scope: 'auth', persist: true })
   );
   // SSO flow endpoints (status/start/callback/exchange, ACS) are
   // multi-request by design; a looser bucket still bounds abuse.
   app.use(
     ['/api/auth/oidc', '/api/auth/saml'],
-    rateLimit({ windowMs, max: intEnv('RATE_LIMIT_SSO_MAX', 300), scope: 'sso' })
+    rateLimit({ windowMs, max: intEnv('RATE_LIMIT_SSO_MAX', 300), scope: 'sso', persist: true })
   );
   // Brute-force lockouts (failures only): credential guessing on login
   // and enrollment/installer/MDM-enroll credential guessing.
@@ -436,7 +467,7 @@ export function installHardening(app: Express): void {
   // Eyeofhorus; these are the remote-action equivalents): command
   // dispatch, live-query execution, agent unlock verification.
   const commandLimiter = rateLimit({
-    windowMs, max: intEnv('RATE_LIMIT_COMMAND_MAX', 120), scope: 'command',
+    windowMs, max: intEnv('RATE_LIMIT_COMMAND_MAX', 120), scope: 'command', persist: true,
     keyFn: (req) => {
       const fp = credentialFingerprint(req);
       return fp ? `tok:${fp}` : `ip:${req.ip || 'unknown'}`;
@@ -451,7 +482,10 @@ export function installHardening(app: Express): void {
   });
   // General API: per-IP bucket plus per-credential bucket, so one
   // abusive token cannot hide behind a shared NAT IP budget and one IP
-  // cannot rotate tokens past the IP budget.
+  // cannot rotate tokens past the IP budget. Deliberately NOT
+  // persisted (phase 24): every API request would serialize through
+  // one app_state row. These bound volume, not credential guessing --
+  // the guessing surfaces above all persist.
   const apiSkip = (req: Request) =>
     (req.method === 'GET' && (req.path === '/health' || req.path === '/ready')) ||
     AGENT_MACHINE_TRAFFIC.test(req.path);

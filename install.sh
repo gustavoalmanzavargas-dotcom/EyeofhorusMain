@@ -23,7 +23,7 @@
 # serve plain HTTP instead.
 #
 # Environment overrides:
-#   EYEOFHORUS_VERSION   Pin a release version, e.g. 0.24.1 (default: latest)
+#   EYEOFHORUS_VERSION   Pin a release version, e.g. 0.25.0 (default: latest)
 #   EYEOFHORUS_PREFIX    Install directory (default: system install as
 #                        root, ~/eyeofhorus as a regular user)
 #   EYEOFHORUS_PORT      Web UI port (default: 3000)
