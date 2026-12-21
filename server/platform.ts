@@ -477,7 +477,7 @@ async function localSummary(ctx: PlatformContext): Promise<any> {
     { getAgents: ctx.getAgents, getMdmDeviceCount: mdmDeviceCount } as SuitesContext, null);
   const license = await getLicense();
   return {
-    version: process.env.npm_package_version || '0.19.0',
+    version: process.env.npm_package_version || '0.20.0',
     // Phase 16C: lets the master detect duplicate/stale summaries and a
     // different instance answering behind a registered child's URL.
     summaryId: uid('sum'),
@@ -650,7 +650,7 @@ const cefExtEsc = (s: any) => String(s ?? '').replace(/\\/g, '\\\\')
   .replace(/=/g, '\\=').replace(/\r?\n/g, ' ');
 export function auditToCef(entry: any): string {
   const sev = /delete|revoke|reset|void|suspend/i.test(String(entry.action || '')) ? 7 : 3;
-  return `CEF:0|Cyverax|Eyeofhorus|0.19.0|${cefEsc(entry.action || 'audit')}|` +
+  return `CEF:0|Cyverax|Eyeofhorus|0.20.0|${cefEsc(entry.action || 'audit')}|` +
     `${cefEsc(entry.action || 'audit')}|${sev}|` +
     `rt=${Date.parse(entry.timestamp || '') || Date.now()} ` +
     `suser=${cefExtEsc(entry.actor || '')} src=${cefExtEsc(entry.ip || '')} ` +

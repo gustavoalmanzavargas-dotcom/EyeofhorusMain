@@ -527,6 +527,13 @@ const BUNDLE_FILES: Record<string, string> = {
   'yara/eyeofhorus.yar': path.join('yara', 'eyeofhorus.yar'),
   'packaging/eyeofhorus-tray.ps1': path.join('packaging', 'eyeofhorus-tray.ps1'),
   'packaging/eyeofhorus-tray.sh': path.join('packaging', 'eyeofhorus-tray.sh'),
+  // Phase 18 native scan sidecar per endpoint platform. Optional
+  // accelerator: deploy scripts treat a 404 as JS-scanner fallback.
+  'native/linux-x64/horus-scan': path.join('native', 'linux-x64', 'horus-scan'),
+  'native/linux-arm64/horus-scan': path.join('native', 'linux-arm64', 'horus-scan'),
+  'native/windows-x64/horus-scan.exe': path.join('native', 'windows-x64', 'horus-scan.exe'),
+  'native/macos-arm64/horus-scan': path.join('native', 'macos-arm64', 'horus-scan'),
+  'native/macos-x64/horus-scan': path.join('native', 'macos-x64', 'horus-scan'),
 };
 function installerSh(): string {
   return `#!/usr/bin/env bash
@@ -606,6 +613,26 @@ echo "[+] Downloading agent daemon from $SERVER_URL"
 curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/eyeofhorus-agent.mjs" -o "$INSTALL_DIR/eyeofhorus-agent.mjs"
 curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/yara/eyeofhorus.yar" -o "$INSTALL_DIR/yara/eyeofhorus.yar" || true
 chmod 755 "$INSTALL_DIR/eyeofhorus-agent.mjs"
+# Native scan sidecar (phase 18, Rust): parallel hash/feature/deep scan.
+# Optional -- if the console bundle has no binary for this platform the
+# agent uses the identical JS scanner.
+case "$OS_NAME/$(uname -m)" in
+  Linux/x86_64) NATIVE_PLAT="linux-x64" ;;
+  Linux/aarch64|Linux/arm64) NATIVE_PLAT="linux-arm64" ;;
+  Darwin/arm64) NATIVE_PLAT="macos-arm64" ;;
+  Darwin/x86_64) NATIVE_PLAT="macos-x64" ;;
+  *) NATIVE_PLAT="" ;;
+esac
+if [ -n "$NATIVE_PLAT" ]; then
+  mkdir -p "$INSTALL_DIR/native"
+  if curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/native/$NATIVE_PLAT/horus-scan" -o "$INSTALL_DIR/native/horus-scan"; then
+    chmod 755 "$INSTALL_DIR/native/horus-scan"
+    echo "[+] Native scan sidecar installed ($NATIVE_PLAT)"
+  else
+    rm -f "$INSTALL_DIR/native/horus-scan"
+    echo "[!] No native scan sidecar for $NATIVE_PLAT in console bundle; agent will use the JS scanner"
+  fi
+fi
 # macOS tray/status notifier (user-session LaunchAgent; status only,
 # cannot stop/uninstall the agent). Linux uses the loopback status page.
 if [ "$OS_NAME" = "Darwin" ]; then
@@ -763,6 +790,12 @@ if (-not (Test-Path $node)) { throw "Node.js runtime unavailable; install Node.j
 Write-Host "[+] Downloading agent daemon from $Server"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/eyeofhorus-agent.mjs" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-agent.mjs"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/yara/eyeofhorus.yar" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\yara\\eyeofhorus.yar"
+# Native scan sidecar (phase 18, Rust): optional accelerator, JS fallback.
+try {
+    New-Item -ItemType Directory -Force -Path "$installDir\\native" | Out-Null
+    Invoke-WebRequest -Uri "$Server/api/agent-bundle/native/windows-x64/horus-scan.exe" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\native\\horus-scan.exe"
+    Write-Host "[+] Native scan sidecar installed (windows-x64)"
+} catch { Write-Warning "No native scan sidecar in console bundle; agent will use the JS scanner." }
 # Tray icon (user session, status only; cannot stop/uninstall the agent):
 # download it and register it under HKLM Run so it starts at every logon.
 try {
@@ -1227,8 +1260,15 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const mapped = BUNDLE_FILES[rel];
     const dir = agentBundleDir();
     if (!mapped || !dir) return res.status(404).json({ error: 'agent bundle file not found' });
+    const file = path.join(dir, mapped);
+    if (!fs.existsSync(file)) return res.status(404).json({ error: 'agent bundle file not found' });
+    if (rel.startsWith('native/')) {
+      // Binary sidecar: serve bytes, never utf8-mangled text.
+      res.setHeader('Content-Type', 'application/octet-stream');
+      return res.send(fs.readFileSync(file));
+    }
     res.setHeader('Content-Type', rel.endsWith('.mjs') ? 'text/javascript' : 'text/plain');
-    return res.send(fs.readFileSync(path.join(dir, mapped), 'utf8'));
+    return res.send(fs.readFileSync(file, 'utf8'));
   });
 
   app.get('/api/agents/:id/commands', (req: any, res: any) => {

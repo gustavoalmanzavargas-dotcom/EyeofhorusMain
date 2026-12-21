@@ -18,6 +18,11 @@ if [ "$(id -u)" = "0" ]; then INSTALL_DIR=/opt/eyeofhorus-agent; CONFIG_DIR=/etc
 else INSTALL_DIR="$HOME/.local/share/eyeofhorus-agent"; CONFIG_DIR="$HOME/.config/eyeofhorus-agent"; fi
 mkdir -p "$INSTALL_DIR/yara" "$CONFIG_DIR/state"
 cp eyeofhorus-agent.mjs "$INSTALL_DIR/"; cp yara/eyeofhorus.yar "$INSTALL_DIR/yara/"
+# Native scan sidecar (phase 18; optional accelerator, JS fallback).
+if [ -f native/horus-scan ]; then
+  mkdir -p "$INSTALL_DIR/native"; cp native/horus-scan "$INSTALL_DIR/native/"; chmod 755 "$INSTALL_DIR/native/horus-scan"
+fi
+if [ -f INTEGRITY.json ]; then cp INTEGRITY.json "$INSTALL_DIR/"; fi
 # Install the bundled runtime next to the daemon (service uses it directly).
 if [ -d "./runtime" ]; then
   rm -rf "$INSTALL_DIR/runtime"

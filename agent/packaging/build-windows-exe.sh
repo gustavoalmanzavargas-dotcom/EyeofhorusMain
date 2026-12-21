@@ -7,15 +7,18 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 . agent/packaging/node-runtime.sh
+# shellcheck disable=SC1091
+. agent/packaging/native-runtime.sh
 command -v makensis >/dev/null 2>&1 || {
   echo "makensis not found. Install NSIS first (e.g. sudo apt install nsis)." >&2
   exit 1
 }
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.19.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.20.0)"
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 STAGE="$(mktemp -d "$OUT/.stage.XXXXXX")"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/yara"
 cp agent/eyeofhorus-agent.mjs "$STAGE/"
+stage_native "windows-x64" "$STAGE"
 VERSION="$VERSION" node scripts/protect-bundle.mjs agent "$STAGE"
 cp agent/packaging/eyeofhorus-tray.ps1 "$STAGE/"
 cp agent/yara/eyeofhorus.yar "$STAGE/yara/"

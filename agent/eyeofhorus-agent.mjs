@@ -46,6 +46,13 @@
 //     events with autorun/root-executable inspection, process-memory
 //     anomaly checks (deleted exe/memfd/RWX), PID-reuse-safe verified
 //     kill-tree, and a mutual self-protection watchdog;
+//   - native scan sidecar (phase 18): when native/horus-scan[.exe] sits
+//     beside the daemon (Rust, source in native/horus-scan), the hash
+//     walk, neural feature extraction, and deep string scan run in that
+//     parallel sidecar process; outputs are golden-tested identical to
+//     the JS implementation, which remains the automatic fallback when
+//     the binary is missing, wrong-arch, fails its INTEGRITY.json hash,
+//     or errors (EOH_NATIVE_SCAN=off forces JS; =/path overrides);
 //   - local status UI on http://127.0.0.1:<statusPort> (protection state,
 //     signature freshness, last scan, scan-now). Windows ships a tray
 //     (NotifyIcon) script + Start Menu shortcut, macOS a status app +
@@ -922,21 +929,163 @@ function neuralFileFeatures(file) {
   } catch { return null; }
 }
 
+// ---------------------------------------------------------------------------
+// Native scan sidecar (phase 18, Rust: native/horus-scan). Optional
+// accelerator for the three scan hot paths -- parallel walk+SHA-256,
+// neural feature extraction, deep string rules. It is a separate
+// process (never FFI), its parsed output is identical to the JS
+// implementation (golden tests: scripts/phase18-native-scan-e2e.mjs),
+// and ANY problem (missing, wrong arch, integrity-hash mismatch,
+// non-zero exit, malformed output, timeout) silently falls back to JS.
+// EOH_NATIVE_SCAN=off disables it; EOH_NATIVE_SCAN=/path overrides the
+// binary location (used by tests). The scan result records which engine
+// actually ran in `nativeScan` -- never claimed when it did not run.
+// ---------------------------------------------------------------------------
+let nativeScanCache; // undefined = unprobed, null = unavailable, {bin,version}
+function nativeScanBin() {
+  if (nativeScanCache !== undefined) return nativeScanCache;
+  nativeScanCache = null;
+  try {
+    const override = process.env.EOH_NATIVE_SCAN || '';
+    if (override === 'off') return null;
+    const binName = IS_WIN ? 'horus-scan.exe' : 'horus-scan';
+    const bin = override || path.join(path.dirname(SELF), 'native', binName);
+    if (!fs.existsSync(bin)) return null;
+    // Integrity: when the bundle manifest lists the sidecar, its bytes
+    // must match before we execute it (tampered sidecar = JS fallback).
+    try {
+      const manifest = readJson(path.join(path.dirname(SELF), 'INTEGRITY.json'), null);
+      const expected = manifest?.files?.[`native/${binName}`];
+      if (expected) {
+        const actual = crypto.createHash('sha256').update(fs.readFileSync(bin)).digest('hex');
+        if (actual !== expected) {
+          console.error('[eyeofhorus-agent] native sidecar integrity mismatch; using JS scanner');
+          return null;
+        }
+      }
+    } catch { /* manifest unreadable: probe below still gates execution */ }
+    const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    if (probe.status !== 0) return null;
+    const info = JSON.parse(String(probe.stdout || '').trim());
+    if (info?.name !== 'horus-scan' || info?.protocol !== 1) return null;
+    nativeScanCache = { bin, version: String(info.version || '') };
+  } catch { nativeScanCache = null; }
+  return nativeScanCache;
+}
+function runNative(args, { input = null, timeout = 30 * 60 * 1000 } = {}) {
+  const native = nativeScanBin();
+  if (!native) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(native.bin, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch { resolve(null); return; }
+    const chunks = [];
+    let total = 0, settled = false;
+    const done = (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} done(null); }, timeout);
+    child.stdout.on('data', (d) => {
+      total += d.length;
+      if (total > 512 * 1024 * 1024) { try { child.kill('SIGKILL'); } catch {} done(null); return; }
+      chunks.push(d);
+    });
+    child.stderr.on('data', () => {});
+    child.on('error', () => done(null));
+    child.on('close', (code) => done(code === 0 ? Buffer.concat(chunks).toString('utf8') : null));
+    if (input) child.stdin.end(input); else child.stdin.end();
+  });
+}
+function parseNativeLines(text) {
+  if (text === null) return null;
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try { out.push(JSON.parse(line)); } catch { return null; }
+  }
+  return out;
+}
+// Parallel walk + hash. Returns {files, hashes:Map, truncated} or null.
+async function nativeHashScan(cfg, roots, maxFiles, timeout) {
+  const vault = path.join(cfg.stateDir, 'quarantine-vault');
+  const out = parseNativeLines(await runNative(
+    ['scan', '--max-files', String(maxFiles),
+     '--skip-prefix', vault, '--skip-prefix', sigDir(cfg), '--', ...roots.map(String)],
+    { timeout }));
+  if (!out || !out.length) return null;
+  const trailer = out[out.length - 1];
+  if (trailer?.done !== true || typeof trailer.filesScanned !== 'number') return null;
+  const rows = out.slice(0, -1);
+  if (rows.length !== trailer.filesScanned) return null;
+  const files = [], hashes = new Map();
+  for (const r of rows) {
+    if (typeof r?.path !== 'string' || !/^[0-9a-f]{64}$/.test(r?.sha256 || '')) return null;
+    files.push(r.path);
+    hashes.set(r.path, r.sha256);
+  }
+  return { files, hashes, truncated: !!trailer.truncated };
+}
+// Batch neural features. Returns Map path -> {sha256, features|null} or null.
+async function nativeFeatures(fileList) {
+  if (!fileList.length) return new Map();
+  const out = parseNativeLines(await runNative(['features'],
+    { input: fileList.join('\0') + '\0', timeout: 10 * 60 * 1000 }));
+  if (!out || out.length !== fileList.length) return null;
+  const map = new Map();
+  for (const r of out) {
+    if (typeof r?.path !== 'string') return null;
+    if (r.features !== null &&
+        (!Array.isArray(r.features) || r.features.length !== 24 ||
+         r.features.some((x) => typeof x !== 'number' || !Number.isFinite(x)))) return null;
+    map.set(r.path, { sha256: String(r.sha256 || ''), features: r.features });
+  }
+  return map;
+}
+// Deep string scan core (YARA still runs in JS afterwards). Null = fallback.
+async function nativeDeepScan(abs, cap) {
+  const out = parseNativeLines(await runNative(['deep', '--cap', String(cap), '--', abs],
+    { timeout: 120000 }));
+  if (!out || out.length !== 1) return null;
+  const r = out[0];
+  if (r?.path !== abs || !Array.isArray(r.findings) || typeof r.magic !== 'string' ||
+      typeof r.entropy !== 'number' || typeof r.size !== 'number') return null;
+  return r;
+}
+
 async function scanPaths(cfg, roots, opts = {}) {
   const startedAt = new Date().toISOString();
   const maxFiles = Number(opts.maxFiles || 200000);
-  const { files, truncated } = await walkFiles(roots, cfg, maxFiles);
   const detections = [];
   const enginesUsed = [];
   const errors = [];
+  // Phase 18: parallel native walk+hash when the sidecar is present and
+  // healthy; identical JS walk + sequential hashing otherwise.
+  const native = await nativeHashScan(cfg, roots, maxFiles,
+    Number(opts.timeoutMs || 30 * 60 * 1000)).catch(() => null);
+  const nativeScan = native
+    ? { used: true, engine: 'rust-sidecar', version: nativeScanBin()?.version || '' }
+    : { used: false, engine: 'js' };
+  let files, truncated;
+  const knownHashes = new Map();
+  if (native) {
+    ({ files, truncated } = native);
+    for (const [p, sha] of native.hashes) knownHashes.set(p, sha);
+    enginesUsed.push('native-rust');
+  } else {
+    ({ files, truncated } = await walkFiles(roots, cfg, maxFiles));
+  }
+  // Deterministic order regardless of engine/walk order: detection
+  // order and the known-good stride sample are engine-independent.
+  files.sort();
 
   // Hash IOC + built-in EICAR signature.
   const hashDb = readJson(path.join(sigDir(cfg), 'hash-iocs.json'), { hashes: {} });
   const iocHashes = hashDb.hashes || {};
   enginesUsed.push('hash-ioc');
   for (const file of files) {
-    let sha;
-    try { sha = await hashFile(file); } catch { continue; }
+    let sha = knownHashes.get(file);
+    if (!sha) {
+      try { sha = await hashFile(file); knownHashes.set(file, sha); } catch { continue; }
+    }
     if (sha === EICAR_SHA256) {
       detections.push({ path: file, sha256: sha, signature: 'EICAR-Test-File', engine: 'built-in', severity: 'high' });
     } else if (iocHashes[sha]) {
@@ -995,30 +1144,57 @@ async function scanPaths(cfg, roots, opts = {}) {
     }
   }
 
-  for (const d of detections) {
-    const features = neuralFileFeatures(d.path);
-    if (features) d.features = features;
-  }
   // Known-good training sample: deterministic stride over clean files,
   // capped at 20, features + hash + basename only (no content, no paths).
   const detectedPaths = new Set(detections.map((d) => d.path));
   const clean = files.filter((f) => !detectedPaths.has(f));
-  const knownGoodSamples = [];
+  const knownGoodCandidates = [];
   const stride = Math.max(1, Math.floor(clean.length / 20));
-  for (let i = 0; i < clean.length && knownGoodSamples.length < 20; i += stride) {
+  for (let i = 0; i < clean.length; i += stride) {
     try {
       if (fs.statSync(clean[i]).size > 2 * 1024 * 1024) continue;
-      const features = neuralFileFeatures(clean[i]);
-      if (!features) continue;
-      knownGoodSamples.push({ sha256: await hashFile(clean[i]),
-        name: path.basename(clean[i]), features });
+      knownGoodCandidates.push(clean[i]);
     } catch { /* vanished mid-scan */ }
+  }
+  // Feature extraction for detections + known-good candidates: one
+  // parallel native batches when available, JS per file otherwise,
+  // walking the same stride order until 20 samples are collected --
+  // identical selection to the sequential version.
+  const featureCache = new Map();
+  const loadFeatures = async (targets) => {
+    const missing = targets.filter((f) => !featureCache.has(f));
+    if (!missing.length) return;
+    const batch = await nativeFeatures(missing).catch(() => null);
+    for (const f of missing) {
+      const hit = batch?.get(f);
+      featureCache.set(f, hit ? hit : { sha256: '', features: neuralFileFeatures(f) });
+    }
+  };
+  await loadFeatures([...new Set(detections.map((d) => d.path))]);
+  for (const d of detections) {
+    const features = featureCache.get(d.path)?.features;
+    if (features) d.features = features;
+  }
+  const knownGoodSamples = [];
+  for (let at = 0; at < knownGoodCandidates.length && knownGoodSamples.length < 20; at += 40) {
+    const chunk = knownGoodCandidates.slice(at, at + 40);
+    await loadFeatures(chunk);
+    for (const file of chunk) {
+      if (knownGoodSamples.length >= 20) break;
+      try {
+        const hit = featureCache.get(file);
+        if (!hit?.features) continue;
+        const sha256 = knownHashes.get(file) || hit.sha256 || await hashFile(file);
+        knownGoodSamples.push({ sha256, name: path.basename(file), features: hit.features });
+      } catch { /* vanished mid-scan */ }
+    }
   }
 
   const result = {
     startedAt, finishedAt: new Date().toISOString(), roots,
     filesScanned: files.length, truncated, enginesUsed, errors,
     detections, knownGoodSamples, signatures: signatureStatus(cfg),
+    nativeScan,
   };
   writeJson(stateFile(cfg, 'last-scan.json'), result);
   return result;
@@ -3808,6 +3984,54 @@ async function deepScanFile(cfg, file, opts = {}) {
   const st = fs.statSync(abs); // throws honestly when missing
   if (!st.isFile()) throw new Error(`not a file: ${abs}`);
   const cap = Math.min(Number(opts.maxBytes || 8 * 1024 * 1024), 16 * 1024 * 1024);
+  // Phase 18: native deep-scan core when available (identical findings);
+  // YARA below still runs in JS either way.
+  const nativeDeep = opts.native === false ? null
+    : await nativeDeepScan(abs, cap).catch(() => null);
+  if (nativeDeep) {
+    const findings = nativeDeep.findings.map((f) => ({ id: f.id, label: f.label, severity: f.severity }));
+    const ext = path.extname(abs).toLowerCase();
+    const docExt = ['.txt', '.pdf', '.doc', '.docx', '.jpg', '.png', '.log', '.md'].includes(ext);
+    if ((nativeDeep.magic === 'PE' || nativeDeep.magic === 'ELF') && docExt)
+      findings.push({ id: 'extension-mismatch', severity: 7,
+        label: `${nativeDeep.magic} executable content with document extension ${ext}` });
+    if (nativeDeep.entropy > 7.8 && st.size > 65536 &&
+        (nativeDeep.magic === 'PE' || nativeDeep.magic === 'ELF'))
+      findings.push({ id: 'packed-executable', severity: 5,
+        label: `high-entropy ${nativeDeep.magic} (entropy ${nativeDeep.entropy}; packed/encrypted sections possible)` });
+    let yaraMatches = [];
+    const yaraBin = opts.yara === false || st.size > 32 * 1024 * 1024 ? '' : which('yara');
+    if (yaraBin) {
+      const ruleFiles = [];
+      const bundled = path.join(path.dirname(SELF), 'yara', 'eyeofhorus.yar');
+      if (fs.existsSync(bundled)) ruleFiles.push(bundled);
+      try {
+        for (const f of fs.readdirSync(path.join(sigDir(cfg), 'yara')))
+          if (f.endsWith('.yar')) ruleFiles.push(path.join(sigDir(cfg), 'yara', f));
+      } catch { /* none downloaded */ }
+      if (ruleFiles.length) {
+        const r = await run(yaraBin, [...ruleFiles, abs], { timeout: 60000 });
+        yaraMatches = r.stdout.split('\n').map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
+        for (const m of yaraMatches)
+          findings.push({ id: `yara:${m}`, severity: 8, label: `YARA rule match: ${m}` });
+      }
+    }
+    const score = findings.length
+      ? Math.min(10, Math.max(...findings.map((f) => f.severity)) + Math.min(2, findings.length - 1))
+      : 0;
+    return {
+      path: abs, size: st.size, scannedBytes: nativeDeep.scannedBytes,
+      truncated: nativeDeep.truncated,
+      sha256: nativeDeep.sha256,
+      sha256Skipped: st.size > 64 * 1024 * 1024 ? 'file over 64MB; hash skipped to bound agent load' : null,
+      magic: nativeDeep.magic, entropy: nativeDeep.entropy, findings, yaraMatches,
+      yaraAvailable: !!yaraBin, score, engine: 'native-rust',
+      verdict: score >= 8 ? 'malicious-indicators' : score >= 5 ? 'suspicious' : 'no-indicators',
+      limits: 'String/heuristic scan of the first ' + cap + ' bytes plus YARA when installed; ' +
+        'not a substitute for ClamAV signatures or sandbox detonation. Content is never shipped.',
+      scannedAt: new Date().toISOString(),
+    };
+  }
   const fd = fs.openSync(abs, 'r');
   let buf;
   try {
@@ -3860,7 +4084,7 @@ async function deepScanFile(cfg, file, opts = {}) {
     sha256: st.size <= 64 * 1024 * 1024 ? await hashFile(abs) : '',
     sha256Skipped: st.size > 64 * 1024 * 1024 ? 'file over 64MB; hash skipped to bound agent load' : null,
     magic, entropy, findings, yaraMatches,
-    yaraAvailable: !!yaraBin, score,
+    yaraAvailable: !!yaraBin, score, engine: 'js',
     verdict: score >= 8 ? 'malicious-indicators' : score >= 5 ? 'suspicious' : 'no-indicators',
     limits: 'String/heuristic scan of the first ' + cap + ' bytes plus YARA when installed; ' +
       'not a substitute for ClamAV signatures or sandbox detonation. Content is never shipped.',
@@ -5534,3 +5758,7 @@ async function main() {
 if (process.argv[1] && path.resolve(process.argv[1]) === SELF) {
   main().catch((e) => { console.error(`eyeofhorus-agent: ${e.message}`); process.exit(1); });
 }
+
+// Exported for the phase-18 golden/benchmark harnesses so they compare
+// the native sidecar against the real JS implementations, not copies.
+export const __test = { neuralFileFeatures, hashFile, walkFiles, deepScanFile, scanPaths, nativeScanBin };

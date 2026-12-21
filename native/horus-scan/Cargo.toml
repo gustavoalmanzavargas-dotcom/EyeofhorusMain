@@ -1,0 +1,21 @@
+[package]
+name = "horus-scan"
+version = "0.20.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Eyeofhorus agent native scan sidecar (parallel hash walk, neural file features, deep string scan)"
+
+# Two dependencies: sha2 (RustCrypto; SHA-NI / ARMv8 crypto extensions
+# when the CPU offers them, software otherwise) and memchr
+# (BurntSushi; SIMD substring search for the 49 feature needles).
+# Everything else is std.
+[dependencies]
+sha2 = "0.10"
+memchr = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

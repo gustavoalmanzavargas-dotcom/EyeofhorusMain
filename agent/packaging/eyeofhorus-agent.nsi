@@ -13,7 +13,7 @@ Unicode True
 !insertmacro GetParameters
 !insertmacro GetOptions
 !ifndef VERSION
-  !define VERSION "0.19.0"
+  !define VERSION "0.20.0"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "."
@@ -38,6 +38,9 @@ Section "Agent"
   File "${STAGE_DIR}\INTEGRITY.json"
   SetOutPath "$INSTDIR\yara"
   File "${STAGE_DIR}\yara\eyeofhorus.yar"
+  ; Native scan sidecar (phase 18; optional accelerator, JS fallback).
+  SetOutPath "$INSTDIR\native"
+  File /nonfatal "${STAGE_DIR}\native\horus-scan.exe"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   SetOutPath "$INSTDIR\runtime\node"
   File "${STAGE_DIR}\runtime\node\node.exe"
