@@ -41,6 +41,7 @@ import {
 } from './siem/scaleDepth';
 import { listIocs, iocConfidence } from './threatFeed';
 import { createInstanceId } from './security';
+import { hitPersistedBucket } from './ephemeralStore';
 
 export interface BlocklistFeedToken {
   id: string;
@@ -140,11 +141,18 @@ export function blocklistSigningKeyInfo() {
 }
 
 // ---------------------------------------------------------------------------
-// Rate limiting (in-process fixed window, same model as hardening.ts;
-// per-process limits multiply by replica count behind a load balancer)
+// Rate limiting (fixed window, same model as hardening.ts). The
+// per-token/per-IP poll buckets are in-process (high-churn polling;
+// per-process limits multiply by replica count behind a load balancer).
+// Phase 22: the auth-failure bucket additionally persists in app_state
+// via ephemeralStore (store p22.lockout.feed-authfail, SHA-256-hashed
+// IP key, encrypted value), read/written on every failed attempt, so a
+// restart or second replica does not reset an earned guessing limit.
+// The in-memory bucket remains the mirror/fallback if the database is
+// briefly unavailable; the effective count is the max of both.
 // ---------------------------------------------------------------------------
 const buckets = new Map<string, { count: number; resetAt: number }>();
-function hitBucket(key: string, max: number): { limited: boolean; remaining: number; resetSeconds: number } {
+function hitBucket(key: string, max: number): { limited: boolean; remaining: number; resetSeconds: number; count: number } {
   const now = Date.now();
   let b = buckets.get(key);
   if (!b || b.resetAt <= now) { b = { count: 0, resetAt: now + 60_000 }; buckets.set(key, b); }
@@ -156,6 +164,7 @@ function hitBucket(key: string, max: number): { limited: boolean; remaining: num
     limited: b.count > max,
     remaining: Math.max(0, max - b.count),
     resetSeconds: Math.max(1, Math.ceil((b.resetAt - now) / 1000)),
+    count: b.count,
   };
 }
 const intEnv = (name: string, fallback: number) => {
@@ -335,28 +344,42 @@ export function registerBlocklistFeedRoutes(app: any, ctx: BlocklistFeedCtx): vo
       String(req.get('x-feed-token') || ''),
       String(req.query?.token || ''),
     ].filter(Boolean);
-    const failAuth = (reason: string) => {
+    const failAuth = async (reason: string) => {
       const failLimit = intEnv('BLOCKLIST_FEED_AUTH_FAILURE_LIMIT_PER_MIN', 30);
       const hit = hitBucket(`feed-authfail:${ip}`, failLimit);
+      // Phase 22: write through to the persisted bucket and let the
+      // persisted count decide too -- after a restart the in-memory
+      // mirror starts at zero but the earned limit must not.
+      let limited = hit.limited;
+      let resetSeconds = hit.resetSeconds;
+      try {
+        const persisted = await hitPersistedBucket(
+          'p22.lockout.feed-authfail', ip, 60_000, hit.count, 5000);
+        if (persisted.count > failLimit) {
+          limited = true;
+          resetSeconds = Math.max(1,
+            Math.ceil((persisted.resetAt - Date.now()) / 1000));
+        }
+      } catch { /* mirror keeps counting; see rate-limit note above */ }
       req.instanceId = 'default';
       ctx.audit(req, 'perimeter.blocklist.feed.auth-failed', `ip=${ip} reason=${reason}`);
       ctx.scheduleSaveState();
-      if (hit.limited) {
-        res.setHeader('Retry-After', String(hit.resetSeconds));
+      if (limited) {
+        res.setHeader('Retry-After', String(resetSeconds));
         return res.status(429).json({ error: 'Too many failed feed authentication attempts. Try again later.' });
       }
       res.setHeader('WWW-Authenticate', 'Bearer');
       return res.status(401).json({ error: 'Unauthorized: valid blocklist feed token required' });
     };
     if (!presented.length || new Set(presented).size !== 1)
-      return failAuth(presented.length ? 'conflicting-tokens' : 'missing-token');
+      return await failAuth(presented.length ? 'conflicting-tokens' : 'missing-token');
     const hash = crypto.createHash('sha256').update(presented[0]).digest('hex');
     const token = state.tokens.find((t) =>
       t.tokenHash.length === hash.length &&
       crypto.timingSafeEqual(Buffer.from(t.tokenHash), Buffer.from(hash)));
-    if (!token) return failAuth('unknown-token');
-    if (token.revokedAt) return failAuth('revoked-token');
-    if (token.expiresAt && Date.parse(token.expiresAt) <= Date.now()) return failAuth('expired-token');
+    if (!token) return await failAuth('unknown-token');
+    if (token.revokedAt) return await failAuth('revoked-token');
+    if (token.expiresAt && Date.parse(token.expiresAt) <= Date.now()) return await failAuth('expired-token');
 
     req.auth = { feedToken: true, feedTokenId: token.id, feedTokenName: token.name, role: 'feed-token' };
     req.instanceId = token.instanceId;

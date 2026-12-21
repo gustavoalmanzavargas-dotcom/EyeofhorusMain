@@ -58,7 +58,7 @@ seed lines from an older installer are removed from the config.
 Silent install needs no credentials:
 
 ```powershell
-.\eyeofhorus-0.22.0-windows-x64-setup.exe /S
+.\eyeofhorus-0.23.0-windows-x64-setup.exe /S
 ```
 
 After a silent first install, open <http://localhost:3000> and complete
