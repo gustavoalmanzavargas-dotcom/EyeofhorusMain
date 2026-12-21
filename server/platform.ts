@@ -7,6 +7,7 @@ import { computeUsage, getLicense } from './suites';
 import { mdmDeviceCount } from './mdm';
 import { getComplianceState } from './compliance';
 import { getDbConfig } from './db/index';
+import { getStateValue, setStateValue } from './db/stateStore';
 import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
@@ -276,7 +277,35 @@ export function federationSignature(secretOrHash: string, childId: string,
   return crypto.createHmac('sha256', key)
     .update(`${childId}.${timestamp}.${nonce}.GET./api/federation/summary`).digest('hex');
 }
-const seenNonces = new Map<string, number>();
+// Phase 19: federation nonce replay cache persisted in app_state
+// (loaded fresh per request, so a restart inside the 300s timestamp
+// window -- or a second replica -- still rejects a replayed signed
+// summary request; previously per-process memory). Entries expire
+// after 10 minutes (2x the accepted timestamp skew) and are pruned on
+// every use. Check-and-record is serialized in process; replicas
+// racing the same nonce could both pass, which only re-serves the
+// same read-only summary. A database failure fails closed (503):
+// replay protection that cannot be checked is not claimed.
+const FEDERATION_NONCES_KEY = 'p19.federationNonces';
+const FEDERATION_NONCES_CAP = 5000;
+let federationNonceQueue: Promise<unknown> = Promise.resolve();
+function consumeFederationNonce(nonceKey: string): Promise<boolean> {
+  const run = async (): Promise<boolean> => {
+    const now = Date.now();
+    const stored = await getStateValue<any>(FEDERATION_NONCES_KEY);
+    const entries: Array<[string, number]> = (Array.isArray(stored) ? stored : [])
+      .filter((e: any) => Array.isArray(e) && typeof e[0] === 'string' &&
+        typeof e[1] === 'number' && now - e[1] <= 600000);
+    if (entries.some(([k]) => k === nonceKey)) return false;
+    entries.push([nonceKey, now]);
+    await setStateValue(FEDERATION_NONCES_KEY,
+      entries.slice(-FEDERATION_NONCES_CAP));
+    return true;
+  };
+  const p = federationNonceQueue.catch(() => undefined).then(run);
+  federationNonceQueue = p;
+  return p;
+}
 
 const envInt = (name: string, fallback: number, min: number, max: number) => {
   const n = Number(process.env[name]);
@@ -477,7 +506,7 @@ async function localSummary(ctx: PlatformContext): Promise<any> {
     { getAgents: ctx.getAgents, getMdmDeviceCount: mdmDeviceCount } as SuitesContext, null);
   const license = await getLicense();
   return {
-    version: process.env.npm_package_version || '0.20.0',
+    version: process.env.npm_package_version || '0.21.0',
     // Phase 16C: lets the master detect duplicate/stale summaries and a
     // different instance answering behind a registered child's URL.
     summaryId: uid('sum'),
@@ -650,7 +679,7 @@ const cefExtEsc = (s: any) => String(s ?? '').replace(/\\/g, '\\\\')
   .replace(/=/g, '\\=').replace(/\r?\n/g, ' ');
 export function auditToCef(entry: any): string {
   const sev = /delete|revoke|reset|void|suspend/i.test(String(entry.action || '')) ? 7 : 3;
-  return `CEF:0|Cyverax|Eyeofhorus|0.20.0|${cefEsc(entry.action || 'audit')}|` +
+  return `CEF:0|Cyverax|Eyeofhorus|0.21.0|${cefEsc(entry.action || 'audit')}|` +
     `${cefEsc(entry.action || 'audit')}|${sev}|` +
     `rt=${Date.parse(entry.timestamp || '') || Date.now()} ` +
     `suser=${cefExtEsc(entry.actor || '')} src=${cefExtEsc(entry.ip || '')} ` +
@@ -1132,19 +1161,23 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     if (!secretHash) {
       res.status(401).json({ error: 'Unknown federation child identity on this instance.' }); return;
     }
-    if (!timestamp || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 || !nonce) {
+    if (!timestamp || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 ||
+        !nonce || nonce.length > 200) {
       res.status(401).json({ error: 'Stale or missing federation timestamp/nonce.' }); return;
     }
     const expected = federationSignature(secretHash, childId, timestamp, nonce, true);
     if (!timingSafeEqualStr(expected, signature)) {
       res.status(401).json({ error: 'Federation signature verification failed.' }); return;
     }
-    const nonceKey = `${childId}:${nonce}`;
-    if (seenNonces.has(nonceKey)) {
+    let nonceFresh: boolean;
+    try {
+      nonceFresh = await consumeFederationNonce(`${childId}:${nonce}`);
+    } catch {
+      res.status(503).json({ error: 'Federation replay check unavailable (database); request refused.' }); return;
+    }
+    if (!nonceFresh) {
       res.status(401).json({ error: 'Federation nonce replay rejected.' }); return;
     }
-    seenNonces.set(nonceKey, Date.now());
-    for (const [k, at] of seenNonces) if (Date.now() - at > 600000) seenNonces.delete(k);
     res.json({ childId, summary: await localSummary(ctx) });
   }));
 
