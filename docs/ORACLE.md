@@ -71,12 +71,13 @@ report `gemini.used: false`.
   10–20 per section, citations at 200 — caps are stated in output.
 - History is capped at 1,000 summaries per instance (oldest pruned);
   the correlation cluster registry at 2,000 per instance.
-- Delivery destinations are the deployment-global alerting channels
-  (one webhook/SMTP/Slack/Teams/PagerDuty/Jira config for the
-  deployment); summary
-  content is always scoped to the schedule's instance. In a
-  multi-tenant deployment, schedule delivery only to destinations
-  appropriate for that tenant's content.
+- Delivery destinations resolve per tenant (phase 17B): a schedule's
+  instance may override webhook/SMTP/Slack/Teams/PagerDuty/Jira
+  destinations field-by-field over the deployment-global alerting
+  config (`GET|PUT|DELETE /api/alerting/delivery-config/:instanceId`,
+  admin-only; see `docs/PHASE17.md`). Summary content is always
+  scoped to the schedule's instance, and delivery now goes to that
+  tenant's destinations when configured.
 
 ## Persisted history (Phase 8B)
 

@@ -30,6 +30,7 @@ import {
   extractFileFeatures, extractEventFeatures, entityVectors,
   EICAR_SHA256, EICAR_MD5, type FileFeatures,
 } from './features';
+import { resolveDeliveryConfig } from '../deliveryConfig';
 
 export interface NeuralContext {
   getAlerts(): any[];
@@ -78,8 +79,10 @@ export function parseDispositionLabel(input: unknown): 0 | 1 | null {
 export const bootstrapMinRealPerClass = () =>
   Math.max(1, Number(process.env.NEURAL_BOOTSTRAP_MIN_REAL_PER_CLASS) || 100);
 export type BootstrapMode = 'auto' | 'off' | 'on';
-export const escalationWebhookUrl = () =>
-  process.env.NEURAL_ESCALATION_WEBHOOK_URL || ctx?.getSystemConfig()?.webhookUrl || '';
+export const escalationWebhookUrl = (instanceId?: string) =>
+  process.env.NEURAL_ESCALATION_WEBHOOK_URL ||
+  (ctx ? resolveDeliveryConfig(ctx.getSystemConfig(), ctx.getIntegrations(),
+    instanceId).systemConfig?.webhookUrl : '') || '';
 
 interface ModelCard {
   id: string; kind: 'malware' | 'triage' | 'anomaly';
@@ -1253,7 +1256,7 @@ export async function escalate(alert: any, decision: TriageDecision, extraContex
   if (ctx) {
     deliveries = await ctx.dispatchAlert(payload, ctx.getSystemConfig(), ctx.getIntegrations())
       .catch((e: any) => [{ channel: 'dispatch', ok: false, configured: true, error: String(e?.message || e) }]);
-    const url = escalationWebhookUrl();
+    const url = escalationWebhookUrl(alert.instanceId);
     const alreadyWebhook = deliveries.some((d) => d.channel === 'webhook');
     if (url && !alreadyWebhook) {
       deliveries.push(await ctx.sendWebhook(url, payload)

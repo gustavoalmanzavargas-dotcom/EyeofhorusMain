@@ -79,6 +79,10 @@ import {
 } from './server/securityExceptions';
 import { registerOidc } from './server/oidc';
 import { registerSaml } from './server/saml';
+import {
+  resolveDeliveryConfig, tenantDeliveryOverride, maskDeliveryOverride,
+  maskDeliveryByInstance, sanitizeDeliveryOverrideUpdate,
+} from './server/deliveryConfig';
 import { registerLdap } from './server/ldap';
 import {
   validateConditions, canonicalCondition, eventMatchesFilter,
@@ -251,7 +255,8 @@ function mergeIntegrations(current: any, update: any): any {
 }
 
 function sanitizeSystemConfig(config: any): any {
-  return { ...config, webhookUrl: maskSecret(config?.webhookUrl) };
+  return { ...config, webhookUrl: maskSecret(config?.webhookUrl),
+    deliveryByInstance: maskDeliveryByInstance(config?.deliveryByInstance) };
 }
 
 // Lazy initialize Gemini API client
@@ -1260,7 +1265,8 @@ function nextOracleRunAt(sch: any, fromMs = Date.now()): string | null {
 }
 const oracleScheduleView = (sch: any) => ({
   ...sch,
-  deliveryChannels: summaryChannelStatus(systemConfig, integrationsConfig),
+  deliveryChannels: summaryChannelStatus(
+    systemConfig, integrationsConfig, sch.instanceId),
 });
 
 async function generateScheduledOracleSummary(sch: any, trigger: string, createdBy = '') {
@@ -1973,10 +1979,12 @@ async function executePlaybook(pb: any, context: {
           execution.results.push({ type: action.type, ok: true, alertId: target.id });
         }
       } else if (action.type === 'webhook') {
-        const url = action.url || systemConfig.webhookUrl;
+        const url = action.url || resolveDeliveryConfig(
+          systemConfig, integrationsConfig, instanceId).systemConfig.webhookUrl;
         const delivery = await sendWebhook(url || '', { id: pb.id, level: Number(action.level) || 10,
           rule: pb.name, description: action.message || 'SOAR playbook executed',
-          agentName: alert?.agentName || '', technique: alert?.technique || '' } as any);
+          agentName: alert?.agentName || '', technique: alert?.technique || '',
+          instanceId } as any);
         execution.results.push({ type: action.type, ok: delivery.ok, delivery });
       } else if (action.type === 'pagerduty' || action.type === 'jira') {
         // Phase 12: explicit PagerDuty (Events API v2 trigger) / Jira
@@ -2459,7 +2467,7 @@ async function startServer() {
           (path.startsWith('/instances') && method !== 'GET') ||
           path === '/config' || path === '/integrations' ||
           (path === '/branding' && method !== 'GET') ||
-          path.startsWith('/alerting/test') || path.startsWith('/integrations/test') ||
+          path.startsWith('/alerting/test') || path.startsWith('/alerting/delivery-config') || path.startsWith('/integrations/test') ||
           (path.startsWith('/ip-lists') && method !== 'GET') ||
           path.startsWith('/devtools/') ||
           path === '/data-health/retention/run' || path === '/threats/refresh' ||
@@ -4131,13 +4139,81 @@ async function startServer() {
   // Honest test-send: performs a real delivery and reports the result.
   const alertingTest = async (req: any, res: any) => {
     const channel = String(req.body?.channel || req.params?.channel || 'webhook');
-    const result = await testChannel(channel, systemConfig, integrationsConfig);
-    audit(req, 'alerting.test', `${channel}: ${result.ok ? 'delivered' : result.error || 'failed'}`);
-    res.status(result.configured ? 200 : 400).json(result);
+    // Per-tenant test-send (phase 17B): explicit instanceId wins, else
+    // the caller's selected instance scope.
+    const instanceId = String(req.body?.instanceId || req.query?.instanceId ||
+      (req.instanceId !== 'all' ? req.instanceId : 'default'));
+    if (!instances.some((i) => i.id === instanceId))
+      return res.status(400).json({ error: 'instanceId is not a known instance' });
+    const result = await testChannel(
+      channel, systemConfig, integrationsConfig, instanceId);
+    audit(req, 'alerting.test',
+      `${channel} [${instanceId}]: ${result.ok ? 'delivered' : result.error || 'failed'}`);
+    res.status(result.configured ? 200 : 400).json({ ...result, instanceId });
   };
   app.post('/api/alerting/test', alertingTest);
   app.post('/api/integrations/test', alertingTest);
   app.post('/api/integrations/test/:channel', alertingTest);
+
+  // Per-tenant delivery destinations (phase 17B, admin-only via RBAC):
+  // each instance may override webhook/Slack/Teams/PagerDuty/Jira/email
+  // destinations + thresholds field-by-field over the global config
+  // (presence wins, including explicit false/empty = disabled for that
+  // tenant). Secrets are masked on read and masked/empty updates never
+  // overwrite a stored secret; {field: null} removes a field (back to
+  // inheriting global); DELETE removes the whole override.
+  const deliveryConfigView = (instanceId: string) => {
+    const resolved = resolveDeliveryConfig(
+      systemConfig, integrationsConfig, instanceId);
+    return {
+      instanceId,
+      source: resolved.source,
+      override: maskDeliveryOverride(
+        tenantDeliveryOverride(systemConfig, instanceId)),
+      channels: summaryChannelStatus(
+        systemConfig, integrationsConfig, instanceId),
+    };
+  };
+  app.get('/api/alerting/delivery-config', (req: any, res) => {
+    res.json({
+      instances: instances.map((i) => deliveryConfigView(i.id)),
+      note: 'Fields absent from a tenant override inherit the deployment-global alerting config; a present false/empty value deliberately disables that channel for the tenant.',
+    });
+  });
+  app.get('/api/alerting/delivery-config/:instanceId', (req: any, res) => {
+    const instanceId = String(req.params.instanceId);
+    if (!instances.some((i) => i.id === instanceId))
+      return res.status(404).json({ error: 'Unknown instance' });
+    res.json(deliveryConfigView(instanceId));
+  });
+  app.put('/api/alerting/delivery-config/:instanceId', (req: any, res) => {
+    const instanceId = String(req.params.instanceId);
+    if (!instances.some((i) => i.id === instanceId))
+      return res.status(404).json({ error: 'Unknown instance' });
+    const current = tenantDeliveryOverride(systemConfig, instanceId);
+    const { override, error } =
+      sanitizeDeliveryOverrideUpdate(current, req.body || {});
+    if (error) return res.status(400).json({ error });
+    (systemConfig as any).deliveryByInstance ||= {};
+    if (override && Object.keys(override).length)
+      (systemConfig as any).deliveryByInstance[instanceId] = override;
+    else delete (systemConfig as any).deliveryByInstance[instanceId];
+    audit(req, 'alerting.delivery-config.update',
+      `${instanceId}: ${override && Object.keys(override).length
+        ? `override fields ${Object.keys(override).join(',')}`
+        : 'override cleared (global config applies)'}`);
+    res.json(deliveryConfigView(instanceId));
+  });
+  app.delete('/api/alerting/delivery-config/:instanceId', (req: any, res) => {
+    const instanceId = String(req.params.instanceId);
+    if (!instances.some((i) => i.id === instanceId))
+      return res.status(404).json({ error: 'Unknown instance' });
+    if ((systemConfig as any).deliveryByInstance)
+      delete (systemConfig as any).deliveryByInstance[instanceId];
+    audit(req, 'alerting.delivery-config.delete',
+      `${instanceId}: override removed (global config applies)`);
+    res.json(deliveryConfigView(instanceId));
+  });
 
   // API Keys (Phase 15 lifecycle: optional expiry + IP allowlist enforced
   // at use, rotation, usage count, instance scoping, audit trail).
@@ -4448,7 +4524,8 @@ async function startServer() {
           timeUtc: r.timeUtc, everyMinutes: r.everyMinutes,
           channels: r.channels, lastRunAt: r.lastRunAt,
           nextRunAt: r.nextRunAt, lastSummaryId: r.lastSummaryId })),
-      deliveryChannels: summaryChannelStatus(systemConfig, integrationsConfig),
+      deliveryChannels: summaryChannelStatus(systemConfig, integrationsConfig,
+        req.instanceId !== 'all' ? req.instanceId : undefined),
       endpoints: {
         case: 'GET /api/oracle/summaries/case/:id?lang=en|es',
         alert: 'GET /api/oracle/summaries/alert/:id?lang=en|es',
@@ -4632,12 +4709,14 @@ async function startServer() {
   });
 
   // Scheduled daily briefing / shift handover (phase 8B). Delivery
-  // destinations are the deployment-global alerting channels; summary
+  // destinations resolve per tenant (phase 17B: the schedule's
+  // instance override wins over the global alerting channels); summary
   // content stays scoped to the schedule's instance.
   app.get('/api/oracle/schedules', (req: any, res) => {
     res.json({ schedules: oracleSchedules.filter((r) => inScope(req, r))
       .map(oracleScheduleView),
-      deliveryChannels: summaryChannelStatus(systemConfig, integrationsConfig) });
+      deliveryChannels: summaryChannelStatus(systemConfig, integrationsConfig,
+        req.instanceId !== 'all' ? req.instanceId : undefined) });
   });
   app.post('/api/oracle/schedules', (req: any, res) => {
     const validated = validateOracleScheduleInput(req.body || {});

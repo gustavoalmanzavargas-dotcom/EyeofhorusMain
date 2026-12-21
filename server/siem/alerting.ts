@@ -21,6 +21,10 @@
 // destination secrets are redacted from every result/detail/error this
 // module returns, so they are never echoed to API callers, persisted
 // in delivery history, or mirrored onto summary records. Phase 13:
+// Phase 17B: destinations resolve per tenant (instance) --
+// systemConfig.deliveryByInstance overrides win field-by-field over
+// the deployment-global config (server/deliveryConfig.ts), so one
+// client's alerts/summaries go to that client's channels only.
 // webhook-family destination URLs (Slack/Teams webhook URLs and
 // token-bearing generic webhook URLs are secrets themselves) and the
 // SMTP password are redacted the same way when a destination echoes
@@ -36,6 +40,7 @@ import {
   recordDelivery, listDeliveries, getDelivery, applyRedriveResult,
   type DeliveryAttempt,
 } from '../alertDeliveries';
+import { resolveDeliveryConfig } from '../deliveryConfig';
 
 export interface DeliveryResult {
   channel: string; ok: boolean; configured: boolean;
@@ -502,6 +507,9 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
  *  or level thresholds). */
 export function sendToChannel(channel: string, alert: any, systemConfig: any,
   integrations: any): Promise<DeliveryResult> {
+  // Per-tenant destinations (Phase 17B): the alert's instance decides.
+  ({ systemConfig, integrations } =
+    resolveDeliveryConfig(systemConfig, integrations, alert?.instanceId));
   switch (channel) {
     case 'webhook': return sendWebhook(systemConfig?.webhookUrl || '', alert);
     case 'slack': return sendSlack(integrations?.chat?.slackWebhook || '', alert);
@@ -543,6 +551,8 @@ export async function recordResults(kind: 'alert' | 'test', alert: any,
 
 /** Dispatch to every configured+enabled channel whose threshold is met. */
 export async function dispatchAlert(alert: any, systemConfig: any, integrations: any): Promise<DeliveryResult[]> {
+  ({ systemConfig, integrations } =
+    resolveDeliveryConfig(systemConfig, integrations, alert?.instanceId));
   const jobs: Promise<DeliveryResult>[] = [];
   const level = Number(alert.level) || 0;
   if (systemConfig?.webhookEnabled && systemConfig?.webhookUrl && level >= Number(systemConfig.alertThresholdLevel ?? 7))
@@ -560,10 +570,12 @@ export async function dispatchAlert(alert: any, systemConfig: any, integrations:
   return recordResults('alert', alert, await Promise.all(jobs));
 }
 
-export async function testChannel(channel: string, systemConfig: any, integrations: any): Promise<DeliveryResult> {
+export async function testChannel(channel: string, systemConfig: any, integrations: any,
+  instanceId?: string): Promise<DeliveryResult> {
   const alert = { id: 'test', level: 12, rule: 'Eyeofhorus test alert',
     description: 'Test delivery requested from the console. This is a test, not a real incident.',
-    agentName: '', technique: '', timestamp: new Date().toISOString() };
+    agentName: '', technique: '', timestamp: new Date().toISOString(),
+    instanceId: instanceId || 'default' };
   const [result] = await recordResults(
     'test', alert, [await sendToChannel(channel, alert, systemConfig, integrations)]);
   return result;
@@ -662,7 +674,11 @@ export function registerAlertDeliveryRoutes(app: Express, ctx: {
 export const SUMMARY_CHANNELS =
   ['webhook', 'email', 'slack', 'teams', 'pagerduty', 'jira'] as const;
 
-export function summaryChannelStatus(systemConfig: any, integrations: any) {
+export function summaryChannelStatus(systemConfig: any, integrations: any,
+  instanceId?: string) {
+  const resolved = resolveDeliveryConfig(systemConfig, integrations, instanceId);
+  systemConfig = resolved.systemConfig;
+  integrations = resolved.integrations;
   const chat = integrations?.chat || {};
   const email = integrations?.email || {};
   const jiraMissing = jiraMissingFields(integrations?.jira || {});
@@ -701,6 +717,8 @@ export function summaryChannelStatus(systemConfig: any, integrations: any) {
  *  in that case. Used by dispatchSummary and dead-letter redrive. */
 export async function sendSummaryToChannel(channel: string, summary: any,
   systemConfig: any, integrations: any): Promise<DeliveryResult> {
+  ({ systemConfig, integrations } =
+    resolveDeliveryConfig(systemConfig, integrations, summary?.instanceId));
   if (!(SUMMARY_CHANNELS as readonly string[]).includes(channel))
     return { channel, ok: false, configured: false, statusLabel: 'not_configured',
       error: `Unknown summary channel "${channel}" (supported: ${SUMMARY_CHANNELS.join(', ')})` };
@@ -800,10 +818,17 @@ export async function redriveDelivery(record: any, systemConfig: any,
       };
       return { result, delivery: current };
     }
+    // Redrive uses the record's tenant's current config (Phase 17B),
+    // never another tenant's destinations.
+    const tenant = resolveDeliveryConfig(
+      systemConfig, integrations, current.instanceId);
     const result = current.kind === 'oracle-summary'
-      ? await sendSummaryToChannel(current.channel, current.summary || {},
-          systemConfig, integrations)
-      : await sendToChannel(current.channel, current.alert, systemConfig, integrations);
+      ? await sendSummaryToChannel(current.channel,
+          { ...(current.summary || {}), instanceId: current.instanceId },
+          tenant.systemConfig, tenant.integrations)
+      : await sendToChannel(current.channel,
+          { ...(current.alert || {}), instanceId: current.instanceId },
+          tenant.systemConfig, tenant.integrations);
     const delivery = await applyRedriveResult(current.id, {
       ok: result.ok, configured: result.configured, status: result.status,
       error: result.error, attempts: result.attemptHistory,

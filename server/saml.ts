@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { SAML } from '@node-saml/node-saml';
-import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, updateAuthUser } from './auth';
+import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, revokeSessions, updateAuthUser, verifyToken } from './auth';
 import type { OidcDeps } from './oidc';
 
 // ---------------------------------------------------------------------------
@@ -38,6 +38,28 @@ import type { OidcDeps } from './oidc';
 //   SAML_SP_CERT           SP signing certificate (PEM or bare base64);
 //                          advertised in SP metadata so the IdP can verify.
 //                          Required with SAML_SP_PRIVATE_KEY.
+//   SAML_SP_ENCRYPTION_KEY SP decryption private key (PEM or bare
+//                          base64). When set with its cert, encrypted
+//                          assertions (EncryptedAssertion) are accepted
+//                          and decrypted; the signed assertion inside
+//                          is still signature/issuer/audience checked.
+//   SAML_SP_ENCRYPTION_CERT SP encryption certificate, advertised in
+//                          SP metadata (KeyDescriptor use="encryption")
+//                          so the IdP encrypts to it. Required with
+//                          SAML_SP_ENCRYPTION_KEY.
+//   SAML_REQUIRE_ENCRYPTED_ASSERTIONS
+//                          "true" refuses plaintext assertions -- only
+//                          EncryptedAssertion responses sign in.
+//                          Requires the encryption key pair.
+//   SAML_SLO_URL           IdP Single Logout endpoint (HTTP-Redirect
+//                          binding). Enables SP-initiated logout
+//                          (POST /api/auth/saml/logout returns the IdP
+//                          logout URL after revoking local sessions)
+//                          and IdP-initiated logout at the SLO callback.
+//   SAML_SLO_CALLBACK_URL  this console's SLO endpoint (default
+//                          <PUBLIC_BASE_URL>/api/auth/saml/slo, else
+//                          derived from the ACS URL origin); advertised
+//                          in SP metadata as SingleLogoutService.
 //
 // Security properties:
 //   - Signed assertions are REQUIRED (wantAssertionsSigned); the audience
@@ -54,10 +76,25 @@ import type { OidcDeps } from './oidc';
 //   - Disabled local accounts stay disabled; ALLOWED_USER_EMAILS gating is
 //     applied exactly as for password/OIDC login.
 //   - SP metadata is served at GET /api/auth/saml/metadata for IdP setup.
-//   Honest limits: no encrypted assertions, no Single Logout. Signed
-//   AuthnRequests are supported when SAML_SP_PRIVATE_KEY + SAML_SP_CERT
-//   are configured (Phase 15); without them requests are unsigned, as
-//   most IdPs accept.
+//   - Encrypted assertions (Phase 17A): decryption happens inside
+//     @node-saml/node-saml (xml-encryption); a plaintext assertion is
+//     refused when SAML_REQUIRE_ENCRYPTED_ASSERTIONS=true, and an
+//     encrypted assertion with no decryption key configured fails
+//     closed. Encryption never substitutes for the assertion signature.
+//   - Single Logout (Phase 17A): SP-initiated via an authenticated
+//     POST that revokes every local session first, then hands back the
+//     signed (when an SP key is configured) IdP LogoutRequest URL with
+//     the NameID/SessionIndex captured at login. IdP-initiated
+//     LogoutRequests (Redirect or POST binding) must carry a valid IdP
+//     signature -- unsigned logout messages are refused -- and revoke
+//     that account's local sessions before the LogoutResponse is sent.
+//     LogoutResponses must be signed and answer a LogoutRequest this
+//     process issued (InResponseTo is single-use).
+//   Honest limits: SAML session bindings are in-memory (a restart
+//   forgets SessionIndex; SP-initiated logout then sends NameID only,
+//   and local revocation still happens). No encrypted NameID in
+//   LogoutRequests, no SOAP/front-channel multi-SP propagation beyond
+//   the IdP's own handling.
 // ---------------------------------------------------------------------------
 
 function isLoopback(hostname: string): boolean {
@@ -87,6 +124,11 @@ interface SamlConfig {
   nameAttribute: string;
   spPrivateKey: string;
   spCert: string;
+  spEncryptionKey: string;
+  spEncryptionCert: string;
+  requireEncryptedAssertions: boolean;
+  sloUrl: string;
+  sloCallbackUrl: string;
 }
 
 function samlConfig(): SamlConfig | null {
@@ -108,6 +150,26 @@ function samlConfig(): SamlConfig | null {
   const hasSpKey = !!(process.env.SAML_SP_PRIVATE_KEY || '').trim();
   const hasSpCert = !!(process.env.SAML_SP_CERT || '').trim();
   if (hasSpKey !== hasSpCert) return null;
+  // Encryption is all-or-nothing the same way: a decryption key whose
+  // cert is never advertised (or a cert with no key behind it) would
+  // make the IdP encrypt assertions this SP cannot read.
+  const hasEncKey = !!(process.env.SAML_SP_ENCRYPTION_KEY || '').trim();
+  const hasEncCert = !!(process.env.SAML_SP_ENCRYPTION_CERT || '').trim();
+  if (hasEncKey !== hasEncCert) return null;
+  const requireEncryptedAssertions =
+    /^(true|1|yes)$/i.test(process.env.SAML_REQUIRE_ENCRYPTED_ASSERTIONS || '');
+  // Requiring encryption without a decryption key would refuse every
+  // login; refuse the config instead so the misconfiguration is loud.
+  if (requireEncryptedAssertions && !hasEncKey) return null;
+  const sloUrl = (process.env.SAML_SLO_URL || '').trim();
+  if (sloUrl && !safeUrl(sloUrl)) return null;
+  let sloCallbackUrl = '';
+  if (sloUrl) {
+    sloCallbackUrl = (process.env.SAML_SLO_CALLBACK_URL || '').trim() ||
+      (base ? `${base}/api/auth/saml/slo`
+        : `${new URL(callbackUrl).origin}/api/auth/saml/slo`);
+    if (!safeUrl(sloCallbackUrl)) return null;
+  }
   return {
     entryPoint, idpEntityId,
     idpCert: idpCert.replace(/\\n/g, '\n'),
@@ -121,6 +183,11 @@ function samlConfig(): SamlConfig | null {
     nameAttribute: (process.env.SAML_NAME_ATTRIBUTE || '').trim(),
     spPrivateKey: (process.env.SAML_SP_PRIVATE_KEY || '').trim().replace(/\\n/g, '\n'),
     spCert: (process.env.SAML_SP_CERT || '').trim().replace(/\\n/g, '\n'),
+    spEncryptionKey: (process.env.SAML_SP_ENCRYPTION_KEY || '').trim().replace(/\\n/g, '\n'),
+    spEncryptionCert: (process.env.SAML_SP_ENCRYPTION_CERT || '').trim().replace(/\\n/g, '\n'),
+    requireEncryptedAssertions,
+    sloUrl,
+    sloCallbackUrl,
   };
 }
 
@@ -178,10 +245,39 @@ function samlClient(cfg: SamlConfig): SAML {
       signatureAlgorithm: 'sha256',
       digestAlgorithm: 'sha256',
     } : {}),
+    ...(cfg.spEncryptionKey ? { decryptionPvk: cfg.spEncryptionKey } : {}),
+    ...(cfg.sloUrl ? {
+      logoutUrl: cfg.sloUrl,
+      logoutCallbackUrl: cfg.sloCallbackUrl,
+    } : {}),
   } as any);
 }
 
 const exchangeCodes = new Map<string, { token: string; user: any; expiresAt: number }>();
+
+// SAML session bindings captured at login for Single Logout: the
+// NameID + SessionIndex the IdP issued, keyed by local account id.
+// In-memory like the request-ID cache: a restart forgets SessionIndex
+// (SP-initiated logout then sends NameID only; local session
+// revocation is unaffected). 12h expiry matches the session token TTL
+// default; an expired binding is simply not used.
+interface SamlSessionBinding {
+  userId: string; email: string; nameID: string;
+  nameIDFormat: string; sessionIndex: string; expiresAt: number;
+}
+const samlSessions = new Map<string, SamlSessionBinding>();
+function sweepSamlSessions() {
+  const now = Date.now();
+  for (const [k, v] of samlSessions) if (v.expiresAt < now) samlSessions.delete(k);
+}
+function bindingForNameId(nameID: string): SamlSessionBinding | null {
+  sweepSamlSessions();
+  const wanted = String(nameID || '').trim().toLowerCase();
+  for (const binding of samlSessions.values())
+    if (binding.nameID.toLowerCase() === wanted ||
+        binding.email === wanted) return binding;
+  return null;
+}
 function sweepCodes() {
   const now = Date.now();
   for (const [k, v] of exchangeCodes) if (v.expiresAt < now) exchangeCodes.delete(k);
@@ -211,14 +307,21 @@ function attrValues(profile: any, names: string[]): string[] {
 export function registerSaml(app: any, deps: OidcDeps): void {
   app.get('/api/auth/saml/status', (_req: any, res: any) => {
     const cfg = samlConfig();
-    res.json({ configured: !!cfg, providerName: cfg?.providerName || null, signedAuthnRequests: !!cfg?.spPrivateKey });
+    res.json({
+      configured: !!cfg, providerName: cfg?.providerName || null,
+      signedAuthnRequests: !!cfg?.spPrivateKey,
+      encryptedAssertions: !!cfg?.spEncryptionKey,
+      requireEncryptedAssertions: !!cfg?.requireEncryptedAssertions,
+      singleLogout: !!cfg?.sloUrl,
+    });
   });
 
   app.get('/api/auth/saml/metadata', (_req: any, res: any) => {
     const cfg = samlConfig();
     if (!cfg) return res.status(501).json({ error: 'SAML SSO is not configured on this server (SAML_ENTRY_POINT / SAML_IDP_ENTITY_ID / SAML_IDP_CERT).' });
     try {
-      const xml = samlClient(cfg).generateServiceProviderMetadata(null, cfg.spCert || null);
+      const xml = samlClient(cfg).generateServiceProviderMetadata(
+        cfg.spEncryptionCert || null, cfg.spCert || null);
       res.setHeader('Content-Type', 'application/samlmetadata+xml');
       return res.send(xml);
     } catch (e: any) {
@@ -248,6 +351,14 @@ export function registerSaml(app: any, deps: OidcDeps): void {
       return fail('SAML sign-in failed: missing or oversized response.');
     }
     try {
+      if (cfg.requireEncryptedAssertions) {
+        // Presence check only -- decryption + signature verification
+        // still happen inside the library below. A plaintext assertion
+        // (or an encrypted NameID alone) does not satisfy the policy.
+        const rawXml = Buffer.from(samlResponse, 'base64').toString('utf8');
+        if (!/<(?:[A-Za-z0-9_-]+:)?EncryptedAssertion[\s>]/.test(rawXml))
+          return fail('SAML sign-in failed: this server requires encrypted assertions.');
+      }
       const { profile } = await samlClient(cfg).validatePostResponseAsync({ SAMLResponse: samlResponse });
       if (!profile) return fail('SAML sign-in failed: no assertion profile.');
       if (String((profile as any).issuer || '') !== cfg.idpEntityId) {
@@ -293,6 +404,16 @@ export function registerSaml(app: any, deps: OidcDeps): void {
         deps.audit(req, 'auth.saml.admin-group-promotion', email);
       }
       const token = await issueToken(account);
+      // Capture the IdP session binding for Single Logout.
+      sweepSamlSessions();
+      samlSessions.set(account.id, {
+        userId: account.id, email: account.email.toLowerCase(),
+        nameID: String((profile as any).nameID || email),
+        nameIDFormat: String((profile as any).nameIDFormat ||
+          'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress'),
+        sessionIndex: String((profile as any).sessionIndex || ''),
+        expiresAt: Date.now() + 12 * 3600_000,
+      });
       sweepCodes();
       const exchangeCode = crypto.randomBytes(32).toString('base64url');
       exchangeCodes.set(exchangeCode, {
@@ -309,6 +430,159 @@ export function registerSaml(app: any, deps: OidcDeps): void {
       return res.redirect(302, `/?sso_code=${encodeURIComponent(exchangeCode)}`);
     } catch (e: any) {
       return fail(`SAML sign-in failed: ${String(e.message || e).slice(0, 200)}`);
+    }
+  });
+
+  // SP-initiated Single Logout. This route sits under the public
+  // /auth/saml/ prefix (the IdP-facing endpoints must be), so it
+  // authenticates the bearer token itself, exactly like the session
+  // middleware: signature, expiry, disabled account, token version.
+  // Local sessions are revoked FIRST -- the account is signed out of
+  // this console even if the browser never follows the IdP URL.
+  app.post('/api/auth/saml/logout', async (req: any, res: any) => {
+    const bearer = /^Bearer\s+(.+)$/i.exec(req.get('authorization') || '')?.[1];
+    if (!bearer) return res.status(401).json({ error: 'Unauthorized: session token required' });
+    let account: any;
+    try {
+      const payload = await verifyToken(bearer.trim());
+      account = await findAuthUserById(payload.sub);
+      if (!account || account.disabled) throw new Error('Account no longer active');
+      if (Number(payload.tv || 0) !== Number(account.tokenVersion || 0))
+        throw new Error('Session revoked');
+    } catch {
+      return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
+    }
+    const cfg = samlConfig();
+    sweepSamlSessions();
+    const binding = samlSessions.get(account.id) || null;
+    samlSessions.delete(account.id);
+    let logoutUrl: string | null = null;
+    if (cfg?.sloUrl) {
+      try {
+        logoutUrl = await samlClient(cfg).getLogoutUrlAsync({
+          nameID: binding?.nameID || account.email,
+          nameIDFormat: binding?.nameIDFormat ||
+            'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
+          ...(binding?.sessionIndex
+            ? { sessionIndex: binding.sessionIndex } : {}),
+        } as any, crypto.randomBytes(24).toString('base64url'), {});
+      } catch (e: any) {
+        // Local logout below still happens; say plainly that the IdP
+        // leg could not be built instead of claiming full SLO.
+        await revokeSessions(account.id);
+        deps.audit(req, 'auth.saml.logout',
+          `${account.email}: local sessions revoked; IdP logout URL failed: ${String(e.message || e).slice(0, 160)}`);
+        return res.status(502).json({
+          success: true, localSessionsRevoked: true, sloConfigured: true,
+          logoutUrl: null,
+          error: `Signed out of this console, but the IdP logout request could not be built: ${String(e.message || e).slice(0, 200)}`,
+        });
+      }
+    }
+    await revokeSessions(account.id);
+    deps.audit(req, 'auth.saml.logout',
+      `${account.email}: local sessions revoked${logoutUrl
+        ? `; IdP Single Logout redirect issued${binding?.sessionIndex ? ' with SessionIndex' : ' (NameID only, no captured SessionIndex)'}`
+        : '; SAML Single Logout is not configured (SAML_SLO_URL)'}`);
+    return res.json({
+      success: true, localSessionsRevoked: true,
+      sloConfigured: !!cfg?.sloUrl, logoutUrl,
+      ...(logoutUrl ? {} : {
+        note: 'SAML Single Logout is not configured on this server (SAML_SLO_URL); local sessions were revoked, the IdP session was not ended.',
+      }),
+    });
+  });
+
+  // IdP-initiated Single Logout + LogoutResponse callback, Redirect
+  // binding (GET, signed query) and POST binding (form). Unsigned or
+  // badly signed logout messages are refused by the library; a valid
+  // LogoutRequest revokes that account's local sessions, then the
+  // signed LogoutResponse goes back to the IdP.
+  const handleSloProfile = async (req: any, res: any, cfg: SamlConfig,
+    profile: any, relayState: string) => {
+    const nameID = String(profile?.nameID || '');
+    const binding = bindingForNameId(nameID);
+    const email = binding?.email ||
+      (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(nameID)
+        ? nameID.toLowerCase() : '');
+    let revoked = false;
+    if (binding) {
+      await revokeSessions(binding.userId);
+      samlSessions.delete(binding.userId);
+      revoked = true;
+    } else if (email) {
+      const row = await findAuthUserByEmail(email);
+      if (row) { await revokeSessions(row.id); revoked = true; }
+    }
+    deps.audit(req, 'auth.saml.slo-request',
+      `${email || nameID || 'unknown NameID'}: IdP-initiated logout, local sessions ${revoked ? 'revoked' : 'not found (already signed out)'}`);
+    try {
+      const url = await samlClient(cfg).getLogoutResponseUrlAsync(
+        profile, relayState || '', {}, true);
+      return res.redirect(302, url);
+    } catch (e: any) {
+      return res.status(502).json({
+        error: `Local sessions ${revoked ? 'revoked' : 'not found'}, but the SAML LogoutResponse could not be built: ${String(e.message || e).slice(0, 200)}`,
+      });
+    }
+  };
+  app.get('/api/auth/saml/slo', async (req: any, res: any) => {
+    const cfg = samlConfig();
+    if (!cfg?.sloUrl)
+      return res.status(501).json({ error: 'SAML Single Logout is not configured on this server (SAML_SLO_URL).' });
+    const rawQuery = String(req.url || '').split('?')[1] || '';
+    if (!rawQuery) return res.status(400).json({ error: 'Missing SAML logout message.' });
+    try {
+      const { profile, loggedOut, relayState } =
+        await samlClient(cfg).validateRedirectAsync(rawQuery) as any;
+      if (profile) return handleSloProfile(req, res, cfg, profile, relayState || '');
+      if (loggedOut) {
+        deps.audit(req, 'auth.saml.slo-response', 'IdP confirmed Single Logout');
+        return res.redirect(302, '/?sso_logged_out=1');
+      }
+      return res.status(400).json({ error: 'Unrecognized SAML logout message.' });
+    } catch (e: any) {
+      deps.audit(req, 'auth.saml.slo-refused',
+        `Redirect-binding logout refused: ${String(e.message || e).slice(0, 160)}`);
+      return res.status(400).json({
+        error: `SAML logout message refused: ${String(e.message || e).slice(0, 200)}`,
+      });
+    }
+  });
+  app.post('/api/auth/saml/slo', async (req: any, res: any) => {
+    const cfg = samlConfig();
+    if (!cfg?.sloUrl)
+      return res.status(501).json({ error: 'SAML Single Logout is not configured on this server (SAML_SLO_URL).' });
+    const relayState = String(req.body?.RelayState || '');
+    try {
+      if (req.body?.SAMLRequest) {
+        const { profile } = await samlClient(cfg).validatePostRequestAsync({
+          SAMLRequest: String(req.body.SAMLRequest),
+          ...(relayState ? { RelayState: relayState } : {}),
+        }) as any;
+        if (!profile) return res.status(400).json({ error: 'Unrecognized SAML logout request.' });
+        if (String(profile.issuer || '') !== cfg.idpEntityId)
+          return res.status(400).json({ error: 'SAML logout request issuer does not match the configured IdP.' });
+        return handleSloProfile(req, res, cfg, profile, relayState);
+      }
+      if (req.body?.SAMLResponse) {
+        const { loggedOut } = await samlClient(cfg).validatePostResponseAsync({
+          SAMLResponse: String(req.body.SAMLResponse),
+          ...(relayState ? { RelayState: relayState } : {}),
+        }) as any;
+        if (loggedOut) {
+          deps.audit(req, 'auth.saml.slo-response', 'IdP confirmed Single Logout (POST)');
+          return res.redirect(302, '/?sso_logged_out=1');
+        }
+        return res.status(400).json({ error: 'Unrecognized SAML logout response.' });
+      }
+      return res.status(400).json({ error: 'Missing SAML logout message.' });
+    } catch (e: any) {
+      deps.audit(req, 'auth.saml.slo-refused',
+        `POST-binding logout refused: ${String(e.message || e).slice(0, 160)}`);
+      return res.status(400).json({
+        error: `SAML logout message refused: ${String(e.message || e).slice(0, 200)}`,
+      });
     }
   });
 
