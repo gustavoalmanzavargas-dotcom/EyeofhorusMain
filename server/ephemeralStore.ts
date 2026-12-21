@@ -196,3 +196,42 @@ export async function mutateEphemeral<T>(
     };
   });
 }
+
+export interface PersistedBucket { count: number; resetAt: number }
+
+/** Phase 21: read a persisted fixed-window bucket (null if none/expired). */
+export async function getPersistedBucket(
+  storeKey: string, rawKey: string, cap = 5000,
+): Promise<PersistedBucket | null> {
+  const b = await getEphemeral<PersistedBucket>(storeKey, rawKey, cap);
+  return b && b.resetAt > Date.now() ? b : null;
+}
+
+/** Phase 21: increment a persisted fixed-window bucket and return it.
+ *  Count merges by max against the caller's in-memory mirror count so
+ *  concurrent replicas cannot under-count each other away. Throws on
+ *  database failure; callers keep an in-memory mirror as fallback. */
+export async function hitPersistedBucket(
+  storeKey: string, rawKey: string, windowMs: number,
+  mirrorCount = 0, cap = 5000,
+): Promise<PersistedBucket> {
+  const now = Date.now();
+  const next = await mutateEphemeral<PersistedBucket>(
+    storeKey, rawKey, cap, (current) => {
+      const base = current && current.resetAt > now
+        ? current : { count: 0, resetAt: now + windowMs };
+      const bucket = {
+        count: Math.max(base.count + 1, mirrorCount),
+        resetAt: base.resetAt,
+      };
+      return { value: bucket, expiresAtMs: bucket.resetAt };
+    });
+  return next as PersistedBucket;
+}
+
+/** Phase 21: clear a persisted bucket (e.g. successful login). */
+export async function clearPersistedBucket(
+  storeKey: string, rawKey: string, cap = 5000,
+): Promise<void> {
+  await removeEphemeral(storeKey, rawKey, cap);
+}

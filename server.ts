@@ -78,6 +78,9 @@ import {
   canonicalExceptionStatus,
 } from './server/securityExceptions';
 import { registerOidc } from './server/oidc';
+import {
+  clearPersistedBucket, getPersistedBucket, hitPersistedBucket,
+} from './server/ephemeralStore';
 import { registerSaml } from './server/saml';
 import {
   resolveDeliveryConfig, tenantDeliveryOverride, maskDeliveryOverride,
@@ -2683,14 +2686,25 @@ async function startServer() {
   // legitimate operator out from everywhere; the per-IP failure
   // lockout in hardening.ts bounds distributed guessing per address.
   const LOGIN_FAIL_MAX = Math.max(1, parseInt(process.env.RATE_LIMIT_LOGIN_PAIR_FAIL_MAX || '', 10) || 5);
+  // Phase 21: the pair bucket persists in app_state (hashed IP+email
+  // key; server/ephemeralStore.ts) so a restart/replica does not reset
+  // an earned lockout; the Map is the in-memory mirror/fallback if the
+  // database is briefly unavailable (login itself needs the database).
+  const LOGIN_PAIR_STORE = 'p21.lockout.login-pair';
   const loginFailures = new Map<string, { count: number; resetAt: number }>();
-  function loginLockoutRetryAfter(key: string): number {
-    const entry = loginFailures.get(key);
+  async function loginLockoutRetryAfter(key: string): Promise<number> {
+    let entry = loginFailures.get(key);
+    if (entry && entry.resetAt < Date.now()) { loginFailures.delete(key); entry = undefined; }
+    const persisted = await getPersistedBucket(LOGIN_PAIR_STORE, key).catch(() => null);
+    if (persisted && (!entry || persisted.count > entry.count)) {
+      entry = persisted;
+      loginFailures.set(key, entry);
+    }
     if (!entry || entry.resetAt < Date.now()) return 0;
     return entry.count >= LOGIN_FAIL_MAX
       ? Math.max(1, Math.ceil((entry.resetAt - Date.now()) / 1000)) : 0;
   }
-  function recordLoginFailure(key: string): void {
+  async function recordLoginFailure(key: string): Promise<void> {
     const now = Date.now();
     let entry = loginFailures.get(key);
     if (!entry || entry.resetAt < now) {
@@ -2698,6 +2712,9 @@ async function startServer() {
       loginFailures.set(key, entry);
     }
     entry.count += 1;
+    const persisted = await hitPersistedBucket(
+      LOGIN_PAIR_STORE, key, 15 * 60 * 1000, entry.count).catch(() => null);
+    if (persisted && persisted.count > entry.count) loginFailures.set(key, persisted);
   }
 
   // --- First-run setup (web console) ---
@@ -2706,15 +2723,24 @@ async function startServer() {
   // the first admin and signs them straight in; the moment any admin
   // exists the endpoint refuses and never reopens. Attempts are
   // rate-limited per IP and every outcome is audit-logged.
+  // Phase 21: setup attempts persist the same way (restart must not
+  // reopen a fresh first-admin guessing budget); Map is mirror/fallback.
+  const SETUP_STORE = 'p21.lockout.setup';
   const setupAttempts = new Map<string, { count: number; resetAt: number }>();
-  function setupRateLimited(ip: string): boolean {
+  async function setupRateLimited(ip: string): Promise<boolean> {
     const now = Date.now();
-    const entry = setupAttempts.get(ip);
+    let entry = setupAttempts.get(ip);
     if (!entry || entry.resetAt < now) {
-      setupAttempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
-      return false;
+      entry = { count: 0, resetAt: now + 15 * 60 * 1000 };
+      setupAttempts.set(ip, entry);
     }
     entry.count += 1;
+    const persisted = await hitPersistedBucket(
+      SETUP_STORE, ip, 15 * 60 * 1000, entry.count).catch(() => null);
+    if (persisted && persisted.count > entry.count) {
+      entry = persisted;
+      setupAttempts.set(ip, entry);
+    }
     return entry.count > 10;
   }
 
@@ -2726,7 +2752,7 @@ async function startServer() {
   });
 
   app.post('/api/auth/setup', async (req: any, res) => {
-    if (setupRateLimited(String(req.ip || 'unknown'))) {
+    if (await setupRateLimited(String(req.ip || 'unknown'))) {
       return res.status(429).json({ error: 'Too many setup attempts. Please wait a moment and try again.' });
     }
     const email = String(req.body?.email || '').trim().toLowerCase();
@@ -2781,7 +2807,7 @@ async function startServer() {
       return res.status(400).json({ error: 'Email and password are required.' });
     }
     const lockKey = `${req.ip}:${email}`;
-    const retryAfter = loginLockoutRetryAfter(lockKey);
+    const retryAfter = await loginLockoutRetryAfter(lockKey);
     if (retryAfter) {
       audit(req, 'auth.login.locked-out', email);
       res.setHeader('Retry-After', String(retryAfter));
@@ -2792,7 +2818,7 @@ async function startServer() {
     }
     const account = await verifyCredentials(email, password);
     if (!account) {
-      recordLoginFailure(lockKey);
+      await recordLoginFailure(lockKey);
       audit(req, 'auth.login.failed', email);
       return res.status(401).json({ error: 'Invalid security credentials. Please check your email and password.' });
     }
@@ -2806,12 +2832,13 @@ async function startServer() {
       const code = String(req.body?.totpCode || req.body?.mfaCode || '');
       if (!code) return res.status(401).json({ error: 'MFA code required', mfaRequired: true });
       if (!mfa.secret || !(await consumeTotp(account.id, mfa.secret, code))) {
-        recordLoginFailure(lockKey);
+        await recordLoginFailure(lockKey);
         audit(req, 'auth.login.mfa-failed', email);
         return res.status(401).json({ error: 'Invalid or already-used MFA code', mfaRequired: true });
       }
     }
     loginFailures.delete(lockKey);
+    await clearPersistedBucket(LOGIN_PAIR_STORE, lockKey).catch(() => {});
     audit(req, 'auth.login', email);
     const token = await issueToken(account);
     res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: mfa.enabled } });
