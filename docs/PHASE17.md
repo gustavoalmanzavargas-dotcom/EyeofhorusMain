@@ -39,9 +39,9 @@ Single Logout:
   the IdP. Signed LogoutResponses answering a LogoutRequest this
   process issued (single-use InResponseTo) redirect to
   `/?sso_logged_out=1`; replays are refused.
-- Limits: SAML session bindings (NameID/SessionIndex) are in-memory —
-  a restart forgets SessionIndex, so SP-initiated logout then sends
-  NameID only; local revocation is unaffected. No encrypted NameID in
+- Limits: SAML session bindings (NameID/SessionIndex) persisted in
+  the database since phase 19 (restart/replica-safe; previously
+  in-memory). No encrypted NameID in
   LogoutRequests. Live IdP verification needs the operator's IdP app
   registration (mock-IdP E2E only, like the rest of SAML).
 

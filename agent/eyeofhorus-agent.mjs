@@ -1040,6 +1040,41 @@ async function nativeFeatures(fileList) {
   }
   return map;
 }
+// Batch SHA-256 of exactly the named files (phase 19: FIM, canary,
+// snapshot/rollback verification). Returns Map path -> {sha256,error}
+// or null (= JS fallback). Order and per-file errors are validated;
+// a malformed/short reply is never partially trusted.
+async function nativeHashFiles(fileList) {
+  if (!fileList.length) return new Map();
+  const out = parseNativeLines(await runNative(['hash'],
+    { input: fileList.join('\0') + '\0', timeout: 30 * 60 * 1000 }));
+  if (!out || out.length !== fileList.length) return null;
+  const map = new Map();
+  for (let i = 0; i < out.length; i++) {
+    const r = out[i];
+    if (r?.path !== fileList[i]) return null;
+    if (r.error === null) {
+      if (!/^[0-9a-f]{64}$/.test(r.sha256 || '')) return null;
+      map.set(r.path, { sha256: r.sha256, error: null });
+    } else if (typeof r.error === 'string' && r.error && r.sha256 === '') {
+      map.set(r.path, { sha256: '', error: r.error });
+    } else return null;
+  }
+  return map;
+}
+// Hash named files with whichever engine actually runs, and say which.
+// Identical results either way (golden-tested); JS is sequential
+// streaming SHA-256 (OpenSSL), native is parallel across cores.
+async function hashFilesWithEngine(fileList) {
+  const native = await nativeHashFiles(fileList).catch(() => null);
+  if (native) return { hashes: native, engine: 'rust-sidecar' };
+  const hashes = new Map();
+  for (const file of fileList) {
+    try { hashes.set(file, { sha256: await hashFile(file), error: null }); }
+    catch (e) { hashes.set(file, { sha256: '', error: e.message }); }
+  }
+  return { hashes, engine: 'js' };
+}
 // Deep string scan core (YARA still runs in JS afterwards). Null = fallback.
 async function nativeDeepScan(abs, cap) {
   const out = parseNativeLines(await runNative(['deep', '--cap', String(cap), '--', abs],
@@ -1513,18 +1548,26 @@ async function fimSnapshot(cfg, paths) {
   const { files, missing } = fimExpandPaths(paths || cfg.fimPaths);
   const entries = {};
   const errors = [];
+  const candidates = [];
   for (const file of files) {
     try {
       const st = fs.statSync(file);
       if (st.size > FIM_MAX_BYTES) { errors.push(`${file}: skipped, ${st.size} bytes over FIM cap`); continue; }
-      entries[file] = {
-        sha256: await hashFile(file), size: st.size,
-        mode: IS_WIN ? '' : '0' + (st.mode & 0o7777).toString(8),
-        mtime: st.mtime.toISOString(),
-      };
+      candidates.push({ file, st });
     } catch (e) { errors.push(`${file}: ${e.message}`); }
   }
-  return { entries, missing, errors };
+  // Phase 19: one parallel native batch (JS fallback identical).
+  const { hashes, engine } = await hashFilesWithEngine(candidates.map((c) => c.file));
+  for (const { file, st } of candidates) {
+    const hit = hashes.get(file);
+    if (!hit || hit.error) { errors.push(`${file}: ${hit?.error || 'hash failed'}`); continue; }
+    entries[file] = {
+      sha256: hit.sha256, size: st.size,
+      mode: IS_WIN ? '' : '0' + (st.mode & 0o7777).toString(8),
+      mtime: st.mtime.toISOString(),
+    };
+  }
+  return { entries, missing, errors, hashEngine: engine };
 }
 function fimBaselineFile(cfg) { return stateFile(cfg, 'fim-baseline.json'); }
 function fimStatus(cfg) {
@@ -1539,6 +1582,7 @@ function fimStatus(cfg) {
     lastEventCount: last?.events?.length ?? null,
     missing: last?.missing || base?.missing || [],
     errors: (last?.errors || base?.errors || []).slice(0, 20),
+    hashEngine: last?.hashEngine || base?.hashEngine || null,
   };
 }
 async function fimBaseline(cfg, paths) {
@@ -1546,8 +1590,8 @@ async function fimBaseline(cfg, paths) {
   const baseline = { createdAt: new Date().toISOString(), paths: paths || cfg.fimPaths, ...snap };
   writeJson(fimBaselineFile(cfg), baseline);
   writeJson(stateFile(cfg, 'last-fim-check.json'),
-    { checkedAt: baseline.createdAt, events: [], missing: snap.missing, errors: snap.errors });
-  return { baselined: Object.keys(snap.entries).length, missing: snap.missing, errors: snap.errors, baselineAt: baseline.createdAt };
+    { checkedAt: baseline.createdAt, events: [], missing: snap.missing, errors: snap.errors, hashEngine: snap.hashEngine });
+  return { baselined: Object.keys(snap.entries).length, missing: snap.missing, errors: snap.errors, baselineAt: baseline.createdAt, hashEngine: snap.hashEngine };
 }
 async function fimCheck(cfg, { report = true } = {}) {
   const base = readJson(fimBaselineFile(cfg), null);
@@ -1582,7 +1626,7 @@ async function fimCheck(cfg, { report = true } = {}) {
   writeJson(fimBaselineFile(cfg),
     { createdAt: base.createdAt, updatedAt: at, paths: cfg.fimPaths, ...snap });
   writeJson(stateFile(cfg, 'last-fim-check.json'),
-    { checkedAt: at, events, missing: snap.missing, errors: snap.errors });
+    { checkedAt: at, events, missing: snap.missing, errors: snap.errors, hashEngine: snap.hashEngine });
   if (report && events.length && cfg.agentId && cfg.key) {
     try {
       await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
@@ -1593,7 +1637,7 @@ async function fimCheck(cfg, { report = true } = {}) {
     }
   }
   return { checkedAt: at, filesChecked: Object.keys(snap.entries).length,
-    events, missing: snap.missing, errors: snap.errors };
+    events, missing: snap.missing, errors: snap.errors, hashEngine: snap.hashEngine };
 }
 async function flushFimQueue(cfg) {
   if (!cfg.agentId) return;
@@ -3074,11 +3118,15 @@ async function canaryCheck(cfg, report = true) {
   const state = canaryState(cfg);
   if (!state) return { armed: false, intact: null, triggered: [], note: 'no canaries deployed on this host' };
   const triggered = [];
+  // Phase 19: batch-hash the canaries (native parallel, JS fallback).
+  const present = state.files.filter((f) => fs.existsSync(f.path));
+  const { hashes: canaryHashes, engine: hashEngine } =
+    await hashFilesWithEngine(present.map((f) => f.path));
   for (const f of state.files) {
-    try {
-      if (!fs.existsSync(f.path)) triggered.push({ path: f.path, reason: 'missing/deleted' });
-      else if (sha256File(f.path) !== f.sha256) triggered.push({ path: f.path, reason: 'modified (possible encryption)' });
-    } catch (e) { triggered.push({ path: f.path, reason: `unreadable: ${e.message}` }); }
+    const hit = canaryHashes.get(f.path);
+    if (!hit) triggered.push({ path: f.path, reason: 'missing/deleted' });
+    else if (hit.error) triggered.push({ path: f.path, reason: `unreadable: ${hit.error}` });
+    else if (hit.sha256 !== f.sha256) triggered.push({ path: f.path, reason: 'modified (possible encryption)' });
   }
   let recent = 0, suspicious = 0;
   const suspiciousFiles = [];
@@ -3118,7 +3166,7 @@ async function canaryCheck(cfg, report = true) {
   }
   return {
     armed: true, intact: triggered.length === 0, triggered,
-    checkedAt: new Date().toISOString(), recentModified: recent, suspicious, massEncryption,
+    checkedAt: new Date().toISOString(), recentModified: recent, suspicious, massEncryption, hashEngine,
   };
 }
 function snapshotRoot(cfg) { return path.join(cfg.stateDir, 'snapshots'); }
@@ -3131,14 +3179,15 @@ async function snapshotCreate(cfg, params = {}) {
   const manifest = [];
   const errors = [];
   let bytes = 0;
+  const copied = [];
   const copyOne = (src, rel) => {
-    if (manifest.length >= 5000) { errors.push('file cap 5000 reached'); return; }
+    if (copied.length >= 5000) { errors.push('file cap 5000 reached'); return; }
     const dest = path.join(root, 'files', rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(src, dest);
     const st = fs.statSync(src);
     bytes += st.size;
-    manifest.push({ source: src, stored: rel, sha256: sha256File(dest), size: st.size });
+    copied.push({ source: src, stored: rel, dest, size: st.size });
   };
   const walk = (src, rel) => {
     const st = fs.statSync(src);
@@ -3154,10 +3203,20 @@ async function snapshotCreate(cfg, params = {}) {
     try { walk(p, path.join(`root${i}`, path.basename(p))); }
     catch (e) { errors.push(`${p}: ${e.message}`); }
   });
+  // Phase 19: one parallel native batch hashes the stored copies
+  // (JS fallback identical); a file that cannot be hashed is excluded
+  // from the manifest with an explicit error, never recorded unverified.
+  const { hashes, engine: hashEngine } =
+    await hashFilesWithEngine(copied.map((c) => c.dest));
+  for (const c of copied) {
+    const hit = hashes.get(c.dest);
+    if (!hit || hit.error) { errors.push(`${c.source}: hash failed: ${hit?.error || 'unknown'}`); continue; }
+    manifest.push({ source: c.source, stored: c.stored, sha256: hit.sha256, size: c.size });
+  }
   if (!manifest.length) throw new Error(`snapshot captured nothing: ${errors.join('; ')}`);
   writeJson(path.join(root, 'manifest.json'),
-    { snapshotId, createdAt: new Date().toISOString(), paths, files: manifest });
-  return { snapshotId, files: manifest.length, bytes, errors };
+    { snapshotId, createdAt: new Date().toISOString(), paths, files: manifest, hashEngine });
+  return { snapshotId, files: manifest.length, bytes, errors, hashEngine };
 }
 async function rollbackRestore(cfg, params = {}) {
   const snapshotId = String(params.snapshotId || '');
@@ -3167,11 +3226,21 @@ async function rollbackRestore(cfg, params = {}) {
   if (!manifest) throw new Error(`snapshot ${snapshotId} not found on this host`);
   let restored = 0, quarantined = 0;
   const errors = [];
+  // Phase 19: batch-hash current files before touching them, then
+  // batch-verify every restored file (native parallel, JS fallback).
+  // An unreadable current file counts as differing (quarantined),
+  // exactly as a hash mismatch did before.
+  const currentPaths = manifest.files
+    .filter((e) => params.quarantineCurrent !== false && fs.existsSync(e.source))
+    .map((e) => e.source);
+  const before = await hashFilesWithEngine([...new Set(currentPaths)]);
+  const copiedEntries = [];
   for (const entry of manifest.files) {
     const stored = path.join(root, 'files', entry.stored);
     try {
+      const hit = before.hashes.get(entry.source);
       if (params.quarantineCurrent !== false && fs.existsSync(entry.source) &&
-          sha256File(entry.source) !== entry.sha256) {
+          (!hit || hit.error || hit.sha256 !== entry.sha256)) {
         const q = path.join(root, 'quarantine-current', entry.stored);
         fs.mkdirSync(path.dirname(q), { recursive: true });
         fs.renameSync(entry.source, q);
@@ -3179,13 +3248,22 @@ async function rollbackRestore(cfg, params = {}) {
       }
       fs.mkdirSync(path.dirname(entry.source), { recursive: true });
       fs.copyFileSync(stored, entry.source);
-      if (sha256File(entry.source) !== entry.sha256) throw new Error('hash mismatch after restore');
-      restored++;
+      copiedEntries.push(entry);
     } catch (e) { errors.push(`${entry.source}: ${e.message}`); }
   }
+  const after = await hashFilesWithEngine(
+    [...new Set(copiedEntries.map((e) => e.source))]);
+  for (const entry of copiedEntries) {
+    const hit = after.hashes.get(entry.source);
+    if (!hit || hit.error || hit.sha256 !== entry.sha256)
+      errors.push(`${entry.source}: hash mismatch after restore`);
+    else restored++;
+  }
+  const hashEngine = after.engine === 'rust-sidecar' || before.engine === 'rust-sidecar'
+    ? 'rust-sidecar' : 'js';
   const state = canaryState(cfg);
   if (state) { state.triggeredAt = null; writeJson(stateFile(cfg, 'canaries.json'), state); }
-  return { snapshotId, restored, quarantined, errors };
+  return { snapshotId, restored, quarantined, errors, hashEngine };
 }
 async function packageVersion(name) {
   const pkgs = await collectPackages(5000);
@@ -5761,4 +5839,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === SELF) {
 
 // Exported for the phase-18 golden/benchmark harnesses so they compare
 // the native sidecar against the real JS implementations, not copies.
-export const __test = { neuralFileFeatures, hashFile, walkFiles, deepScanFile, scanPaths, nativeScanBin };
+export const __test = { neuralFileFeatures, hashFile, walkFiles, deepScanFile, scanPaths, nativeScanBin,
+  nativeHashFiles, hashFilesWithEngine, fimBaseline, fimCheck, fimStatus,
+  canaryDeploy, canaryCheck, snapshotCreate, rollbackRestore };

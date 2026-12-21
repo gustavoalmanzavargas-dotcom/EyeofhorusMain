@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { SAML } from '@node-saml/node-saml';
 import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, revokeSessions, updateAuthUser, verifyToken } from './auth';
 import type { OidcDeps } from './oidc';
+import { getStateValue, setStateValue } from './db/stateStore';
 
 // ---------------------------------------------------------------------------
 // SAML 2.0 service-provider (SP) login, SP-initiated only.
@@ -90,9 +91,9 @@ import type { OidcDeps } from './oidc';
 //     that account's local sessions before the LogoutResponse is sent.
 //     LogoutResponses must be signed and answer a LogoutRequest this
 //     process issued (InResponseTo is single-use).
-//   Honest limits: SAML session bindings are in-memory (a restart
-//   forgets SessionIndex; SP-initiated logout then sends NameID only,
-//   and local revocation still happens). No encrypted NameID in
+//   Phase 19: SAML session bindings persist in the database
+//   (app_state), so SP-initiated logout keeps its SessionIndex across
+//   restarts and replicas. Honest limits: no encrypted NameID in
 //   LogoutRequests, no SOAP/front-channel multi-SP propagation beyond
 //   the IdP's own handling.
 // ---------------------------------------------------------------------------
@@ -257,26 +258,67 @@ const exchangeCodes = new Map<string, { token: string; user: any; expiresAt: num
 
 // SAML session bindings captured at login for Single Logout: the
 // NameID + SessionIndex the IdP issued, keyed by local account id.
-// In-memory like the request-ID cache: a restart forgets SessionIndex
-// (SP-initiated logout then sends NameID only; local session
-// revocation is unaffected). 12h expiry matches the session token TTL
-// default; an expired binding is simply not used.
+// Phase 19: persisted in app_state (loaded fresh on every use, so a
+// restart or a second replica still sends SessionIndex on SP-initiated
+// logout; previously in-memory and forgotten on restart). 12h expiry
+// matches the session token TTL default; expired bindings are pruned
+// on every read/write and never used. Mutations are serialized in
+// process; concurrent replicas could last-write-wins a binding, which
+// only degrades that logout to NameID-only -- local revocation is
+// unaffected either way.
 interface SamlSessionBinding {
   userId: string; email: string; nameID: string;
   nameIDFormat: string; sessionIndex: string; expiresAt: number;
 }
-const samlSessions = new Map<string, SamlSessionBinding>();
-function sweepSamlSessions() {
-  const now = Date.now();
-  for (const [k, v] of samlSessions) if (v.expiresAt < now) samlSessions.delete(k);
+const SAML_SESSIONS_KEY = 'p19.samlSessions';
+const SAML_SESSIONS_CAP = 2000;
+let samlBindingQueue: Promise<unknown> = Promise.resolve();
+function validBinding(v: any): v is SamlSessionBinding {
+  return !!v && typeof v.userId === 'string' && !!v.userId &&
+    typeof v.email === 'string' && typeof v.nameID === 'string' &&
+    typeof v.nameIDFormat === 'string' &&
+    typeof v.sessionIndex === 'string' &&
+    typeof v.expiresAt === 'number' && v.expiresAt > Date.now();
 }
-function bindingForNameId(nameID: string): SamlSessionBinding | null {
-  sweepSamlSessions();
+async function loadSamlBindings(): Promise<SamlSessionBinding[]> {
+  const stored = await getStateValue<any>(SAML_SESSIONS_KEY).catch(() => null);
+  const list = Array.isArray(stored) ? stored.filter(validBinding) : [];
+  return list.slice(-SAML_SESSIONS_CAP);
+}
+function mutateSamlBindings<T>(
+  fn: (list: SamlSessionBinding[]) => { list: SamlSessionBinding[]; result: T },
+): Promise<T> {
+  const run = async (): Promise<T> => {
+    const { list, result } = fn(await loadSamlBindings());
+    await setStateValue(SAML_SESSIONS_KEY, list.slice(-SAML_SESSIONS_CAP));
+    return result;
+  };
+  const p = samlBindingQueue.catch(() => undefined).then(run);
+  samlBindingQueue = p;
+  return p;
+}
+async function putSamlBinding(binding: SamlSessionBinding): Promise<void> {
+  await mutateSamlBindings((list) => ({
+    list: [...list.filter((b) => b.userId !== binding.userId), binding],
+    result: undefined,
+  })).catch(() => { /* binding loss degrades SLO to NameID-only */ });
+}
+async function takeSamlBinding(userId: string): Promise<SamlSessionBinding | null> {
+  return mutateSamlBindings((list) => ({
+    list: list.filter((b) => b.userId !== userId),
+    result: list.find((b) => b.userId === userId) || null,
+  })).catch(() => null);
+}
+async function bindingForNameId(nameID: string): Promise<SamlSessionBinding | null> {
   const wanted = String(nameID || '').trim().toLowerCase();
-  for (const binding of samlSessions.values())
-    if (binding.nameID.toLowerCase() === wanted ||
-        binding.email === wanted) return binding;
-  return null;
+  const list = await loadSamlBindings();
+  return list.find((b) => b.nameID.toLowerCase() === wanted ||
+    b.email === wanted) || null;
+}
+async function deleteSamlBinding(userId: string): Promise<void> {
+  await mutateSamlBindings((list) => ({
+    list: list.filter((b) => b.userId !== userId), result: undefined,
+  })).catch(() => { /* expired bindings prune themselves */ });
 }
 function sweepCodes() {
   const now = Date.now();
@@ -313,6 +355,7 @@ export function registerSaml(app: any, deps: OidcDeps): void {
       encryptedAssertions: !!cfg?.spEncryptionKey,
       requireEncryptedAssertions: !!cfg?.requireEncryptedAssertions,
       singleLogout: !!cfg?.sloUrl,
+      sessionBindingsPersisted: true,
     });
   });
 
@@ -404,9 +447,8 @@ export function registerSaml(app: any, deps: OidcDeps): void {
         deps.audit(req, 'auth.saml.admin-group-promotion', email);
       }
       const token = await issueToken(account);
-      // Capture the IdP session binding for Single Logout.
-      sweepSamlSessions();
-      samlSessions.set(account.id, {
+      // Capture the IdP session binding for Single Logout (persisted).
+      await putSamlBinding({
         userId: account.id, email: account.email.toLowerCase(),
         nameID: String((profile as any).nameID || email),
         nameIDFormat: String((profile as any).nameIDFormat ||
@@ -453,9 +495,7 @@ export function registerSaml(app: any, deps: OidcDeps): void {
       return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
     }
     const cfg = samlConfig();
-    sweepSamlSessions();
-    const binding = samlSessions.get(account.id) || null;
-    samlSessions.delete(account.id);
+    const binding = await takeSamlBinding(account.id);
     let logoutUrl: string | null = null;
     if (cfg?.sloUrl) {
       try {
@@ -501,14 +541,14 @@ export function registerSaml(app: any, deps: OidcDeps): void {
   const handleSloProfile = async (req: any, res: any, cfg: SamlConfig,
     profile: any, relayState: string) => {
     const nameID = String(profile?.nameID || '');
-    const binding = bindingForNameId(nameID);
+    const binding = await bindingForNameId(nameID);
     const email = binding?.email ||
       (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(nameID)
         ? nameID.toLowerCase() : '');
     let revoked = false;
     if (binding) {
       await revokeSessions(binding.userId);
-      samlSessions.delete(binding.userId);
+      await deleteSamlBinding(binding.userId);
       revoked = true;
     } else if (email) {
       const row = await findAuthUserByEmail(email);

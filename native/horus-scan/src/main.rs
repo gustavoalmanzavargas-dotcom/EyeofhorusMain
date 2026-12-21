@@ -19,6 +19,14 @@
 //   features                       (NUL-separated paths on stdin)
 //       One {"path","sha256","features":[24 numbers]|null} line per
 //       path, in input order. Features replicate neuralFileFeatures.
+//   hash                           (NUL-separated paths on stdin)
+//       Parallel SHA-256 of exactly the named files (phase 19: FIM
+//       baselines/checks, canary checks, snapshot manifest + rollback
+//       verification). One {"path","sha256","size","error"} line per
+//       path, in input order; error is null on success, otherwise a
+//       short reason and sha256 is "". No walk, no skip rules: the
+//       agent names every file, so a missing/unreadable file is
+//       reported, never silently dropped.
 //   deep --cap N -- PATH
 //       {"path","size","scannedBytes","truncated","sha256","magic",
 //        "entropy","findings":[{"id","label","severity"}]}
@@ -719,16 +727,70 @@ fn regex_word_call(head_lower: &[u8], keyword: &[u8]) -> bool {
     false
 }
 
-fn cmd_features() -> i32 {
+fn read_nul_paths() -> Option<Vec<PathBuf>> {
     let mut input = Vec::new();
     if std::io::stdin().read_to_end(&mut input).is_err() {
-        return 1;
+        return None;
     }
-    let paths: Vec<PathBuf> = input
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| PathBuf::from(String::from_utf8_lossy(s).into_owned()))
-        .collect();
+    Some(
+        input
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| PathBuf::from(String::from_utf8_lossy(s).into_owned()))
+            .collect(),
+    )
+}
+
+fn cmd_hash() -> i32 {
+    let paths = match read_nul_paths() {
+        Some(p) => p,
+        None => return 1,
+    };
+    // Per-file result: (sha256, bytes hashed) or a short error reason.
+    // Directories are refused explicitly (hashing one is a caller bug;
+    // on some platforms opening a directory succeeds and reads fail).
+    let results = par_map(&paths, |p| -> Option<Result<(String, u64), String>> {
+        let r = match std::fs::metadata(p) {
+            Ok(m) if m.is_dir() => Err("is a directory".to_string()),
+            Ok(_) => hash_file(p).ok_or_else(|| "unreadable".to_string()),
+            Err(e) => Err(if e.kind() == std::io::ErrorKind::NotFound {
+                "not found".to_string()
+            } else {
+                "unreadable".to_string()
+            }),
+        };
+        Some(r)
+    });
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for (p, r) in paths.iter().zip(results.iter()) {
+        let mut line = String::with_capacity(192);
+        line.push_str("{\"path\":");
+        json_escape(&p.to_string_lossy(), &mut line);
+        match r {
+            Some(Ok((sha, size))) => {
+                line.push_str(",\"sha256\":\"");
+                line.push_str(sha);
+                line.push_str(&format!("\",\"size\":{},\"error\":null}}", size));
+            }
+            Some(Err(reason)) => {
+                line.push_str(",\"sha256\":\"\",\"size\":0,\"error\":");
+                json_escape(reason, &mut line);
+                line.push('}');
+            }
+            None => line.push_str(",\"sha256\":\"\",\"size\":0,\"error\":\"unreadable\"}"),
+        }
+        line.push('\n');
+        let _ = out.write_all(line.as_bytes());
+    }
+    0
+}
+
+fn cmd_features() -> i32 {
+    let paths = match read_nul_paths() {
+        Some(p) => p,
+        None => return 1,
+    };
     let results = par_map(&paths, |p| features_for(p));
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
@@ -1209,9 +1271,10 @@ fn main() {
         }
         Some("scan") => cmd_scan(&args[1..]),
         Some("features") => cmd_features(),
+        Some("hash") => cmd_hash(),
         Some("deep") => cmd_deep(&args[1..]),
         _ => {
-            eprintln!("usage: horus-scan --version | scan --max-files N [--skip-prefix P]... -- ROOT... | features < nul-paths | deep --cap N -- PATH");
+            eprintln!("usage: horus-scan --version | scan --max-files N [--skip-prefix P]... -- ROOT... | features < nul-paths | hash < nul-paths | deep --cap N -- PATH");
             2
         }
     };

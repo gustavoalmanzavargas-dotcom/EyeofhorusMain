@@ -61,8 +61,11 @@ not by itself make a deployment highly available.
 
 - No built-in automatic failover, consensus, or split-brain protection —
   that belongs to the database layer (Patroni/cloud HA).
-- In-memory state (rate limits, federation nonce cache, audit forwarding
-  counters before flush) is per-replica; this is safe but not shared.
+- In-memory state (rate limits, audit forwarding counters before
+  flush) is per-replica; this is safe but not shared. Federation nonce
+  replay cache and SAML session bindings persist in the database
+  (phase 19), loaded fresh per request, so restarts/replicas keep
+  replay rejection and SLO SessionIndex.
 - A replica that has never been probe-verified (`ha-status?probe=1` with
   `inRecovery:true` and small lag) should be treated as unproven.
 - Windows/macOS console builds remain unsigned and untested on real

@@ -234,13 +234,16 @@ Detections create SOC alerts (level 12–14) and an incident case;
 quarantine moves the file into a locked vault (`chmod 000`) with
 console restore/delete.
 
-### Native scan sidecar (phase 18, Rust)
+### Native scan sidecar (phases 18-19, Rust)
 
 Agent packages and the console Deploy Agent flow install
 `native/horus-scan[.exe]` beside the daemon: a small Rust sidecar
 (source `native/horus-scan`, design + benchmarks `native/README.md`)
-that runs the parallel walk+SHA-256, neural feature extraction, and
-deep string scan. Its output is golden-tested identical to the JS
+that runs the parallel walk+SHA-256, neural feature extraction,
+deep string scan, and (phase 19) batch SHA-256 of named files for
+FIM baselines/checks, canary checks, and snapshot/rollback
+verification (~2.3x the sequential JS loop at 2,000 files; results
+record `hashEngine`). Its output is golden-tested identical to the JS
 implementation; measured speedups on a 3,009-file/160 MiB corpus were
 ~6.7× (hash walk), ~6.7× (features), and ~7.5× (deep scan), and it
 removes a quadratic-regex worst case in the JS deep scanner. It is an

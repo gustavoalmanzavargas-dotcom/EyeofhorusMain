@@ -1,4 +1,4 @@
-# Native scan sidecar (phase 18)
+# Native scan sidecar (phases 18-19)
 
 `horus-scan` is a small Rust binary (~0.5 MB, static musl on Linux)
 that accelerates the endpoint agent's three scan hot paths:
@@ -8,6 +8,7 @@ that accelerates the endpoint agent's three scan hot paths:
 | Walk + SHA-256 of up to 200k files | sequential `hashFile` per file | parallel walk + hash (up to 8 threads) |
 | Neural file features (24-vector) | many passes + latin1/UTF-16 string copies per file | single-pass stats, SIMD substring search (`memchr`), wide-string scan via SIMD zero search |
 | Deep string scan | 12 regexes over ASCII + UTF-16LE copies | linear-time manual matchers over both views |
+| Batch hash of named files (phase 19: FIM, canary, snapshot/rollback) | sequential streaming SHA-256 per file | parallel batch (`hash` subcommand), per-file errors reported, never dropped |
 
 It is a **sidecar process, never FFI**: the agent stays a single
 zero-dependency `.mjs`, spawns `native/horus-scan[.exe]` beside the
@@ -24,6 +25,12 @@ ran (`nativeScan: {used, engine, version}`, `enginesUsed` gains
 `native-rust` only when it ran). `EOH_NATIVE_SCAN=off` forces JS;
 `EOH_NATIVE_SCAN=/path` overrides the binary (tests).
 `EOH_NATIVE_THREADS` caps sidecar threads (default: cores, max 8).
+
+Phase 19 measured the batch hash at ~2.3x the sequential JS loop
+(2,000 x 64 KiB files, medians 376 ms JS vs 166 ms native on the build
+VM) -- both sides use SHA-NI, so the win is parallelism, not a faster
+hash. FIM/canary/snapshot/rollback results record `hashEngine`
+(`rust-sidecar` or `js`) so the engine that ran is never misclaimed.
 
 Crypto was already native C (OpenSSL SHA-256 in Node, Argon2, ClamAV,
 YARA) and is untouched. SIEM ingest is database-I/O-bound; a native
