@@ -83,12 +83,27 @@ storage (storage decision for Gustavo).
 
 Scheduled (in-process scheduler), AES-256-GCM encrypted logical dump of the
 whole database (documents, app_state, auth_users), gzipped, with daily /
-weekly / monthly retention tiers. Targets: local directory and/or any
-S3-compatible bucket (SigV4; credentials from `BACKUP_S3_ACCESS_KEY` /
-`BACKUP_S3_SECRET_KEY` env only). Restore-test decrypts, parses and
-verifies row counts + file hash without touching live data; a real restore
+weekly / monthly retention tiers (a tier set to 0 is disabled). Targets:
+local directory and/or any S3-compatible bucket, including a LightNas
+endpoint via the preset (SigV4; credentials from `BACKUP_S3_ACCESS_KEY` /
+`BACKUP_S3_SECRET_KEY` env only; endpoint https, or http for loopback / a
+LAN host allowlisted via `OUTBOUND_ALLOW_HOSTS`). Offsite state is reported
+honestly as `not_configured` / `missing_credentials` / `ready`
+(`GET /api/backup/status` → `offsite`); an upload is only counted when the
+object is read back from the remote target and its SHA-256 matches, and a
+failed upload leaves the local backup complete with `offsite.status:
+"failed"` rather than claiming offsite safety. Restore-test decrypts,
+parses and verifies row counts + file hash without touching live data;
+`POST /api/backup/backups/:id/restore-test {source:"remote"}` drills the
+remote object itself (auto-drill after an offsite backup and scheduled
+drills prefer the remote copy), so a corrupt/missing offsite object is
+detected while the local file still exists. Retention and manual delete
+remove the remote object first and keep the record (with the error shown)
+if that fails, instead of orphaning it; `DELETE ...?force=true` deletes
+local-only and reports `remoteOrphaned`. A real restore
 (admin + `confirm: "RESTORE"`) replaces database contents and requires a
-server restart to reload in-memory state.
+server restart to reload in-memory state. Mock-S3 proof:
+`npm run test:phase17-backup` (SigV4-verifying in-process endpoint).
 
 Key management: set `EYEOFHORUS_BACKUP_KEY` (base64/hex 32-byte key or
 passphrase) and **escrow it outside the server** — without it, backups

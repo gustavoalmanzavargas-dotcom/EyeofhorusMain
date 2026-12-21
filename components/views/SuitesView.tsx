@@ -275,6 +275,31 @@ export const SuitesView: React.FC = () => {
               )}
             </div>
           )}
+          {backup.offsite && (
+            <div className="text-xs">
+              {t('Offsite target:')}{' '}
+              <b className={backup.offsite.state === 'ready' ? 'text-emerald-600' : 'text-amber-600'}>
+                {backup.offsite.state === 'ready' ? t('ready')
+                  : backup.offsite.state === 'missing_credentials' ? t('missing credentials')
+                  : t('not configured')}
+              </b>
+              {backup.offsite.state === 'ready' && (
+                <span className="text-slate-500"> {backup.offsite.endpoint}/{backup.offsite.bucket}/{backup.offsite.prefix}</span>
+              )}
+              {backup.offsite.state !== 'ready' && (
+                <span className="text-amber-600"> {backup.offsite.detail}</span>
+              )}
+              {backup.health?.latestRemoteDrill && (
+                <span> · {t('Latest remote restore drill:')}{' '}
+                  <b className={backup.health.latestRemoteDrill.ok ? 'text-emerald-600' : 'text-red-600'}>
+                    {backup.health.latestRemoteDrill.ok ? t('passed') : t('FAILED')}</b>
+                  {' '}({new Date(backup.health.latestRemoteDrill.at).toLocaleString()})</span>
+              )}
+            </div>
+          )}
+          {backup.retention?.lastPruneError && (
+            <div className="text-xs text-red-600">{backup.retention.lastPruneError}</div>
+          )}
           {backup.keyWarning && <div className="text-xs text-amber-600">{backup.keyWarning}</div>}
           {backup.lastError && <div className="text-xs text-red-600">{t('Last error:')} {backup.lastError}</div>}
           <div className="flex flex-wrap gap-2">
@@ -360,6 +385,8 @@ export const SuitesView: React.FC = () => {
                 {b.restoreTest && <span className={b.restoreTest.ok ? 'text-emerald-600' : 'text-red-600'}>
                   {t('restore test')} {b.restoreTest.ok ? t('passed') : t('FAILED')}
                   {' '}({new Date(b.restoreTest.at).toLocaleString()})</span>}
+                {b.offsite && <span className={b.offsite.status === 'verified' ? 'text-emerald-600' : b.offsite.status === 'failed' ? 'text-red-600' : 'text-slate-500'}>
+                  {t('offsite')} {b.offsite.status}</span>}
               </div>
               <div className="font-mono text-[11px] text-slate-500 break-all">SHA-256 {b.sha256}</div>
               {b.error && <div className="text-xs text-red-600">{b.error}</div>}
@@ -368,6 +395,13 @@ export const SuitesView: React.FC = () => {
                   const r = await call(`/api/backup/backups/${b.id}/restore-test`, { method: 'POST', body: '{}' });
                   return r.detail;
                 }, '')}>{t('Restore test')}</button>
+                {b.targets.includes('s3') && (
+                  <button className={ghostCls} onClick={() => act(async () => {
+                    const r = await call(`/api/backup/backups/${b.id}/restore-test`, {
+                      method: 'POST', body: JSON.stringify({ source: 'remote' }) });
+                    return r.detail;
+                  }, '')}>{t('Restore test (remote copy)')}</button>
+                )}
                 <button className={ghostCls} onClick={() => act(async () => {
                   const res = await authFetch(`/api/backup/backups/${b.id}/download`);
                   if (!res.ok) throw new Error(`HTTP ${res.status}`);
