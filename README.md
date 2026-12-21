@@ -98,8 +98,19 @@ folder) and choose whether to keep or remove the data in
 `scripts\eyeofhorusctl.ps1 status|health|restart|logs|backup|restore|doctor`
 in the install folder.
 
-**Linux** (x86_64, glibc) — download
-`eyeofhorus-0.24.0-linux-x64.tar.gz`, extract it, and run the installer:
+**Linux** (x86_64, glibc) — one-click, downloads the latest release,
+verifies its SHA-256, and installs (system-wide as root, `~/eyeofhorus`
+as a regular user). The console serves **HTTPS at
+`https://<lan-ip>:3000`** with a self-signed certificate generated at
+install time (browser warning expected); first-run GUI setup works from
+LAN IPs:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
+```
+
+Or manually download `eyeofhorus-0.24.0-linux-x64.tar.gz`, extract it,
+and run the installer:
 
 ```bash
 tar -xzf eyeofhorus-0.24.0-linux-x64.tar.gz
