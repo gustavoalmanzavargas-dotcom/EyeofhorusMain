@@ -32,7 +32,7 @@ User install (no root, everything under one directory):
 The installer does **not** ask for or seed an admin account, and there is
 no install token. It generates a per-install database password and JWT
 secret, initialises the bundled PostgreSQL cluster, starts everything,
-and prints the web UI URL (default <http://localhost:3000>). **Then open
+and prints the web UI URL (default <https://localhost:3000>). **Then open
 the web UI and create the first administrator account there** (email +
 password, click create, you are in). That first-run setup screen exists
 only while no admin account exists and closes permanently once the first
@@ -42,7 +42,11 @@ publicly before setup is done.
 
 Options: `--port N` (web UI, default 3000), `--pg-port N` (bundled
 PostgreSQL, default 55432, binds 127.0.0.1 only), `--no-start`,
-`--no-systemd`, `--no-backup`. Re-running the installer upgrades/repairs
+`--no-systemd`, `--no-backup`, `--tls` (default: HTTPS with a
+self-signed cert generated on-host into `<config>/tls/`, SANs for
+localhost/hostname/LAN addresses, persists across upgrade/repair;
+browser warning expected), `--no-tls` (plain HTTP, remembered on
+upgrade), `--regen-tls-cert` (fresh cert; redeploy agents after). Re-running the installer upgrades/repairs
 in place: existing data, config, secrets, admin account and ports are
 kept (ports change only with explicit `--port`/`--pg-port`), a cold
 pre-upgrade backup of data+config is taken first, program files are

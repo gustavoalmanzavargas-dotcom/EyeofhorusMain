@@ -55,8 +55,19 @@ const AgentCreationModal: React.FC<{
         const origin = window.location.origin;
         const key = createdAgent.key || '';
 
+        // Self-signed console (https + pin from agent creation): the
+        // download verifies the console cert pin/fingerprint and the
+        // agent inherits the pin for enroll/heartbeat.
+        const tlsPin = createdAgent.tlsPin || '';
+        const tlsFingerprint = String(createdAgent.tlsFingerprint || '').replace(/:/g, '');
         if (os.toLowerCase().includes('windows')) {
+            if (tlsPin && tlsFingerprint) {
+                return `$script:EohTlsFingerprint="${tlsFingerprint}"; [Net.ServicePointManager]::ServerCertificateValidationCallback={param($s,$c,$ch,$e) (([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.RawData))) -replace '-','') -eq $script:EohTlsFingerprint}; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri "${origin}/api/agent-installer.ps1" -Headers @{"x-agent-key"="${key}"} -OutFile "eoh-agent.ps1"; .\\eoh-agent.ps1 -Server "${origin}" -RegistrationKey "${key}" -TlsPin "${tlsPin}"`;
+            }
             return `Invoke-WebRequest -Uri "${origin}/api/agent-installer.ps1" -Headers @{"x-agent-key"="${key}"} -OutFile "eoh-agent.ps1"; .\\eoh-agent.ps1 -Server "${origin}" -RegistrationKey "${key}"`;
+        }
+        if (tlsPin) {
+            return `curl -ksSL --pinnedpubkey "sha256//${tlsPin}" -H "x-agent-key: ${key}" ${origin}/api/agent-installer.sh | sudo EOH_TLS_PIN="${tlsPin}" EOH_KEY="${key}" EOH_SERVER="${origin}" bash`;
         }
         return `curl -sSL -H "x-agent-key: ${key}" ${origin}/api/agent-installer.sh | sudo EOH_KEY="${key}" EOH_SERVER="${origin}" bash`;
     };

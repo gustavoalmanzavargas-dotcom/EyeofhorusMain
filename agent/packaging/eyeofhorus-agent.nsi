@@ -13,7 +13,7 @@ Unicode True
 !insertmacro GetParameters
 !insertmacro GetOptions
 !ifndef VERSION
-  !define VERSION "0.23.0"
+  !define VERSION "0.24.0"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "."
@@ -27,6 +27,7 @@ InstallDir "$PROGRAMFILES64\EyeOfHorusAgent"
 RequestExecutionLevel admin
 Var ServerUrl
 Var RegKey
+Var TlsPin
 Section "Agent"
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\eyeofhorus-agent.mjs"
@@ -49,13 +50,14 @@ Section "Agent"
   ${GetParameters} $R0
   ${GetOptions} $R0 "/SERVER=" $ServerUrl
   ${GetOptions} $R0 "/KEY=" $RegKey
+  ${GetOptions} $R0 "/TLSPIN=" $TlsPin
   StrCmp $ServerUrl "" no_enroll
   StrCmp $RegKey "" no_enroll
     ; Config in machine-wide ProgramData, restricted to SYSTEM + Admins.
     ReadEnvStr $R1 "ProgramData"
     CreateDirectory "$R1\EyeOfHorusAgent\state"
     FileOpen $R2 "$R1\EyeOfHorusAgent\config.json" w
-    FileWrite $R2 "{$\r$\n  $\"server$\": $\"$ServerUrl$\",$\r$\n  $\"key$\": $\"$RegKey$\"$\r$\n}$\r$\n"
+    FileWrite $R2 "{$\r$\n  $\"server$\": $\"$ServerUrl$\",$\r$\n  $\"tlsPin$\": $\"$TlsPin$\",$\r$\n  $\"key$\": $\"$RegKey$\"$\r$\n}$\r$\n"
     FileClose $R2
     nsExec::ExecToLog 'icacls "$R1\EyeOfHorusAgent" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"'
     DetailPrint "Enrolling with console $ServerUrl (bundled Node runtime)"

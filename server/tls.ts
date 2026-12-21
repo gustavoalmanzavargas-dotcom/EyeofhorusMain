@@ -1,0 +1,104 @@
+// Console TLS (phase 23): the one-click installers generate a
+// self-signed certificate at install time and point the app at it via
+// EYEOFHORUS_TLS_CERT / EYEOFHORUS_TLS_KEY, so the console serves
+// https://<lan-ip>:<port> out of the box (browser cert warning is
+// expected for a self-signed cert). Operators may instead supply a
+// CA-issued cert/key pair through the same variables. With neither
+// variable set the app serves plain HTTP exactly as before (reverse
+// proxy / Docker deployments). Setting only one, or pointing at an
+// unreadable/mismatched pair, fails closed at startup -- never a
+// silent downgrade to HTTP.
+import fs from 'fs';
+import crypto from 'crypto';
+import tls from 'tls';
+
+export interface TlsConfig {
+  cert: Buffer;
+  key: Buffer;
+  certPath: string;
+  keyPath: string;
+  /** SHA-256 of the cert DER, colon-separated hex (browser fingerprint). */
+  fingerprint256: string;
+  /** Base64 SHA-256 of the SubjectPublicKeyInfo (curl/agent pin). */
+  pinSha256: string;
+  /** True when issuer == subject (installer-generated self-signed). */
+  selfSigned: boolean;
+  certPem: string;
+}
+
+let cached: { stamp: string; config: TlsConfig | null } | null = null;
+
+function loadTlsConfigUncached(): TlsConfig | null {
+  const certPath = (process.env.EYEOFHORUS_TLS_CERT || '').trim();
+  const keyPath = (process.env.EYEOFHORUS_TLS_KEY || '').trim();
+  if (!certPath && !keyPath) return null;
+  if (!certPath || !keyPath) {
+    throw new Error(
+      'EYEOFHORUS_TLS_CERT and EYEOFHORUS_TLS_KEY must be set together ' +
+      `(got cert=${certPath ? 'set' : 'unset'}, key=${keyPath ? 'set' : 'unset'}); ` +
+      'refusing to start rather than silently serving plain HTTP.');
+  }
+  let cert: Buffer; let key: Buffer;
+  try { cert = fs.readFileSync(certPath); } catch (e: any) {
+    throw new Error(`EYEOFHORUS_TLS_CERT is unreadable (${certPath}): ${e.message}`);
+  }
+  try { key = fs.readFileSync(keyPath); } catch (e: any) {
+    throw new Error(`EYEOFHORUS_TLS_KEY is unreadable (${keyPath}): ${e.message}`);
+  }
+  // Validate the pair now (parse + key matches cert) so a broken config
+  // fails at startup with a clear message, not on the first request.
+  try {
+    tls.createSecureContext({ cert, key });
+  } catch (e: any) {
+    throw new Error(`TLS cert/key pair is invalid (${certPath} / ${keyPath}): ${e.message}`);
+  }
+  let x509: crypto.X509Certificate;
+  try {
+    x509 = new crypto.X509Certificate(cert);
+  } catch (e: any) {
+    throw new Error(`EYEOFHORUS_TLS_CERT does not contain a parseable certificate (${certPath}): ${e.message}`);
+  }
+  const spki = x509.publicKey.export({ type: 'spki', format: 'der' });
+  return {
+    cert, key, certPath, keyPath,
+    fingerprint256: x509.fingerprint256,
+    pinSha256: crypto.createHash('sha256').update(spki).digest('base64'),
+    selfSigned: x509.issuer === x509.subject,
+    certPem: cert.toString('utf8'),
+  };
+}
+
+/** TLS config from the environment, or null for plain HTTP. Throws on a
+ *  half-configured or broken pair (fail closed). Cached by env+mtime so
+ *  the agent deploy scripts can embed the current pin cheaply. */
+export function loadTlsConfig(): TlsConfig | null {
+  const certPath = (process.env.EYEOFHORUS_TLS_CERT || '').trim();
+  const keyPath = (process.env.EYEOFHORUS_TLS_KEY || '').trim();
+  let stamp = `${certPath}\n${keyPath}`;
+  try {
+    if (certPath) stamp += `\n${fs.statSync(certPath).mtimeMs}`;
+    if (keyPath) stamp += `\n${fs.statSync(keyPath).mtimeMs}`;
+  } catch { /* load below reports the real error */ }
+  if (cached && cached.stamp === stamp) return cached.config;
+  const config = loadTlsConfigUncached();
+  cached = { stamp, config };
+  return config;
+}
+
+/** Pin material for agent deploy scripts, only when the console cert is
+ *  self-signed (a CA-issued cert verifies normally and may rotate, so
+ *  pinning it would break agents for no gain). Null over HTTP / CA cert. */
+export function agentTlsPin(): {
+  pinSha256: string; fingerprint256: string; certPem: string;
+} | null {
+  let config: TlsConfig | null = null;
+  try { config = loadTlsConfig(); } catch { return null; }
+  if (!config || !config.selfSigned) return null;
+  const firstCert = config.certPem.match(
+    /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
+  return {
+    pinSha256: config.pinSha256,
+    fingerprint256: config.fingerprint256,
+    certPem: firstCert ? `${firstCert[0]}\n` : config.certPem,
+  };
+}

@@ -42,6 +42,7 @@ import {
   registerAgentUpdateRoutes, getUpdateConfig, compareVersions, type AgentUpdatesContext,
 } from './agentUpdates';
 import { verifyBundleIntegrity } from './integrity';
+import { agentTlsPin } from './tls';
 
 /** Hard cap for any instance without a valid signed license. */
 export const UNLICENSED_DEVICE_LIMIT = 15;
@@ -586,6 +587,10 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     const bound = verifyBindingTokenSync(token);
     if (!bound) { res.status(401).json({ error: 'Invalid, expired, or revoked agent binding token' }); return; }
     const base = publicBaseUrl(req);
+    // Self-signed console: wrapper downloads verify the cert pin and
+    // the agent inherits it (phase 23). Null over HTTP / CA cert.
+    const pin = base.startsWith('https://') ? agentTlsPin() : null;
+    const pinHex = (pin?.fingerprint256 || '').replace(/:/g, '');
     if (osName === 'windows') {
       res.setHeader('Content-Type', 'text/plain');
       res.setHeader('Content-Disposition', 'attachment; filename="eyeofhorus-agent-install.ps1"');
@@ -596,9 +601,15 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
         `$env:EOH_KEY = "${token}"`,
         `$env:EOH_INSTANCE_ID = "${bound.instanceId}"`,
         `$env:EOH_LICENSE_ID = "${bound.licenseId || ''}"`,
+        ...(pin ? [
+          `$env:EOH_TLS_PIN = "${pin.pinSha256}"`,
+          `$script:EohTlsFingerprint = "${pinHex}"`,
+          '[Net.ServicePointManager]::ServerCertificateValidationCallback = { param($s, $c, $ch, $e) (([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.RawData))) -replace \'-\', \'\') -eq $script:EohTlsFingerprint }',
+          '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
+        ] : []),
         `$tmp = Join-Path $env:TEMP "eoh-agent-installer.ps1"`,
         `Invoke-WebRequest -Uri "${base}/api/agent-installer.ps1" -Headers @{ "x-agent-key" = "${token}" } -OutFile $tmp`,
-        `& $tmp -Server "${base}" -RegistrationKey "${token}"`,
+        `& $tmp -Server "${base}" -RegistrationKey "${token}"${pin ? ` -TlsPin "${pin.pinSha256}"` : ''}`,
         '',
       ].join('\r\n'));
       return;
@@ -614,7 +625,10 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
       `export EOH_KEY="${token}"`,
       `export EOH_INSTANCE_ID="${bound.instanceId}"`,
       `export EOH_LICENSE_ID="${bound.licenseId || ''}"`,
-      `curl -fsSL -H "x-agent-key: ${token}" "${base}/api/agent-installer.sh" | bash`,
+      ...(pin ? [`export EOH_TLS_PIN="${pin.pinSha256}"`] : []),
+      // -k disables CA verification only; --pinnedpubkey still checks
+      // the console cert public key before the key header is trusted.
+      `curl -fsSL${pin ? ` -k --pinnedpubkey "sha256//${pin.pinSha256}"` : ''} -H "x-agent-key: ${token}" "${base}/api/agent-installer.sh" | bash`,
       '',
     ].join('\n'));
   }));

@@ -43,7 +43,7 @@ generates a per-install database password and JWT secret, initialises
 the bundled PostgreSQL cluster, installs launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`, auto-start on boot,
 restart on failure), starts everything, and prints the web UI URL
-(default <http://localhost:3000>). **Then open the web UI and create the
+(default <https://localhost:3000>). **Then open the web UI and create the
 first administrator account there** (email + password, click create, you
 are in). That first-run setup screen exists only while no admin account
 exists and closes permanently once the first admin is created. Complete
@@ -71,7 +71,7 @@ xattr -dr com.apple.quarantine eyeofhorus-<version>-macos-arm64
 On a Mac, `installer/macos/build.sh` also produces
 `eyeofhorus-<version>-macos-<arch>.pkg` (pkgbuild + productbuild): double-
 click, approve the administrator prompt, and finish. No admin account is
-created by the package: when it finishes, open <http://localhost:3000>
+created by the package: when it finishes, open <https://localhost:3000>
 and create the first administrator in the web UI first-run setup,
 immediately — whoever opens an unconfigured console first can claim
 that account, so do not expose it publicly before setup is complete.

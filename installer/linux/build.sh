@@ -11,12 +11,12 @@
 #                     (official PostgreSQL binaries repackaged; .sha256 on Maven)
 #
 # Usage: installer/linux/build.sh [output-dir]
-# Env:   VERSION (default 0.23.0), BUILD_CACHE (download cache dir)
+# Env:   VERSION (default 0.24.0), BUILD_CACHE (download cache dir)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VERSION="${VERSION:-0.23.0}"
+VERSION="${VERSION:-0.24.0}"
 OUT_DIR="${1:-$REPO_ROOT/dist-installer}"
 CACHE="${BUILD_CACHE:-$SCRIPT_DIR/.cache}"
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/eyeofhorus-linux-build.XXXXXX")"
@@ -111,6 +111,7 @@ rm -rf "$STAGE/runtime/postgres/lib/pkgconfig" "$STAGE/runtime/postgres/include"
 
 echo "== Installer scripts =="
 cp -R --preserve=mode,timestamps "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/uninstall.sh" "$SCRIPT_DIR/eyeofhorusctl.sh" "$STAGE/"
+cp --preserve=mode,timestamps "$SCRIPT_DIR/../gen-self-signed-cert.cjs" "$STAGE/gen-self-signed-cert.cjs"
 cp -R --preserve=mode,timestamps "$SCRIPT_DIR/README.md" "$STAGE/README-LINUX.md"
 chmod +x "$STAGE/install.sh" "$STAGE/uninstall.sh" "$STAGE/eyeofhorusctl.sh"
 cat > "$STAGE/VERSION" <<EOF

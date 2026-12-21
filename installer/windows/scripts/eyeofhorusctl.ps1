@@ -63,6 +63,12 @@ $cfgPort = Get-ConfigValue 'PORT'
 if ($cfgPort -match '^\d+$') { $AppPort = [int]$cfgPort }
 $cfgUrl = Get-ConfigValue 'DATABASE_URL'
 if ($cfgUrl -match '@127\.0\.0\.1:(\d+)/') { $PgPort = [int]$Matches[1] }
+# Console TLS (phase 23): HTTPS unless setup ran with -NoTls.
+$TlsCertFile = Get-ConfigValue 'EYEOFHORUS_TLS_CERT'
+$TlsPin = Get-ConfigValue 'EYEOFHORUS_TLS_PIN'
+if (-not $TlsPin) { $TlsPin = '' }
+if (-not $TlsCertFile) { $TlsCertFile = Join-Path $ConfigDir 'tls\cert.pem' }
+$Scheme = if (Get-ConfigValue 'EYEOFHORUS_TLS_CERT') { 'https' } else { 'http' }
 
 function Test-Admin {
   $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -75,18 +81,20 @@ function Require-Admin([string]$What) {
     exit 1
   }
 }
+function Invoke-ConsoleGet([string]$Path) {
+  # Pin-verified loopback probe via the bundled Node (console-get.js).
+  $probe = Join-Path $InstallDir 'scripts\console-get.js'
+  $out = & $NodeExe $probe $AppPort $Scheme $TlsPin $TlsCertFile $Path 2>$null
+  if ($LASTEXITCODE -ne 0) { return $null }
+  return ($out -join "`n")
+}
 function Test-HttpOk([string]$Path) {
-  try {
-    $r = Invoke-WebRequest -Uri "http://127.0.0.1:$AppPort$Path" `
-      -UseBasicParsing -TimeoutSec 5
-    return ($r.StatusCode -eq 200)
-  } catch { return $false }
+  return ($null -ne (Invoke-ConsoleGet $Path))
 }
 function Get-SetupRequired {
-  try {
-    $r = Invoke-RestMethod -Uri "http://127.0.0.1:$AppPort/api/auth/setup-status" -TimeoutSec 5
-    return [bool]$r.setupRequired
-  } catch { return $null }
+  $body = Invoke-ConsoleGet '/api/auth/setup-status'
+  if ($null -eq $body) { return $null }
+  try { return [bool](ConvertFrom-Json $body).setupRequired } catch { return $null }
 }
 function Get-ServiceState([string]$Name) {
   $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
@@ -117,7 +125,7 @@ function Invoke-Start {
     Write-Host "Eyeofhorus did not become healthy in 120s. See $AppLog" -ForegroundColor Red
     exit 1
   }
-  Write-Host "Eyeofhorus is up: http://localhost:$AppPort"
+  Write-Host "Eyeofhorus is up: $Scheme`://localhost:$AppPort"
   Show-SetupHint
 }
 function Invoke-Stop {
@@ -154,10 +162,10 @@ function Invoke-Status {
   Write-Host "PostgreSQL: $pg (service $PgService, 127.0.0.1:$PgPort)"
   if ($pg -ne 'running') { $ok = $false }
   $app = Get-ServiceState $AppService
-  Write-Host "App: $app (service $AppService, http://localhost:$AppPort)"
+  Write-Host "App: $app (service $AppService, $Scheme`://localhost:$AppPort)"
   if ($app -ne 'running') { $ok = $false }
   if (Test-HttpOk '/api/health') {
-    Write-Host "Health: OK (http://localhost:$AppPort/api/health)"
+    Write-Host "Health: OK ($Scheme`://localhost:$AppPort/api/health)"
     $setup = Get-SetupRequired
     if ($setup -eq $true) {
       Write-Host 'Setup: first-run setup required (open the web UI to create the first admin)'
@@ -236,6 +244,10 @@ function Invoke-Backup {
     ) | Set-Content -LiteralPath (Join-Path $stage 'manifest.txt') -Encoding ASCII
     if (Test-Path -LiteralPath $ConfigFile) {
       Copy-Item -LiteralPath $ConfigFile -Destination (Join-Path $stage 'config\eyeofhorus.env')
+      $tlsSrc = Join-Path $ConfigDir 'tls'
+      if (Test-Path -LiteralPath $tlsSrc) {
+        Copy-Item -LiteralPath $tlsSrc -Destination (Join-Path $stage 'config\tls') -Recurse
+      }
     }
     Copy-Item -LiteralPath $PgData -Destination (Join-Path $stage 'postgres') -Recurse
     $parent = Split-Path -Parent $out
@@ -309,6 +321,12 @@ function Invoke-Restore {
     }
     Move-Item -LiteralPath (Join-Path $extract 'postgres') -Destination $PgData
     New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+    $tlsExtract = Join-Path $extract 'config\tls'
+    if (Test-Path -LiteralPath $tlsExtract) {
+      $tlsDest = Join-Path $ConfigDir 'tls'
+      if (Test-Path -LiteralPath $tlsDest) { Remove-Item -LiteralPath $tlsDest -Recurse -Force }
+      Copy-Item -LiteralPath $tlsExtract -Destination $tlsDest -Recurse
+    }
     Copy-Item -LiteralPath (Join-Path $extract 'config\eyeofhorus.env') `
       -Destination $ConfigFile -Force
     Set-RestrictedAcl $PgData -Directory
@@ -342,7 +360,7 @@ function Invoke-Upgrade {
     Write-Host "Upgrade installer exited with code $($proc.ExitCode)." -ForegroundColor Red
     exit $proc.ExitCode
   }
-  Write-Host "Upgrade complete. Web UI: http://localhost:$AppPort"
+  Write-Host "Upgrade complete. Web UI: $Scheme`://localhost:$AppPort"
   Show-SetupHint
 }
 
@@ -368,8 +386,14 @@ function Invoke-Doctor {
   } else {
     Check "config present ($ConfigFile)" $false
   }
+  if ($Scheme -eq 'https') {
+    Check "TLS certificate present ($TlsCertFile)" (Test-Path -LiteralPath $TlsCertFile)
+    Check 'TLS pin recorded for health checks' ([bool]$TlsPin)
+  } else {
+    Write-Host 'INFO  TLS disabled (plain HTTP; re-run setup without -NoTls for HTTPS)'
+  }
   Check "PostgreSQL service running (127.0.0.1:$PgPort)" ((Get-ServiceState $PgService) -eq 'running')
-  Check "app healthy on http://localhost:$AppPort" (Test-HttpOk '/api/health')
+  Check "app healthy on $Scheme`://localhost:$AppPort" (Test-HttpOk '/api/health')
   if (Test-HttpOk '/api/health') {
     $setup = Get-SetupRequired
     if ($setup -eq $true) {

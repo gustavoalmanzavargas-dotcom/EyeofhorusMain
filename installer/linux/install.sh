@@ -19,6 +19,15 @@
 #   --no-start          Install files + database but do not start services
 #   --no-systemd        Do not install systemd units (system mode)
 #   --no-backup         Skip the pre-upgrade data backup (not recommended)
+#   --tls               Serve the console over HTTPS with a self-signed
+#                       certificate generated at install time (DEFAULT;
+#                       https://<lan-ip>:<port>, browser warning expected
+#                       for the self-signed cert). The cert persists
+#                       across upgrade/repair in <config>/tls/.
+#   --no-tls            Serve plain HTTP instead (e.g. behind your own
+#                       TLS reverse proxy). Remembered on upgrade.
+#   --regen-tls-cert    Generate a fresh self-signed cert (new pin:
+#                       redeploy agents afterwards)
 #   --upgrade/--repair  Accepted for clarity: re-running the installer is
 #                       always an in-place upgrade/repair that keeps data,
 #                       config and secrets and restores missing/broken
@@ -49,6 +58,9 @@ NON_INTERACTIVE=0
 NO_START=0
 WANT_SYSTEMD=1
 NO_BACKUP=0
+WANT_TLS=1
+TLS_EXPLICIT=0
+REGEN_TLS_CERT=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -63,6 +75,9 @@ while [ $# -gt 0 ]; do
     --no-start) NO_START=1; shift ;;
     --no-systemd) WANT_SYSTEMD=0; shift ;;
     --no-backup) NO_BACKUP=1; shift ;;
+    --tls) WANT_TLS=1; TLS_EXPLICIT=1; shift ;;
+    --no-tls) WANT_TLS=0; TLS_EXPLICIT=1; shift ;;
+    --regen-tls-cert) REGEN_TLS_CERT=1; WANT_TLS=1; TLS_EXPLICIT=1; shift ;;
     --upgrade|--repair) shift ;;
     -h|--help) sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
@@ -82,7 +97,8 @@ esac
 
 for f in app/dist/server.cjs app/dist/index.html runtime/node/bin/node \
          runtime/postgres/bin/postgres runtime/postgres/bin/initdb \
-         runtime/postgres/bin/pg_ctl eyeofhorusctl.sh uninstall.sh; do
+         runtime/postgres/bin/pg_ctl eyeofhorusctl.sh uninstall.sh \
+         gen-self-signed-cert.cjs; do
   [ -e "$SRC_DIR/$f" ] || { echo "Bundle is incomplete: missing $f" >&2; exit 1; }
 done
 SRC_NODE="$SRC_DIR/runtime/node/bin/node"
@@ -160,6 +176,13 @@ if [ "$EXISTING" = "1" ]; then
   fi
 fi
 
+if [ "$EXISTING" = "1" ] && [ "$TLS_EXPLICIT" = "0" ]; then
+  _tls="$(conf_get "$INSTALL_DIR/.install.conf" TLS_ENABLED)"
+  if [ "$_tls" = "0" ]; then WANT_TLS=0; fi
+fi
+SCHEME="http"; [ "$WANT_TLS" = "1" ] && SCHEME="https"
+LAN_IP="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' | head -n 1 || true)"
+
 if [ "$EXISTING" = "1" ]; then
   echo "Upgrading/repairing existing Eyeofhorus install ($MODE mode)${OLD_VERSION:+: $OLD_VERSION}${NEW_VERSION:+ -> $NEW_VERSION}"
 else
@@ -168,7 +191,7 @@ fi
 echo "  install : $INSTALL_DIR"
 echo "  data    : $DATA_DIR"
 echo "  config  : $CONFIG_FILE"
-echo "  web UI  : http://localhost:$APP_PORT"
+echo "  web UI  : $SCHEME://localhost:$APP_PORT${LAN_IP:+  ($SCHEME://$LAN_IP:$APP_PORT)}"
 echo "  postgres: 127.0.0.1:$PG_PORT (bundled, localhost only)"
 
 # --- Service user (system mode) ---------------------------------------------
@@ -328,6 +351,7 @@ make_backup() { # output-file label
     echo "pg_port=$PG_PORT"
   } > "$_tmp/manifest.txt"
   [ -f "$CONFIG_FILE" ] && cp "$CONFIG_FILE" "$_tmp/config/eyeofhorus.env"
+  [ -d "$CONFIG_DIR/tls" ] && cp -R "$CONFIG_DIR/tls" "$_tmp/config/tls"
   ( umask 077; tar -czf "$_out.tmp" -C "$_tmp" manifest.txt config -C "$DATA_DIR" postgres )
   mv "$_out.tmp" "$_out"
   chmod 600 "$_out"
@@ -354,6 +378,7 @@ mkdir -p "$STAGE_DIR/bin" "$PREV_DIR"
 cp -R --preserve=mode,timestamps "$SRC_DIR/app" "$STAGE_DIR/app"
 cp -R --preserve=mode,timestamps "$SRC_DIR/runtime" "$STAGE_DIR/runtime"
 cp --preserve=mode,timestamps "$SRC_DIR/eyeofhorusctl.sh" "$STAGE_DIR/bin/eyeofhorusctl"
+cp --preserve=mode,timestamps "$SRC_DIR/gen-self-signed-cert.cjs" "$STAGE_DIR/bin/gen-self-signed-cert.cjs"
 cp --preserve=mode,timestamps "$SRC_DIR/uninstall.sh" "$STAGE_DIR/uninstall.sh"
 [ -f "$SRC_DIR/VERSION" ] && cp --preserve=mode,timestamps "$SRC_DIR/VERSION" "$STAGE_DIR/VERSION"
 [ -f "$SRC_DIR/README-LINUX.md" ] && cp --preserve=mode,timestamps "$SRC_DIR/README-LINUX.md" "$STAGE_DIR/README-LINUX.md"
@@ -398,6 +423,9 @@ touch "$INSTALL_DIR/.eyeofhorus-install"
   printf 'PG_PORT=%q\n' "$PG_PORT"
   printf 'SERVICE_USER=%q\n' "$SERVICE_USER"
   printf 'USE_SYSTEMD=%q\n' "$USE_SYSTEMD"
+  printf 'TLS_ENABLED=%q\n' "$WANT_TLS"
+  printf 'TLS_CERT_FILE=%q\n' "$CONFIG_DIR/tls/cert.pem"
+  printf 'TLS_PIN=%q\n' ""
 } > "$INSTALL_DIR/.install.conf"
 chmod 644 "$INSTALL_DIR/.install.conf"
 
@@ -480,6 +508,58 @@ EOF
   echo "Generated per-install DB password + JWT secret in $CONFIG_FILE (mode 600)"
 fi
 [ -n "$DB_PW" ] || DB_PW="$(gen_secret 24)"
+
+# --- Console TLS (HTTPS by default, self-signed, generated on-host) -------------
+# Pure-Node generator shipped in the bundle (no openssl dependency). The
+# cert/key persist in $CONFIG_DIR/tls across upgrade/repair; SANs cover
+# localhost, 127.0.0.1, ::1, the hostname and every LAN address, so
+# https://<lan-ip>:$APP_PORT works out of the box (the browser will warn
+# about the self-signed cert -- expected; agents pin the cert instead).
+TLS_PIN=""
+TLS_FINGERPRINT=""
+if [ "$WANT_TLS" = "1" ]; then
+  mkdir -p "$CONFIG_DIR/tls"
+  _gen_args=(--cert "$CONFIG_DIR/tls/cert.pem" --key "$CONFIG_DIR/tls/key.pem"
+             --hostname "$(hostname 2>/dev/null || echo localhost)")
+  _ips="$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//')"
+  [ -n "$_ips" ] && _gen_args+=(--ip "$_ips")
+  [ "$REGEN_TLS_CERT" = "1" ] && _gen_args+=(--force)
+  _gen_out="$("$SRC_NODE" "$SRC_DIR/gen-self-signed-cert.cjs" "${_gen_args[@]}")" || {
+    echo "Failed to generate the self-signed TLS certificate." >&2
+    echo "Re-run with --no-tls to install over plain HTTP instead." >&2
+    exit 1
+  }
+  TLS_PIN="$(printf '%s\n' "$_gen_out" | sed -n 's/^PIN_SHA256=//p')"
+  TLS_FINGERPRINT="$(printf '%s\n' "$_gen_out" | sed -n 's/^FINGERPRINT_SHA256=//p')"
+  if printf '%s\n' "$_gen_out" | grep -qx 'KEPT=1'; then
+    echo "Keeping existing TLS certificate in $CONFIG_DIR/tls (fingerprint $TLS_FINGERPRINT)"
+  else
+    echo "Generated self-signed TLS certificate in $CONFIG_DIR/tls"
+    echo "  SHA-256 fingerprint: $TLS_FINGERPRINT"
+    if [ "$EXISTING" = "1" ] && [ "$REGEN_TLS_CERT" = "1" ]; then
+      echo "  NOTE: the cert pin changed; redeploy agents from the console."
+    fi
+  fi
+  chmod 600 "$CONFIG_DIR/tls/key.pem"
+  chmod 644 "$CONFIG_DIR/tls/cert.pem"
+  config_set EYEOFHORUS_TLS_CERT "$CONFIG_DIR/tls/cert.pem"
+  config_set EYEOFHORUS_TLS_KEY "$CONFIG_DIR/tls/key.pem"
+else
+  # Plain HTTP by operator choice: drop TLS env (cert files are kept so
+  # a later --tls run reuses the same cert/pin).
+  if [ -f "$CONFIG_FILE" ] && grep -q '^EYEOFHORUS_TLS_' "$CONFIG_FILE"; then
+    grep -v '^EYEOFHORUS_TLS_' "$CONFIG_FILE" > "$CONFIG_FILE.tmp.$$" || true
+    mv "$CONFIG_FILE.tmp.$$" "$CONFIG_FILE"; chmod 600 "$CONFIG_FILE"
+  fi
+  echo "TLS disabled (--no-tls): console will serve plain HTTP."
+fi
+# Record the real pin for eyeofhorusctl health checks (public value).
+{
+  grep -v '^TLS_PIN=' "$INSTALL_DIR/.install.conf" || true
+  printf 'TLS_PIN=%q\n' "$TLS_PIN"
+} > "$INSTALL_DIR/.install.conf.tmp.$$"
+mv "$INSTALL_DIR/.install.conf.tmp.$$" "$INSTALL_DIR/.install.conf"
+chmod 644 "$INSTALL_DIR/.install.conf"
 
 # --- Ownership ------------------------------------------------------------------
 if [ "$MODE" = "system" ]; then
@@ -633,16 +713,41 @@ ensure_database() {
 
 setup_required() { # prints true/false/unknown
   "$NODE_BIN" -e '
-    fetch(`http://127.0.0.1:${process.argv[1]}/api/auth/setup-status`)
-      .then(async r => { const j = await r.json(); console.log(j.setupRequired ? "true" : "false"); })
-      .catch(() => console.log("unknown"));
-  ' "$APP_PORT" 2>/dev/null || echo unknown
+    const [port, scheme, certFile] = process.argv.slice(1);
+    const opts = {};
+    if (scheme === "https") {
+      try { opts.ca = require("fs").readFileSync(certFile); }
+      catch { opts.rejectUnauthorized = false; } // loopback probe only
+    }
+    const lib = scheme === "https" ? require("https") : require("http");
+    const req = lib.get({ host: "127.0.0.1", port: Number(port),
+      path: "/api/auth/setup-status", ...opts, timeout: 5000 }, (res) => {
+      let body = "";
+      res.on("data", (c) => { body += c; });
+      res.on("end", () => {
+        try { console.log(JSON.parse(body).setupRequired ? "true" : "false"); }
+        catch { console.log("unknown"); }
+      });
+    });
+    req.on("error", () => console.log("unknown"));
+    req.on("timeout", () => { req.destroy(); console.log("unknown"); });
+  ' "$APP_PORT" "$SCHEME" "$CONFIG_DIR/tls/cert.pem" 2>/dev/null || echo unknown
 }
 
 print_done() {
   echo
   echo "Eyeofhorus is installed${1:- and running}."
-  echo "  Web UI : http://localhost:$APP_PORT"
+  if [ -n "$LAN_IP" ]; then
+    echo "  Web UI : $SCHEME://$LAN_IP:$APP_PORT"
+    echo "           $SCHEME://localhost:$APP_PORT"
+  else
+    echo "  Web UI : $SCHEME://localhost:$APP_PORT"
+  fi
+  if [ "$WANT_TLS" = "1" ]; then
+    echo "  Note   : the certificate is self-signed, so your browser will"
+    echo "           warn on first open -- that is expected. Verify the"
+    echo "           SHA-256 fingerprint matches: $TLS_FINGERPRINT"
+  fi
   case "$(setup_required)" in
     true)
       echo "  Next   : open the web UI and create the first administrator"
@@ -670,7 +775,7 @@ if [ "$NO_START" = "1" ]; then
   SUCCESS=1
   rm -rf "$PREV_DIR"
   echo "Installed (not started). Start with: $INSTALL_DIR/bin/eyeofhorusctl start"
-  echo "Then open http://localhost:$APP_PORT and create the first administrator"
+  echo "Then open $SCHEME://${LAN_IP:-localhost}:$APP_PORT and create the first administrator"
   echo "account in the web UI if none exists yet. Do not expose the console"
   echo "publicly before that setup is complete."
   exit 0

@@ -14,6 +14,12 @@
     scram-sha-256, localhost only) on first run.
   - Registers PostgreSQL (pg_ctl register) and the app (WinSW) as
     auto-start Windows services, starts them, waits for /api/health.
+  - Console HTTPS by default: a self-signed certificate is generated
+    on-host with the bundled Node (no openssl) into config\tls, so the
+    web UI is https://<lan-ip>:3000 out of the box (browser warning
+    expected for the self-signed cert; agents pin the cert). The cert
+    persists across upgrade/repair. -NoTls serves plain HTTP instead
+    (remembered on upgrade); -RegenTlsCert mints a fresh cert.
   - No admin account is asked for or seeded, and there is no install
     token: when setup finishes, the operator opens the web UI and
     creates the first administrator in the first-run setup screen
@@ -32,7 +38,9 @@ param(
   [string]$InstallDir = (Split-Path -Parent $PSScriptRoot),
   [string]$DataRoot   = (Join-Path $env:ProgramData 'Eyeofhorus'),
   [int]$AppPort = 3000,
-  [int]$PgPort  = 55432
+  [int]$PgPort  = 55432,
+  [switch]$NoTls,
+  [switch]$RegenTlsCert
 )
 $ErrorActionPreference = 'Stop'
 
@@ -48,6 +56,12 @@ $NodeExe      = Join-Path $InstallDir 'runtime\node\node.exe'
 $PgBin        = Join-Path $InstallDir 'runtime\postgres\bin'
 $WinSwExe     = Join-Path $InstallDir 'service\EyeofhorusService.exe'
 $WinSwXml     = Join-Path $InstallDir 'service\EyeofhorusService.xml'
+$TlsDir       = Join-Path $ConfigDir 'tls'
+$TlsCertFile  = Join-Path $TlsDir 'cert.pem'
+$TlsKeyFile   = Join-Path $TlsDir 'key.pem'
+$script:Scheme = 'https'
+$script:TlsPin = ''
+$script:TlsFingerprint = ''
 
 function Log([string]$Message) {
   $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
@@ -140,14 +154,18 @@ namespace Eyeofhorus {
     [System.Security.Principal.SecurityIdentifier]).Value
   [Eyeofhorus.Lsa]::Grant($sid, 'SeServiceLogonRight')
 }
+function Invoke-ConsoleGet([string]$Path) {
+  # Pin-verified loopback probe via the bundled Node (console-get.js).
+  $probe = Join-Path $InstallDir 'scripts\console-get.js'
+  $out = & $NodeExe $probe $AppPort $script:Scheme $script:TlsPin $TlsCertFile $Path 2>$null
+  if ($LASTEXITCODE -ne 0) { return $null }
+  return ($out -join "`n")
+}
 function Wait-Health([int]$TimeoutSec = 120) {
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
   while ((Get-Date) -lt $deadline) {
-    try {
-      $r = Invoke-WebRequest -Uri "http://127.0.0.1:$AppPort/api/health" `
-        -UseBasicParsing -TimeoutSec 5
-      if ($r.StatusCode -eq 200) { return $true }
-    } catch { Start-Sleep -Seconds 2 }
+    if ($null -ne (Invoke-ConsoleGet '/api/health')) { return $true }
+    Start-Sleep -Seconds 2
   }
   return $false
 }
@@ -177,10 +195,16 @@ function Set-ConfigValue([string]$Key, [string]$Value) {
   Set-RestrictedAcl $ConfigFile
 }
 function Get-SetupRequired {
-  try {
-    $r = Invoke-RestMethod -Uri "http://127.0.0.1:$AppPort/api/auth/setup-status" -TimeoutSec 5
-    return [bool]$r.setupRequired
-  } catch { return $null }
+  $body = Invoke-ConsoleGet '/api/auth/setup-status'
+  if ($null -eq $body) { return $null }
+  try { return [bool](ConvertFrom-Json $body).setupRequired } catch { return $null }
+}
+function Remove-ConfigValue([string]$Key) {
+  if (-not (Test-Path -LiteralPath $ConfigFile)) { return }
+  $kept = @(Get-Content -LiteralPath $ConfigFile |
+    Where-Object { $_ -notmatch "^$Key=" })
+  Set-Content -LiteralPath $ConfigFile -Value $kept -Encoding ASCII
+  Set-RestrictedAcl $ConfigFile
 }
 
 try {
@@ -289,6 +313,44 @@ try {
   }
   if (-not $dbPassword) { $dbPassword = New-AlnumSecret 32 }
 
+  # --- Console TLS (HTTPS by default, self-signed, generated on-host) ------
+  # Respect a previous -NoTls choice (marker in config); pre-HTTPS
+  # installs upgrade to HTTPS. Cert/key persist in config\tls.
+  $wantTls = -not $NoTls
+  if (-not $PSBoundParameters.ContainsKey('NoTls') -and
+      (Get-ConfigValue 'EYEOFHORUS_TLS_DISABLED') -eq '1') { $wantTls = $false }
+  if ($RegenTlsCert) { $wantTls = $true }
+  if ($wantTls) {
+    $script:Scheme = 'https'
+    New-Item -ItemType Directory -Force -Path $TlsDir | Out-Null
+    Set-RestrictedAcl $TlsDir -Directory
+    $genScript = Join-Path $InstallDir 'scripts\gen-self-signed-cert.cjs'
+    $genArgs = @($genScript, '--cert', $TlsCertFile, '--key', $TlsKeyFile,
+                 '--hostname', $env:COMPUTERNAME)
+    if ($RegenTlsCert) { $genArgs += '--force' }
+    $genOut = & $NodeExe @genArgs
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to generate the self-signed TLS certificate; re-run setup with -NoTls for plain HTTP."
+    }
+    foreach ($line in $genOut) {
+      if ($line -match '^PIN_SHA256=(.+)$') { $script:TlsPin = $Matches[1] }
+      if ($line -match '^FINGERPRINT_SHA256=(.+)$') { $script:TlsFingerprint = $Matches[1] }
+    }
+    Set-RestrictedAcl $TlsKeyFile
+    Set-ConfigValue 'EYEOFHORUS_TLS_CERT' $TlsCertFile
+    Set-ConfigValue 'EYEOFHORUS_TLS_KEY' $TlsKeyFile
+    Set-ConfigValue 'EYEOFHORUS_TLS_PIN' $script:TlsPin
+    Remove-ConfigValue 'EYEOFHORUS_TLS_DISABLED'
+    Log "Console TLS enabled (self-signed cert $TlsCertFile, SHA-256 fingerprint $script:TlsFingerprint)"
+  } else {
+    $script:Scheme = 'http'
+    Remove-ConfigValue 'EYEOFHORUS_TLS_CERT'
+    Remove-ConfigValue 'EYEOFHORUS_TLS_KEY'
+    Remove-ConfigValue 'EYEOFHORUS_TLS_PIN'
+    Set-ConfigValue 'EYEOFHORUS_TLS_DISABLED' '1'
+    Log 'TLS disabled (-NoTls): console will serve plain HTTP.'
+  }
+
   # --- PostgreSQL cluster ------------------------------------------------------
   if ($freshCluster) {
     Log "Initialising bundled PostgreSQL cluster in $PgData"
@@ -382,7 +444,7 @@ log_rotation_size = 10MB
 <service>
   <id>$AppService</id>
   <name>Eyeofhorus</name>
-  <description>Eyeofhorus console (http://localhost:$AppPort)</description>
+  <description>Eyeofhorus console ($script:Scheme`://localhost:$AppPort)</description>
   <executable>$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe</executable>
   <arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$InstallDir\scripts\run-app.ps1"</arguments>
   <workingdirectory>$InstallDir\app</workingdirectory>
@@ -422,12 +484,23 @@ log_rotation_size = 10MB
   Log "Starting $AppService"
   Start-Service -Name $AppService
   if (-not (Wait-Health 120)) {
-    throw "Eyeofhorus did not become healthy on http://127.0.0.1:$AppPort/api/health within 120s; see $LogDir\app.log"
+    throw "Eyeofhorus did not become healthy on $script:Scheme`://127.0.0.1:$AppPort/api/health within 120s; see $LogDir\app.log"
   }
   Log 'Eyeofhorus is healthy'
 
   $setupRequired = Get-SetupRequired
-  Log "Setup complete. Web UI: http://localhost:$AppPort"
+  $lanIp = $null
+  try {
+    $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+      Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } |
+      Select-Object -First 1).IPAddress
+  } catch { }
+  if ($lanIp) { Log "Setup complete. Web UI: $script:Scheme`://$lanIp`:$AppPort" }
+  Log "Setup complete. Web UI: $script:Scheme`://localhost:$AppPort"
+  if ($script:Scheme -eq 'https') {
+    Log "The certificate is self-signed, so your browser will warn on first open -- that is expected."
+    Log "Verify the SHA-256 fingerprint matches: $script:TlsFingerprint"
+  }
   if ($setupRequired -eq $true) {
     Log 'Next: open the web UI and create the first administrator account there (email + password, click create).'
     Log 'Do this now: whoever opens the unconfigured console first can claim that account, so do not expose it publicly before setup is complete.'

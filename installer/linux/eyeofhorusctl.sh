@@ -31,6 +31,13 @@ fi
 # shellcheck disable=SC1091
 . "$INSTALL_DIR/.install.conf"
 
+# Console TLS (phase 23): installer defaults to HTTPS with a self-signed
+# cert; .install.conf records it plus the public cert pin.
+TLS_ENABLED="${TLS_ENABLED:-0}"
+TLS_PIN="${TLS_PIN:-}"
+TLS_CERT_FILE="${TLS_CERT_FILE:-$CONFIG_DIR/tls/cert.pem}"
+SCHEME="http"; [ "$TLS_ENABLED" = "1" ] && SCHEME="https"
+
 NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
 PG_BIN="$INSTALL_DIR/runtime/postgres/bin"
 APP_DIR="$INSTALL_DIR/app"
@@ -67,18 +74,92 @@ app_running() {
   tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "server.cjs"
 }
 
-http_ok() { # path
+# Loopback probe of the console. Over HTTPS the peer cert is verified
+# against the install-time pin (TLS_PIN in .install.conf) before the
+# request is sent -- the self-signed equivalent of curl --pinnedpubkey,
+# never a blind -k. Without a pin (operator-supplied cert), the cert
+# file is used as the CA when readable.
+console_get() { # path -> body on stdout, exit 0 only on HTTP 200
   [ -x "$NODE_BIN" ] || return 1
-  "$NODE_BIN" -e "fetch('http://127.0.0.1:${APP_PORT}$1').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null
+  "$NODE_BIN" -e '
+    const [port, scheme, pin, certFile, path] = process.argv.slice(1);
+    const finish = (status, text) => {
+      if (status === 200) { process.stdout.write(text); process.exit(0); }
+      process.exit(1);
+    };
+    if (scheme !== "https") {
+      const req = require("http").get(
+        { host: "127.0.0.1", port: Number(port), path, timeout: 5000 }, (res) => {
+          let b = ""; res.on("data", (c) => { b += c; });
+          res.on("end", () => finish(res.statusCode, b));
+        });
+      req.on("error", () => process.exit(1));
+      req.on("timeout", () => { req.destroy(); process.exit(1); });
+    } else if (pin) {
+      const tls = require("tls"); const crypto = require("crypto");
+      const socket = tls.connect({ host: "127.0.0.1", port: Number(port),
+        rejectUnauthorized: false, timeout: 5000 });
+      socket.once("error", () => process.exit(1));
+      socket.once("timeout", () => { socket.destroy(); process.exit(1); });
+      socket.once("secureConnect", () => {
+        try {
+          const cert = new crypto.X509Certificate(socket.getPeerCertificate(true).raw);
+          const spki = cert.publicKey.export({ type: "spki", format: "der" });
+          const actual = crypto.createHash("sha256").update(spki).digest("base64");
+          if (actual !== pin) { socket.destroy(); process.exit(1); }
+        } catch { socket.destroy(); process.exit(1); }
+        const chunks = [];
+        socket.on("data", (c) => chunks.push(c));
+        socket.once("end", () => {
+          const buf = Buffer.concat(chunks);
+          const split = buf.indexOf("\r\n\r\n");
+          if (split < 0) process.exit(1);
+          const head = buf.subarray(0, split).toString("latin1");
+          const status = Number((head.match(/^HTTP\/\d\.\d (\d{3})/) || [])[1]);
+          let body = buf.subarray(split + 4);
+          if (/^transfer-encoding:.*chunked/im.test(head)) {
+            const parts = []; let off = 0;
+            for (;;) {
+              const eol = body.indexOf("\r\n", off);
+              if (eol < 0) process.exit(1);
+              const size = parseInt(body.subarray(off, eol).toString("latin1"), 16);
+              if (!size) break;
+              parts.push(body.subarray(eol + 2, eol + 2 + size));
+              off = eol + 2 + size + 2;
+            }
+            body = Buffer.concat(parts);
+          }
+          finish(status, body.toString("utf8"));
+        });
+        socket.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+      });
+    } else {
+      const opts = {};
+      try { opts.ca = require("fs").readFileSync(certFile); }
+      catch { opts.rejectUnauthorized = false; } // loopback probe only
+      const req = require("https").get(
+        { host: "127.0.0.1", port: Number(port), path, ...opts, timeout: 5000 }, (res) => {
+          let b = ""; res.on("data", (c) => { b += c; });
+          res.on("end", () => finish(res.statusCode, b));
+        });
+      req.on("error", () => process.exit(1));
+      req.on("timeout", () => { req.destroy(); process.exit(1); });
+    }
+  ' "$APP_PORT" "$SCHEME" "$TLS_PIN" "$TLS_CERT_FILE" "$1" 2>/dev/null
+}
+
+http_ok() { # path
+  console_get "$1" >/dev/null
 }
 
 setup_state() { # true/false/unknown
-  [ -x "$NODE_BIN" ] || { echo unknown; return; }
-  "$NODE_BIN" -e '
-    fetch(`http://127.0.0.1:${process.argv[1]}/api/auth/setup-status`)
-      .then(async r => { const j = await r.json(); console.log(j.setupRequired ? "true" : "false"); })
-      .catch(() => console.log("unknown"));
-  ' "$APP_PORT" 2>/dev/null || echo unknown
+  local body
+  body="$(console_get /api/auth/setup-status)" || { echo unknown; return; }
+  case "$body" in
+    *'"setupRequired":true'*) echo true ;;
+    *'"setupRequired":false'*) echo false ;;
+    *) echo unknown ;;
+  esac
 }
 
 wait_for_app() {
@@ -132,7 +213,7 @@ start_direct() {
     fi
   fi
   if wait_for_app; then
-    echo "Eyeofhorus is up: http://localhost:$APP_PORT"
+    echo "Eyeofhorus is up: $SCHEME://localhost:$APP_PORT"
     if [ "$(setup_state)" = "true" ]; then
       echo "No administrator exists yet: open the web UI and create the first"
       echo "account there now. Do not expose the console publicly before setup."
@@ -166,7 +247,7 @@ do_start() {
   if use_systemd; then
     systemctl start eyeofhorus-postgres.service eyeofhorus.service || return 1
     if wait_for_app; then
-      echo "Eyeofhorus is up: http://localhost:$APP_PORT"
+      echo "Eyeofhorus is up: $SCHEME://localhost:$APP_PORT"
       if [ "$(setup_state)" = "true" ]; then
         echo "No administrator exists yet: open the web UI and create the first"
         echo "account there now. Do not expose the console publicly before setup."
@@ -198,7 +279,7 @@ cmd_status() {
       && echo "PostgreSQL: running (systemd, 127.0.0.1:$PG_PORT)" \
       || { echo "PostgreSQL: stopped"; ok=0; }
     systemctl is-active --quiet eyeofhorus.service \
-      && echo "App: running (systemd, http://localhost:$APP_PORT)" \
+      && echo "App: running (systemd, $SCHEME://localhost:$APP_PORT)" \
       || { echo "App: stopped"; ok=0; }
   else
     if pg_running; then
@@ -207,13 +288,13 @@ cmd_status() {
       echo "PostgreSQL: stopped"; ok=0
     fi
     if app_running; then
-      echo "App: running (pid $(app_pid), http://localhost:$APP_PORT)"
+      echo "App: running (pid $(app_pid), $SCHEME://localhost:$APP_PORT)"
     else
       echo "App: stopped"; ok=0
     fi
   fi
   if http_ok /api/health; then
-    echo "Health: OK (http://localhost:$APP_PORT/api/health)"
+    echo "Health: OK ($SCHEME://localhost:$APP_PORT/api/health)"
     case "$(setup_state)" in
       true) echo "Setup: first-run setup required (open the web UI to create the first admin)" ;;
       false) echo "Setup: complete (sign in with your administrator account)" ;;
@@ -277,6 +358,7 @@ make_backup_archive() { # output label
     echo "pg_port=$PG_PORT"
   } > "$tmp/manifest.txt"
   [ -f "$CONFIG_FILE" ] && cp "$CONFIG_FILE" "$tmp/config/eyeofhorus.env"
+  [ -d "$CONFIG_DIR/tls" ] && cp -R "$CONFIG_DIR/tls" "$tmp/config/tls"
   ( umask 077; tar -czf "$out.tmp" -C "$tmp" manifest.txt config -C "$DATA_DIR" postgres ) \
     || { rm -rf "$tmp"; return 1; }
   mv "$out.tmp" "$out"
@@ -355,6 +437,11 @@ cmd_restore() {
   mv "$extract/postgres" "$PGDATA"
   mkdir -p "$CONFIG_DIR"
   cp "$extract/config/eyeofhorus.env" "$CONFIG_FILE"
+  if [ -d "$extract/config/tls" ]; then
+    rm -rf "$CONFIG_DIR/tls"
+    cp -R "$extract/config/tls" "$CONFIG_DIR/tls"
+    chmod 600 "$CONFIG_DIR/tls/key.pem" 2>/dev/null || true
+  fi
   chmod 600 "$CONFIG_FILE"; chmod 700 "$PGDATA"
   rm -rf "$extract"
   if [ "$(id -u)" = "0" ] && [ -n "${SERVICE_USER:-}" ] && [ "$SERVICE_USER" != "root" ]; then
@@ -419,8 +506,14 @@ cmd_doctor() {
   else
     check "config present ($CONFIG_FILE)" 1
   fi
+  if [ "$TLS_ENABLED" = "1" ]; then
+    [ -f "$TLS_CERT_FILE" ]; check "TLS certificate present ($TLS_CERT_FILE)" $?
+    [ -n "$TLS_PIN" ]; check "TLS pin recorded for health checks" $?
+  else
+    echo "INFO  TLS disabled (plain HTTP; re-run installer with --tls for HTTPS)"
+  fi
   pg_running; check "PostgreSQL running on 127.0.0.1:$PG_PORT" $?
-  http_ok /api/health; check "app healthy on http://localhost:$APP_PORT" $?
+  http_ok /api/health; check "app healthy on $SCHEME://localhost:$APP_PORT" $?
   if http_ok /api/health; then
     case "$(setup_state)" in
       true) echo "INFO  first-run setup required: open the web UI to create the first admin" ;;
