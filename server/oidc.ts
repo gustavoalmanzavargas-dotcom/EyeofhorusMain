@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, updateAuthUser } from './auth';
+import { putEphemeral, takeEphemeral } from './ephemeralStore';
 
 // ---------------------------------------------------------------------------
 // Generic OpenID Connect SSO login (authorization code flow + PKCE).
@@ -28,7 +29,10 @@ import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, upda
 //
 // Security properties:
 //   - PKCE (S256) + state + nonce on every flow; state/nonce/verifier are
-//     single-use, server-side, and expire in 10 minutes.
+//     single-use, server-side, and expire in 10 minutes. Phase 20: pending
+//     flows and exchange codes persist (hashed keys, encrypted values) in
+//     the database, so a restart/replica mid-login neither invalidates the
+//     flow nor resurrects a consumed code.
 //   - The ID token is verified against the IdP JWKS (RS256/ES256), with
 //     issuer, audience, expiry and nonce all checked. email_verified=false
 //     is refused. Discovery document issuer must match OIDC_ISSUER exactly.
@@ -177,19 +181,14 @@ async function verifyIdToken(cfg: OidcConfig, doc: Discovery, idToken: string, e
   return claims;
 }
 
-interface PendingFlow { nonce: string; verifier: string; expiresAt: number }
-const pendingFlows = new Map<string, PendingFlow>();
-const exchangeCodes = new Map<string, { token: string; user: any; expiresAt: number }>();
-
-function sweep(map: Map<string, { expiresAt: number }>) {
-  const now = Date.now();
-  for (const [k, v] of map) if (v.expiresAt < now) map.delete(k);
-}
+interface PendingFlow { nonce: string; verifier: string }
+const OIDC_FLOWS_KEY = 'p20.oidcFlows';
+const OIDC_EXCHANGE_KEY = 'p20.oidcExchange';
 
 export function registerOidc(app: any, deps: OidcDeps): void {
   app.get('/api/auth/oidc/status', (_req: any, res: any) => {
     const cfg = oidcConfig();
-    res.json({ configured: !!cfg, providerName: cfg?.providerName || null });
+    res.json({ configured: !!cfg, providerName: cfg?.providerName || null, flowsPersisted: true });
   });
 
   app.get('/api/auth/oidc/start', async (_req: any, res: any) => {
@@ -197,12 +196,11 @@ export function registerOidc(app: any, deps: OidcDeps): void {
     if (!cfg) return res.status(501).json({ error: 'SSO is not configured on this server (OIDC_ISSUER / OIDC_CLIENT_ID / OIDC_CLIENT_SECRET / OIDC_REDIRECT_URI).' });
     try {
       const doc = await discover(cfg);
-      sweep(pendingFlows);
       const state = crypto.randomBytes(32).toString('base64url');
       const nonce = crypto.randomBytes(32).toString('base64url');
       const verifier = crypto.randomBytes(48).toString('base64url');
       const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-      pendingFlows.set(state, { nonce, verifier, expiresAt: Date.now() + 10 * 60_000 });
+      await putEphemeral(OIDC_FLOWS_KEY, state, { nonce, verifier } as PendingFlow, 10 * 60_000);
       const url = new URL(doc.authorization_endpoint);
       url.searchParams.set('response_type', 'code');
       url.searchParams.set('client_id', cfg.clientId);
@@ -224,9 +222,9 @@ export function registerOidc(app: any, deps: OidcDeps): void {
     if (!cfg) return fail('SSO is not configured on this server.');
     const state = String(req.query?.state || '');
     const code = String(req.query?.code || '');
-    sweep(pendingFlows);
-    const flow = pendingFlows.get(state);
-    if (flow) pendingFlows.delete(state); // single-use, whatever happens next
+    // Single-use, whatever happens next (persisted: consumed across
+    // restarts/replicas too).
+    const flow = state ? await takeEphemeral<PendingFlow>(OIDC_FLOWS_KEY, state) : null;
     if (!flow || !code) return fail('SSO sign-in expired or was tampered with. Please try again.');
     try {
       const doc = await discover(cfg);
@@ -284,9 +282,8 @@ export function registerOidc(app: any, deps: OidcDeps): void {
         deps.audit(req, 'auth.oidc.admin-group-promotion', email);
       }
       const token = await issueToken(account);
-      sweep(exchangeCodes);
       const exchangeCode = crypto.randomBytes(32).toString('base64url');
-      exchangeCodes.set(exchangeCode, {
+      await putEphemeral(OIDC_EXCHANGE_KEY, exchangeCode, {
         token,
         user: {
           email: account.email, name: account.name, uid: account.id,
@@ -294,8 +291,7 @@ export function registerOidc(app: any, deps: OidcDeps): void {
           instanceIds: account.instanceIds || ['default'],
           mfaEnabled: !!account.mfaEnabled,
         },
-        expiresAt: Date.now() + 60_000,
-      });
+      }, 60_000);
       deps.audit(req, 'auth.oidc.login', `${email} via ${cfg.providerName}`);
       return res.redirect(302, `/?sso_code=${encodeURIComponent(exchangeCode)}`);
     } catch (e: any) {
@@ -303,11 +299,11 @@ export function registerOidc(app: any, deps: OidcDeps): void {
     }
   });
 
-  app.post('/api/auth/oidc/exchange', (req: any, res: any) => {
-    sweep(exchangeCodes);
+  app.post('/api/auth/oidc/exchange', async (req: any, res: any) => {
     const code = String(req.body?.code || '');
-    const entry = exchangeCodes.get(code);
-    if (entry) exchangeCodes.delete(code); // single-use
+    const entry = code
+      ? await takeEphemeral<{ token: string; user: any }>(OIDC_EXCHANGE_KEY, code)
+      : null; // single-use, persisted
     if (!entry) return res.status(401).json({ error: 'SSO exchange code is invalid or expired. Please sign in again.' });
     return res.json({ token: entry.token, user: entry.user });
   });

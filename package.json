@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.21.0",
+  "version": "0.22.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -58,7 +58,8 @@
     "test:phase17-backup": "node scripts/phase17-backup-offsite-e2e.mjs",
     "test:phase18": "node scripts/phase18-native-scan-e2e.mjs",
     "test:phase19": "node scripts/phase19-native-hash-restart-e2e.mjs",
-    "bench:native-scan": "node scripts/native-scan-bench.mjs"
+    "bench:native-scan": "node scripts/native-scan-bench.mjs",
+    "test:phase20": "node scripts/phase20-persisted-auth-state-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

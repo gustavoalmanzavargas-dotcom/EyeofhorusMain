@@ -215,6 +215,13 @@ async function authSecret(): Promise<string> {
   return cachedSecret;
 }
 
+/** Phase 20: the signing secret, for deriving encryption keys for
+ *  persisted ephemeral state (server/ephemeralStore.ts). Never exposed
+ *  over the API; callers must derive, never store or log it. */
+export async function authSecretForDerivedKeys(): Promise<string> {
+  return authSecret();
+}
+
 function base64UrlJson(segment: string): any {
   return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
 }

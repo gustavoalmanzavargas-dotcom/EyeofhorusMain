@@ -3,6 +3,10 @@ import { SAML } from '@node-saml/node-saml';
 import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, revokeSessions, updateAuthUser, verifyToken } from './auth';
 import type { OidcDeps } from './oidc';
 import { getStateValue, setStateValue } from './db/stateStore';
+import {
+  getEphemeral, putEphemeral, putEphemeralIfAbsent,
+  takeEphemeral,
+} from './ephemeralStore';
 
 // ---------------------------------------------------------------------------
 // SAML 2.0 service-provider (SP) login, SP-initiated only.
@@ -192,39 +196,35 @@ function samlConfig(): SamlConfig | null {
   };
 }
 
-// Single-use request/assertion ID store (in-memory: a restart invalidates
-// in-flight logins, which simply restart the flow -- never accepts them).
-class MemoryCacheProvider {
-  private store = new Map<string, { value: string; createdAt: number; expiresAt: number }>();
-  private sweep() {
-    const now = Date.now();
-    for (const [k, v] of this.store) if (v.expiresAt < now) this.store.delete(k);
-  }
+// Single-use request/assertion ID store. Phase 20: persisted in
+// app_state (hashed keys, encrypted values; server/ephemeralStore.ts),
+// so an in-flight login survives a restart/replica hop and a replayed
+// assertion is still refused after a restart inside its validity
+// window. Previously in-memory: a restart invalidated in-flight logins
+// (fail-safe, but disruptive, and replay protection reset with it).
+const SAML_REPLAY_KEY = 'p20.samlReplay';
+const SAML_EXCHANGE_KEY = 'p20.samlExchange';
+class PersistedCacheProvider {
   async saveAsync(key: string, value: string) {
-    this.sweep();
-    const item = { value, createdAt: Date.now(), expiresAt: Date.now() + 10 * 60_000 };
-    this.store.set(key, item);
-    return { value, createdAt: item.createdAt };
+    const createdAt = Date.now();
+    await putEphemeral(SAML_REPLAY_KEY, key, value, 10 * 60_000, 5000);
+    return { value, createdAt };
   }
   async getAsync(key: string) {
-    this.sweep();
-    return this.store.get(key)?.value ?? null;
+    return getEphemeral<string>(SAML_REPLAY_KEY, key, 5000);
   }
   async removeAsync(key: string | null) {
     if (!key) return null;
-    const v = this.store.get(key)?.value ?? null;
-    this.store.delete(key);
-    return v;
+    return takeEphemeral<string>(SAML_REPLAY_KEY, key, 5000);
   }
   async consumeAsync(key: string) { return this.removeAsync(key); }
   async saveIfAbsentAsync(key: string, value: string, expiresAtMs: number) {
-    this.sweep();
-    if (this.store.has(key)) return false;
-    this.store.set(key, { value, createdAt: Date.now(), expiresAt: expiresAtMs });
-    return true;
+    // Fail closed: false (already seen, or database unavailable) makes
+    // node-saml refuse the assertion as a replay.
+    return putEphemeralIfAbsent(SAML_REPLAY_KEY, key, value, expiresAtMs, 5000);
   }
 }
-const cacheProvider = new MemoryCacheProvider();
+const cacheProvider = new PersistedCacheProvider();
 
 function samlClient(cfg: SamlConfig): SAML {
   return new SAML({
@@ -254,7 +254,6 @@ function samlClient(cfg: SamlConfig): SAML {
   } as any);
 }
 
-const exchangeCodes = new Map<string, { token: string; user: any; expiresAt: number }>();
 
 // SAML session bindings captured at login for Single Logout: the
 // NameID + SessionIndex the IdP issued, keyed by local account id.
@@ -320,10 +319,6 @@ async function deleteSamlBinding(userId: string): Promise<void> {
     list: list.filter((b) => b.userId !== userId), result: undefined,
   })).catch(() => { /* expired bindings prune themselves */ });
 }
-function sweepCodes() {
-  const now = Date.now();
-  for (const [k, v] of exchangeCodes) if (v.expiresAt < now) exchangeCodes.delete(k);
-}
 
 const EMAIL_ATTRS = [
   'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress',
@@ -356,6 +351,7 @@ export function registerSaml(app: any, deps: OidcDeps): void {
       requireEncryptedAssertions: !!cfg?.requireEncryptedAssertions,
       singleLogout: !!cfg?.sloUrl,
       sessionBindingsPersisted: true,
+      replayCachePersisted: true,
     });
   });
 
@@ -456,9 +452,8 @@ export function registerSaml(app: any, deps: OidcDeps): void {
         sessionIndex: String((profile as any).sessionIndex || ''),
         expiresAt: Date.now() + 12 * 3600_000,
       });
-      sweepCodes();
       const exchangeCode = crypto.randomBytes(32).toString('base64url');
-      exchangeCodes.set(exchangeCode, {
+      await putEphemeral(SAML_EXCHANGE_KEY, exchangeCode, {
         token,
         user: {
           email: account.email, name: account.name, uid: account.id,
@@ -466,8 +461,7 @@ export function registerSaml(app: any, deps: OidcDeps): void {
           instanceIds: account.instanceIds || ['default'],
           mfaEnabled: !!account.mfaEnabled,
         },
-        expiresAt: Date.now() + 60_000,
-      });
+      }, 60_000);
       deps.audit(req, 'auth.saml.login', `${email} via ${cfg.providerName}`);
       return res.redirect(302, `/?sso_code=${encodeURIComponent(exchangeCode)}`);
     } catch (e: any) {
@@ -626,11 +620,11 @@ export function registerSaml(app: any, deps: OidcDeps): void {
     }
   });
 
-  app.post('/api/auth/saml/exchange', (req: any, res: any) => {
-    sweepCodes();
+  app.post('/api/auth/saml/exchange', async (req: any, res: any) => {
     const code = String(req.body?.code || '');
-    const entry = exchangeCodes.get(code);
-    if (entry) exchangeCodes.delete(code);
+    const entry = code
+      ? await takeEphemeral<{ token: string; user: any }>(SAML_EXCHANGE_KEY, code)
+      : null; // single-use, persisted
     if (!entry) return res.status(401).json({ error: 'SSO exchange code is invalid or expired. Please sign in again.' });
     return res.json({ token: entry.token, user: entry.user });
   });
