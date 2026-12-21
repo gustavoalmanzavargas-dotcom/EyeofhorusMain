@@ -74,7 +74,7 @@ status flag; raw state/exchange code/session token absent from the
 database file bytes. Plus the existing OIDC, SAML, phase-17, phase-19,
 first-run-setup, and security-regression suites.
 
-## Phase 21 follow-on (merged after v0.22.0, ships next release)
+## Phase 21 follow-on (merged after v0.22.0, shipped in v0.23.0)
 
 The remaining in-memory auth buckets now persist the same way: the
 per-IP+email login pair lockout (`p21.lockout.login-pair`, 5 failures /
@@ -87,4 +87,5 @@ clears the pair bucket, 5 failures lock the pair, the lockout and the
 setup limit both survive a restart, and a different email pair from the
 same IP is not locked. The general request rate buckets and the
 blocklist-feed poll buckets stay in-process (high-churn polling;
-documented replica trade-off).
+documented replica trade-off). Phase 22 (also v0.23.0, see
+docs/PHASE22.md) persists the blocklist-feed auth-failure bucket.

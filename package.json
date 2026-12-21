@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.22.0",
+  "version": "0.23.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -60,7 +60,8 @@
     "test:phase19": "node scripts/phase19-native-hash-restart-e2e.mjs",
     "bench:native-scan": "node scripts/native-scan-bench.mjs",
     "test:phase20": "node scripts/phase20-persisted-auth-state-e2e.mjs",
-    "test:phase21": "node scripts/phase21-persisted-login-lockout-e2e.mjs"
+    "test:phase21": "node scripts/phase21-persisted-login-lockout-e2e.mjs",
+    "test:phase22": "node scripts/phase22-persisted-feed-authfail-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",
