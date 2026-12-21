@@ -39,7 +39,7 @@ for or seed an admin account, and there is no install token. It:
 6. Registers two auto-start Windows services and starts them:
    `EyeofhorusPostgres` (via `pg_ctl register`) and `Eyeofhorus`
    (WinSW, depends on the PostgreSQL service, restarts on failure).
-7. Adds Desktop and Start Menu shortcuts to <http://localhost:3000>.
+7. Adds Desktop and Start Menu shortcuts to <https://localhost:3000>.
 
 **Then open the web UI and create the first administrator account there**
 (email + password, click create, you are in). That first-run setup
@@ -58,10 +58,10 @@ seed lines from an older installer are removed from the config.
 Silent install needs no credentials:
 
 ```powershell
-.\eyeofhorus-0.23.0-windows-x64-setup.exe /S
+.\eyeofhorus-0.24.0-windows-x64-setup.exe /S
 ```
 
-After a silent first install, open <http://localhost:3000> and complete
+After a silent first install, open <https://localhost:3000> and complete
 the first-run setup immediately (same first-opener warning as above).
 
 ## Layout
@@ -72,7 +72,7 @@ the first-run setup immediately (same first-opener warning as above).
 | Data (PostgreSQL) | `C:\ProgramData\Eyeofhorus\data\postgres` |
 | Config + secrets | `C:\ProgramData\Eyeofhorus\config\eyeofhorus.env` (ACL-restricted) |
 | Logs | `C:\ProgramData\Eyeofhorus\logs` (`install.log`, `app.log`, `postgresql.log`, WinSW logs) |
-| Web UI | <http://localhost:3000> |
+| Web UI | <https://localhost:3000> |
 | PostgreSQL | `127.0.0.1:55432`, database/user `eyeofhorus` (password in the config file) |
 
 ## Control

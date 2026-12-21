@@ -1,6 +1,6 @@
 [package]
 name = "horus-scan"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2021"
 license-file = "../../LICENSE"
 description = "Eyeofhorus agent native scan sidecar (parallel hash walk, neural file features, deep string scan)"

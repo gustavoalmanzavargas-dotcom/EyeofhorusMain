@@ -1,6 +1,7 @@
 #!/bin/bash
 # Offline/local install from the macOS agent tarball:
 #   EOH_SERVER=https://console EOH_KEY=eoh_reg_... sudo ./install.sh
+# Self-signed console: also set EOH_TLS_PIN=<pin from Deploy Agent>.
 # (The console Deploy Agent one-liner does the same over HTTP.)
 # Self-contained: uses the Node.js runtime bundled in the tarball
 # (runtime/node/bin/node); no Node installation needed on the Mac.
@@ -42,7 +43,7 @@ if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "$INSTALL_DIR" >/dev/null 2>&1 || true
 fi
 cat > "$CONFIG_DIR/config.json" <<EOF
-{ "server": "$EOH_SERVER", "key": "$EOH_KEY", "installDir": "$INSTALL_DIR", "stateDir": "$CONFIG_DIR/state" }
+{ "server": "$EOH_SERVER", "tlsPin": "${EOH_TLS_PIN:-}", "key": "$EOH_KEY", "installDir": "$INSTALL_DIR", "stateDir": "$CONFIG_DIR/state" }
 EOF
 chmod 600 "$CONFIG_DIR/config.json"
 "$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" enroll --config "$CONFIG_DIR/config.json"

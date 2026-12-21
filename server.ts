@@ -1,5 +1,7 @@
 import express from 'express';
 import cors from 'cors';
+import http from 'http';
+import https from 'https';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -151,6 +153,7 @@ import {
   registerBlocklistFeedRoutes, getBlocklistFeedState, setBlocklistFeedState,
   clearBlocklistFeedTokens,
 } from './server/blocklistFeed';
+import { loadTlsConfig } from './server/tls';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -2183,15 +2186,21 @@ async function startServer() {
   else
     console.log(`[Eyeofhorus] bundle integrity: ${integrity.status}` +
       (integrity.watermark ? ` (watermark ${integrity.watermark})` : ''));
-  app.use(cors({
-    origin: (origin, callback) => {
-      // Same-origin / non-browser requests send no Origin (or one the
-      // browser does not gate on CORS); cross-origin browser access must
-      // be allowlisted via CORS_ORIGINS.
-      if (!origin || CORS_ORIGINS.includes(origin)) return callback(null, true);
-      return callback(null, false);
-    },
-    credentials: false,
+  app.use(cors((req: any, callback: any) => {
+    // Same-origin requests (the console UI itself, including first-run
+    // setup from https://<lan-ip>:<port>) are always allowed: browsers
+    // send an Origin header on same-origin POSTs too, and it must never
+    // be blocked just because that LAN origin is not in CORS_ORIGINS.
+    // Non-browser requests send no Origin. Cross-origin browser access
+    // must be allowlisted via CORS_ORIGINS.
+    const origin = req.headers?.origin as string | undefined;
+    let allowed = !origin || CORS_ORIGINS.includes(origin);
+    if (!allowed && origin) {
+      try {
+        allowed = new URL(origin).host === String(req.headers?.host || '');
+      } catch { allowed = false; }
+    }
+    callback(null, { origin: allowed, credentials: false });
   }));
 
   // Write-through persistence: after any successful mutating /api request,
@@ -6419,8 +6428,22 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   // Final error handler: generic client responses, internals in logs only.
   app.use(errorHandler);
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+  // HTTPS when the installer/operator configured a cert+key pair
+  // (EYEOFHORUS_TLS_CERT/KEY; self-signed by default in the one-click
+  // installers so https://<lan-ip>:<port> works out of the box), plain
+  // HTTP otherwise. loadTlsConfig throws on a half-configured or
+  // unreadable pair -- fail closed, never a silent HTTP downgrade.
+  const tlsConfig = loadTlsConfig();
+  const scheme = tlsConfig ? 'https' : 'http';
+  const server = tlsConfig
+    ? https.createServer({ cert: tlsConfig.cert, key: tlsConfig.key }, app)
+    : http.createServer(app);
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server listening on ${scheme}://0.0.0.0:${PORT}`);
+    if (tlsConfig) {
+      console.log(`[Eyeofhorus] TLS enabled (${tlsConfig.selfSigned ? 'self-signed' : 'CA-issued'} cert ` +
+        `${tlsConfig.certPath}, SHA-256 fingerprint ${tlsConfig.fingerprint256})`);
+    }
   });
   startSiemBackgroundJobs();
   installGracefulShutdown(server);

@@ -15,7 +15,7 @@ SetCompressor lzma
 BrandingText "Eyeofhorus"
 
 !ifndef VERSION
-  !define VERSION "0.23.0"
+  !define VERSION "0.24.0"
 !endif
 !ifndef STAGE_DIR
   !error "STAGE_DIR not defined; build via installer/windows/build.sh"
@@ -42,9 +42,9 @@ Var DataRoot
 Var KeepData
 
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_LINK "Open Eyeofhorus (http://localhost:3000)"
-!define MUI_FINISHPAGE_LINK_LOCATION "http://localhost:3000"
-!define MUI_FINISHPAGE_TEXT "Eyeofhorus is installed and running as Windows services (Eyeofhorus + EyeofhorusPostgres, auto-start on boot).$\r$\n$\r$\nWeb UI: http://localhost:3000$\r$\nNext: open the web UI now and create the first administrator account there (email + password, click create). On an upgrade your existing account is kept and setup stays closed.$\r$\n$\r$\nDo this immediately: whoever opens an unconfigured console first can claim that account, so do not expose it publicly before setup is complete.$\r$\n$\r$\nData, config and logs: $DataRoot"
+!define MUI_FINISHPAGE_LINK "Open Eyeofhorus (https://localhost:3000)"
+!define MUI_FINISHPAGE_LINK_LOCATION "https://localhost:3000"
+!define MUI_FINISHPAGE_TEXT "Eyeofhorus is installed and running as Windows services (Eyeofhorus + EyeofhorusPostgres, auto-start on boot).$\r$\n$\r$\nWeb UI: https://localhost:3000 (self-signed certificate: your browser will warn on first open, that is expected)$\r$\nNext: open the web UI now and create the first administrator account there (email + password, click create). On an upgrade your existing account is kept and setup stays closed.$\r$\n$\r$\nDo this immediately: whoever opens an unconfigured console first can claim that account, so do not expose it publicly before setup is complete.$\r$\n$\r$\nData, config and logs: $DataRoot"
 
 !insertmacro MUI_PAGE_WELCOME
 ; No admin wizard page: the installer never asks for or seeds an admin
@@ -93,9 +93,9 @@ Section "Eyeofhorus" SecMain
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Eyeofhorus" "NoRepair" 1
 
   ; Shortcuts open the web UI.
-  WriteINIStr "$DESKTOP\Eyeofhorus.url" "InternetShortcut" "URL" "http://localhost:3000"
+  WriteINIStr "$DESKTOP\Eyeofhorus.url" "InternetShortcut" "URL" "https://localhost:3000"
   CreateDirectory "$SMPROGRAMS\Eyeofhorus"
-  WriteINIStr "$SMPROGRAMS\Eyeofhorus\Eyeofhorus.url" "InternetShortcut" "URL" "http://localhost:3000"
+  WriteINIStr "$SMPROGRAMS\Eyeofhorus\Eyeofhorus.url" "InternetShortcut" "URL" "https://localhost:3000"
   CreateShortCut "$SMPROGRAMS\Eyeofhorus\Uninstall Eyeofhorus.lnk" "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\Eyeofhorus\Eyeofhorus Control (status).lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" '-NoProfile -ExecutionPolicy Bypass -NoExit -File "$INSTDIR\scripts\eyeofhorusctl.ps1" status' 
 
@@ -110,7 +110,7 @@ Section "Eyeofhorus" SecMain
     SetErrorLevel 1
     Abort
   ${EndIf}
-  DetailPrint "Eyeofhorus is running at http://localhost:3000"
+  DetailPrint "Eyeofhorus is running at https://localhost:3000"
   DetailPrint "Next: open the web UI and create the first administrator account there, immediately."
   DetailPrint "Whoever opens an unconfigured console first can claim that account; do not expose it publicly before setup."
 SectionEnd

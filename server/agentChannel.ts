@@ -16,6 +16,7 @@ import { updateDirectiveFor } from './agentUpdates';
 import { addFeedback } from './neural/engine';
 import { EICAR_SHA256 } from './neural/features';
 import { agentKeyMatches, sha256Hex, withLock, sanitizeValue } from './security';
+import { agentTlsPin } from './tls';
 
 export interface AgentChannelContext {
   getAgents: () => any[];
@@ -536,6 +537,13 @@ const BUNDLE_FILES: Record<string, string> = {
   'native/macos-x64/horus-scan': path.join('native', 'macos-x64', 'horus-scan'),
 };
 function installerSh(): string {
+  // Self-signed console (phase 23): embed the cert pin + cert so curl
+  // downloads verify against the console cert itself (--cacert) and
+  // the agent pins the same cert for enroll/heartbeat. Empty over
+  // HTTP or with a CA-issued cert (normal verification applies).
+  const pin = agentTlsPin();
+  const embeddedPin = pin?.pinSha256 || '';
+  const embeddedCert = pin?.certPem || '';
   return `#!/usr/bin/env bash
 # Eye of Horus agent installer for Linux & macOS.
 # Installs the real endpoint daemon (enroll + heartbeat + inventory +
@@ -550,6 +558,10 @@ SERVER_URL="\${EOH_SERVER:-http://localhost:3000}"
 REG_KEY="\${EOH_KEY:-}"
 SERVER_URL="\${SERVER_URL%/}"
 if [ -z "$REG_KEY" ]; then echo "[!] EOH_KEY (registration key) is required" >&2; exit 2; fi
+# Console TLS pin (self-signed console cert; embedded by the console,
+# EOH_TLS_PIN overrides). Downloads from the console verify against
+# the embedded console certificate; the agent pins the same cert.
+TLS_PIN="\${EOH_TLS_PIN:-${embeddedPin}}"
 
 OS_NAME="$(uname -s)"
 if [ "$(id -u)" = "0" ]; then
@@ -561,6 +573,23 @@ else
   echo "[!] Not root: installing to user prefix. Service/tamper protection is weaker; re-run with sudo for a system service."
 fi
 mkdir -p "$INSTALL_DIR/yara" "$CONFIG_DIR/state"
+CURL_TLS_ARGS=()
+if [ -n "$TLS_PIN" ]; then
+  case "$SERVER_URL" in
+    https://*)
+      if [ "$TLS_PIN" = "${embeddedPin}" ] && [ -n "${embeddedCert ? '1' : ''}" ]; then
+        cat > "$CONFIG_DIR/console-cert.pem" <<'EOH_CONSOLE_CERT'
+${embeddedCert}EOH_CONSOLE_CERT
+        CURL_TLS_ARGS=(--cacert "$CONFIG_DIR/console-cert.pem")
+      else
+        # Operator-supplied pin without the embedded cert: -k disables
+        # CA verification only; the pinned public key is still checked.
+        CURL_TLS_ARGS=(-k --pinnedpubkey "sha256//$TLS_PIN")
+      fi
+      ;;
+    *) echo "[!] EOH_TLS_PIN is set but EOH_SERVER is not https; refusing plaintext downgrade" >&2; exit 2 ;;
+  esac
+fi
 
 # Self-contained runtime: prefer EOH_NODE, then a previously bundled
 # runtime, then a system Node >= 18; otherwise download the pinned
@@ -610,8 +639,8 @@ fi
 NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
 if [ "$NODE_MAJOR" -lt 18 ]; then echo "[!] Node.js >= 18 required (found $("$NODE_BIN" --version))" >&2; exit 2; fi
 echo "[+] Downloading agent daemon from $SERVER_URL"
-curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/eyeofhorus-agent.mjs" -o "$INSTALL_DIR/eyeofhorus-agent.mjs"
-curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/yara/eyeofhorus.yar" -o "$INSTALL_DIR/yara/eyeofhorus.yar" || true
+curl -fsSL "\${CURL_TLS_ARGS[@]}" -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/eyeofhorus-agent.mjs" -o "$INSTALL_DIR/eyeofhorus-agent.mjs"
+curl -fsSL "\${CURL_TLS_ARGS[@]}" -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/yara/eyeofhorus.yar" -o "$INSTALL_DIR/yara/eyeofhorus.yar" || true
 chmod 755 "$INSTALL_DIR/eyeofhorus-agent.mjs"
 # Native scan sidecar (phase 18, Rust): parallel hash/feature/deep scan.
 # Optional -- if the console bundle has no binary for this platform the
@@ -625,7 +654,7 @@ case "$OS_NAME/$(uname -m)" in
 esac
 if [ -n "$NATIVE_PLAT" ]; then
   mkdir -p "$INSTALL_DIR/native"
-  if curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/native/$NATIVE_PLAT/horus-scan" -o "$INSTALL_DIR/native/horus-scan"; then
+  if curl -fsSL "\${CURL_TLS_ARGS[@]}" -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/native/$NATIVE_PLAT/horus-scan" -o "$INSTALL_DIR/native/horus-scan"; then
     chmod 755 "$INSTALL_DIR/native/horus-scan"
     echo "[+] Native scan sidecar installed ($NATIVE_PLAT)"
   else
@@ -636,7 +665,7 @@ fi
 # macOS tray/status notifier (user-session LaunchAgent; status only,
 # cannot stop/uninstall the agent). Linux uses the loopback status page.
 if [ "$OS_NAME" = "Darwin" ]; then
-  if curl -fsSL -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/packaging/eyeofhorus-tray.sh" -o "$INSTALL_DIR/eyeofhorus-tray.sh"; then
+  if curl -fsSL "\${CURL_TLS_ARGS[@]}" -H "x-agent-key: $REG_KEY" "$SERVER_URL/api/agent-bundle/packaging/eyeofhorus-tray.sh" -o "$INSTALL_DIR/eyeofhorus-tray.sh"; then
     chmod 755 "$INSTALL_DIR/eyeofhorus-tray.sh"
     if [ "$(id -u)" = "0" ]; then TRAY_DIR="/Library/LaunchAgents"; else TRAY_DIR="$HOME/Library/LaunchAgents"; fi
     mkdir -p "$TRAY_DIR"
@@ -674,6 +703,7 @@ fi
 cat > "$CONFIG_DIR/config.json" <<EOF
 {
   "server": "$SERVER_URL",
+  "tlsPin": "$TLS_PIN",
   "key": "$REG_KEY",
   "instanceId": "\${EOH_INSTANCE_ID:-}",
   "licenseId": "\${EOH_LICENSE_ID:-}",
@@ -744,17 +774,30 @@ echo "    Uninstall only from the web console (tamper lock)."
 `;
 }
 function installerPs1(): string {
+  const pin = agentTlsPin();
+  const embeddedPin = pin?.pinSha256 || '';
+  const embeddedFingerprint = (pin?.fingerprint256 || '').replace(/:/g, '');
   return `# Eye of Horus agent installer for Windows PowerShell.
 # Installs the real endpoint daemon as the EyeOfHorusAgent Windows service.
 # NOTE: built/inspected on Linux; not yet live-tested on real Windows.
 # Tamper lock: local uninstall/stop refused without console unlock token.
 Param(
     [string]$Server = "http://localhost:3000",
-    [string]$RegistrationKey = ""
+    [string]$RegistrationKey = "",
+    [string]$TlsPin = ""
 )
 $ErrorActionPreference = "Stop"
 $Server = $Server.TrimEnd('/')
 if (-not $RegistrationKey) { throw "RegistrationKey is required" }
+# Console TLS pin (self-signed console cert; embedded by the console,
+# -TlsPin / EOH_TLS_PIN override). Console downloads verify the cert
+# SHA-256 fingerprint; the agent pins the cert public key.
+$EmbeddedTlsPin = "${embeddedPin}"
+$EmbeddedTlsFingerprint = "${embeddedFingerprint}"
+$TlsPinValue = if ($TlsPin) { $TlsPin } elseif ($env:EOH_TLS_PIN) { $env:EOH_TLS_PIN } else { $EmbeddedTlsPin }
+$TlsFingerprint = if ($TlsPinValue -match '^[0-9a-fA-F]{64}$') { $TlsPinValue.ToUpper() } elseif ($TlsPinValue -eq $EmbeddedTlsPin) { $EmbeddedTlsFingerprint } else { "" }
+if ($TlsPinValue -and $Server -notmatch '^https://') { throw "A TLS pin is set but -Server is not https; refusing plaintext downgrade" }
+if ($TlsPinValue -and -not $TlsFingerprint) { throw "TlsPin must be the console cert SHA-256 fingerprint (64 hex) or the pin embedded by the console" }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Warning "Not elevated: service install will fail. Re-run PowerShell as Administrator." }
 $installDir = "$env:ProgramFiles\\EyeOfHorusAgent"
@@ -788,6 +831,15 @@ if (-not (Test-Path $node)) {
 }
 if (-not (Test-Path $node)) { throw "Node.js runtime unavailable; install Node.js >= 18 from https://nodejs.org and re-run" }
 Write-Host "[+] Downloading agent daemon from $Server"
+if ($TlsFingerprint) {
+    $script:EohTlsFingerprint = $TlsFingerprint
+    [Net.ServicePointManager]::ServerCertificateValidationCallback = {
+        param($sender, $cert, $chain, $errors)
+        $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData)
+        (([BitConverter]::ToString($hash)) -replace '-', '') -eq $script:EohTlsFingerprint
+    }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/eyeofhorus-agent.mjs" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-agent.mjs"
 Invoke-WebRequest -Uri "$Server/api/agent-bundle/yara/eyeofhorus.yar" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\yara\\eyeofhorus.yar"
 # Native scan sidecar (phase 18, Rust): optional accelerator, JS fallback.
@@ -810,7 +862,8 @@ if (-not (Get-Command clamscan -ErrorAction SilentlyContinue)) {
     try { winget install --id Cisco.ClamAV --silent --accept-package-agreements --accept-source-agreements }
     catch { Write-Warning "ClamAV install failed; agent will report it missing. Install manually per docs/AGENT.md." }
 }
-$config = @{ server = $Server; key = $RegistrationKey; instanceId = "$env:EOH_INSTANCE_ID"; licenseId = "$env:EOH_LICENSE_ID"; updateServerUrl = "$env:EOH_UPDATE_SERVER"; installDir = $installDir; stateDir = "$configDir\\state" } | ConvertTo-Json
+[Net.ServicePointManager]::ServerCertificateValidationCallback = $null
+$config = @{ server = $Server; tlsPin = $TlsPinValue; key = $RegistrationKey; instanceId = "$env:EOH_INSTANCE_ID"; licenseId = "$env:EOH_LICENSE_ID"; updateServerUrl = "$env:EOH_UPDATE_SERVER"; installDir = $installDir; stateDir = "$configDir\\state" } | ConvertTo-Json
 Set-Content -Path "$configDir\\config.json" -Value $config
 # Restrict config (contains the agent key) to SYSTEM + Administrators.
 icacls $configDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
@@ -1036,7 +1089,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     ctx.getInventories()[newAgent.id] = { hardware: [], network: [], packages: [], processes: [] };
     ctx.saveState();
     // Plaintext key shown exactly once to the creating admin.
-    return res.status(201).json({ ...ctx.sanitizeAgent(newAgent), key: plainKey, scanResult: null });
+    const pin = agentTlsPin();
+    return res.status(201).json({ ...ctx.sanitizeAgent(newAgent), key: plainKey, scanResult: null,
+      tlsPin: pin?.pinSha256 || null, tlsFingerprint: pin?.fingerprint256 || null });
   };
 
   // --- Console actions wired to the command channel (were 501) ---

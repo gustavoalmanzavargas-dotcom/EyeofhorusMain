@@ -61,6 +61,9 @@
 // Usage:
 //   eyeofhorus-agent.mjs run [--config path]
 //   eyeofhorus-agent.mjs enroll --server URL --key KEY [--config path]
+//        [--tls-pin PIN]  (self-signed console: base64 SHA-256 of the
+//        console cert public key, as embedded by the Deploy Agent
+//        script / EOH_TLS_PIN; verified before any credential is sent)
 //   eyeofhorus-agent.mjs status|scan [paths...]|update-signatures
 //   eyeofhorus-agent.mjs check-update [--apply]|rollback-update
 // Update framework: the agent polls a SEPARATE update server
@@ -75,6 +78,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
+import tls from 'node:tls';
 import crypto from 'node:crypto';
 import { spawn, spawnSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -198,6 +202,11 @@ function loadConfig(args) {
   try { cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch { /* not enrolled yet */ }
   cfg = {
     server: (args.server || cfg.server || process.env.EOH_SERVER || 'http://localhost:3000').replace(/\/+$/, ''),
+    // Console TLS pin for a self-signed console cert (phase 23): base64
+    // SHA-256 of the cert SubjectPublicKeyInfo (curl --pinnedpubkey
+    // value), or the cert SHA-256 fingerprint as hex. Set by the Deploy
+    // Agent script; persisted in config so heartbeats keep pinning.
+    tlsPin: String(args['tls-pin'] || cfg.tlsPin || process.env.EOH_TLS_PIN || '').trim(),
     key: args.key || cfg.key || process.env.EOH_KEY || '',
     agentId: cfg.agentId || '',
     machineId: cfg.machineId || machineId(),
@@ -578,17 +587,156 @@ function telemetry(cfg) {
 // ---------------------------------------------------------------------------
 // Console API client
 // ---------------------------------------------------------------------------
-async function api(cfg, method, urlPath, body) {
-  const res = await fetch(`${cfg.server}${urlPath}`, {
-    method,
-    headers: { 'Content-Type': 'application/json', 'x-agent-key': cfg.key },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(30000),
+// TLS pinning (phase 23): the one-click console serves HTTPS with a
+// self-signed cert, so CA verification alone would reject it. When a
+// pin is configured (Deploy Agent script embeds it; --tls-pin /
+// EOH_TLS_PIN / config tlsPin), the agent opens the TLS connection
+// itself, verifies the peer certificate against the pin, and only
+// then sends the HTTP request (credentials included) over that socket.
+// A pin mismatch aborts before anything is sent. Verification is
+// never disabled without a pin: https without a pin uses normal CA
+// verification via fetch, and a pin with a plain-http server URL is
+// refused as a downgrade.
+function normalizePin(pin) {
+  return String(pin || '').trim().replace(/^sha256\/\//i, '').replace(/[:\s]/g, '');
+}
+function peerMatchesPin(rawCertDer, pin) {
+  const wanted = normalizePin(pin);
+  if (!wanted || !rawCertDer?.length) return false;
+  // Cert fingerprint form: 64 hex chars.
+  if (/^[0-9a-fA-F]{64}$/.test(wanted)) {
+    const actual = crypto.createHash('sha256').update(rawCertDer).digest('hex');
+    return crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(wanted.toLowerCase()));
+  }
+  // SPKI pin form: base64 SHA-256 of SubjectPublicKeyInfo.
+  try {
+    const cert = new crypto.X509Certificate(rawCertDer);
+    const spki = cert.publicKey.export({ type: 'spki', format: 'der' });
+    const actual = crypto.createHash('sha256').update(spki).digest('base64');
+    const a = Buffer.from(actual); const b = Buffer.from(wanted);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch { return false; }
+}
+function parseHttpResponse(buf) {
+  const split = buf.indexOf('\r\n\r\n');
+  if (split < 0) throw new Error('malformed HTTP response from console (no header terminator)');
+  const head = buf.subarray(0, split).toString('latin1');
+  const status = Number((head.match(/^HTTP\/\d\.\d (\d{3})/) || [])[1]);
+  if (!status) throw new Error('malformed HTTP response from console (no status line)');
+  let body = buf.subarray(split + 4);
+  if (/^transfer-encoding:.*chunked/im.test(head)) {
+    const parts = [];
+    let offset = 0;
+    for (;;) {
+      const lineEnd = body.indexOf('\r\n', offset);
+      if (lineEnd < 0) throw new Error('malformed chunked response from console');
+      const size = parseInt(body.subarray(offset, lineEnd).toString('latin1').split(';')[0], 16);
+      if (Number.isNaN(size)) throw new Error('malformed chunk size in console response');
+      if (size === 0) break;
+      parts.push(body.subarray(lineEnd + 2, lineEnd + 2 + size));
+      offset = lineEnd + 2 + size + 2;
+    }
+    body = Buffer.concat(parts);
+  } else {
+    const len = Number((head.match(/^content-length:\s*(\d+)/im) || [])[1]);
+    if (Number.isFinite(len) && len >= 0) body = body.subarray(0, len);
+  }
+  return { status, text: body.toString('utf8') };
+}
+function pinnedRequest(cfg, method, urlPath, body) {
+  const url = new URL(`${cfg.server}${urlPath}`);
+  const payload = body === undefined ? null : JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({
+      host: url.hostname,
+      port: Number(url.port || 443),
+      servername: tls.checkServerIdentity && !/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) && !url.hostname.includes(':')
+        ? url.hostname : undefined,
+      // CA chain is not the trust anchor here; the pin check below is,
+      // and it runs before the request is written.
+      rejectUnauthorized: false,
+      timeout: 30000,
+    });
+    const fail = (err) => { try { socket.destroy(); } catch { /* gone */ } reject(err); };
+    socket.once('error', fail);
+    socket.once('timeout', () => fail(new Error(`TLS connect to ${url.host} timed out`)));
+    socket.once('secureConnect', () => {
+      const peer = socket.getPeerCertificate(true);
+      if (!peerMatchesPin(peer?.raw, cfg.tlsPin)) {
+        fail(new Error(
+          `console TLS pin mismatch for ${url.host}: the certificate presented does not match ` +
+          'the pinned console certificate; refusing to send credentials. If the console ' +
+          'certificate was regenerated, redeploy the agent from the console.'));
+        return;
+      }
+      // Pin verified: now write a minimal HTTP/1.1 request into the TLS
+      // socket ourselves (https.request would wrap it in a second TLS
+      // layer, and checkServerIdentity is skipped when CA verification
+      // is off, so neither stock path can enforce a pin pre-send).
+      // Connection: close + read-to-EOF keeps response parsing exact
+      // for the console's JSON API (content-length or chunked).
+      const chunks = [];
+      let settled = false;
+      const done = (fn, value) => { if (!settled) { settled = true; fn(value); } };
+      socket.setTimeout(30000, () => {
+        socket.destroy();
+        done(reject, new Error(`request to ${url.host} timed out`));
+      });
+      socket.on('data', (c) => chunks.push(c));
+      socket.once('error', (e) => done(reject, e));
+      socket.once('end', () => {
+        try { done(resolve, parseHttpResponse(Buffer.concat(chunks))); }
+        catch (e) { done(reject, e); }
+      });
+      const lines = [
+        `${method} ${url.pathname}${url.search} HTTP/1.1`,
+        `Host: ${url.host}`,
+        'Content-Type: application/json',
+        `x-agent-key: ${cfg.key}`,
+        'Accept: application/json',
+        'Connection: close',
+      ];
+      if (payload !== null) lines.push(`Content-Length: ${Buffer.byteLength(payload)}`);
+      socket.write(`${lines.join('\r\n')}\r\n\r\n${payload ?? ''}`);
+    });
   });
-  const text = await res.text();
+}
+async function api(cfg, method, urlPath, body) {
+  let status; let text;
+  const isHttps = /^https:/i.test(cfg.server);
+  if (cfg.tlsPin && !isHttps) {
+    throw new Error(
+      `a TLS pin is configured but the server URL is not https (${cfg.server}); ` +
+      'refusing a plaintext downgrade. Fix the server URL or remove the pin.');
+  }
+  if (cfg.tlsPin && isHttps) {
+    ({ status, text } = await pinnedRequest(cfg, method, urlPath, body));
+  } else {
+    let res;
+    try {
+      res = await fetch(`${cfg.server}${urlPath}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'x-agent-key': cfg.key },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(30000),
+      });
+    } catch (e) {
+      if (isHttps && /certificate|self.signed|unable to verify/i.test(String(e?.cause?.message || e?.message || ''))) {
+        throw new Error(
+          `console certificate verification failed (${e.cause?.message || e.message}). ` +
+          'For a self-signed console, deploy the agent from the console Deploy Agent ' +
+          'flow (it embeds the certificate pin) or pass --tls-pin / EOH_TLS_PIN.');
+      }
+      throw e;
+    }
+    status = res.status;
+    text = await res.text();
+  }
   let json = null;
   try { json = JSON.parse(text); } catch { /* keep text */ }
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${urlPath}: ${(json?.error || text || '').slice(0, 300)}`);
+  if (status < 200 || status >= 300) {
+    throw new Error(`HTTP ${status} ${urlPath}: ${(json?.error || text || '').slice(0, 300)}`);
+  }
   return json;
 }
 async function enroll(cfg) {

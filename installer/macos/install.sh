@@ -19,6 +19,12 @@
 #   --no-start          Install files + database but do not start services
 #   --no-launchd        Do not install launchd daemons (system mode)
 #   --launch-agent      Prefix mode: also install per-user LaunchAgents
+#   --tls               HTTPS with a self-signed cert generated at
+#                       install time (DEFAULT; https://<lan-ip>:<port>,
+#                       browser warning expected). Cert persists in
+#                       <config>/tls across upgrade/repair.
+#   --no-tls            Plain HTTP instead (remembered on upgrade)
+#   --regen-tls-cert    Fresh self-signed cert (redeploy agents after)
 #   --already-installed Internal: program files are already in place
 #                       (.pkg postinstall); only set up data/services.
 #   --from-pkg          Internal: run from .pkg postinstall (no terminal)
@@ -51,6 +57,9 @@ NON_INTERACTIVE=0
 NO_START=0
 WANT_LAUNCHD=1
 WANT_LAUNCH_AGENT=0
+WANT_TLS=1
+TLS_EXPLICIT=0
+REGEN_TLS_CERT=0
 ALREADY_INSTALLED=0
 FROM_PKG=0
 
@@ -67,6 +76,9 @@ while [ $# -gt 0 ]; do
     --no-start) NO_START=1; shift ;;
     --no-launchd) WANT_LAUNCHD=0; shift ;;
     --launch-agent) WANT_LAUNCH_AGENT=1; shift ;;
+    --tls) WANT_TLS=1; TLS_EXPLICIT=1; shift ;;
+    --no-tls) WANT_TLS=0; TLS_EXPLICIT=1; shift ;;
+    --regen-tls-cert) REGEN_TLS_CERT=1; WANT_TLS=1; TLS_EXPLICIT=1; shift ;;
     --already-installed) ALREADY_INSTALLED=1; shift ;;
     --from-pkg) FROM_PKG=1; NON_INTERACTIVE=1; shift ;;
     -h|--help) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -97,7 +109,7 @@ fi
 BUNDLE_DIR="$SRC_DIR"
 for f in app/dist/server.cjs app/dist/index.html runtime/node/bin/node \
          runtime/postgres/bin/postgres runtime/postgres/bin/initdb \
-         runtime/postgres/bin/pg_ctl; do
+         runtime/postgres/bin/pg_ctl gen-self-signed-cert.cjs; do
   [ -e "$BUNDLE_DIR/$f" ] || { echo "Bundle is incomplete: missing $f" >&2; exit 1; }
 done
 
@@ -160,11 +172,18 @@ if [ -f "$INSTALL_DIR/.install.conf" ] || [ -d "$PGDATA/base" ]; then
   fi
 fi
 
+# Respect a previous --no-tls choice; pre-HTTPS installs upgrade to HTTPS.
+if [ "$TLS_EXPLICIT" = "0" ] && [ -f "$INSTALL_DIR/.install.conf" ]; then
+  [ "$(conf_get "$INSTALL_DIR/.install.conf" TLS_ENABLED)" = "0" ] && WANT_TLS=0
+fi
+SCHEME="http"; [ "$WANT_TLS" = "1" ] && SCHEME="https"
+LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+
 echo "Installing Eyeofhorus ($MODE mode, macos-$BUNDLE_ARCH)"
 echo "  install : $INSTALL_DIR"
 echo "  data    : $DATA_DIR"
 echo "  config  : $CONFIG_FILE"
-echo "  web UI  : http://localhost:$APP_PORT"
+echo "  web UI  : $SCHEME://localhost:$APP_PORT${LAN_IP:+  ($SCHEME://$LAN_IP:$APP_PORT)}"
 echo "  postgres: 127.0.0.1:$PG_PORT (bundled, localhost only)"
 
 # --- Service user (system mode, via dscl) ------------------------------------
@@ -219,11 +238,14 @@ if [ "$ALREADY_INSTALLED" = "0" ]; then
   cp -p "$BUNDLE_DIR/eyeofhorusctl.sh" "$INSTALL_DIR/bin/eyeofhorusctl"
   cp -p "$BUNDLE_DIR/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
   cp -p "$BUNDLE_DIR/install.sh" "$INSTALL_DIR/install.sh"
+  cp -p "$BUNDLE_DIR/gen-self-signed-cert.cjs" "$INSTALL_DIR/bin/gen-self-signed-cert.cjs"
+  cp -p "$BUNDLE_DIR/gen-self-signed-cert.cjs" "$INSTALL_DIR/gen-self-signed-cert.cjs"
   [ -f "$BUNDLE_DIR/VERSION" ] && cp -p "$BUNDLE_DIR/VERSION" "$INSTALL_DIR/VERSION"
   [ -f "$BUNDLE_DIR/README-MACOS.md" ] && cp -p "$BUNDLE_DIR/README-MACOS.md" "$INSTALL_DIR/README-MACOS.md"
 else
   mkdir -p "$INSTALL_DIR/bin"
   [ -f "$INSTALL_DIR/eyeofhorusctl.sh" ] && cp -p "$INSTALL_DIR/eyeofhorusctl.sh" "$INSTALL_DIR/bin/eyeofhorusctl"
+  [ -f "$INSTALL_DIR/gen-self-signed-cert.cjs" ] && cp -p "$INSTALL_DIR/gen-self-signed-cert.cjs" "$INSTALL_DIR/bin/gen-self-signed-cert.cjs"
 fi
 # Console launcher: sources the 600 config, then execs bundled Node. Keeps
 # secrets out of the (world-readable) launchd plist.
@@ -264,6 +286,9 @@ APP_PORT=$APP_PORT
 PG_PORT=$PG_PORT
 SERVICE_USER=$SERVICE_USER
 USE_LAUNCHD=$USE_LAUNCHD
+TLS_ENABLED=$WANT_TLS
+TLS_CERT_FILE="$CONFIG_DIR/tls/cert.pem"
+TLS_PIN=""
 EOF
 chmod 644 "$INSTALL_DIR/.install.conf"
 
@@ -346,6 +371,50 @@ EOF
   echo "Generated per-install DB password + JWT secret in $CONFIG_FILE (mode 600)"
 fi
 [ -n "$DB_PASSWORD" ] || DB_PASSWORD="$(gen_secret 24 | tr -dc 'A-Za-z0-9' | head -c 32)"
+
+# --- Console TLS (HTTPS by default, self-signed, generated on-host) -------------
+# Pure-Node generator shipped in the bundle (no openssl dependency);
+# cert/key persist in $CONFIG_DIR/tls across upgrade/repair, SANs cover
+# localhost, 127.0.0.1, ::1, hostname and LAN addresses.
+TLS_PIN=""
+TLS_FINGERPRINT=""
+if [ "$WANT_TLS" = "1" ]; then
+  mkdir -p "$CONFIG_DIR/tls"
+  _gen="$INSTALL_DIR/bin/gen-self-signed-cert.cjs"
+  [ -f "$_gen" ] || _gen="$BUNDLE_DIR/gen-self-signed-cert.cjs"
+  if [ "$REGEN_TLS_CERT" = "1" ]; then _force="--force"; else _force=""; fi
+  # shellcheck disable=SC2086
+  _gen_out="$("$NODE_BIN" "$_gen" --cert "$CONFIG_DIR/tls/cert.pem" \
+    --key "$CONFIG_DIR/tls/key.pem" --hostname "$(hostname 2>/dev/null || echo localhost)" $_force)" || {
+    echo "Failed to generate the self-signed TLS certificate." >&2
+    echo "Re-run with --no-tls to install over plain HTTP instead." >&2
+    exit 1
+  }
+  TLS_PIN="$(printf '%s\n' "$_gen_out" | sed -n 's/^PIN_SHA256=//p')"
+  TLS_FINGERPRINT="$(printf '%s\n' "$_gen_out" | sed -n 's/^FINGERPRINT_SHA256=//p')"
+  if printf '%s\n' "$_gen_out" | grep -qx 'KEPT=1'; then
+    echo "Keeping existing TLS certificate in $CONFIG_DIR/tls (fingerprint $TLS_FINGERPRINT)"
+  else
+    echo "Generated self-signed TLS certificate in $CONFIG_DIR/tls"
+    echo "  SHA-256 fingerprint: $TLS_FINGERPRINT"
+  fi
+  chmod 600 "$CONFIG_DIR/tls/key.pem"
+  chmod 644 "$CONFIG_DIR/tls/cert.pem"
+  config_set EYEOFHORUS_TLS_CERT "$CONFIG_DIR/tls/cert.pem"
+  config_set EYEOFHORUS_TLS_KEY "$CONFIG_DIR/tls/key.pem"
+else
+  if [ -f "$CONFIG_FILE" ] && grep -q '^EYEOFHORUS_TLS_' "$CONFIG_FILE"; then
+    grep -v '^EYEOFHORUS_TLS_' "$CONFIG_FILE" > "$CONFIG_FILE.tmp.$$" || true
+    mv "$CONFIG_FILE.tmp.$$" "$CONFIG_FILE"; chmod 600 "$CONFIG_FILE"
+  fi
+  echo "TLS disabled (--no-tls): console will serve plain HTTP."
+fi
+{
+  grep -v '^TLS_PIN=' "$INSTALL_DIR/.install.conf" || true
+  printf 'TLS_PIN="%s"\n' "$TLS_PIN"
+} > "$INSTALL_DIR/.install.conf.tmp.$$"
+mv "$INSTALL_DIR/.install.conf.tmp.$$" "$INSTALL_DIR/.install.conf"
+chmod 644 "$INSTALL_DIR/.install.conf"
 
 # --- Ownership ------------------------------------------------------------------
 if [ "$MODE" = "system" ]; then
@@ -506,10 +575,25 @@ as_service_user "$NODE_BIN" -e '
 # --- Start + verify -------------------------------------------------------------------
 setup_required() { # prints true/false/unknown
   "$NODE_BIN" -e '
-    fetch(`http://127.0.0.1:${process.argv[1]}/api/auth/setup-status`)
-      .then(async r => { const j = await r.json(); console.log(j.setupRequired ? "true" : "false"); })
-      .catch(() => console.log("unknown"));
-  ' "$APP_PORT" 2>/dev/null || echo unknown
+    const [port, scheme, certFile] = process.argv.slice(1);
+    const opts = {};
+    if (scheme === "https") {
+      try { opts.ca = require("fs").readFileSync(certFile); }
+      catch { opts.rejectUnauthorized = false; } // loopback probe only
+    }
+    const lib = scheme === "https" ? require("https") : require("http");
+    const req = lib.get({ host: "127.0.0.1", port: Number(port),
+      path: "/api/auth/setup-status", ...opts, timeout: 5000 }, (res) => {
+      let body = "";
+      res.on("data", (c) => { body += c; });
+      res.on("end", () => {
+        try { console.log(JSON.parse(body).setupRequired ? "true" : "false"); }
+        catch { console.log("unknown"); }
+      });
+    });
+    req.on("error", () => console.log("unknown"));
+    req.on("timeout", () => { req.destroy(); console.log("unknown"); });
+  ' "$APP_PORT" "$SCHEME" "$CONFIG_DIR/tls/cert.pem" 2>/dev/null || echo unknown
 }
 
 print_next_steps() {
@@ -538,7 +622,7 @@ print_next_steps() {
 if [ "$NO_START" = "1" ]; then
   "$INSTALL_DIR/bin/eyeofhorusctl" stop >/dev/null 2>&1 || true
   echo "Installed (not started). Start with: $INSTALL_DIR/bin/eyeofhorusctl start"
-  echo "Then open http://localhost:$APP_PORT and create the first administrator"
+  echo "Then open $SCHEME://${LAN_IP:-localhost}:$APP_PORT and create the first administrator"
   echo "account in the web UI if none exists yet. Do not expose the console"
   echo "publicly before that setup is complete: whoever opens an unconfigured"
   echo "console first can claim that account."
@@ -549,7 +633,17 @@ fi
 
 echo
 echo "Eyeofhorus is installed and running."
-echo "  Web UI : http://localhost:$APP_PORT"
+if [ -n "$LAN_IP" ]; then
+  echo "  Web UI : $SCHEME://$LAN_IP:$APP_PORT"
+  echo "           $SCHEME://localhost:$APP_PORT"
+else
+  echo "  Web UI : $SCHEME://localhost:$APP_PORT"
+fi
+if [ "$WANT_TLS" = "1" ]; then
+  echo "  Note   : the certificate is self-signed, so your browser will"
+  echo "           warn on first open -- that is expected. Verify the"
+  echo "           SHA-256 fingerprint matches: $TLS_FINGERPRINT"
+fi
 print_next_steps
 echo "  Control: $INSTALL_DIR/bin/eyeofhorusctl {start|stop|restart|status|health|logs|backup|restore|doctor}"
 echo "  Remove : $INSTALL_DIR/uninstall.sh"

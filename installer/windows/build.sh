@@ -22,12 +22,12 @@
 # Node.js + npm (to build the app), and NSIS (makensis, e.g. apt install nsis).
 #
 # Usage: installer/windows/build.sh [output-dir]
-# Env:   VERSION (default 0.23.0), BUILD_CACHE (download cache dir)
+# Env:   VERSION (default 0.24.0), BUILD_CACHE (download cache dir)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VERSION="${VERSION:-0.23.0}"
+VERSION="${VERSION:-0.24.0}"
 OUT_DIR="${1:-$REPO_ROOT/dist-installer}"
 CACHE="${BUILD_CACHE:-$SCRIPT_DIR/.cache}"
 command -v makensis >/dev/null 2>&1 || {
@@ -165,7 +165,9 @@ file "$STAGE/service/EyeofhorusService.exe"
 echo "== Installer scripts =="
 cp "$SCRIPT_DIR/scripts/setup.ps1" "$SCRIPT_DIR/scripts/run-app.ps1" \
    "$SCRIPT_DIR/scripts/eyeofhorusctl.ps1" \
-   "$SCRIPT_DIR/scripts/ensure-db.js" "$STAGE/scripts/"
+   "$SCRIPT_DIR/scripts/ensure-db.js" \
+   "$SCRIPT_DIR/scripts/console-get.js" \
+   "$SCRIPT_DIR/../gen-self-signed-cert.cjs" "$STAGE/scripts/"
 cp "$SCRIPT_DIR/README.md" "$STAGE/README-WINDOWS.md"
 cat > "$STAGE/VERSION" <<EOF
 eyeofhorus $VERSION (windows-x64)

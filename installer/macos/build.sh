@@ -193,6 +193,7 @@ VERSION="$VERSION" node "$REPO_ROOT/scripts/protect-bundle.mjs" app "$STAGE/app"
   echo "== [$ARCH] Installer scripts + staged .pkg payload =="
   cp "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/uninstall.sh" \
      "$SCRIPT_DIR/eyeofhorusctl.sh" "$STAGE/"
+  cp "$SCRIPT_DIR/../gen-self-signed-cert.cjs" "$STAGE/gen-self-signed-cert.cjs"
   cp "$SCRIPT_DIR/README.md" "$STAGE/README-MACOS.md"
   chmod 755 "$STAGE/install.sh" "$STAGE/uninstall.sh" "$STAGE/eyeofhorusctl.sh"
   cat > "$STAGE/VERSION" <<EOF
@@ -214,6 +215,7 @@ EOF
            "$STAGE_PARENT/pkg-scripts-$ARCH" "$STAGE/pkg"
   cp -R "$STAGE/app" "$STAGE/runtime" "$PKG_ROOT/Library/Eyeofhorus/"
   cp "$STAGE/install.sh" "$STAGE/uninstall.sh" "$STAGE/eyeofhorusctl.sh" \
+     "$STAGE/gen-self-signed-cert.cjs" \
      "$STAGE/VERSION" "$STAGE/README-MACOS.md" "$PKG_ROOT/Library/Eyeofhorus/"
   cp "$STAGE/eyeofhorusctl.sh" "$PKG_ROOT/Library/Eyeofhorus/bin/eyeofhorusctl"
   chmod 755 "$PKG_ROOT/Library/Eyeofhorus/bin/eyeofhorusctl"
