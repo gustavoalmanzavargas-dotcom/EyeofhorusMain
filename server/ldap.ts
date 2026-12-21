@@ -6,6 +6,7 @@ import {
   consumeTotp, createAuthUser, findAuthUserByEmail, findAuthUserById,
   getMfaState, issueToken, updateAuthUser,
 } from './auth';
+import { hitPersistedBucket } from './ephemeralStore';
 
 // ---------------------------------------------------------------------------
 // LDAPS / Active Directory bind login (real LDAPv3 wire protocol).
@@ -645,19 +646,34 @@ function mappedRole(cfg: LdapConfig, groups: string[]): string | null {
 // --- Routes -----------------------------------------------------------------
 
 export function registerLdap(app: any, deps: LdapDeps): void {
+  // Phase 24: per-IP+username attempts persist in app_state (store
+  // p24.rate.ldap-login, SHA-256-hashed key so the raw IP/username
+  // never lands in the database, AES-256-GCM value), so a restart or
+  // second replica does not reset directory password guessing. The
+  // in-memory map remains the mirror/fallback if the database is
+  // briefly unavailable; the effective count is the max of both.
   const attempts = new Map<string, { count: number; resetAt: number }>();
-  function rateLimited(key: string): boolean {
+  async function rateLimited(key: string): Promise<{ limited: boolean; retryAfterSeconds: number }> {
     const now = Date.now();
     if (attempts.size > 10000) {
       for (const [k, v] of attempts) if (v.resetAt < now) attempts.delete(k);
     }
-    const entry = attempts.get(key);
+    let entry = attempts.get(key);
     if (!entry || entry.resetAt < now) {
-      attempts.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
-      return false;
+      entry = { count: 0, resetAt: now + 15 * 60 * 1000 };
+      attempts.set(key, entry);
     }
     entry.count += 1;
-    return entry.count > 20;
+    try {
+      const persisted = await hitPersistedBucket(
+        'p24.rate.ldap-login', key, 15 * 60 * 1000, entry.count, 5000);
+      if (persisted.count > entry.count) entry.count = persisted.count;
+      entry.resetAt = persisted.resetAt;
+    } catch { /* mirror keeps counting */ }
+    return {
+      limited: entry.count > 20,
+      retryAfterSeconds: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+    };
   }
 
   app.get('/api/auth/ldap/status', (_req: any, res: any) => {
@@ -686,9 +702,14 @@ export function registerLdap(app: any, deps: LdapDeps): void {
     if (username.length > 256 || password.length > 1024) {
       return res.status(400).json({ error: 'Username and password are required.' });
     }
-    if (rateLimited(`${req.ip}:${username.toLowerCase()}`)) {
+    const ldapLimit = await rateLimited(`${req.ip}:${username.toLowerCase()}`);
+    if (ldapLimit.limited) {
       deps.audit(req, 'auth.ldap.rate-limited', username);
-      return res.status(429).json({ error: 'Too many failed attempts. Please wait a moment and try again.' });
+      res.setHeader('Retry-After', String(ldapLimit.retryAfterSeconds));
+      return res.status(429).json({
+        error: 'Too many failed attempts. Please wait a moment and try again.',
+        retryAfterSeconds: ldapLimit.retryAfterSeconds,
+      });
     }
 
     let identity: DirectoryIdentity | null;

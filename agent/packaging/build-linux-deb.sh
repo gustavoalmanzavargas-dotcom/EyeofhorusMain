@@ -22,7 +22,7 @@ cd "$(dirname "$0")/../.."
 . agent/packaging/node-runtime.sh
 # shellcheck disable=SC1091
 . agent/packaging/native-runtime.sh
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.24.1)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.25.0)"
 ARCH="${ARCH:-amd64}"
 case "$ARCH" in
   amd64) NODE_ARCH=x64 ;;

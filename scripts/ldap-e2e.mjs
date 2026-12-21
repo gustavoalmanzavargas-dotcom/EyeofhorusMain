@@ -204,6 +204,9 @@ function bootApp(extraEnv) {
     ...process.env, NODE_ENV: 'production', PORT: String(APP_PORT),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
     ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+    // Phase 24: auth bucket persists across the reboots below on the
+    // same DB; this test is about LDAP, not the rate limiter.
+    RATE_LIMIT_AUTH_MAX: '1000', RATE_LIMIT_LOGIN_FAIL_MAX: '1000',
     JWT_SECRET: 'ldap-e2e-fixed-secret-0123456789abcdef', ...extraEnv,
   };
   // Remove inherited LDAP_* so each phase is explicit.
