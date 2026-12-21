@@ -1484,6 +1484,12 @@ const ES: Record<string, string> = {
   'hits in our telemetry': 'coincidencias en nuestra telemetría',
   'Protected events kept:': 'Eventos protegidos conservados:',
   'Expires:': 'Vence:',
+  'Offsite target:': 'Destino externo:',
+  'ready': 'listo',
+  'missing credentials': 'faltan credenciales',
+  'Latest remote restore drill:': 'Última prueba de restauración remota:',
+  'offsite': 'externo',
+  'Restore test (remote copy)': 'Prueba de restauración (copia remota)',
 };
 
 /** Translate an English UI string; untranslated strings stay English. */

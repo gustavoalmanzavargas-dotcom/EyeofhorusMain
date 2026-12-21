@@ -54,6 +54,7 @@
     "test:phase16": "node scripts/phase16-neural-persist-e2e.mjs",
     "test:phase16-ha": "node scripts/phase16-ha-federation-e2e.mjs",
     "test:phase16-exceptions": "node scripts/phase16-exceptions-ipv6-e2e.mjs",
+    "test:phase17": "node scripts/phase17-saml-delivery-e2e.mjs",
     "test:phase17-backup": "node scripts/phase17-backup-offsite-e2e.mjs"
   },
   "dependencies": {
