@@ -15,7 +15,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 . agent/packaging/node-runtime.sh
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.19.0)"
+# shellcheck disable=SC1091
+. agent/packaging/native-runtime.sh
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.20.0)"
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 ARCHES="${ARCHES:-arm64 x64}"
 
@@ -25,6 +27,7 @@ for ARCH in $ARCHES; do
   # Tarball layout mirrors the Linux agent tarball.
   mkdir -p "$STAGE/tar/eyeofhorus-agent/yara"
   cp agent/eyeofhorus-agent.mjs agent/README.md "$STAGE/tar/eyeofhorus-agent/"
+  stage_native "macos-$ARCH" "$STAGE/tar/eyeofhorus-agent"
   VERSION="$VERSION" node scripts/protect-bundle.mjs agent "$STAGE/tar/eyeofhorus-agent"
   cp agent/yara/eyeofhorus.yar "$STAGE/tar/eyeofhorus-agent/yara/"
   cp agent/packaging/install-macos.sh "$STAGE/tar/eyeofhorus-agent/install.sh"
@@ -56,6 +59,11 @@ EOF
   cp "$STAGE/tar/eyeofhorus-agent/eyeofhorus-agent.mjs" \
      "$STAGE/tar/eyeofhorus-agent/INTEGRITY.json" \
      "$STAGE/tar/eyeofhorus-agent/LICENSE" "$PAYLOAD/opt/eyeofhorus-agent/"
+  if [ -d "$STAGE/tar/eyeofhorus-agent/native" ]; then
+    mkdir -p "$PAYLOAD/opt/eyeofhorus-agent/native"
+    cp "$STAGE/tar/eyeofhorus-agent/native/horus-scan" "$PAYLOAD/opt/eyeofhorus-agent/native/"
+    chmod 755 "$PAYLOAD/opt/eyeofhorus-agent/native/horus-scan"
+  fi
   cp agent/packaging/eyeofhorus-tray.sh "$PAYLOAD/opt/eyeofhorus-agent/"
   chmod 755 "$PAYLOAD/opt/eyeofhorus-agent/eyeofhorus-tray.sh"
   cat > "$PAYLOAD/Library/LaunchAgents/com.eyeofhorus.agent.tray.plist" <<'EOF'

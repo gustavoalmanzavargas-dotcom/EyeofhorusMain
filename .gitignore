@@ -38,3 +38,8 @@ backups/
 *.njsproj
 *.sln
 *.sw?
+
+# Phase 18 native sidecar build outputs (native/build.sh)
+agent/native/
+native/horus-scan/target/
+.eoh-bench-*/

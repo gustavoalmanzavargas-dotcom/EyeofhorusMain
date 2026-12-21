@@ -26,6 +26,11 @@ else
 fi
 mkdir -p "$INSTALL_DIR/yara" "$CONFIG_DIR/state"
 cp eyeofhorus-agent.mjs "$INSTALL_DIR/"; cp yara/eyeofhorus.yar "$INSTALL_DIR/yara/"
+# Native scan sidecar (phase 18; optional accelerator, JS fallback).
+if [ -f native/horus-scan ]; then
+  mkdir -p "$INSTALL_DIR/native"; cp native/horus-scan "$INSTALL_DIR/native/"; chmod 755 "$INSTALL_DIR/native/horus-scan"
+fi
+if [ -f INTEGRITY.json ]; then cp INTEGRITY.json "$INSTALL_DIR/"; fi
 if [ -f eyeofhorus-tray.sh ]; then cp eyeofhorus-tray.sh "$INSTALL_DIR/"; chmod 755 "$INSTALL_DIR/eyeofhorus-tray.sh"; fi
 if [ -d "./runtime" ]; then
   rm -rf "$INSTALL_DIR/runtime"

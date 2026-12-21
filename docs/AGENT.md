@@ -234,6 +234,24 @@ Detections create SOC alerts (level 12–14) and an incident case;
 quarantine moves the file into a locked vault (`chmod 000`) with
 console restore/delete.
 
+### Native scan sidecar (phase 18, Rust)
+
+Agent packages and the console Deploy Agent flow install
+`native/horus-scan[.exe]` beside the daemon: a small Rust sidecar
+(source `native/horus-scan`, design + benchmarks `native/README.md`)
+that runs the parallel walk+SHA-256, neural feature extraction, and
+deep string scan. Its output is golden-tested identical to the JS
+implementation; measured speedups on a 3,009-file/160 MiB corpus were
+~6.7× (hash walk), ~6.7× (features), and ~7.5× (deep scan), and it
+removes a quadratic-regex worst case in the JS deep scanner. It is an
+accelerator only: missing/wrong-arch/tampered (INTEGRITY.json hash
+mismatch) sidecars are refused and the agent falls back to the JS
+scanner automatically, recording the engine that actually ran in each
+scan result (`nativeScan`). `EOH_NATIVE_SCAN=off` forces JS. Linux x64
+is live-tested; linux-arm64/Windows/macOS sidecars are cross-compiled
+and architecture-inspected but not yet run on real hardware, and are
+unsigned like the rest of the agent.
+
 ## Tamper lock
 
 - Local `uninstall`/`stop` (CLI, package removal, SIGTERM/SIGINT) is

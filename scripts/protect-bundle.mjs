@@ -114,6 +114,10 @@ if (mode === 'app') {
     if (f.endsWith('.js')) bannerFile(f);
   const agentMjs = path.join(stage, 'agent', 'eyeofhorus-agent.mjs');
   if (fs.existsSync(agentMjs)) await minifyAgentFile(agentMjs);
+  // Phase 18: native scan sidecars for every deploy target ship in the
+  // console bundle (Deploy Agent serves the endpoint's platform) and
+  // are integrity-recorded like the JS. The agent refuses to execute a
+  // sidecar whose hash differs from its bundle manifest.
   // Manifest hashes are over the shipped bytes (server.cjs hash is
   // over the pre-trailer content; see server/integrity.ts).
   record(dist, serverCjs);
@@ -121,6 +125,10 @@ if (mode === 'app') {
     if (f.endsWith('.js')) record(dist, f);
   if (fs.existsSync(agentMjs)) {
     files['../agent/eyeofhorus-agent.mjs'] = sha256(fs.readFileSync(agentMjs));
+  }
+  for (const f of walk(path.join(stage, 'agent', 'native'))) {
+    files[`../agent/${path.relative(path.join(stage, 'agent'), f).split(path.sep).join('/')}`] =
+      sha256(fs.readFileSync(f));
   }
   const manifest = {
     product: 'Eyeofhorus', version, watermark: WM,
@@ -155,6 +163,9 @@ if (mode === 'app') {
   for (const f of walk(stage)) if (f.endsWith('.map')) fs.rmSync(f);
   await minifyAgentFile(agentMjs);
   record(stage, agentMjs);
+  // Phase 18: record the native sidecar so the agent can verify it
+  // before executing (mismatch = JS fallback, never execute tampered).
+  for (const f of walk(path.join(stage, 'native'))) record(stage, f);
   const manifest = {
     product: 'Eyeofhorus Agent', version, watermark: WM,
     generatedAt: new Date().toISOString(),
