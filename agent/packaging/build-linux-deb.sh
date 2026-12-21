@@ -4,12 +4,25 @@
 # Install: sudo dpkg -i eyeofhorus-agent_*.deb, then write
 # /etc/eyeofhorus-agent/config.json (server/key) and systemctl enable --now.
 set -euo pipefail
+umask 022
+
+# v0.24.1 hotfix: a release built under a restrictive umask (e.g. 0007)
+# shipped directories as 0770 root/root, so the eyeofhorus service user
+# could not traverse to runtime/postgres/bin/initdb (Permission denied).
+# Normalize every staged mode explicitly, independent of build-host umask:
+# directories 755, executables 755, other files 644. No secrets ship in
+# the bundle, so nothing staged needs a tighter mode.
+normalize_modes() { # dir
+  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type f -perm /111 -exec chmod 755 {} +
+  find "$1" -type f ! -perm /111 -exec chmod 644 {} +
+}
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 . agent/packaging/node-runtime.sh
 # shellcheck disable=SC1091
 . agent/packaging/native-runtime.sh
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.24.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.24.1)"
 ARCH="${ARCH:-amd64}"
 case "$ARCH" in
   amd64) NODE_ARCH=x64 ;;
@@ -68,6 +81,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
 fi
 exit 0
 EOF
+normalize_modes "$STAGE"
 chmod 755 "$STAGE" "$STAGE/DEBIAN"
 chmod 755 "$STAGE/DEBIAN/prerm" "$STAGE/opt/eyeofhorus-agent/eyeofhorus-agent.mjs"
 NAME="eyeofhorus-agent_${VERSION}_${ARCH}.deb"

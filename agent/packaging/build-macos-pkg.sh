@@ -12,12 +12,25 @@
 # (DEVELOPER_ID_INSTALLER env signs the .pkg on a Mac; notarization via
 # xcrun notarytool + stapler still required for Gatekeeper).
 set -euo pipefail
+umask 022
+
+# v0.24.1 hotfix: a release built under a restrictive umask (e.g. 0007)
+# shipped directories as 0770 root/root, so the eyeofhorus service user
+# could not traverse to runtime/postgres/bin/initdb (Permission denied).
+# Normalize every staged mode explicitly, independent of build-host umask:
+# directories 755, executables 755, other files 644. No secrets ship in
+# the bundle, so nothing staged needs a tighter mode.
+normalize_modes() { # dir
+  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type f -perm /111 -exec chmod 755 {} +
+  find "$1" -type f ! -perm /111 -exec chmod 644 {} +
+}
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 . agent/packaging/node-runtime.sh
 # shellcheck disable=SC1091
 . agent/packaging/native-runtime.sh
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.24.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.24.1)"
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 ARCHES="${ARCHES:-arm64 x64}"
 
@@ -46,6 +59,7 @@ EOF
     x64:*Mach-O*x86_64*) ;;
     *) echo "ERROR: bundled Node is not macos-$ARCH Mach-O" >&2; exit 1 ;;
   esac
+  normalize_modes "$STAGE/tar"
   NAME="eyeofhorus-agent-$VERSION-macos-$ARCH.tar.gz"
   tar -czf "$OUT/$NAME" -C "$STAGE/tar" eyeofhorus-agent
   (cd "$OUT" && sha256sum "$NAME" > "$NAME.sha256")
@@ -130,6 +144,8 @@ fi
 exit 0
 EOF
   chmod 755 "$STAGE/scripts/postinstall"
+  normalize_modes "$PAYLOAD"
+  normalize_modes "$STAGE/scripts"
 
   if [ "$(uname -s)" = "Darwin" ] && command -v pkgbuild >/dev/null 2>&1; then
     PKG_NAME="eyeofhorus-agent-$VERSION-macos-$ARCH.pkg"

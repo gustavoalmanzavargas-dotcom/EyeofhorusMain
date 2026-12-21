@@ -48,7 +48,11 @@ BACKUP_DIR="$DATA_DIR/backups"
 
 as_service_user() {
   if [ "$(id -u)" = "0" ] && [ -n "${SERVICE_USER:-}" ] && [ "$SERVICE_USER" != "root" ]; then
-    runuser -u "$SERVICE_USER" -- "$@"
+    # Run from / : the operator cwd (e.g. /root or a 0770 home) may be
+    # untraversable by the service user, which breaks node -e package
+    # lookup (EACCES walking up for package.json). All callers pass
+    # absolute paths.
+    ( cd / && runuser -u "$SERVICE_USER" -- "$@" )
   else
     "$@"
   fi

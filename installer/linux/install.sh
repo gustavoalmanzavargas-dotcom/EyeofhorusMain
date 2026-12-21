@@ -46,6 +46,7 @@
 # are staged and swapped, and a failed upgrade rolls back to the previous
 # program files and config.
 set -euo pipefail
+umask 022
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -203,9 +204,42 @@ fi
 
 as_service_user() {
   if [ "$(id -u)" = "0" ] && [ "$SERVICE_USER" != "root" ]; then
-    runuser -u "$SERVICE_USER" -- "$@"
+    # Run from / : the operator cwd (e.g. /root or a 0770 home) may be
+    # untraversable by the service user, which breaks node -e package
+    # lookup (EACCES walking up for package.json). All callers pass
+    # absolute paths.
+    ( cd / && runuser -u "$SERVICE_USER" -- "$@" )
   else
     "$@"
+  fi
+}
+# v0.24.1 hotfix: bundles built under a restrictive umask shipped 0770
+# root-owned directories; preserving those modes left the service user
+# unable to traverse to initdb ("runuser: ... Permission denied").
+# Normalize program-file modes explicitly (dirs/executables 755, files
+# 644; secrets live in $CONFIG_DIR, never in the program tree), then
+# prove the service user can execute the binaries before initdb runs.
+normalize_modes() { # dir
+  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type f -perm /111 -exec chmod 755 {} +
+  find "$1" -type f ! -perm /111 -exec chmod 644 {} +
+}
+verify_service_user_can_execute() { # program-root
+  for _bin in "$1/runtime/postgres/bin/initdb" \
+              "$1/runtime/postgres/bin/postgres" \
+              "$1/runtime/postgres/bin/pg_ctl" \
+              "$1/runtime/node/bin/node"; do
+    if ! as_service_user test -x "$_bin"; then
+      echo "Service user $SERVICE_USER cannot execute $_bin" >&2
+      ls -ld "$INSTALL_DIR" "$1" "$1/runtime" "$1/runtime/postgres" \
+             "$1/runtime/postgres/bin" "$_bin" >&2 2>/dev/null || true
+      echo "Check directory traversal permissions on the path above." >&2
+      exit 1
+    fi
+  done
+  if ! as_service_user test -r "$1/app/dist/server.cjs"; then
+    echo "Service user $SERVICE_USER cannot read $1/app/dist/server.cjs" >&2
+    exit 1
   fi
 }
 
@@ -382,8 +416,13 @@ cp --preserve=mode,timestamps "$SRC_DIR/gen-self-signed-cert.cjs" "$STAGE_DIR/bi
 cp --preserve=mode,timestamps "$SRC_DIR/uninstall.sh" "$STAGE_DIR/uninstall.sh"
 [ -f "$SRC_DIR/VERSION" ] && cp --preserve=mode,timestamps "$SRC_DIR/VERSION" "$STAGE_DIR/VERSION"
 [ -f "$SRC_DIR/README-LINUX.md" ] && cp --preserve=mode,timestamps "$SRC_DIR/README-LINUX.md" "$STAGE_DIR/README-LINUX.md"
-chmod +x "$STAGE_DIR/bin/eyeofhorusctl" "$STAGE_DIR/uninstall.sh" \
+chmod 755 "$STAGE_DIR/bin/eyeofhorusctl" "$STAGE_DIR/uninstall.sh" \
   "$STAGE_DIR/runtime/node/bin/node" "$STAGE_DIR/runtime/postgres/bin"/* 2>/dev/null || true
+normalize_modes "$STAGE_DIR"
+# The install dir itself may pre-exist as 0770 from a failed restrictive-
+# umask install (rollback emptied it); the service user must traverse it.
+chmod 755 "$INSTALL_DIR"
+verify_service_user_can_execute "$STAGE_DIR"
 # Verify the staged copy before it replaces anything (repair + upgrade).
 for f in app/dist/server.cjs app/dist/index.html runtime/node/bin/node \
          runtime/postgres/bin/postgres bin/eyeofhorusctl uninstall.sh; do
@@ -497,13 +536,13 @@ else
   fi
   DB_PW="$(gen_secret 24)"
   JWT_VALUE="$(gen_secret 48)"
-  umask 077
-  cat > "$CONFIG_FILE" <<EOF
+  ( umask 077; cat > "$CONFIG_FILE" <<EOF
 NODE_ENV=production
 PORT=$APP_PORT
 DATABASE_URL=postgres://eyeofhorus:$DB_PW@127.0.0.1:$PG_PORT/eyeofhorus
 JWT_SECRET=$JWT_VALUE
 EOF
+  )
   chmod 600 "$CONFIG_FILE"
   echo "Generated per-install DB password + JWT secret in $CONFIG_FILE (mode 600)"
 fi
@@ -567,6 +606,14 @@ if [ "$MODE" = "system" ]; then
   chmod 700 "$DATA_DIR" "$CONFIG_DIR"
   chmod 600 "$CONFIG_FILE"
 fi
+
+# Final traversal check on the installed tree before initdb (v0.24.1).
+normalize_modes "$INSTALL_DIR/app"
+normalize_modes "$INSTALL_DIR/runtime"
+normalize_modes "$INSTALL_DIR/bin"
+chmod 755 "$INSTALL_DIR" "$INSTALL_DIR/uninstall.sh" 2>/dev/null || true
+chmod 644 "$INSTALL_DIR/.install.conf" 2>/dev/null || true
+verify_service_user_can_execute "$INSTALL_DIR"
 
 # --- PostgreSQL cluster -----------------------------------------------------------
 repair_pg_conf() {

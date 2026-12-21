@@ -45,6 +45,7 @@
 # Installer certificate + notarization), so Gatekeeper will warn/block on
 # first use until then. See README-MACOS.md.
 set -eu
+umask 022
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -214,9 +215,42 @@ fi
 
 as_service_user() {
   if [ "$(id -u)" = "0" ] && [ "$SERVICE_USER" != "root" ]; then
-    /usr/bin/sudo -n -u "$SERVICE_USER" -- "$@"
+    # Run from / : the operator cwd (e.g. /root or a 0770 home) may be
+    # untraversable by the service user, which breaks node -e package
+    # lookup (EACCES walking up for package.json). All callers pass
+    # absolute paths.
+    ( cd / && /usr/bin/sudo -n -u "$SERVICE_USER" -- "$@" )
   else
     "$@"
+  fi
+}
+# v0.24.1 hotfix: bundles built under a restrictive umask shipped 0770
+# root-owned directories; preserving those modes left the service user
+# unable to traverse to initdb ("Permission denied").
+# Normalize program-file modes explicitly (dirs/executables 755, files
+# 644; secrets live in $CONFIG_DIR, never in the program tree), then
+# prove the service user can execute the binaries before initdb runs.
+normalize_modes() { # dir
+  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type f -perm /111 -exec chmod 755 {} +
+  find "$1" -type f ! -perm /111 -exec chmod 644 {} +
+}
+verify_service_user_can_execute() { # program-root
+  for _bin in "$1/runtime/postgres/bin/initdb" \
+              "$1/runtime/postgres/bin/postgres" \
+              "$1/runtime/postgres/bin/pg_ctl" \
+              "$1/runtime/node/bin/node"; do
+    if ! as_service_user test -x "$_bin"; then
+      echo "Service user $SERVICE_USER cannot execute $_bin" >&2
+      ls -ld "$INSTALL_DIR" "$1" "$1/runtime" "$1/runtime/postgres" \
+             "$1/runtime/postgres/bin" "$_bin" >&2 2>/dev/null || true
+      echo "Check directory traversal permissions on the path above." >&2
+      exit 1
+    fi
+  done
+  if ! as_service_user test -r "$1/app/dist/server.cjs"; then
+    echo "Service user $SERVICE_USER cannot read $1/app/dist/server.cjs" >&2
+    exit 1
   fi
 }
 
@@ -265,6 +299,10 @@ EOF
 chmod 755 "$INSTALL_DIR/bin/run-console.sh" "$INSTALL_DIR/bin/eyeofhorusctl" \
   "$INSTALL_DIR/uninstall.sh" "$INSTALL_DIR/install.sh" "$NODE_BIN" 2>/dev/null || true
 chmod 755 "$PG_BIN"/* 2>/dev/null || true
+normalize_modes "$INSTALL_DIR/app"
+normalize_modes "$INSTALL_DIR/runtime"
+normalize_modes "$INSTALL_DIR/bin"
+chmod 755 "$INSTALL_DIR" "$INSTALL_DIR/uninstall.sh" "$INSTALL_DIR/install.sh" 2>/dev/null || true
 # Unsigned bundle: clear quarantine so Gatekeeper does not block the
 # bundled binaries outright. (Proper fix: Developer ID + notarization.)
 if command -v xattr >/dev/null 2>&1; then
@@ -422,6 +460,9 @@ if [ "$MODE" = "system" ]; then
   chmod 700 "$DATA_DIR" "$CONFIG_DIR"
   chmod 600 "$CONFIG_FILE"
 fi
+
+# Final traversal check on the installed tree before initdb (v0.24.1).
+verify_service_user_can_execute "$INSTALL_DIR"
 
 # --- PostgreSQL cluster -----------------------------------------------------------
 repair_pg_conf() {
