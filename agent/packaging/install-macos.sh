@@ -8,6 +8,7 @@
 # HONEST STATUS: built/inspected on Linux, not yet run on a real Mac;
 # unsigned/un-notarized (needs Apple Developer ID + notarization).
 set -eu
+umask 022
 cd "$(dirname "$0")"
 : "${EOH_SERVER:?set EOH_SERVER to the console URL}"
 : "${EOH_KEY:?set EOH_KEY to the registration key from the console}"
@@ -36,6 +37,10 @@ if [ -f eyeofhorus-tray.sh ]; then cp eyeofhorus-tray.sh "$INSTALL_DIR/"; chmod 
 if [ -d "./runtime" ]; then
   rm -rf "$INSTALL_DIR/runtime"
   cp -R ./runtime "$INSTALL_DIR/runtime"
+  # v0.24.1: normalize modes (restrictive-umask bundles shipped 0770 dirs)
+  find "$INSTALL_DIR" -type d -exec chmod 755 {} +
+  find "$INSTALL_DIR/runtime" -type f -perm /111 -exec chmod 755 {} + 2>/dev/null || true
+  find "$INSTALL_DIR/runtime" -type f ! -perm /111 -exec chmod 644 {} + 2>/dev/null || true
   chmod 755 "$INSTALL_DIR/runtime/node/bin/node" 2>/dev/null || true
   NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
 fi

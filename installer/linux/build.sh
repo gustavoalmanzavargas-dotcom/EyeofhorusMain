@@ -11,12 +11,25 @@
 #                     (official PostgreSQL binaries repackaged; .sha256 on Maven)
 #
 # Usage: installer/linux/build.sh [output-dir]
-# Env:   VERSION (default 0.24.0), BUILD_CACHE (download cache dir)
+# Env:   VERSION (default 0.24.1), BUILD_CACHE (download cache dir)
 set -euo pipefail
+umask 022
+
+# v0.24.1 hotfix: a release built under a restrictive umask (e.g. 0007)
+# shipped directories as 0770 root/root, so the eyeofhorus service user
+# could not traverse to runtime/postgres/bin/initdb (Permission denied).
+# Normalize every staged mode explicitly, independent of build-host umask:
+# directories 755, executables 755, other files 644. No secrets ship in
+# the bundle, so nothing staged needs a tighter mode.
+normalize_modes() { # dir
+  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type f -perm /111 -exec chmod 755 {} +
+  find "$1" -type f ! -perm /111 -exec chmod 644 {} +
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VERSION="${VERSION:-0.24.0}"
+VERSION="${VERSION:-0.24.1}"
 OUT_DIR="${1:-$REPO_ROOT/dist-installer}"
 CACHE="${BUILD_CACHE:-$SCRIPT_DIR/.cache}"
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/eyeofhorus-linux-build.XXXXXX")"
@@ -113,12 +126,14 @@ echo "== Installer scripts =="
 cp -R --preserve=mode,timestamps "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/uninstall.sh" "$SCRIPT_DIR/eyeofhorusctl.sh" "$STAGE/"
 cp --preserve=mode,timestamps "$SCRIPT_DIR/../gen-self-signed-cert.cjs" "$STAGE/gen-self-signed-cert.cjs"
 cp -R --preserve=mode,timestamps "$SCRIPT_DIR/README.md" "$STAGE/README-LINUX.md"
-chmod +x "$STAGE/install.sh" "$STAGE/uninstall.sh" "$STAGE/eyeofhorusctl.sh"
+chmod 755 "$STAGE/install.sh" "$STAGE/uninstall.sh" "$STAGE/eyeofhorusctl.sh"
 cat > "$STAGE/VERSION" <<EOF
 eyeofhorus $VERSION (linux-x64)
 node $NODE_VERSION ($NODE_URL)
 postgresql 17.6 ($PG_URL)
 EOF
+
+normalize_modes "$STAGE_PARENT"
 
 echo "== Tarball =="
 TARBALL="$OUT_DIR/$BUNDLE_NAME.tar.gz"

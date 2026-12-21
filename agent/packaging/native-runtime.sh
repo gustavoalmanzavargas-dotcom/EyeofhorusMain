@@ -20,6 +20,7 @@ stage_native() {
   _src="agent/native/$_target/$_exe"
   if [ -f "$_src" ]; then
     mkdir -p "$_dest/native"
+    chmod 755 "$_dest/native"
     cp "$_src" "$_dest/native/$_exe"
     chmod 755 "$_dest/native/$_exe"
     echo "Native scan sidecar staged: $_target ($(du -h "$_src" | cut -f1))"

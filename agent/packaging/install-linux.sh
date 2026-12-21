@@ -6,6 +6,7 @@
 # Self-contained: uses the Node.js runtime bundled in the tarball
 # (runtime/node/bin/node); a system Node >= 18 is only a fallback.
 set -euo pipefail
+umask 022
 cd "$(dirname "$0")"
 : "${EOH_SERVER:?set EOH_SERVER to the console URL}"
 : "${EOH_KEY:?set EOH_KEY to the registration key from the console}"
@@ -28,6 +29,10 @@ if [ -f INTEGRITY.json ]; then cp INTEGRITY.json "$INSTALL_DIR/"; fi
 if [ -d "./runtime" ]; then
   rm -rf "$INSTALL_DIR/runtime"
   cp -R ./runtime "$INSTALL_DIR/runtime"
+  # v0.24.1: normalize modes (restrictive-umask bundles shipped 0770 dirs)
+  find "$INSTALL_DIR" -type d -exec chmod 755 {} +
+  find "$INSTALL_DIR/runtime" -type f -perm /111 -exec chmod 755 {} + 2>/dev/null || true
+  find "$INSTALL_DIR/runtime" -type f ! -perm /111 -exec chmod 644 {} + 2>/dev/null || true
   chmod 755 "$INSTALL_DIR/runtime/node/bin/node" 2>/dev/null || true
   NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"
 fi

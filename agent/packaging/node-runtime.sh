@@ -58,6 +58,7 @@ stage_node_runtime() {
     cp "$_extract/node-v$EOH_NODE_VERSION-win-x64/LICENSE" "$_dest/runtime/node/LICENSE"
   else
     mkdir -p "$_dest/runtime/node/bin"
+    chmod 755 "$_dest/runtime" "$_dest/runtime/node" "$_dest/runtime/node/bin"
     tar --no-same-owner -xzf "$_cache/$_file" -C "$_extract" --strip-components=1
     cp "$_extract/bin/node" "$_dest/runtime/node/bin/node"
     cp "$_extract/LICENSE" "$_dest/runtime/node/LICENSE"

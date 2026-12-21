@@ -15,7 +15,7 @@ SetCompressor lzma
 BrandingText "Eyeofhorus"
 
 !ifndef VERSION
-  !define VERSION "0.24.0"
+  !define VERSION "0.24.1"
 !endif
 !ifndef STAGE_DIR
   !error "STAGE_DIR not defined; build via installer/windows/build.sh"

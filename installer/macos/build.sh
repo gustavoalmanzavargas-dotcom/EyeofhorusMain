@@ -30,6 +30,19 @@
 #        Intel Mac and cannot be cross-built from Linux),
 #        DEVELOPER_ID_INSTALLER (optional, macOS pkg signing identity)
 set -euo pipefail
+umask 022
+
+# v0.24.1 hotfix: a release built under a restrictive umask (e.g. 0007)
+# shipped directories as 0770 root/root, so the eyeofhorus service user
+# could not traverse to runtime/postgres/bin/initdb (Permission denied).
+# Normalize every staged mode explicitly, independent of build-host umask:
+# directories 755, executables 755, other files 644. No secrets ship in
+# the bundle, so nothing staged needs a tighter mode.
+normalize_modes() { # dir
+  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type f -perm /111 -exec chmod 755 {} +
+  find "$1" -type f ! -perm /111 -exec chmod 644 {} +
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -270,6 +283,10 @@ for p in sorted(pathlib.Path(sys.argv[1]).glob("*.plist")):
     assert d["RunAtLoad"] is True, p
     print(f"   plist ok: {p.name} label={d['Label']}")
 PY
+
+  normalize_modes "$STAGE"
+  normalize_modes "$PKG_ROOT"
+  normalize_modes "$STAGE_PARENT/pkg-scripts-$ARCH"
 
   echo "== [$ARCH] Tarball =="
   TARBALL="$OUT_DIR/$BUNDLE_NAME.tar.gz"

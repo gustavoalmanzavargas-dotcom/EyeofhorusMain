@@ -1,7 +1,14 @@
 #!/bin/sh
 # Eyeofhorus one-click installer bootstrap (Linux x86_64).
 #
+# Bare container/VM (Debian/Ubuntu, no curl yet -- the official one-liner):
+#   apt-get update && apt-get install -y curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
+#
+# Already have curl:
 #   curl -fsSL https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
+#
+# wget variant (bare Debian/Ubuntu):
+#   apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 #
 # Downloads the latest published Eyeofhorus release tarball, verifies its
 # SHA-256 against the release sidecar, and runs the bundled installer.
@@ -16,13 +23,14 @@
 # serve plain HTTP instead.
 #
 # Environment overrides:
-#   EYEOFHORUS_VERSION   Pin a release version, e.g. 0.24.0 (default: latest)
+#   EYEOFHORUS_VERSION   Pin a release version, e.g. 0.24.1 (default: latest)
 #   EYEOFHORUS_PREFIX    Install directory (default: system install as
 #                        root, ~/eyeofhorus as a regular user)
 #   EYEOFHORUS_PORT      Web UI port (default: 3000)
 # Extra arguments are forwarded to the bundled installer
 # (e.g. --port 3001, --pg-port 55433, --no-tls, --no-start).
 set -eu
+umask 022
 
 REPO="gustavoalmanzavargas-dotcom/EyeofhorusMain"
 PREFIX="${EYEOFHORUS_PREFIX:-}"
@@ -125,7 +133,16 @@ say "SHA-256 verified."
 tar -xzf "$WORK/$TARBALL" -C "$WORK"
 BUNDLE="$WORK/eyeofhorus-$VERSION-linux-x64"
 [ -f "$BUNDLE/install.sh" ] || die "Bundled installer not found in $TARBALL."
-chmod +x "$BUNDLE/install.sh"
+# v0.24.1 hotfix: never trust tarball modes. A bundle built under a
+# restrictive umask shipped 0770 root-owned directories that the
+# eyeofhorus service user could not traverse to initdb. Normalize the
+# extracted bundle (dirs/executables 755, files 644) before installing;
+# the bundled installer normalizes the installed tree again and proves
+# service-user execution before initdb.
+find "$BUNDLE" -type d -exec chmod 755 {} +
+find "$BUNDLE" -type f -perm /111 -exec chmod 755 {} +
+find "$BUNDLE" -type f ! -perm /111 -exec chmod 644 {} +
+chmod 755 "$BUNDLE/install.sh"
 
 # PostgreSQL cannot run as root, so a root/container install uses the
 # bundled installer's system mode (creates a service user); a regular
