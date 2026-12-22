@@ -4,6 +4,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { closeDb, getDb } from './db/index';
 import { getEphemeral, hitPersistedBucket, mutateEphemeral } from './ephemeralStore';
 import { proxyConfig } from './proxy';
+import { BoundedBucketMap, maxKeysFromEnv } from './boundedBuckets';
 
 // ---------------------------------------------------------------------------
 // Production hardening: security headers, request size limits, rate
@@ -262,6 +263,19 @@ type AuditHook = (req: Request, action: string, detail: string) => void;
 let rateLimitAuditHook: AuditHook | null = null;
 export function setRateLimitAuditHook(fn: AuditHook): void { rateLimitAuditHook = fn; }
 
+// Phase 31: every bucket map is strictly bounded (fail-closed for new
+// keys when full of unexpired buckets; see boundedBuckets.ts), and
+// measured here for /api/metrics.
+const bucketRegistry = new Map<string, BoundedBucketMap>();
+function registerBuckets(scope: string): BoundedBucketMap {
+  const buckets = new BoundedBucketMap(maxKeysFromEnv('RATE_LIMIT_MAX_KEYS', 100000));
+  bucketRegistry.set(scope, buckets);
+  return buckets;
+}
+export function rateLimitBucketMetrics(): Record<string, ReturnType<BoundedBucketMap['metrics']>> {
+  return Object.fromEntries([...bucketRegistry].map(([scope, b]) => [scope, b.metrics()]));
+}
+
 function auditRateLimited(req: Request, scope: string, max: number, windowMs: number): void {
   log('warn', 'rate limit exceeded', { ip: req.ip, method: req.method, path: req.path, scope, max, windowMs });
   try {
@@ -298,11 +312,8 @@ interface RateLimitOptions {
 }
 
 function rateLimit({ windowMs, max, scope, skip, keyFn, persist }: RateLimitOptions) {
-  const buckets = new Map<string, { count: number; resetAt: number }>();
-  const sweep = setInterval(() => {
-    const now = Date.now();
-    for (const [key, bucket] of buckets) if (bucket.resetAt <= now) buckets.delete(key);
-  }, windowMs);
+  const buckets = registerBuckets(scope);
+  const sweep = setInterval(() => { buckets.sweepExpired(); }, windowMs);
   sweep.unref?.();
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -313,7 +324,19 @@ function rateLimit({ windowMs, max, scope, skip, keyFn, persist }: RateLimitOpti
     let bucket = buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       bucket = { count: 0, resetAt: now + windowMs };
-      buckets.set(key, bucket);
+      if (!buckets.trySet(key, bucket, now)) {
+        // Phase 31 fail-closed: map full of unexpired buckets (fresh-key
+        // flood). Deny the new key; never evict a live bucket, which
+        // would reset that client's quota.
+        const retryAfter = Math.max(1, Math.ceil(windowMs / 1000));
+        res.setHeader('Retry-After', String(retryAfter));
+        res.setHeader('RateLimit-Limit', String(max));
+        res.setHeader('RateLimit-Remaining', '0');
+        res.setHeader('RateLimit-Reset', String(retryAfter));
+        auditRateLimited(req, `${scope}-bucket-full`, max, windowMs);
+        res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.', retryAfterSeconds: retryAfter });
+        return;
+      }
     }
     bucket.count += 1;
     if (persist) {
@@ -363,11 +386,8 @@ function failureLockout({ windowMs, max, scope }: { windowMs: number; max: numbe
   // enrollment handlers themselves need the database, so a database
   // outage already fails those requests; the mirror keeps counting).
   const storeKey = `p20.lockout.${scope}`;
-  const mirror = new Map<string, { count: number; resetAt: number }>();
-  const sweep = setInterval(() => {
-    const now = Date.now();
-    for (const [key, bucket] of mirror) if (bucket.resetAt <= now) mirror.delete(key);
-  }, windowMs);
+  const mirror = registerBuckets(`${scope}-mirror`);
+  const sweep = setInterval(() => { mirror.sweepExpired(); }, windowMs);
   sweep.unref?.();
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const key = req.ip || req.socket.remoteAddress || 'unknown';
@@ -379,7 +399,9 @@ function failureLockout({ windowMs, max, scope }: { windowMs: number; max: numbe
     if (persisted && persisted.resetAt > now &&
         (!bucket || persisted.count > bucket.count)) {
       bucket = persisted;
-      mirror.set(key, bucket);
+      // Mirror is a fallback only; the persisted bucket stays
+      // authoritative if the bounded mirror is full (phase 31).
+      mirror.trySet(key, bucket, now);
     }
     if (bucket && bucket.count >= max) {
       const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
@@ -395,7 +417,12 @@ function failureLockout({ windowMs, max, scope }: { windowMs: number; max: numbe
       if (res.statusCode !== 401 && res.statusCode !== 403) return;
       const t = Date.now();
       let b = mirror.get(key);
-      if (!b || b.resetAt <= t) { b = { count: 0, resetAt: t + windowMs }; mirror.set(key, b); }
+      if (!b || b.resetAt <= t) {
+        b = { count: 0, resetAt: t + windowMs };
+        // If the bounded mirror is full the persisted write below
+        // still records the failure authoritatively (phase 31).
+        mirror.trySet(key, b, t);
+      }
       b.count += 1;
       if (b.count === max) auditRateLimited(req, `${scope}-lockout-engaged`, max, windowMs);
       // Write through (serialized per store); the persisted count is
