@@ -167,3 +167,13 @@ host hot paths keep the in-tree core where its semantics exceed the
 shared surface. Design unchanged, no fake data, 15-device lock,
 code protection, and rate limits intact. Proprietary, all rights
 reserved, not open source.
+
+## Phase 30 (v0.30.0): shared BoundedPipeline in the host
+
+Neural triage and score batches run on the vendored shared
+`BoundedPipeline` (reject policy) via `server/nova/sharedPipeline.ts`:
+atomic batch admission (oversized batch → 429, nothing runs),
+queue-wait timeout with cancel-before-start, ordered results, and
+measured `nova.sharedPipelines` metrics in `/api/metrics`. Ingest
+admission/caches/scheduler/breakers remain in-tree where their
+semantics exceed shared v0.2.1. See `docs/PHASE30.md`.
