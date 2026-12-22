@@ -1,0 +1,93 @@
+// Bounded job/event pipeline with backpressure. The core Nova Engine primitive:
+// every host app routes bursty work (alerts, agent jobs, scans, webhooks) through
+// a bounded queue instead of unbounded Promise.all / fire-and-forget.
+import { noopMetrics, type MetricsSink } from "./metrics.js";
+
+export type BackpressurePolicy = "reject" | "wait";
+export class QueueFullError extends Error { constructor(public capacity: number) { super(`nova pipeline queue full (capacity ${capacity})`); this.name = "QueueFullError"; } }
+export class PipelineClosedError extends Error { constructor() { super("nova pipeline closed"); this.name = "PipelineClosedError"; } }
+
+export interface PipelineOptions<T> {
+  name: string;
+  concurrency?: number;          // parallel workers (default 4)
+  capacity?: number;             // max queued (not running) jobs (default 1024)
+  backpressure?: BackpressurePolicy; // reject: throw QueueFullError; wait: submit() waits for space (default reject)
+  handler: (job: T) => Promise<void> | void;
+  onError?: (err: unknown, job: T) => void;
+  metrics?: MetricsSink;
+}
+export interface PipelineStats { submitted: number; completed: number; failed: number; rejected: number; running: number; queued: number; peakQueued: number; }
+
+interface Entry<T> { job: T; resolve: () => void; reject: (e: unknown) => void; enqueuedAt: number; }
+
+export class BoundedPipeline<T> {
+  private queue: Entry<T>[] = [];
+  private head = 0; // index of next entry; avoids O(n) Array.shift on large queues
+  private get queuedCount(): number { return this.queue.length - this.head; }
+  private running = 0; private closed = false;
+  private waiters: Array<() => void> = [];
+  private drainWaiters: Array<() => void> = [];
+  readonly stats: PipelineStats = { submitted: 0, completed: 0, failed: 0, rejected: 0, running: 0, queued: 0, peakQueued: 0 };
+  private readonly concurrency: number; private readonly capacity: number;
+  private readonly policy: BackpressurePolicy; private readonly metrics: MetricsSink;
+  constructor(private opts: PipelineOptions<T>) {
+    this.concurrency = Math.max(1, opts.concurrency ?? 4);
+    this.capacity = Math.max(1, opts.capacity ?? 1024);
+    this.policy = opts.backpressure ?? "reject";
+    this.metrics = opts.metrics ?? noopMetrics;
+  }
+  /** Submit a job. Resolves when the handler finishes; rejects on handler error,
+   *  QueueFullError (reject policy), or PipelineClosedError. */
+  async submit(job: T): Promise<void> {
+    if (this.closed) throw new PipelineClosedError();
+    if (this.queuedCount >= this.capacity) {
+      if (this.policy === "reject") { this.stats.rejected++; this.metrics.counter("nova_pipeline_rejected_total", 1, { pipeline: this.opts.name }); throw new QueueFullError(this.capacity); }
+      await new Promise<void>(res => this.waiters.push(res));
+      if (this.closed) throw new PipelineClosedError();
+    }
+    this.stats.submitted++;
+    return new Promise<void>((resolve, reject) => {
+      this.queue.push({ job, resolve, reject, enqueuedAt: Date.now() });
+      this.stats.queued = this.queuedCount;
+      this.stats.peakQueued = Math.max(this.stats.peakQueued, this.queuedCount);
+      this.pump();
+    });
+  }
+  /** Fire-and-forget variant that never throws to the caller; errors go to onError/metrics. */
+  emit(job: T): void { this.submit(job).catch(err => { if (!(err instanceof QueueFullError)) this.opts.onError?.(err, job); }); }
+  private pump(): void {
+    while (this.running < this.concurrency && this.queuedCount > 0) {
+      const entry = this.queue[this.head++]!;
+      if (this.head > 1024 && this.head * 2 >= this.queue.length) { this.queue = this.queue.slice(this.head); this.head = 0; }
+      this.stats.queued = this.queuedCount;
+      this.wakeWaiter();
+      this.running++; this.stats.running = this.running;
+      const started = Date.now();
+      this.metrics.observe("nova_pipeline_queue_wait_ms", started - entry.enqueuedAt, { pipeline: this.opts.name });
+      Promise.resolve().then(() => this.opts.handler(entry.job)).then(
+        () => { this.stats.completed++; this.metrics.counter("nova_pipeline_completed_total", 1, { pipeline: this.opts.name }); entry.resolve(); },
+        err => { this.stats.failed++; this.metrics.counter("nova_pipeline_failed_total", 1, { pipeline: this.opts.name }); this.opts.onError?.(err, entry.job); entry.reject(err); },
+      ).finally(() => {
+        this.metrics.observe("nova_pipeline_job_ms", Date.now() - started, { pipeline: this.opts.name });
+        this.running--; this.stats.running = this.running;
+        this.pump(); this.checkDrain();
+      });
+    }
+  }
+  private wakeWaiter(): void { const w = this.waiters.shift(); if (w) w(); }
+  private checkDrain(): void {
+    if (this.running === 0 && this.queuedCount === 0) { const d = this.drainWaiters; this.drainWaiters = []; d.forEach(f => f()); }
+  }
+  /** Resolve when queue empty and nothing running. */
+  drain(): Promise<void> {
+    if (this.running === 0 && this.queuedCount === 0) return Promise.resolve();
+    return new Promise(res => this.drainWaiters.push(res));
+  }
+  /** Stop accepting new jobs; optionally wait for in-flight work. */
+  async close(wait = true): Promise<void> {
+    this.closed = true;
+    const w = this.waiters; this.waiters = []; w.forEach(f => f());
+    if (wait) await this.drain();
+  }
+  snapshot(): PipelineStats { return { ...this.stats, running: this.running, queued: this.queuedCount }; }
+}

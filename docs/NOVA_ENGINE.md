@@ -119,3 +119,23 @@ hardening: forwarded headers are honoured only from trusted peers
 through a public hostname uses CA verification instead of embedding
 the local self-signed pin (which would have broken public
 enrollment).
+
+
+## Phase 27 (v0.28.0): shared-engine vendor pin + proprietary licensing
+
+Eyeofhorus vendor-pins `@cyverax/nova-engine@0.1.0` at exact commit
+`b20758d544efd0ecce92a732ba0473755982579a` (Ceyeberkepp/NovaEngine has
+no tag/release, so this is a vendor-pin, not a registry pin) under
+`vendor/nova-engine/` with per-file SHA-256 hashes in `PIN.json`.
+`server/nova/adapter.ts` re-exports the shared primitives and the
+neural triage severity decision now runs through the shared
+`SeverityRouter` (AI 1-6, human 7+). Host hot paths keep the in-tree
+core where its coalescing/queue-timeout semantics exceed shared
+v0.1.0; that divergence is deliberate and documented, not a fork to
+grow. `/api/metrics` reports `enginePin`, `engineCommit`, and
+`engineSource`.
+
+Licensing (Gustavo, 2026-12-21): Nova Engine, Eyeofhorus, and
+NexusRMM are proprietary, all rights reserved, not open source.
+Repositories staying public grants no license. The 15-device
+unlicensed lock, code protection, and rate limits are unchanged.
