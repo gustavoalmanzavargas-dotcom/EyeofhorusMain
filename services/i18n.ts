@@ -349,10 +349,6 @@ const ES: Record<string, string> = {
   'ASN not provided': 'ASN no proporcionado',
   'Not provided by feed': 'No proporcionado por la fuente',
   'No target is known for feed IOCs; none is invented.': 'No se conoce objetivo para los IOC de fuentes; no se inventa ninguno.',
-  'never': 'nunca',
-  'updated': 'actualizado',
-  'not configured': 'no configurada',
-  'Sources': 'Fuentes',
 
   // Common actions / labels / statuses
   'Save': 'Guardar',
