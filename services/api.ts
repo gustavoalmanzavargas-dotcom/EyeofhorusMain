@@ -15,6 +15,7 @@ const QUERY_POST_PATHS = [
   '/api/oracle/chat',
   '/api/horus-search/hql',
   '/api/devtools/test-log',
+  '/api/devtools/simulate-threat',
   '/api/webroot/threat-intel/lookup',
   '/api/schema/parse-log',
 ];
@@ -602,6 +603,14 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ logLine })
+    }));
+  },
+
+  async simulateThreat(payload: any) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/devtools/simulate-threat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
     }));
   },
 

@@ -270,13 +270,17 @@ function fieldValueMatches(event: any, field: string, value: string): boolean {
   return false;
 }
 
-export function suppressionReason(event: any, suppressionRules: any[], exceptions: any[]): string | null {
+export function suppressionReason(event: any, suppressionRules: any[], exceptions: any[], opts: { dryRun?: boolean } = {}): string | null {
   for (const s of suppressionRules || []) {
     if (s.active === false) continue;
     if (s.expiration && Date.parse(s.expiration) < Date.now()) continue;
     if (s.field && s.value && fieldValueMatches(event, s.field, s.value)) {
-      s.suppressedEventsCount = (s.suppressedEventsCount || 0) + 1;
-      s.lastSuppressed = nowIso();
+      // Phase 28 dry-run (DevTools simulation): report the match
+      // without touching counters -- a simulation is not evidence.
+      if (!opts.dryRun) {
+        s.suppressedEventsCount = (s.suppressedEventsCount || 0) + 1;
+        s.lastSuppressed = nowIso();
+      }
       return `suppression:${s.name || s.id}`;
     }
   }
@@ -286,7 +290,7 @@ export function suppressionReason(event: any, suppressionRules: any[], exception
   // decided per-alert in the rule engine, not here.
   for (const e of exceptions || []) {
     if (matchSecurityException(event, e)) {
-      recordExceptionSuppression(e, event);
+      if (!opts.dryRun) recordExceptionSuppression(e, event);
       event.exceptionId = e.id;
       event.exceptionTitle = e.title || '';
       return `exception:${e.title || e.id}`;
