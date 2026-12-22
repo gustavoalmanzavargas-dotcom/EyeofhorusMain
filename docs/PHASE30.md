@@ -41,6 +41,12 @@ Design unchanged, no fake data, 15-device unlicensed lock, code
 protection and rate limits intact. Proprietary, all rights
 reserved, not open source.
 
+Also fixed while building the release: staged directories built
+under a setgid parent kept mode 2755 (`chmod 755` does not clear
+setgid on directories), which `dpkg-deb` rejects and tarballs
+should not ship. Every `normalize_modes` now clears setgid
+(`chmod g-s`) before setting 755.
+
 ## Verification
 
 `scripts/phase30-shared-pipeline-e2e.mjs` (`npm run test:phase30`,
