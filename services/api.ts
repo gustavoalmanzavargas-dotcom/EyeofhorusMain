@@ -2,7 +2,7 @@ import {
   DashboardData, Alert, Vulnerability, FimEvent, MitreItem, Agent, User, Role, Policy, InventoryData, IpLists,
   ScaPolicy, PersistentFoothold, RansomwareCanary, DnsQueryLog, ThreatIntelHash
 } from '../types';
-import { getAuthToken } from './auth';
+import { getAuthToken, NETWORK_ERROR_MESSAGE } from './auth';
 import { notify } from './toast';
 import { t, getLanguage } from './i18n';
 
@@ -52,11 +52,12 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   let res: Response;
   try {
     res = await fetch(input, { ...init, headers });
-  } catch (err) {
+  } catch {
+    // Never surface the browser's raw "Failed to fetch" (phase 25).
     if (!silent && method !== 'GET') {
-      notify('error', 'Request failed: could not reach the Eye of Horus server.');
+      notify('error', NETWORK_ERROR_MESSAGE);
     }
-    throw err;
+    throw new Error(NETWORK_ERROR_MESSAGE);
   }
   if (!silent && method !== 'GET') {
     const path = input.split('?')[0];

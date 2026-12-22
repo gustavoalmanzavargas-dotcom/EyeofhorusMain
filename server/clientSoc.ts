@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { publicBaseUrl } from './proxy';
 import type { Express } from 'express';
 import {
   KvStore, asyncRoute, cleanStr, nowIso, sha256Hex, uid,
@@ -409,7 +410,7 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
       expiresAt: new Date(Date.now() + days * 86400000).toISOString(),
       acceptedAt: null as string | null, delivery: null as any,
     };
-    const base = cleanStr(process.env.PUBLIC_BASE_URL, 300).replace(/\/$/, '');
+    const base = publicBaseUrl(req);
     const acceptPath = `/?invite=${encodeURIComponent(token)}`;
     const emailCfg = ctx.getIntegrationsConfig()?.email || {};
     invite.delivery = await sendEmail({

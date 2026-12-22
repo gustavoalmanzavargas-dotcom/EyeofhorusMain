@@ -177,9 +177,35 @@ export async function setAuthUserPassword(email: string, password: string): Prom
   return updated > 0;
 }
 
-/** Verify email+password. Returns the user, or null (never reveals which part failed). */
-export async function verifyCredentials(email: string, password: string): Promise<AuthUser | null> {
-  const row = await findAuthUserByEmail(email);
+/**
+ * Resolve a sign-in identifier to an account row (phase 25):
+ * operators may sign in with their full email address OR their
+ * username. The username is the email local part (the part before
+ * @); the display name is also accepted when it is a single token.
+ * Matching is case-insensitive. An identifier that matches more
+ * than one distinct account (e.g. the same local part on two
+ * domains) resolves to null -- sign-in then fails with the same
+ * generic message as a wrong password, so nothing is enumerated,
+ * and the operator signs in with the full email instead.
+ */
+export async function resolveLoginAccount(identifier: string): Promise<any | null> {
+  const id = String(identifier || '').trim().toLowerCase();
+  if (!id) return null;
+  if (id.includes('@')) return findAuthUserByEmail(id);
+  const rows = await getDb()('auth_users').select('*');
+  const matches = rows.filter((row: any) => {
+    const email = String(row.email || '').toLowerCase();
+    const localPart = email.split('@')[0];
+    const name = String(row.name || '').trim().toLowerCase();
+    return localPart === id || (name && !/\s/.test(name) && name === id);
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/** Verify username-or-email + password. Returns the user, or null
+ *  (never reveals which part failed). */
+export async function verifyCredentials(identifier: string, password: string): Promise<AuthUser | null> {
+  const row = await resolveLoginAccount(identifier);
   if (!row || row.disabled) {
     // Spend comparable time hashing so response timing does not reveal
     // whether the account exists.

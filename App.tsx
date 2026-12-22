@@ -46,6 +46,9 @@ import { DashboardData } from './types';
 export default function App() {
   useLanguage(); // re-render console when EN/ES toggles
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    // Phones start with the off-canvas nav closed (phase 25); the
+    // saved desktop preference still applies on larger screens.
+    if (typeof window !== 'undefined' && window.innerWidth < 768) return false;
     const saved = localStorage.getItem('eoh_sidebar_open');
     return saved !== null ? saved === 'true' : true;
   });
@@ -336,18 +339,29 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen bg-slate-50 dark:bg-gray-950 text-slate-900 dark:text-gray-100 font-sans overflow-hidden">
+    <div className="flex h-dvh bg-slate-50 dark:bg-gray-950 text-slate-900 dark:text-gray-100 font-sans overflow-hidden">
       <a href="#main-content" className="skip-link">{t('Skip to main content')}</a>
-      <Sidebar 
-        isOpen={sidebarOpen} 
-        setIsOpen={handleToggleSidebar} 
-        currentView={currentView} 
+      {/* Phone backdrop for the off-canvas nav (phase 25) */}
+      {sidebarOpen && (
+        <button
+          type="button"
+          aria-label={t('Close navigation')}
+          onClick={() => handleToggleSidebar(false)}
+          className="fixed inset-0 z-30 bg-slate-950/60 backdrop-blur-[2px] md:hidden"
+        />
+      )}
+      <Sidebar
+        isOpen={sidebarOpen}
+        setIsOpen={handleToggleSidebar}
+        currentView={currentView}
         setView={(v) => {
           if (v !== 'inventory') setSelectedAgent(null);
           setCurrentView(v);
-        }} 
+          // Navigating on a phone closes the off-canvas nav.
+          if (window.innerWidth < 768) setSidebarOpen(false);
+        }}
       />
-      <div className={`flex flex-col flex-1 transition-all duration-300 ease-in-out ${sidebarOpen ? 'ml-64' : 'ml-20'} h-full`}>
+      <div className={`flex flex-col flex-1 min-w-0 transition-all duration-300 ease-in-out ml-0 ${sidebarOpen ? 'md:ml-64' : 'md:ml-20'} h-full`}>
         <Header 
           sidebarOpen={sidebarOpen} 
           onToggleSidebar={() => handleToggleSidebar()}
@@ -360,7 +374,7 @@ export default function App() {
           themeMode={themeMode}
           onThemeChange={setThemeMode}
         />
-        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto bg-slate-50 dark:bg-gray-950 relative">
+        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto overflow-x-hidden bg-slate-50 dark:bg-gray-950 relative pb-[env(safe-area-inset-bottom)]">
           {renderView()}
         </main>
         <ToastViewport />

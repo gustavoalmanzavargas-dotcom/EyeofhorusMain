@@ -1,0 +1,49 @@
+{
+    "background_color": "#020617",
+    "categories": [
+        "security",
+        "productivity",
+        "utilities"
+    ],
+    "description": "Self-hosted SOC / XDR / SIEM security operations console by Cyverax.",
+    "display": "standalone",
+    "icons": [
+        {
+            "purpose": "any",
+            "sizes": "192x192",
+            "src": "/icons/icon-192.png",
+            "type": "image/png"
+        },
+        {
+            "purpose": "any",
+            "sizes": "512x512",
+            "src": "/icons/icon-512.png",
+            "type": "image/png"
+        },
+        {
+            "purpose": "maskable",
+            "sizes": "512x512",
+            "src": "/icons/maskable-512.png",
+            "type": "image/png"
+        },
+        {
+            "purpose": "any",
+            "sizes": "any",
+            "src": "/icons/icon.svg",
+            "type": "image/svg+xml"
+        },
+        {
+            "purpose": "maskable",
+            "sizes": "any",
+            "src": "/icons/maskable.svg",
+            "type": "image/svg+xml"
+        }
+    ],
+    "id": "/",
+    "name": "Eye of Horus \u2014 Cyverax Security Console",
+    "orientation": "any",
+    "scope": "/",
+    "short_name": "Eye of Horus",
+    "start_url": "/",
+    "theme_color": "#020617"
+}

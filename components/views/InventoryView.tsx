@@ -66,7 +66,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
             const data = await api.getAgentInventory(agent.id);
             setInventoryData(data);
         } catch (err) {
-            setError("Failed to fetch inventory data from Eye of Horus server.");
+            setError("Could not load inventory data from the Eye of Horus server.");
             console.error(err);
         } finally {
             setLoading(false);

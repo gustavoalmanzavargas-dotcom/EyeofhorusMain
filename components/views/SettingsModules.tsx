@@ -32,7 +32,8 @@ export const ConfigurationView: React.FC = () => {
     setSaving(true);
     setSuccessMsg(false);
     try {
-      await api.updateConfig(config);
+      const saved = await api.updateConfig(config);
+      if (saved) setConfig(saved);
       setSuccessMsg(true);
       setTimeout(() => setSuccessMsg(false), 3000);
     } catch (e) {
@@ -78,6 +79,17 @@ export const ConfigurationView: React.FC = () => {
                 onChange={e => setConfig({...config, syslogPort: Number(e.target.value)})}
                 className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl p-2.5 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 text-sm font-medium"
               />
+              {(config as any).syslogStatus && (
+                <p className={`mt-1.5 text-xs ${(config as any).syslogStatus.error ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-gray-400'}`}>
+                  {t('Listener')}: UDP {(config as any).syslogStatus.udp} / TCP {(config as any).syslogStatus.tcp}
+                  {' '}{t('on port')} {(config as any).syslogStatus.port}
+                  {(config as any).syslogStatus.fallback
+                    ? ` (${t('fallback — requested port')} ${(config as any).syslogStatus.requestedPort} ${t('was refused; point senders at the fallback port or grant CAP_NET_BIND_SERVICE')})`
+                    : ''}
+                  {(config as any).syslogStatus.error && !(config as any).syslogStatus.fallback
+                    ? ` — ${(config as any).syslogStatus.error}` : ''}
+                </p>
+              )}
             </div>
             <div>
               <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Alert Display Threshold Level (1-15)')}</label>

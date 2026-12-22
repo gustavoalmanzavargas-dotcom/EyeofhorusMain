@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Eye of Horus maskable icon; geometry derived from components/HorusLogo.tsx
+     (dark variant) so the favicon/PWA icon matches the console logo. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Eye of Horus">
+  <defs>
+    <linearGradient id="shield" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0b0f19"/>
+    </linearGradient>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#020617"/>
+    </linearGradient>
+  </defs>
+  <rect width="100" height="100" fill="url(#bg)"/>
+  <g transform="translate(14 14) scale(0.72)">
+  <path d="M 50 8 L 84 21 C 84 56 68 78 50 92 C 32 78 16 56 16 21 Z" fill="url(#shield)" stroke="#334155" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M 28 35 Q 50 24 72 35" fill="none" stroke="#22d3ee" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M 25 48 C 34 36, 66 36, 75 48" fill="none" stroke="#f1f5f9" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M 25 48 C 34 60, 66 60, 75 48" fill="none" stroke="#64748b" stroke-width="2.8" stroke-linecap="round"/>
+  <circle cx="50" cy="48" r="8.5" fill="#020617" stroke="#22d3ee" stroke-width="2.5"/>
+  <circle cx="50" cy="48" r="4" fill="#67e8f9"/>
+  <circle cx="51.5" cy="46.5" r="1.2" fill="#ffffff"/>
+  <path d="M 68 51 C 68 62, 59 67, 50 67 C 46 67, 44 64, 46 61 C 48 58, 54 60, 54 53" fill="none" stroke="#22d3ee" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="38" y1="52" x2="38" y2="66" stroke="#06b6d4" stroke-width="2.8" stroke-linecap="round"/>
+  <circle cx="50" cy="20" r="2" fill="#22d3ee"/>
+  </g>
+</svg>

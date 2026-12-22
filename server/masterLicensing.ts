@@ -35,6 +35,7 @@
 // into the right client, and the binding token doubles as the
 // enrollment credential for the installer/bundle routes.
 import crypto from 'crypto';
+import { publicBaseUrl as proxyPublicBaseUrl } from './proxy';
 import type { Express, Request, Response } from 'express';
 import { KvStore, actorOf, asyncRoute, cleanStr, isAdmin, nowIso, uid } from './suitesStore';
 import { SUITE_CATALOG, suiteById, type SuiteId } from './suites';
@@ -383,9 +384,13 @@ function licenseView(l: LicenseRecord, includeToken = false) {
   return includeToken ? l : { ...rest, tokenPreview: `${token.slice(0, 18)}…` };
 }
 function publicBaseUrl(req: Request): string {
+  // PUBLIC_URL (legacy) / PUBLIC_BASE_URL win; otherwise the
+  // forwarded-aware request origin -- never a raw Host header, so
+  // links issued through a Cloudflare Tunnel carry the public
+  // hostname (phase 25, server/proxy.ts).
   const env = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
   if (env) return env;
-  return `${req.protocol}://${req.get('host')}`;
+  return proxyPublicBaseUrl(req);
 }
 
 export function registerMasterRoutes(app: Express, ctx: MasterContext): void {

@@ -3,6 +3,7 @@ import type { Server } from 'http';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { closeDb, getDb } from './db/index';
 import { getEphemeral, hitPersistedBucket, mutateEphemeral } from './ephemeralStore';
+import { proxyConfig } from './proxy';
 
 // ---------------------------------------------------------------------------
 // Production hardening: security headers, request size limits, rate
@@ -132,6 +133,19 @@ export function validateProductionEnv(): void {
         'list explicit origins, e.g. CORS_ORIGINS=https://console.example.com).'
     );
   }
+  const publicBaseUrl = (process.env.PUBLIC_BASE_URL || '').trim();
+  if (publicBaseUrl && !/^https?:\/\/[^\s/]+\/?$/.test(publicBaseUrl)) {
+    warnings.push(
+      'PUBLIC_BASE_URL should be a bare origin like https://horus.example.com (no path); ' +
+        'generated links fall back to the request host until it is fixed.'
+    );
+  }
+  if (boolEnv('CLOUDFLARE_TUNNEL') && !publicBaseUrl) {
+    warnings.push(
+      'CLOUDFLARE_TUNNEL=true without PUBLIC_BASE_URL: set PUBLIC_BASE_URL=https://<your-tunnel-hostname> ' +
+        'so generated links (agent downloads, invites, SSO) use the public hostname.'
+    );
+  }
   const port = process.env.PORT;
   if (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
     problems.push(`PORT="${port}" is not a valid TCP port (1-65535).`);
@@ -156,7 +170,7 @@ export function validateProductionEnv(): void {
     database: hasDatabaseUrl ? 'DATABASE_URL' : `DB_CLIENT=${process.env.DB_CLIENT}`,
     adminSeed: adminEmail ? 'ADMIN_EMAIL/ADMIN_PASSWORD' : 'existing account / create-admin CLI',
     publicSignup: boolEnv('ALLOW_PUBLIC_SIGNUP'),
-    trustProxy: process.env.TRUST_PROXY || 'false',
+    trustProxy: process.env.TRUST_PROXY || (proxyConfig().cloudflareTunnel ? 'loopback (CLOUDFLARE_TUNNEL)' : 'false'),
   });
 }
 
@@ -175,6 +189,8 @@ const DEFAULT_CSP = [
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
   "connect-src 'self'",
+  "worker-src 'self'",
+  "manifest-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
@@ -189,10 +205,12 @@ function securityHeaders(req: Request, res: Response, next: NextFunction): void 
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
   res.setHeader('Content-Security-Policy', process.env.CONTENT_SECURITY_POLICY || DEFAULT_CSP);
-  // HSTS only when the request actually arrived over HTTPS (directly or via
-  // a trusted reverse proxy) so plain-HTTP local installs are not broken.
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  if (isProduction() && (req.secure || forwardedProto === 'https')) {
+  // HSTS only when the request actually arrived over HTTPS. req.secure
+  // is true for direct TLS, and for X-Forwarded-Proto: https only when
+  // Express trust proxy is configured (server/proxy.ts) -- a raw
+  // forwarded header from an untrusted client must never be able to
+  // pin HSTS onto a plain-HTTP LAN install (phase 25).
+  if (isProduction() && req.secure) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
   next();
@@ -423,14 +441,11 @@ const AGENT_MACHINE_TRAFFIC = /^\/agents\/[^/]+\/(heartbeat|inventory)$/;
 export function installHardening(app: Express): void {
   app.disable('x-powered-by');
 
-  const trustProxy = (process.env.TRUST_PROXY || '').trim();
-  if (trustProxy && !/^(0|false|no)$/i.test(trustProxy)) {
-    if (/^(1|true|yes)$/i.test(trustProxy)) app.set('trust proxy', 1);
-    else if (/^\d+$/.test(trustProxy)) app.set('trust proxy', parseInt(trustProxy, 10));
-    else app.set('trust proxy', trustProxy.split(',').map((s) => s.trim()).filter(Boolean));
-  } else {
-    app.set('trust proxy', false);
-  }
+  // Shared parse with server/proxy.ts: TRUST_PROXY, or
+  // CLOUDFLARE_TUNNEL=true (trust loopback only -- cloudflared runs
+  // beside the console). This governs req.ip / req.protocol /
+  // req.secure; forwarded-host + Origin handling lives in proxy.ts.
+  app.set('trust proxy', proxyConfig().trustProxy);
 
   app.use(securityHeaders);
   app.use(requestLogger);

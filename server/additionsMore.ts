@@ -7,6 +7,7 @@ import net from 'net';
 import { sendEmail } from './siem/alerting';
 import { renderReportPdf, normalizeAccentHex, BRANDING_ACCENT_HEX, type ReportBranding } from './reportPdf';
 import { getComplianceState } from './compliance';
+import { publicBaseUrl } from './proxy';
 import {
   store, getCtx, pushAlert, uid, nowIso, cleanStr, cleanStrArray, esc, requireOperator,
   recInstance, inScopeAdd, scopedAdd, createInstanceAdd,
@@ -112,7 +113,7 @@ function registerPhishing(app: any) {
     const tpl = s.phishing.templates.find((t) => t.id === campaign.templateId);
     if (!tpl) return res.status(404).json({ error: 'Campaign template no longer exists' });
     const baseUrl = cleanStr(req.body?.baseUrl, 300).replace(/\/$/, '') || campaign.baseUrl ||
-      `${req.protocol}://${req.get('host')}`;
+      publicBaseUrl(req);
     let sent = 0, failed = 0, notConfigured = false;
     for (const t of campaign.targets) {
       if (t.sentAt) continue;

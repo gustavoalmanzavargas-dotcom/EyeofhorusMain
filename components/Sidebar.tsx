@@ -73,7 +73,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
       title={!isOpen ? t(text) : undefined}
       aria-label={t(text)}
       aria-current={currentView === viewId ? 'page' : undefined}
-      className={`relative flex w-full text-left items-center ${isOpen ? 'py-1.5 px-3' : 'py-2 px-0 justify-center'} rounded-xl cursor-pointer transition-all duration-200 group ${currentView === viewId ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30 font-semibold' : 'text-slate-600 dark:text-gray-400 hover:bg-slate-100 dark:hover:bg-gray-800/60 hover:text-slate-900 dark:hover:text-white'}`}
+      className={`relative flex w-full text-left items-center ${isOpen ? 'py-2.5 md:py-1.5 px-3' : 'py-2 px-0 justify-center'} rounded-xl cursor-pointer transition-all duration-200 group ${currentView === viewId ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30 font-semibold' : 'text-slate-600 dark:text-gray-400 hover:bg-slate-100 dark:hover:bg-gray-800/60 hover:text-slate-900 dark:hover:text-white'}`}
     >
       <span className={`shrink-0 flex items-center justify-center w-5 h-5 ${currentView === viewId ? 'text-white' : 'text-slate-400 dark:text-gray-400 group-hover:text-slate-900 dark:group-hover:text-white'}`}>
         {icon}
@@ -90,7 +90,7 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, currentView, setVi
   );
 
   return (
-    <div className={`bg-white dark:bg-gray-950 text-slate-900 dark:text-white border-r border-slate-200 dark:border-gray-800/80 transition-all duration-300 ease-in-out ${isOpen ? 'w-64' : 'w-20'} h-screen flex flex-col fixed top-0 left-0 z-40 shadow-xl dark:shadow-2xl select-none`}>
+    <div className={`bg-white dark:bg-gray-950 text-slate-900 dark:text-white border-r border-slate-200 dark:border-gray-800/80 transition-all duration-300 ease-in-out w-64 ${isOpen ? 'translate-x-0 md:w-64' : '-translate-x-full md:translate-x-0 md:w-20'} h-dvh flex flex-col fixed top-0 left-0 z-40 shadow-xl dark:shadow-2xl select-none pt-[env(safe-area-inset-top)]`}>
       {/* Brand Header & Main Collapse Button */}
       <div className={`flex items-center ${isOpen ? 'justify-between px-3.5' : 'justify-center px-2'} h-16 border-b border-slate-200 dark:border-gray-800/80 shrink-0`}>
         <button type="button" className="flex items-center overflow-hidden cursor-pointer"

@@ -62,3 +62,38 @@ html {
     scroll-behavior: auto !important;
   }
 }
+
+/* Mobile / PWA optimisation (phase 25). Design unchanged on desktop;
+   these rules only stop phone layouts from overflowing or zooming. */
+html, body {
+  max-width: 100%;
+  overflow-x: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+img, svg, canvas, video {
+  max-width: 100%;
+}
+@media (max-width: 767px) {
+  /* Wide data tables already scroll inside their card
+     (components/Table.tsx overflow-x-auto wrapper). */
+  /* View shells use p-6/p-8; reclaim phone width. */
+  main > div {
+    padding-left: 1rem;
+    padding-right: 1rem;
+  }
+  /* 16px form text prevents iOS Safari focus auto-zoom. */
+  input, select, textarea {
+    font-size: 16px;
+  }
+  /* Comfortable touch targets for nav/action buttons. */
+  button {
+    min-height: 2.25rem;
+  }
+}
+@media (display-mode: standalone) {
+  /* Installed PWA: keep clear of notch / home indicator. */
+  body {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}

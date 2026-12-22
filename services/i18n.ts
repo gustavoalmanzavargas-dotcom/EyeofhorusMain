@@ -283,6 +283,17 @@ const ES: Record<string, string> = {
     'La autenticación falló. Verifique sus credenciales e inténtelo de nuevo.',
   'e.g. SOC Analyst': 'p. ej., Analista SOC',
   'operator@company.com': 'operador@empresa.com',
+  'Username or Email': 'Usuario o correo electrónico',
+  'operator or operator@company.com': 'operador u operador@empresa.com',
+  'Please enter your username or email address.': 'Ingrese su usuario o correo electrónico.',
+  'Authenticator Code': 'Código del autenticador',
+  'Enter the 6-digit code from your authenticator app.': 'Ingrese el código de 6 dígitos de su aplicación de autenticación.',
+  'Invalid or already-used MFA code': 'Código MFA no válido o ya utilizado',
+  'Listener': 'Escucha',
+  'Close navigation': 'Cerrar navegación',
+  'on port': 'en el puerto',
+  'fallback — requested port': 'respaldo — el puerto solicitado',
+  'was refused; point senders at the fallback port or grant CAP_NET_BIND_SERVICE': 'fue rechazado; apunte los emisores al puerto de respaldo u otorgue CAP_NET_BIND_SERVICE',
 
   // Common actions / labels / statuses
   'Save': 'Guardar',

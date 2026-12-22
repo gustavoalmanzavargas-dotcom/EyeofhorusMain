@@ -1,4 +1,11 @@
 // Local operator authentication client (replaces Firebase Auth).
+//
+// Phase 25: every request here is a relative same-origin path
+// (/api/...), so sign-in works identically from https://<lan-ip>:3000,
+// a reverse-proxy hostname, and a Cloudflare Tunnel hostname -- there
+// is no baked-in base URL to go stale. Network failures are reported
+// as a friendly, actionable message, never the browser's raw
+// "Failed to fetch".
 // The server issues a JWT from POST /api/auth/login; it is stored locally
 // and attached to API calls by authFetch in services/api.ts. A stored
 // token alone never grants access -- App.tsx validates it against
@@ -34,25 +41,58 @@ function storeSession(token: string, user: OperatorUser) {
   localStorage.setItem(USER_KEY, JSON.stringify(user));
 }
 
+export class AuthError extends Error {
+  mfaRequired?: boolean;
+  status?: number;
+}
+
+export const NETWORK_ERROR_MESSAGE =
+  'Could not reach the Eye of Horus server. Check that this console is ' +
+  'still reachable at this address (network, VPN, or Cloudflare Tunnel), ' +
+  'then try again.';
+
 async function authRequest(path: string, body?: Record<string, any>): Promise<any> {
   const token = getAuthToken();
-  const res = await fetch(path, {
-    method: body ? 'POST' : 'GET',
-    headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: body ? 'POST' : 'GET',
+      headers: {
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      // A hung connection (dead LAN route, tunnel down) must surface
+      // as a friendly error, not spin forever or fail raw.
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch {
+    throw new AuthError(NETWORK_ERROR_MESSAGE);
+  }
+  const data = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(data?.error || 'Authentication failed. Please check your credentials and try again.');
+    const err = new AuthError(
+      data?.error ||
+        (data === null
+          ? `The server returned an unexpected response (HTTP ${res.status}). ` +
+            'If a proxy or Cloudflare Tunnel fronts this console, check that it ' +
+            'is forwarding to the running Eye of Horus service, then try again.'
+          : 'Authentication failed. Please check your credentials and try again.'));
+    err.mfaRequired = !!data?.mfaRequired;
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
 
-export async function login(email: string, password: string): Promise<OperatorUser> {
-  const data = await authRequest('/api/auth/login', { email, password });
+/** Sign in with a username (email local part / display name) or the
+ *  full email address, case-insensitive (phase 25). */
+export async function login(
+  identifier: string, password: string, totpCode?: string,
+): Promise<OperatorUser> {
+  const data = await authRequest('/api/auth/login', {
+    identifier, password, ...(totpCode ? { totpCode } : {}),
+  });
   storeSession(data.token, data.user);
   return data.user;
 }
