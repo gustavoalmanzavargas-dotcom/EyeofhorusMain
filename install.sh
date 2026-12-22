@@ -139,7 +139,7 @@ BUNDLE="$WORK/eyeofhorus-$VERSION-linux-x64"
 # extracted bundle (dirs/executables 755, files 644) before installing;
 # the bundled installer normalizes the installed tree again and proves
 # service-user execution before initdb.
-find "$BUNDLE" -type d -exec chmod 755 {} +
+find "$BUNDLE" -type d -exec chmod g-s {} + -exec chmod 755 {} +
 find "$BUNDLE" -type f -perm /111 -exec chmod 755 {} +
 find "$BUNDLE" -type f ! -perm /111 -exec chmod 644 {} +
 chmod 755 "$BUNDLE/install.sh"

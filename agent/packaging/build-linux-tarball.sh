@@ -12,7 +12,7 @@ umask 022
 # directories 755, executables 755, other files 644. No secrets ship in
 # the bundle, so nothing staged needs a tighter mode.
 normalize_modes() { # dir
-  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type d -exec chmod g-s {} + -exec chmod 755 {} +
   find "$1" -type f -perm /111 -exec chmod 755 {} +
   find "$1" -type f ! -perm /111 -exec chmod 644 {} +
 }

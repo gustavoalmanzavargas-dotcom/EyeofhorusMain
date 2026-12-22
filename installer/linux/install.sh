@@ -220,7 +220,7 @@ as_service_user() {
 # 644; secrets live in $CONFIG_DIR, never in the program tree), then
 # prove the service user can execute the binaries before initdb runs.
 normalize_modes() { # dir
-  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type d -exec chmod g-s {} + -exec chmod 755 {} +
   find "$1" -type f -perm /111 -exec chmod 755 {} +
   find "$1" -type f ! -perm /111 -exec chmod 644 {} +
 }
