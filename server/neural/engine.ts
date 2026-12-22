@@ -1071,13 +1071,13 @@ export interface TriageDecision {
 }
 
 /** Severity 1-10 + triage action for any alert/event/ticket record. */
-export function scoreEvent(input: any): TriageDecision {
+export function scoreEvent(input: any, opts: { dryRun?: boolean } = {}): TriageDecision {
   ensureModels();
   const { model, card } = state.models.triage!;
   const { vector, named, signals } = extractEventFeatures(input, corpusContext());
   const pRaw = predictMlp(model, vector);
   const p = applyPlatt(card.calibration?.calibrator, pRaw);
-  recordDrift('triage', vector, p);
+  if (!opts.dryRun) recordDrift('triage', vector, p);
   const level = Number(input.level) ||
     ({ critical: 14, high: 11, medium: 8, low: 4 } as any)[String(input.severity || input.priority || '').toLowerCase()] || 0;
   // Blend model probability with the source level prior, then guardrails.
@@ -1103,7 +1103,7 @@ export function scoreEvent(input: any): TriageDecision {
   // low-confidence escalation stays with the white-noise policy.
   const action = sharedSeverityRouter.route(severity, 1).route === 'human' ? 'escalate'
     : severity <= 2 && (named.knownNoiseKeyword || p < 0.2) ? 'suppress' : 'auto-handle';
-  state.counters.scored++;
+  if (!opts.dryRun) state.counters.scored++;
   return {
     severity, action,
     handledBy: action === 'escalate' ? 'gustavo-escalation' : 'ai',
@@ -1307,6 +1307,30 @@ export function triageAlert(alert: any, event?: any): TriageDecision & { autoRem
     ...(autoRemediated ? { autoRemediated } : {}),
   });
   return { ...decision, autoRemediated };
+}
+
+/** Phase 28: dry-run triage preview for DevTools threat simulation.
+ *  Same scoring + learned white-noise decision as triageAlert, but
+ *  mutates nothing: no alert annotation, no counters, no drift
+ *  observation, no action log, no auto-remediation. The caller gets
+ *  exactly what a real alert would be routed as (AI 1-6, Gustavo 7+)
+ *  without a simulated alert entering the real queue. */
+export function previewTriage(alertLike: any): TriageDecision & {
+  whiteNoise: { suppress: boolean; reason: string } | null;
+} {
+  const decision = scoreEvent({ ...alertLike, count: alertLike.count || 1 }, { dryRun: true });
+  let whiteNoise: { suppress: boolean; reason: string } | null = null;
+  if (decision.action === 'auto-handle' || decision.action === 'suppress') {
+    const wn = whiteNoiseDecision(alertLike, whiteNoiseProfiles(), decision.severity);
+    whiteNoise = { suppress: wn.suppress, reason: wn.reason };
+    if (wn.suppress && wn.profile) {
+      if (decision.action === 'auto-handle') decision.action = 'suppress';
+      decision.reasons = [...decision.reasons, wn.reason];
+      decision.guardrails = [...decision.guardrails,
+        'learned white-noise suppression (analyst-disposition profile; auditable; alert retained)'];
+    }
+  }
+  return { ...decision, whiteNoise };
 }
 
 /** Escalation delivery for severity 7+: every configured alerting channel

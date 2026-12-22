@@ -131,7 +131,7 @@ import {
 } from './server/agentChannel';
 import {
   getNeuralPersistParts, setNeuralState, clearNeuralState,
-  triageAlert, escalate, neuralEnabled, anomalyScan,
+  triageAlert, previewTriage, escalate, neuralEnabled, anomalyScan,
 } from './server/neural/engine';
 import { registerNeuralRoutes } from './server/neural/routes';
 import {
@@ -2250,7 +2250,7 @@ async function startServer() {
   // is still persisted asynchronously on response finish (see RBAC
   // middleware below), so nothing acknowledged is lost.
   const READ_ONLY_POSTS = new Set([
-    '/horus-search/hql', '/devtools/test-log', '/webroot/threat-intel/lookup',
+    '/horus-search/hql', '/devtools/test-log', '/devtools/simulate-threat', '/webroot/threat-intel/lookup',
     '/schema/parse-log', '/oracle/chat', '/auth/login', '/auth/ldap/login', '/geoip/lookup',
   ]);
   app.use('/api', (req: any, res: any, next: any) => {
@@ -3354,17 +3354,8 @@ async function startServer() {
   // Agent scanning runs on the endpoint daemon via the command channel
   // (server/agentChannel.ts); see POST /api/agents/:id/scan.
 
-  // Actions with no real execution path (no agent command channel, no
-  // third-party integration connected) fail honestly instead of flipping
-  // a flag and claiming the endpoint was acted on.
-  function notImplemented(res: any, feature: string) {
-    return res.status(501).json({
-      success: false,
-      configured: false,
-      source: 'none',
-      error: `${feature} is not implemented: no connected integration or agent command channel can perform it.`
-    });
-  }
+  // Phase 28: the last honest-501 stub (DevTools threat simulation)
+  // is now a real dry-run preview; no route returns not-implemented.
 
   // Agents
 
@@ -4137,8 +4128,288 @@ async function startServer() {
     });
   });
 
-  app.post('/api/devtools/simulate-threat', (req, res) => {
-    return notImplemented(res, 'Threat simulation');
+  // Phase 28: threat simulation as a full-pipeline DRY RUN. The last
+  // honest 501 in the product becomes a real preview: the same
+  // normalize -> decoders -> CDB -> IP lists -> event filters ->
+  // suppression/exceptions -> IOC match -> rule engine -> fallback ->
+  // dedupe/auto-case/neural-routing/SOAR-trigger decisions the ingest
+  // pipeline would make, computed with the same helpers, but NOTHING
+  // is stored and nothing fires: no HSC event, no alert, no case, no
+  // notification, no SOAR execution, and no ingestion/filter/
+  // suppression/exception/IOC/neural counters move. A simulation must
+  // never pollute the real queue or the evidence counters (no fake
+  // data); the only record kept is the audit entry that an admin ran
+  // one. Admin-only via the /devtools/ RBAC gate.
+  app.post('/api/devtools/simulate-threat', (req: any, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const str = (v: any, max: number) => (typeof v === 'string' ? v.slice(0, max) : '');
+    const logLine = str(body.logLine, 8192);
+    const message = str(body.message, 8192);
+    if (!logLine.trim() && !message.trim())
+      return res.status(400).json({ error: 'Provide a logLine or a message to simulate.' });
+    const instanceId = req.instanceId === 'all' ? 'default' : (req.instanceId || 'default');
+    let rawInput: any;
+    if (logLine.trim()) {
+      const parsed = parseSyslog(logLine);
+      rawInput = { message: parsed.message, raw: logLine, host: parsed.host };
+    } else {
+      rawInput = { message };
+    }
+    // Structured overrides mirror the REST ingest fields.
+    for (const f of ['host', 'agentName', 'user', 'srcip', 'dstip', 'domainName',
+      'processName', 'hash', 'filePath', 'technique', 'tactic', 'rule', 'ruleId', 'category']) {
+      const v = str(body[f], 512).trim();
+      if (v) rawInput[f] = v;
+    }
+    if (body.level !== undefined && body.level !== null && body.level !== '') {
+      const lvl = Number(body.level);
+      if (!Number.isFinite(lvl) || lvl < 0 || lvl > 15)
+        return res.status(400).json({ error: 'level must be a number between 0 and 15.' });
+      rawInput.level = lvl;
+    }
+    const explicitAlert = body.explicitAlert === true;
+
+    const event = normalizeEvent(rawInput, { source: 'devtools-simulation', instanceId });
+    const decoderMatched = applyDecoders(event,
+      decoders.filter((d: any) => recordInstance(d) === instanceId));
+    event.cdbMatches = cdbMatches(event,
+      cdbLists.filter((c: any) => recordInstance(c) === instanceId));
+    const canonicalSrcIp = event.source_ip ? normalizeIp(String(event.source_ip)) : null;
+    const lists = ipListsFor(instanceId);
+    const blacklisted = event.cdbMatches.some((n: string) => /blacklist|blocklist|denylist/i.test(n)) ||
+      !!(canonicalSrcIp && lists.blacklist.includes(canonicalSrcIp));
+    const whitelisted = !!(canonicalSrcIp && lists.whitelist.includes(canonicalSrcIp));
+    if (blacklisted && !whitelisted) {
+      event.level = Math.max(event.level, 12);
+      event.event.severity = event.level;
+      event.risk = { score: Math.min(100, event.level * 7), severity: levelToSeverity(event.level) };
+      event.threat.tactic = event.threat.tactic || 'Initial Access';
+    }
+    const stages: any = {
+      decoderMatched,
+      cdbMatches: event.cdbMatches,
+      ipLists: { blacklisted, whitelisted, sourceIp: event.source_ip || null },
+      eventFilters: [] as any[],
+      suppression: null as any,
+      iocHits: [] as any[],
+      matchedRules: [] as any[],
+      exceptedAlerts: [] as any[],
+      thresholdPending: [] as any[],
+    };
+    const finish = (verdict: string, wouldAlerts: any[]) => {
+      audit(req, 'devtools.simulate-threat',
+        `dry-run verdict=${verdict} level=${event.level} host=${event.host?.name || event.agentName || 'unknown'} alerts=${wouldAlerts.length} (nothing stored)`);
+      return res.json({
+        simulated: true, dryRun: true, persisted: false,
+        timestamp: new Date().toISOString(), instanceId, verdict,
+        note: 'Dry run only: no event, alert, or case was stored, no notification was sent, no playbook ran, and no counters moved.',
+        event: {
+          message: event.message, level: event.level,
+          host: event.host?.name || event.agentName || null,
+          user: event.user?.name || null, sourceIp: event.source_ip || null,
+          destinationIp: event.destination?.ip || null,
+          domain: event.destination?.domain || null,
+          process: event.process?.name || null,
+          technique: event.threat?.technique || null,
+          tactic: event.threat?.tactic || null,
+          category: event.event?.category || null,
+        },
+        stages, wouldAlerts,
+      });
+    };
+
+    // Event filters (same order/guardrails as ingest, counters untouched).
+    const protectedEvent = event.level >= FILTER_PROTECTED_LEVEL || (blacklisted && !whitelisted);
+    for (const f of eventFilters as any[]) {
+      const effStatus = filterEffectiveStatus(f);
+      if (effStatus === 'Disabled' || effStatus === 'Expired') continue;
+      if (recordInstance(f) !== instanceId) continue;
+      if (f.dataSource && f.dataSource !== 'all') {
+        const ds = String(f.dataSource).toLowerCase();
+        const dataset = String(event.event?.dataset || '').toLowerCase();
+        if (ds !== dataset && ds !== 'devtools-simulation') continue;
+      }
+      if (!eventMatchesFilter(f, event, getField)) continue;
+      if (effStatus === 'Simulating') {
+        stages.eventFilters.push({ id: f.id, name: f.name, status: effStatus,
+          effect: 'would-count-only', protectedEvent });
+        continue;
+      }
+      if (protectedEvent) {
+        stages.eventFilters.push({ id: f.id, name: f.name, status: effStatus,
+          effect: 'protected-bypass', protectedEvent });
+        continue;
+      }
+      stages.eventFilters.push({ id: f.id, name: f.name, status: effStatus,
+        effect: 'would-drop', protectedEvent });
+      return finish('filtered', []);
+    }
+
+    // Whole-event suppression / exceptions (dry-run: no counters).
+    const reason = whitelisted ? 'whitelist' : suppressionReason(event,
+      suppressionRules.filter((r: any) => recordInstance(r) === instanceId),
+      securityExceptions.filter((r: any) => recordInstance(r) === instanceId),
+      { dryRun: true });
+    if (reason) {
+      stages.suppression = { reason, exceptionId: event.exceptionId || null };
+      return finish('suppressed', []);
+    }
+
+    // Threat-intel IOC match (read-only; matches are not recorded).
+    const iocHits = matchEventIocs(event);
+    stages.iocHits = iocHits.map((h: any) => ({
+      iocId: h.id, type: h.type, value: h.value, source: h.source,
+      malwareFamily: h.malwareFamily || null, severity: h.severity,
+    }));
+    if (iocHits.length) {
+      event.threatIntel = stages.iocHits;
+      event.level = Math.max(event.level, iocHits.some((h: any) => h.severity === 'CRITICAL') ? 14 : 12);
+      event.event.severity = event.level;
+      event.risk = { score: Math.min(100, event.level * 7), severity: levelToSeverity(event.level) };
+      event.threat.tactic = event.threat.tactic || 'Command and Control';
+      event.threat.technique = event.threat.technique || 'T1071.001';
+    }
+
+    // Per-alert exception preview: same matcher as ingest, but the
+    // recording variant (exceptionSuppressingAlert) is never called.
+    const exceptedBy = (ruleInfo: any) => {
+      for (const exc of securityExceptions as any[]) {
+        if (recordInstance(exc) !== instanceId) continue;
+        if (matchSecurityException(event, exc, ruleInfo)) return exc;
+      }
+      return null;
+    };
+    const wouldAlerts: any[] = [];
+    const previewAlert = (ruleInfo: any) => {
+      const level = Number(ruleInfo.level ?? event.level) || 0;
+      const mitre = {
+        technique: ruleInfo.technique || event.threat?.technique || '',
+        tactic: ruleInfo.tactic || event.threat?.tactic || '',
+      };
+      if (!mitre.technique) Object.assign(mitre, inferMitre(`${event.message} ${ruleInfo.rule || ''}`));
+      const dedupeKey = `${instanceId}|${ruleInfo.ruleId || ruleInfo.rule}|${event.host?.name || ''}|${event.user?.name || ''}`;
+      const existing = securityAlerts.find((a: any) => a.dedupeKey === dedupeKey &&
+        Date.now() - Date.parse(a.lastSeen || a.timestamp) < 5 * 60 * 1000 &&
+        !/closed|resolved/i.test(a.status || ''));
+      const alertLike = {
+        instanceId, level, ruleId: String(ruleInfo.ruleId || ''),
+        rule: ruleInfo.rule || 'Ingested event',
+        description: event.message || ruleInfo.description || '',
+        agentName: event.agentName || event.host?.name || '',
+        user: event.user?.name || '', srcip: event.source_ip || '',
+        technique: mitre.technique, tactic: mitre.tactic, count: 1,
+      };
+      const neural = neuralEnabled() ? (() => {
+        const d = previewTriage(alertLike);
+        return {
+          severity: d.severity, action: d.action, handledBy: d.handledBy,
+          route: d.severity >= 7 ? 'gustavo (severity 7+)' : 'ai (severity 1-6)',
+          pEscalate: d.pEscalate, modelVersion: d.modelVersion,
+          guardrails: d.guardrails, reasons: d.reasons,
+          whiteNoise: d.whiteNoise,
+        };
+      })() : null;
+      const soarWouldFire = /^SOAR\b/i.test(alertLike.rule) ? [] : soarPlaybooks
+        .filter((pb: any) => pb.enabled !== false && recordInstance(pb) === instanceId &&
+          pb.trigger && typeof pb.trigger === 'object' && pb.trigger.type === 'alert' &&
+          !(pb.trigger.minLevel && level < Number(pb.trigger.minLevel)) &&
+          !(pb.trigger.ruleContains && !`${alertLike.rule} ${alertLike.description}`.toLowerCase()
+            .includes(String(pb.trigger.ruleContains).toLowerCase())) &&
+          !(pb.trigger.technique && mitre.technique !== pb.trigger.technique))
+        .map((pb: any) => ({ id: pb.id, name: pb.name,
+          actions: (pb.actions || []).map((a: any) => a.type) }));
+      wouldAlerts.push({
+        ruleId: alertLike.ruleId, rule: alertLike.rule, level,
+        severity: levelToSeverity(level),
+        technique: mitre.technique, tactic: mitre.tactic,
+        status: existing ? 'would-dedupe-into-existing'
+          : (systemConfig.autoAcknowledgeLowLevel && level < 7 && !neural)
+            ? 'Acknowledged (auto-acknowledge low level)' : 'New',
+        dedupe: existing
+          ? { wouldDedupe: true, existingAlertId: existing.id, existingCount: existing.count || 1 }
+          : { wouldDedupe: false },
+        autoCase: level >= 12 && !existing &&
+          !cases.some((c: any) => c.dedupeKey === dedupeKey && !/closed|resolved/i.test(c.status || '')),
+        neural, soarWouldFire,
+      });
+    };
+
+    if (iocHits.length) {
+      const ruleInfo = { level: event.level, ruleId: '90600', rule: 'Threat Intel IOC Match',
+        technique: 'T1071.001', tactic: 'Command and Control' };
+      const exc = exceptedBy(ruleInfo);
+      if (exc) stages.exceptedAlerts.push({ ruleId: '90600', rule: ruleInfo.rule,
+        exceptionId: exc.id, exceptionTitle: exc.title || '' });
+      else previewAlert(ruleInfo);
+    }
+    const allRules: any[] = [];
+    for (const r of rules) if (recordInstance(r) === instanceId) allRules.push(r);
+    const plainRuleCount = allRules.length;
+    for (const r of detectionRules as any[])
+      if (recordInstance(r) === instanceId && !/development/i.test(r.status || ''))
+        allRules.push(r);
+    for (let ruleIdx = 0; ruleIdx < allRules.length; ruleIdx++) {
+      const storedRule = allRules[ruleIdx];
+      const kind = ruleIdx < plainRuleCount ? 'rule' : 'detection';
+      let matched = false;
+      try { matched = ruleMatches(storedRule, event); } catch { matched = false; }
+      if (!matched && kind === 'detection' && storedRule.query && !storedRule.condition && !storedRule.matchField) {
+        try { matched = evaluateHqlQuery(storedRule.query, [event]).totalHits > 0; } catch { matched = false; }
+      }
+      if (!matched) continue;
+      const rule = kind === 'detection'
+        ? { ...storedRule, _kind: kind,
+            level: storedRule.level ?? severityToLevel(storedRule.severity),
+            ruleId: storedRule.ruleId || storedRule.id, rule: storedRule.name,
+            technique: storedRule.mitre?.technique, tactic: storedRule.mitre?.tactic }
+        : { ...storedRule, _kind: kind,
+            ruleId: storedRule.ruleId || storedRule.id,
+            rule: storedRule.rule || storedRule.description || storedRule.name || '' };
+      stages.matchedRules.push({ id: storedRule.id, ruleId: String(rule.ruleId || ''),
+        name: rule.rule || '', level: rule.level ?? null, kind });
+      const threshold = rule.threshold;
+      if (threshold?.count > 1) {
+        const windowMs = (threshold.windowMinutes || 5) * 60000;
+        const groupVal = threshold.field ? getField(event, threshold.field) : null;
+        const recent = hscEvents.filter((e: any) => recordInstance(e) === instanceId &&
+          Date.now() - Date.parse(e.timestamp) <= windowMs &&
+          (!threshold.field || getField(e, threshold.field) === groupVal) &&
+          (() => { try { return ruleMatches(rule, e); } catch { return false; } })());
+        // Ingest counts the event itself (it is stored first), so the
+        // preview adds this simulated event to the real recent count.
+        if (recent.length + 1 < threshold.count) {
+          stages.thresholdPending.push({ ruleId: String(rule.ruleId || ''), rule: rule.rule || '',
+            recentMatching: recent.length, includingSimulated: recent.length + 1,
+            required: threshold.count, windowMinutes: threshold.windowMinutes || 5 });
+          continue;
+        }
+      }
+      const exc = exceptedBy(rule);
+      if (exc) {
+        stages.exceptedAlerts.push({ ruleId: String(rule.ruleId || ''), rule: rule.rule || '',
+          exceptionId: exc.id, exceptionTitle: exc.title || '' });
+        continue;
+      }
+      previewAlert(rule);
+    }
+    if (!wouldAlerts.length && !stages.exceptedAlerts.length &&
+        (explicitAlert || blacklisted ||
+         event.level >= Number(systemConfig.alertThresholdLevel ?? 7))) {
+      const fallbackRule = {
+        level: event.level, ruleId: event.ruleId,
+        rule: event.rule || 'devtools-simulation event',
+        technique: event.threat?.technique, tactic: event.threat?.tactic,
+      };
+      const exc = exceptedBy(fallbackRule);
+      if (exc) stages.exceptedAlerts.push({ ruleId: String(fallbackRule.ruleId || ''),
+        rule: fallbackRule.rule, exceptionId: exc.id, exceptionTitle: exc.title || '' });
+      else previewAlert(fallbackRule);
+    }
+    const verdict = wouldAlerts.length ? 'would-alert'
+      : stages.exceptedAlerts.length ? 'excepted'
+      : stages.thresholdPending.length ? 'below-threshold'
+      : 'no-alert';
+    return finish(verdict, wouldAlerts);
   });
 
   // Branding: public read for the login screen, operator-only write.
