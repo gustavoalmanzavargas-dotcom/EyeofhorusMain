@@ -42,6 +42,7 @@ import {
 import { listIocs, iocConfidence } from './threatFeed';
 import { createInstanceId } from './security';
 import { hitPersistedBucket } from './ephemeralStore';
+import { BoundedBucketMap, BoundedCacheMap, maxKeysFromEnv } from './boundedBuckets';
 
 export interface BlocklistFeedToken {
   id: string;
@@ -151,15 +152,19 @@ export function blocklistSigningKeyInfo() {
 // The in-memory bucket remains the mirror/fallback if the database is
 // briefly unavailable; the effective count is the max of both.
 // ---------------------------------------------------------------------------
-const buckets = new Map<string, { count: number; resetAt: number }>();
+// Phase 31: strictly bounded, fail-closed for new keys when full of
+// unexpired buckets (the old sweep only removed expired entries, so a
+// fresh-key flood inside one 60 s window grew the map without bound).
+const buckets = new BoundedBucketMap(maxKeysFromEnv('RATE_LIMIT_MAX_KEYS', 100000));
 function hitBucket(key: string, max: number): { limited: boolean; remaining: number; resetSeconds: number; count: number } {
   const now = Date.now();
   let b = buckets.get(key);
-  if (!b || b.resetAt <= now) { b = { count: 0, resetAt: now + 60_000 }; buckets.set(key, b); }
-  b.count += 1;
-  if (buckets.size > 10000) { // bound memory under address churn
-    for (const [k, v] of buckets) if (v.resetAt <= now) buckets.delete(k);
+  if (!b || b.resetAt <= now) {
+    b = { count: 0, resetAt: now + 60_000 };
+    if (!buckets.trySet(key, b, now))
+      return { limited: true, remaining: 0, resetSeconds: 60, count: max + 1 };
   }
+  b.count += 1;
   return {
     limited: b.count > max,
     remaining: Math.max(0, max - b.count),
@@ -181,7 +186,7 @@ interface Rendered {
   included: number; skipped: number; generatedAt: string;
   sha256: string; signature: string; keyId: string;
 }
-const renderCache = new Map<string, Rendered>();
+const renderCache = new BoundedCacheMap<Rendered>(maxKeysFromEnv('RENDER_CACHE_MAX_KEYS', 1000)); // phase 31 bounded
 
 function sanitizeToken(t: BlocklistFeedToken) {
   const { tokenHash, ...rest } = t;

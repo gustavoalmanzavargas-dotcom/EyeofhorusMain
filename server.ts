@@ -108,8 +108,9 @@ import {
   apiNotFound,
   errorHandler,
   installGracefulShutdown,
-  setRateLimitAuditHook,
+  setRateLimitAuditHook, rateLimitBucketMetrics,
 } from './server/hardening';
+import { BoundedBucketMap, BoundedCacheMap, maxKeysFromEnv } from './server/boundedBuckets';
 import { verifyBundleIntegrity } from './server/integrity';
 import {
   registerComplianceRoutes, getComplianceState, setComplianceState,
@@ -1569,7 +1570,10 @@ function checkDeadLogSources(): { evaluated: any[]; alertsCreated: any[] } {
   return { evaluated, alertsCreated };
 }
 
-const dedupeIndex = new Map<string, any>();
+// Phase 31: bounded (was never swept -- unique rule/host/user combos
+// accumulated forever). Eviction is safe: a miss falls back to the
+// full alert scan below and re-indexes.
+const dedupeIndex = new BoundedCacheMap<any>(maxKeysFromEnv('DEDUPE_INDEX_MAX_KEYS', 50000));
 function createAlertFromEvent(event: any, ruleInfo: any): any {
   const level = Number(ruleInfo.level ?? event.level) || 0;
   const mitre = {
@@ -2738,14 +2742,14 @@ async function startServer() {
   // an earned lockout; the Map is the in-memory mirror/fallback if the
   // database is briefly unavailable (login itself needs the database).
   const LOGIN_PAIR_STORE = 'p21.lockout.login-pair';
-  const loginFailures = new Map<string, { count: number; resetAt: number }>();
+  const loginFailures = new BoundedBucketMap(maxKeysFromEnv('RATE_LIMIT_MAX_KEYS', 100000)); // phase 31 bounded mirror
   async function loginLockoutRetryAfter(key: string): Promise<number> {
     let entry = loginFailures.get(key);
     if (entry && entry.resetAt < Date.now()) { loginFailures.delete(key); entry = undefined; }
     const persisted = await getPersistedBucket(LOGIN_PAIR_STORE, key).catch(() => null);
     if (persisted && (!entry || persisted.count > entry.count)) {
       entry = persisted;
-      loginFailures.set(key, entry);
+      loginFailures.trySet(key, entry); // persisted stays authoritative if mirror full
     }
     if (!entry || entry.resetAt < Date.now()) return 0;
     return entry.count >= LOGIN_FAIL_MAX
@@ -2756,12 +2760,12 @@ async function startServer() {
     let entry = loginFailures.get(key);
     if (!entry || entry.resetAt < now) {
       entry = { count: 0, resetAt: now + 15 * 60 * 1000 };
-      loginFailures.set(key, entry);
+      loginFailures.trySet(key, entry, now);
     }
     entry.count += 1;
     const persisted = await hitPersistedBucket(
       LOGIN_PAIR_STORE, key, 15 * 60 * 1000, entry.count).catch(() => null);
-    if (persisted && persisted.count > entry.count) loginFailures.set(key, persisted);
+    if (persisted && persisted.count > entry.count) loginFailures.trySet(key, persisted);
   }
 
   // --- First-run setup (web console) ---
@@ -2773,20 +2777,20 @@ async function startServer() {
   // Phase 21: setup attempts persist the same way (restart must not
   // reopen a fresh first-admin guessing budget); Map is mirror/fallback.
   const SETUP_STORE = 'p21.lockout.setup';
-  const setupAttempts = new Map<string, { count: number; resetAt: number }>();
+  const setupAttempts = new BoundedBucketMap(maxKeysFromEnv('RATE_LIMIT_MAX_KEYS', 100000)); // phase 31 bounded mirror
   async function setupRateLimited(ip: string): Promise<boolean> {
     const now = Date.now();
     let entry = setupAttempts.get(ip);
     if (!entry || entry.resetAt < now) {
       entry = { count: 0, resetAt: now + 15 * 60 * 1000 };
-      setupAttempts.set(ip, entry);
+      setupAttempts.trySet(ip, entry, now);
     }
     entry.count += 1;
     const persisted = await hitPersistedBucket(
       SETUP_STORE, ip, 15 * 60 * 1000, entry.count).catch(() => null);
     if (persisted && persisted.count > entry.count) {
       entry = persisted;
-      setupAttempts.set(ip, entry);
+      setupAttempts.trySet(ip, entry);
     }
     return entry.count > 10;
   }
@@ -6249,6 +6253,11 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       // Nova engine core (phase 26): bounded queues, TTL/LRU caches,
       // coalescing scheduler, white-noise policy -- all measured.
       nova: { adapterVersion: NOVA_ADAPTER_VERSION, enginePin: NOVA_ENGINE_PIN, engineCommit: NOVA_ENGINE_COMMIT, engineSource: NOVA_ENGINE_SOURCE, ...novaMetrics(), sharedPipelines: sharedPipelineMetrics() },
+      // Phase 31: bounded bucket/cache maps, measured.
+      buckets: { rateLimits: rateLimitBucketMetrics(),
+        loginPairMirror: loginFailures.metrics(),
+        setupMirror: setupAttempts.metrics(),
+        dedupeIndex: dedupeIndex.metrics() },
       deployment: deploymentMode(),
     });
   });
