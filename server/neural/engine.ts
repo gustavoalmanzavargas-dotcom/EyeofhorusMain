@@ -31,6 +31,7 @@ import {
   EICAR_SHA256, EICAR_MD5, type FileFeatures,
 } from './features';
 import { resolveDeliveryConfig } from '../deliveryConfig';
+import { sharedSeverityRouter } from '../nova/adapter';
 import {
   novaCache, buildWhiteNoiseProfiles, whiteNoiseDecision,
   whiteNoiseThresholds, whiteNoiseEnabled, type WhiteNoiseProfile,
@@ -1097,7 +1098,10 @@ export function scoreEvent(input: any): TriageDecision {
   let severity = Math.round(1 + 9 * clamp(pAdj));
   severity = clamp(severity + repeatBoost, floor, ceiling);
   severity = Math.max(1, Math.min(10, severity));
-  const action = severity >= 7 ? 'escalate'
+  // Shared Nova Engine SeverityRouter (vendor-pinned): AI 1-6, human 7+.
+  // Confidence 1 preserves the exact pre-pin threshold behavior here;
+  // low-confidence escalation stays with the white-noise policy.
+  const action = sharedSeverityRouter.route(severity, 1).route === 'human' ? 'escalate'
     : severity <= 2 && (named.knownNoiseKeyword || p < 0.2) ? 'suppress' : 'auto-handle';
   state.counters.scored++;
   return {

@@ -49,3 +49,7 @@ native/horus-scan/target/
 # SVG masters + manifest + service worker are committed)
 public/favicon.ico
 public/icons/*.png
+
+# Phase 27 vendored Nova Engine built artifact (vendor pin, PIN.json hashes)
+!vendor/nova-engine/dist/
+!vendor/nova-engine/dist/**

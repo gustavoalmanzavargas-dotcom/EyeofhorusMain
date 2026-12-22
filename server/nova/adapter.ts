@@ -7,7 +7,8 @@
 // first (with benchmarks), then LightNas, ReForge, NovaCloud, CRM,
 // MDM, Horus Support, etc.
 //
-// Until that shared package is published, Horus carries the core in
+// Phase 27 vendor-pins the shared package (see below); Horus still carries
+// part of the core in
 // server/nova/engine.ts behind THIS adapter surface. The surface is
 // deliberately the exact extractable contract: when the shared
 // package lands, Horus swaps the implementation behind these types
@@ -31,7 +32,27 @@ export const NOVA_ADAPTER_VERSION = 1;
 /** Exact shared-engine version this build targets. 'in-tree' until
  *  the shared package publishes its first release; then an exact
  *  semver pin (e.g. '1.0.0'), never a range. */
-export const NOVA_ENGINE_PIN = 'in-tree (pre-shared-package)';
+export const NOVA_ENGINE_PIN = '0.1.0';
+/** Exact NovaEngine commit vendored under vendor/nova-engine/ (no
+ *  tag/release exists upstream; vendor-pin, see vendor/nova-engine/PIN.json). */
+export const NOVA_ENGINE_COMMIT = 'b20758d544efd0ecce92a732ba0473755982579a';
+export const NOVA_ENGINE_SOURCE = 'vendor-pin @cyverax/nova-engine@0.1.0 (Ceyeberkepp/NovaEngine@b20758d)';
+
+// Shared-engine primitives (phase 27): the vendored Nova Engine is the
+// source for these; host hot paths keep the in-tree core where its
+// semantics (coalescing, queue timeouts) go beyond the shared v0.1.0
+// surface. New engine work lands in NovaEngine first, then re-pins here.
+export {
+  NOVA_ENGINE_VERSION as SHARED_NOVA_ENGINE_VERSION,
+  SeverityRouter,
+  NovaCache as SharedNovaCache,
+  HealthRegistry as SharedHealthRegistry,
+  MetricsRegistry as SharedMetricsRegistry,
+  type SeverityDecision,
+} from '../../vendor/nova-engine/dist/index.js';
+import { SeverityRouter as SharedSeverityRouter } from '../../vendor/nova-engine/dist/index.js';
+/** Gustavo severity rule via the shared engine: AI 1-6, human 7+. */
+export const sharedSeverityRouter = new SharedSeverityRouter({ aiMaxSeverity: 6, minConfidence: 0.6 });
 
 export interface NovaQueueLike {
   submit<T>(fn: () => Promise<T> | T, opts?: { priority?: 'high' | 'normal' }): Promise<T>;
