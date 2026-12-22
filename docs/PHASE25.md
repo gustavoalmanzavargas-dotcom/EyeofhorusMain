@@ -1,4 +1,4 @@
-# Phase 25 — login, favicon/PWA, mobile, Cloudflare Tunnel, syslog 514 (v0.26.0)
+# Phase 25 — login, favicon/PWA, mobile, Cloudflare Tunnel, syslog 514, threat-map real data (v0.26.0)
 
 Triggered by a real install report: the HTTPS console at
 `https://<lan-ip>:3000` was fast and `setup-status` answered, but
@@ -99,6 +99,28 @@ no fallback.
   regression 42/42, SAML 20/20, my-account/MFA 17/17, typecheck,
   production build, i18n clean.
 
+## Threat map: real data only (Gustavo, 2026-12-21)
+
+- No simulated attacks and no invented geography: country-centroid
+  plotting removed — a marker exists only where ip-api.com returned
+  real coordinates; country-only IOCs are listed with lat/lng null
+  and `geoAccuracy: "country-only"` (legacy centroid points are
+  stripped by the API). No target/arc/intercept is drawn; pulses
+  cycle stored IOCs and the overlay says so.
+- Source + timestamp + freshness on the map: header/overlay/per-feed
+  health strip from the new `dataProvenance`/`feedHealth` envelope
+  (sources actually present, last successful update, per-feed
+  stale/down/not-configured with real errors), honest empty state
+  with a working **Sync verified feeds** button (it now actually
+  POSTs the refresh and reports per-feed results), `STALE FEED
+  DATA` badge instead of pretending live.
+- CISA KEV + FIRST EPSS context beside the map (catalog count,
+  latest dateAdded, highest EPSS in the newest-KEV sample with model
+  date); CVEs are never plotted. Scheduled auto-refresh (default
+  every 6 h, `THREAT_FEED_AUTO_REFRESH=false` to disable) so the map
+  does not silently go stale. Dead browser-direct feed service
+  removed. Detail: docs/THREAT-MAP.md.
+
 ## Honest limits
 
 - PWA install prompts need a secure context (HTTPS console,
@@ -111,6 +133,9 @@ no fallback.
   untested on real machines, as before. Syslog 514 on macOS still
   needs privilege (launchd runs as root for system installs) or
   the 5514 fallback; Windows services can bind 514 directly.
+- Threat-map GeoIP is ip-api.com's estimate, not a device location;
+  feeds need outbound HTTPS (air-gapped installs show empty/stale
+  honestly). EPSS sample is the 25 newest KEV CVEs.
 - Design unchanged otherwise; 15-device unlicensed lock, code
   protection, rate limits, one-click GUI first-admin, and
   HTTPS-by-default untouched.

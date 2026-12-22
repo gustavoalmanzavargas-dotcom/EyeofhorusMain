@@ -25,6 +25,7 @@ import { KvStore, uid, nowIso, cleanStr } from './suitesStore';
 import { safeFetch, readBodyCapped } from './security';
 import { geoLookupBatch, withCoarseCentroid, classifyNonPublicIp } from './siem/scaleDepth';
 import { parseIp, parseIpCidr, normalizeIp, normalizeCidr } from './ipUtil';
+import { getEpssScores, EPSS_SOURCE } from './epss';
 
 export type IocType = 'ip' | 'domain' | 'url' | 'sha256' | 'md5' | 'cidr' | 'cve';
 export interface Ioc {
@@ -250,6 +251,8 @@ async function geoEnrich(ips: string[]): Promise<Map<string, Ioc['geo']>> {
       const data = res.ok ? await res.json().catch(() => null) : null;
       if (Array.isArray(data)) for (const g of data)
         if (g?.status === 'success' && g.query) {
+          // Real coordinates only: withCoarseCentroid no longer fills
+          // a centroid point; country-only results keep lat/lng null.
           const filled = withCoarseCentroid({
             country: g.country || '', countryCode: g.countryCode || '',
             lat: typeof g.lat === 'number' ? g.lat : null,
@@ -273,7 +276,54 @@ export interface RefreshResult {
   feeds: Record<string, { ok: boolean; count: number; error: string | null; configured?: boolean }>;
 }
 
-export async function refreshThreatFeeds(): Promise<RefreshResult> {
+let refreshInFlight: Promise<RefreshResult> | null = null;
+export function refreshThreatFeeds(): Promise<RefreshResult> {
+  // Concurrent manual + scheduled refreshes share one outbound pass.
+  if (!refreshInFlight) {
+    refreshInFlight = refreshThreatFeedsInner().finally(() => { refreshInFlight = null; });
+  }
+  return refreshInFlight;
+}
+
+/**
+ * Scheduled feed refresh so the map does not silently go stale:
+ * checks after a boot delay and then hourly, refreshing only when the
+ * last successful feed fetch is older than THREAT_FEED_REFRESH_HOURS
+ * (default 6h) or never happened. THREAT_FEED_AUTO_REFRESH=false
+ * disables. A failed refresh keeps the persisted IOCs and records the
+ * per-feed error -- the map then shows stale/down honestly.
+ */
+export function threatFeedAutoRefreshConfig() {
+  const hours = Number(process.env.THREAT_FEED_REFRESH_HOURS || 6);
+  return {
+    enabled: !/^(0|false|no)$/i.test(process.env.THREAT_FEED_AUTO_REFRESH || ''),
+    intervalHours: Number.isFinite(hours) && hours >= 1 ? Math.min(hours, 168) : 6,
+    bootDelayMs: Math.max(0, Number(process.env.THREAT_FEED_REFRESH_DELAY_MS || 60000) || 0),
+  };
+}
+export function startThreatFeedAutoRefresh() {
+  const cfg = threatFeedAutoRefreshConfig();
+  if (!cfg.enabled) return null;
+  const tick = async () => {
+    try {
+      const s = await loadIndex();
+      const lastOk = Object.values(s.feeds).map((f) => f.lastOkAt).filter(Boolean).sort().pop();
+      const due = !lastOk || Date.now() - Date.parse(lastOk as string) > cfg.intervalHours * 36e5;
+      if (due) {
+        const r = await refreshThreatFeeds();
+        console.log(`[ThreatFeed] scheduled refresh: ok=${r.ok} total=${r.total} ` +
+          Object.entries(r.feeds).map(([n, f]) => `${n}=${f.ok ? f.count : 'ERR'}`).join(' '));
+      }
+    } catch (e: any) {
+      console.warn('[ThreatFeed] scheduled refresh failed:', e?.message || e);
+    }
+  };
+  const first = setTimeout(tick, cfg.bootDelayMs); first.unref?.();
+  const timer = setInterval(tick, 36e5); timer.unref?.();
+  return timer;
+}
+
+async function refreshThreatFeedsInner(): Promise<RefreshResult> {
   const s0 = await loadIndex();
   const ttlDays = Number(s0.config.ttlDays) || 30;
   const authKey = process.env.ABUSE_CH_AUTH_KEY || s0.config.abuseChAuthKey || '';
@@ -788,6 +838,48 @@ export interface AttackFilters {
 export const ATTACK_LIMIT_MAX = 500;
 const SEVERITY_RANK: Record<string, number> = { CRITICAL: 3, HIGH: 2, MEDIUM: 1 };
 
+/** Per-feed freshness/health exactly as persisted: last attempt, last
+ *  success, last error, count, age, stale (>24h without success).
+ *  Feeds never attempted are absent -- the UI must say so, not invent. */
+export function feedHealthOf(s: FeedState, nowMs = Date.now()) {
+  const feeds: Record<string, any> = {};
+  let lastOkAt: string | null = null;
+  for (const [name, f] of Object.entries(s.feeds)) {
+    const ageHours = f.lastOkAt
+      ? Math.round((nowMs - Date.parse(f.lastOkAt)) / 36e3) / 100 : null;
+    feeds[name] = { lastRefreshAt: f.lastRefreshAt, lastOkAt: f.lastOkAt,
+      lastError: f.lastError, count: f.count, ageHours,
+      stale: ageHours === null ? !!f.lastRefreshAt : ageHours > 24,
+      down: !!f.lastError && !/not-configured/.test(f.lastError),
+      notConfigured: !!f.lastError && /not-configured/.test(f.lastError) };
+    if (f.lastOkAt && (!lastOkAt || f.lastOkAt > lastOkAt)) lastOkAt = f.lastOkAt;
+  }
+  return { feeds, lastOkAt,
+    staleFeeds: Object.entries(feeds).filter(([, f]) => f.stale).map(([n]) => n),
+    downFeeds: Object.entries(feeds).filter(([, f]) => f.down).map(([n]) => n),
+    notConfiguredFeeds: Object.entries(feeds).filter(([, f]) => f.notConfigured).map(([n]) => n),
+    autoRefresh: threatFeedAutoRefreshConfig() };
+}
+
+/** Coordinates are plotted only when the GeoIP lookup itself returned
+ *  valid ones. Legacy country-centroid points (pre-2026-12-21) are
+ *  stripped here so no invented point ever reaches the map. */
+export function plottableGeo(i: Ioc) {
+  const g = i.geo;
+  if (!g) return { lat: null, lng: null, accuracy: 'none',
+    note: 'No GeoIP result for this IP; not plotted.' };
+  const valid = typeof g.lat === 'number' && typeof g.lng === 'number' &&
+    Math.abs(g.lat) <= 90 && Math.abs(g.lng) <= 180 && !(g.lat === 0 && g.lng === 0);
+  if (valid && g.accuracy !== 'country-centroid')
+    return { lat: g.lat, lng: g.lng, accuracy: g.accuracy || 'city',
+      note: 'Coordinates as returned by ip-api.com (approximate GeoIP, not a device location).' };
+  if (g.country || g.countryCode)
+    return { lat: null, lng: null, accuracy: 'country-only',
+      note: 'Country known from ip-api.com but no coordinates were published; no point invented, so this IOC is listed but not plotted.' };
+  return { lat: null, lng: null, accuracy: 'none',
+    note: 'No GeoIP location for this IP; not plotted.' };
+}
+
 /** Map-shaped page of persisted IP IOCs (existing console contract) with
  *  server-side filters, real decayed confidence, provenance/freshness,
  *  tenant-scoped observed/hits, and stated totals/caps. Expired IOCs are
@@ -846,15 +938,17 @@ export async function persistedAttacksPage(limit = 40, filters: AttackFilters = 
     .map(({ ioc: i, conf, scoped }) => {
       const expired = iocExpired(i, nowMs);
       const observed = scoped.hits > 0;
+      const geo = plottableGeo(i);
       return {
         id: `IOC-${i.value.replace(/[^A-Za-z0-9]+/g, '-')}`, iocId: i.id,
         timestamp: i.lastSeenAt, lastSeenAt: i.lastSeenAt,
         sourceIp: i.value, sourceCountry: i.geo?.country || '', sourceCountryCode: i.geo?.countryCode || '',
-        sourceCity: i.geo?.city || '', sourceLat: i.geo?.lat ?? null, sourceLng: i.geo?.lng ?? null,
+        sourceCity: geo.lat != null ? (i.geo?.city || '') : '',
+        sourceLat: geo.lat, sourceLng: geo.lng,
         sourceAsn: i.geo?.asn || '', sourceOrg: i.geo?.org || '',
-        geoAssessed: !!(i.geo && (i.geo.lat != null || i.geo.country || i.geo.countryCode)),
+        geoAssessed: !!(i.geo && (geo.lat != null || i.geo.country || i.geo.countryCode)),
         geoSource: i.geo?.source || (i.geo ? 'ip-api.com (keyless)' : ''),
-        geoAccuracy: i.geo?.accuracy || (i.geo?.lat != null ? 'city' : 'none'),
+        geoAccuracy: geo.accuracy, geoNote: geo.note, plotted: geo.lat != null,
         targetNode: '', targetCountry: '', targetCountryCode: '', targetCity: '',
         targetLat: null, targetLng: null,
         // Honest: exactly what the feed asserted; '' = not provided.
@@ -894,6 +988,18 @@ export async function persistedAttacksPage(limit = 40, filters: AttackFilters = 
     caps: { limitMax: ATTACK_LIMIT_MAX, matchLogRetained: MATCH_LOG_CAP,
       iocStoreMax: MAX_IOCS },
     enforcementNote: 'Observed feed indicators only; this console applies no perimeter enforcement for them.',
+    plotted: attacks.filter((a) => a.plotted).length,
+    unplotted: attacks.filter((a) => !a.plotted).length,
+    // Provenance envelope for the map header/overlay: real sources and
+    // timestamps only. Animation in the UI cycles these stored IOCs;
+    // it is not a live attack stream and no target is known/invented.
+    dataProvenance: {
+      realDataOnly: true,
+      sourcesPresent: [...new Set(rows.flatMap(({ ioc }) => ioc.sources || [ioc.source]))].sort(),
+      geoSource: 'ip-api.com (keyless) coordinates only; country-only IOCs are listed, never plotted at an invented point',
+      feedHealth: feedHealthOf(s, nowMs),
+      note: 'Feed IOCs as last fetched from the named sources. Markers pulse at the IOC source location only; no target, trajectory, or live attack is claimed.',
+    },
     generatedAt: new Date(nowMs).toISOString(),
   };
 }
@@ -916,19 +1022,43 @@ export async function persistedStats(scope: IocScope = {}) {
     const t = i.threatType || '(unspecified)';
     threatCounts[t] = (threatCounts[t] || 0) + 1;
   }
-  const feedFreshness: Record<string, any> = {};
-  let lastOk: string | null = null;
-  const errors: string[] = [];
-  for (const [name, f] of Object.entries(s.feeds)) {
-    const ageHours = f.lastOkAt
-      ? Math.round((nowMs - Date.parse(f.lastOkAt)) / 36e3) / 100 : null;
-    feedFreshness[name] = { lastRefreshAt: f.lastRefreshAt, lastOkAt: f.lastOkAt,
-      lastError: f.lastError, count: f.count, ageHours,
-      // Stale = attempted but no success in 24h (threshold stated).
-      stale: ageHours === null ? !!f.lastRefreshAt : ageHours > 24 };
-    if (f.lastOkAt && (!lastOk || f.lastOkAt > lastOk)) lastOk = f.lastOkAt;
-    if (f.lastError) errors.push(`${name}: ${f.lastError}`);
+  const health = feedHealthOf(s, nowMs);
+  const feedFreshness = health.feeds;
+  const lastOk = health.lastOkAt;
+  const errors = Object.entries(s.feeds)
+    .filter(([, f]) => f.lastError).map(([n, f]) => `${n}: ${f.lastError}`);
+  // CISA KEV + FIRST EPSS context for the map: CVEs have no geography
+  // and are never plotted; counts/scores are exactly as published.
+  const kevIocs = live.filter((i) => i.type === 'cve');
+  const kevNewest = [...kevIocs].sort((a, b) =>
+    String(b.kev?.dateAdded || '').localeCompare(String(a.kev?.dateAdded || '')));
+  let epss: any = { source: EPSS_SOURCE, requested: 0, available: 0,
+    highest: null, note: 'No KEV CVEs in the store yet, so no EPSS scores to show.' };
+  if (kevNewest.length) {
+    const sample = kevNewest.slice(0, 25).map((i) => i.value);
+    const lookup = await getEpssScores(sample).catch(() => null);
+    if (lookup) {
+      const scored = [...lookup.byCve.entries()]
+        .filter(([, v]) => v.score !== null)
+        .sort((a, b) => (b[1].score || 0) - (a[1].score || 0));
+      epss = { source: EPSS_SOURCE, requested: lookup.meta.requested,
+        available: lookup.meta.available, stale: lookup.meta.stale,
+        disabled: lookup.meta.disabled, lastOkAt: lookup.meta.lastOkAt,
+        lastError: lookup.meta.lastError,
+        highest: scored.length ? { cve: scored[0][0], score: scored[0][1].score,
+          percentile: scored[0][1].percentile, date: scored[0][1].date,
+          stale: scored[0][1].stale } : null,
+        note: 'EPSS for the 25 most recently added KEV CVEs; scores exactly as FIRST published them. CVEs are not plotted (no geography).' };
+    }
   }
+  const kev = {
+    source: 'CISA KEV (Known Exploited Vulnerabilities catalog)',
+    catalogEntries: kevIocs.length,
+    knownRansomwareCampaignUse: kevIocs.filter((i) => i.kev?.knownRansomwareCampaignUse === true).length,
+    latestDateAdded: kevNewest[0]?.kev?.dateAdded || null,
+    feed: feedFreshness['cisa-kev'] || null,
+    note: 'KEV CVEs enrich vulnerability prioritization; they have no location and are never plotted on the map.',
+  };
   const dayAgo = nowMs - 864e5;
   const mine = scopedMatches(s, scope);
   const matches24h = mine.filter((m: any) =>
@@ -957,12 +1087,17 @@ export async function persistedStats(scope: IocScope = {}) {
     matchesScope: scope.instanceId || 'default',
     matchLogCap: MATCH_LOG_CAP,
     // null = not assessed (no live IP IOCs), never a fake 0%.
+    // Only real lookup coordinates count; legacy centroid points do not.
     geoCoverage: liveIp.length
-      ? Math.round(1000 * liveIp.filter((i) => i.geo?.lat != null).length / liveIp.length) / 10
+      ? Math.round(1000 * liveIp.filter((i) => plottableGeo(i).lat != null).length / liveIp.length) / 10
       : null,
-    geoAssessedIocs: liveIp.filter((i) => i.geo?.lat != null).length,
+    geoAssessedIocs: liveIp.filter((i) => plottableGeo(i).lat != null).length,
+    geoCountryOnlyIocs: liveIp.filter((i) => plottableGeo(i).accuracy === 'country-only').length,
+    geoSource: 'ip-api.com (keyless) coordinates only; country-only IOCs listed, not plotted',
+    kev, epss, feedHealth: health,
     bySeverity, freshness, feedFreshness,
-    staleFeeds: Object.entries(feedFreshness).filter(([, f]) => f.stale).map(([n]) => n),
+    staleFeeds: health.staleFeeds, downFeeds: health.downFeeds,
+    notConfiguredFeeds: health.notConfiguredFeeds,
     attacksBlocked24h: 0, activeSensorsOnline: 0,
     enforcement: 'none — observed indicators only; no perimeter rule applied by this console',
     topOriginCountries: Object.values(countryCounts).sort((a, b) => b.count - a.count).slice(0, 5),
@@ -1048,41 +1183,44 @@ export async function listIocs(): Promise<Ioc[]> {
  * Operator-triggered GeoIP enrichment for IP IOCs that lack coordinates.
  * Keyless ip-api.com batch lookup; only IOC IPs are sent, non-public
  * ranges are classified locally and never sent. Results persist on the
- * IOC with source + accuracy labels ('city' vs coarse
- * 'country-centroid'). IPs with no lookup result stay unlocated.
+ * IOC with source + accuracy labels ('city' coordinates as returned,
+ * or 'country-only' with NO coordinates -- never an invented centroid
+ * point). IPs with no lookup result stay unlocated.
  */
 export async function enrichIocGeo(limit = 300): Promise<{
-  attempted: number; enriched: number; coarse: number; unlocated: number;
-  nonPublic: number; remainingWithoutGeo: number; source: string;
+  attempted: number; enriched: number; coarse: number; countryOnly: number;
+  unlocated: number; nonPublic: number; remainingWithoutGeo: number; source: string;
 }> {
   const s0 = await loadIndex();
-  const missing = s0.iocs.filter((i) => i.type === 'ip' && i.geo?.lat == null);
+  const missing = s0.iocs.filter((i) => i.type === 'ip' && i.geo?.lat == null &&
+    i.geo?.accuracy !== 'country-only');
   const batch = missing.slice(0, Math.max(1, Math.min(1000, limit)));
   const results = await geoLookupBatch(batch.map((i) => i.value));
-  let enriched = 0, coarse = 0, unlocated = 0, nonPublic = 0;
+  let enriched = 0, countryOnly = 0, unlocated = 0, nonPublic = 0;
   await store.mutate((s) => {
     for (const ioc of s.iocs) {
       const r = results.get(ioc.value);
       if (!r || ioc.type !== 'ip') continue;
       if (r.scope !== 'public') { nonPublic++; continue; }
-      if (r.accuracy === 'none' || r.lat == null) { unlocated++; continue; }
+      if (r.accuracy === 'none') { unlocated++; continue; }
       ioc.geo = {
         country: r.country, countryCode: r.countryCode, city: r.city,
         lat: r.lat, lng: r.lng, asn: r.asn, org: r.org,
         source: r.source, accuracy: r.accuracy,
       };
-      enriched++;
-      if (r.accuracy === 'country-centroid') coarse++;
+      if (r.accuracy === 'country-only') countryOnly++; else enriched++;
     }
     indexVersion++;
     rebuildIndex(s);
   });
   const after = await loadIndex();
   return {
-    attempted: batch.length, enriched, coarse, unlocated, nonPublic,
-    remainingWithoutGeo: after.iocs.filter((i) => i.type === 'ip' && i.geo?.lat == null
-      && !classifyNonPublicIp(i.value)).length,
-    source: 'ip-api.com (keyless); country-centroid fallback is coarse and labelled',
+    attempted: batch.length, enriched, countryOnly,
+    coarse: countryOnly, // legacy field name; now means country-only, no point invented
+    unlocated, nonPublic,
+    remainingWithoutGeo: after.iocs.filter((i) => i.type === 'ip' && i.geo?.lat == null &&
+      i.geo?.accuracy !== 'country-only' && !classifyNonPublicIp(i.value)).length,
+    source: 'ip-api.com (keyless); coordinates only as returned, country-only results carry no point',
   };
 }
 

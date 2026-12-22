@@ -24,7 +24,7 @@ import {
   securityContentPacks
 } from './services/elasticSecurityService';
 import {
-  registerThreatFeedRoutes, refreshThreatFeeds, matchEventIocs, recordIocMatches,
+  registerThreatFeedRoutes, refreshThreatFeeds, startThreatFeedAutoRefresh, matchEventIocs, recordIocMatches,
   persistedAttacksPage, persistedStats, listIocs, enrichIocGeo, iocConfidence,
   ensureThreatIndex, lookupHashIoc, listHashIocs, scopeOfReq, ATTACK_LIMIT_MAX,
 } from './server/threatFeed';
@@ -3585,7 +3585,7 @@ async function startServer() {
     audit(req, 'geoip.lookup', `${clean.length} IPs`);
     res.json({
       source: 'ip-api.com (keyless) for public IPs; local RFC classification for private/reserved',
-      note: 'GeoIP is approximate. accuracy=country-centroid is a coarse country point, not a device location.',
+      note: 'GeoIP is approximate. accuracy=country-only means the lookup returned a country but no coordinates; no point was invented.',
       results: clean.map((ip) => results.get(ip)),
     });
   };
@@ -6483,6 +6483,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     }
   });
   startSiemBackgroundJobs();
+  startThreatFeedAutoRefresh();
   installGracefulShutdown(server);
 }
 

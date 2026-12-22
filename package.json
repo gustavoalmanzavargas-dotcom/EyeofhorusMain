@@ -65,7 +65,8 @@
     "test:phase23": "node scripts/phase23-https-console-e2e.mjs",
     "test:phase24": "node scripts/phase24-persisted-rate-buckets-e2e.mjs",
     "icons": "node scripts/generate-icons.mjs",
-    "test:phase25": "node scripts/phase25-login-pwa-cloudflare-e2e.mjs"
+    "test:phase25": "node scripts/phase25-login-pwa-cloudflare-e2e.mjs",
+    "test:threatmap-realdata": "node scripts/threatmap-realdata-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

@@ -18,8 +18,12 @@ export interface AttackItem {
   sourceCountry: string;
   sourceCountryCode: string;
   sourceCity: string;
-  sourceLat: number;
-  sourceLng: number;
+  sourceLat: number | null;
+  sourceLng: number | null;
+  geoAccuracy?: string;
+  geoSource?: string;
+  geoNote?: string;
+  plotted?: boolean;
   sourceAsn?: string;
   sourceOrg?: string;
   targetNode: string;
@@ -183,6 +187,8 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
   const [mapSource, setMapSource] = useState('');
   const [mapMinConfidence, setMapMinConfidence] = useState('0');
   const [mapObservedOnly, setMapObservedOnly] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
 
   const handleBlockIp = async (ip: string) => {
     try {
@@ -249,10 +255,32 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
       setAttacks(attackPage?.attacks || []);
       setMapMeta(attackPage || null);
       setStats(threatStats || null);
-    } catch (e) {
-      console.error('Error fetching real attack feeds:', e);
+    } catch (e: any) {
+      // Honest failure state: keep last data, say it could not refresh.
+      setSyncStatus(`${t('Could not load threat feed data')}: ${e?.message || e}`);
     } finally {
       setLoading(false);
+    }
+  };
+
+  // Real sync: ask the server to re-fetch the verified feeds, then
+  // reload. Per-feed failures are reported, never masked as success.
+  const syncFeeds = async () => {
+    try {
+      setSyncing(true);
+      setSyncStatus(t('Fetching verified threat feeds…'));
+      const r = await api.refreshThreatFeeds();
+      const feeds = r?.feeds || {};
+      const ok = Object.entries(feeds).filter(([, f]: any) => f.ok).map(([n]) => n);
+      const bad = Object.entries(feeds).filter(([, f]: any) => !f.ok)
+        .map(([n, f]: any) => `${n}: ${f.error || 'failed'}`);
+      setSyncStatus(`${t('Feeds updated')}: ${ok.join(', ') || t('none')}` +
+        (bad.length ? ` · ${t('failed/not configured')}: ${bad.join('; ')}` : ''));
+    } catch (e: any) {
+      setSyncStatus(`${t('Feed refresh failed; showing last stored IOCs')}: ${e?.message || e}`);
+    } finally {
+      setSyncing(false);
+      loadRealAttackData();
     }
   };
 
@@ -290,15 +318,10 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
       ? (projection([attack.targetLng, attack.targetLat]) || start)
       : start;
 
-    const midX = (start[0] + end[0]) / 2;
-    const midY = (start[1] + end[1]) / 2;
-    const dx = end[0] - start[0];
-    const dy = end[1] - start[1];
-    const distance = Math.sqrt(dx * dx + dy * dy);
-
-    const elevation = Math.min(140, Math.max(35, distance * 0.35));
-    const controlX = midX;
-    const controlY = Math.max(10, midY - elevation);
+    // Pulse at the IOC source only. Feed IOCs have no known target, so
+    // no arc/trajectory is drawn -- that would invent an attack path.
+    const controlX = start[0];
+    const controlY = start[1];
 
     const color = getThreatColor(attack.threatType, attack.severity, isDarkMode);
 
@@ -391,15 +414,23 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         });
       }
 
-      // 4. Update & Spawn Attack Arcs From Feed Data
+      // 3b. Static markers for every plotted IOC (real coordinates only)
+      for (const a of attacks) {
+        if (a.sourceLat == null || a.sourceLng == null) continue;
+        if (filterSeverity !== 'ALL' && a.severity !== filterSeverity) continue;
+        const pt = projection([a.sourceLng, a.sourceLat]);
+        if (!pt) continue;
+        ctx.beginPath();
+        ctx.arc(pt[0], pt[1], 2.2, 0, Math.PI * 2);
+        ctx.fillStyle = getThreatColor(a.threatType, a.severity, isDarkMode);
+        ctx.fill();
+      }
+
+      // 4. Cycle stored IOC pulses (highlight rotation, not live attacks)
       if (isLiveStream && attacks.length > 0 && time > nextSpawnTimeRef.current) {
-        const eligibleAttacks = attacks.filter(a => {
-          if (filterSeverity === 'ALL') return true;
-          if (filterSeverity === 'CRITICAL') return a.severity === 'CRITICAL';
-          if (filterSeverity === 'RANSOMWARE') return a.threatType === 'Ransomware' || a.threatType === 'Botnet C2';
-          if (filterSeverity === 'DDOS') return a.threatType === 'DDoS';
-          return true;
-        });
+        const eligibleAttacks = attacks.filter(a =>
+          (filterSeverity === 'ALL' || a.severity === filterSeverity) &&
+          a.sourceLat != null && a.sourceLng != null);
 
         if (eligibleAttacks.length > 0) {
           spawnAttackArc(eligibleAttacks[spawnIndexRef.current % eligibleAttacks.length]);
@@ -434,48 +465,24 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         ctx.fill();
         ctx.shadowBlur = 0;
 
-        // Faint Full Trajectory Curve
+        // Expanding pulse ring at the source marker (stored IOC being
+        // highlighted in rotation -- not a live attack in flight).
         ctx.beginPath();
-        ctx.moveTo(arc.startX, arc.startY);
-        ctx.quadraticCurveTo(arc.controlX, arc.controlY, arc.endX, arc.endY);
-        ctx.strokeStyle = `${arc.color}${isDarkMode ? '20' : '30'}`;
-        ctx.lineWidth = 1;
+        ctx.arc(arc.startX, arc.startY, 4 + t * 16, 0, Math.PI * 2);
+        ctx.strokeStyle = `${arc.color}${Math.floor((1 - t) * 200).toString(16).padStart(2, '0')}`;
+        ctx.lineWidth = 1.6;
         ctx.stroke();
-
-        // Glowing Ballistic Laser Trail
-        if (arc.trail.length > 1) {
-          ctx.beginPath();
-          ctx.moveTo(arc.trail[0].x, arc.trail[0].y);
-          for (let j = 1; j < arc.trail.length; j++) {
-            ctx.lineTo(arc.trail[j].x, arc.trail[j].y);
-          }
-          ctx.strokeStyle = arc.color;
-          ctx.lineWidth = 2.2;
-          ctx.shadowColor = arc.color;
-          ctx.shadowBlur = isDarkMode ? 10 : 3;
-          ctx.stroke();
-          ctx.shadowBlur = 0;
-        }
-
-        // Leading Plasma Spark
-        ctx.beginPath();
-        ctx.arc(currentX, currentY, 3, 0, Math.PI * 2);
-        ctx.fillStyle = isDarkMode ? '#ffffff' : arc.color;
-        ctx.shadowColor = arc.color;
-        ctx.shadowBlur = isDarkMode ? 12 : 4;
-        ctx.fill();
-        ctx.shadowBlur = 0;
 
         // Impact Event
         if (arc.progress >= 1) {
           impactsRef.current.push({
             id: `imp-${Date.now()}-${impactIdRef.current++}`,
-            x: arc.endX,
-            y: arc.endY,
+            x: arc.startX,
+            y: arc.startY,
             radius: 3,
             maxRadius: 26,
             color: arc.color,
-            text: arc.attack.status,
+            text: '',
             opacity: 1
           });
 
@@ -497,11 +504,8 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         ctx.lineWidth = 1.8;
         ctx.stroke();
 
-        ctx.font = 'bold 9.5px monospace';
-        ctx.fillStyle = isDarkMode 
-          ? `#22c55e${Math.floor(Math.max(0, imp.opacity) * 255).toString(16).padStart(2, '0')}`
-          : `#15803d${Math.floor(Math.max(0, imp.opacity) * 255).toString(16).padStart(2, '0')}`;
-        ctx.fillText(`🛡️ ${imp.text}`, imp.x + 6, imp.y - (imp.radius * 0.5));
+        // No "intercepted/blocked" label: a feed listing is not an
+        // enforcement action by this console.
 
         if (imp.opacity <= 0 || imp.radius >= imp.maxRadius) {
           impacts.splice(i, 1);
@@ -548,6 +552,17 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
   }, [isClosed, isCollapsed]);
 
   const recentAttacks = attacks.slice(0, 10);
+  const plottedCount = attacks.filter(a => a.sourceLat != null && a.sourceLng != null).length;
+  const prov = mapMeta?.dataProvenance || null;
+  const health = stats?.feedHealth || prov?.feedHealth || null;
+  const sourcesPresent: string[] = stats?.sourcesPresent || prov?.sourcesPresent || [];
+  const lastOkAt: string | null = health?.lastOkAt || stats?.lastFetchedAt || null;
+  const staleFeeds: string[] = health?.staleFeeds || stats?.staleFeeds || [];
+  const downFeeds: string[] = health?.downFeeds || stats?.downFeeds || [];
+  const feedState = attacks.length === 0 ? 'empty'
+    : (staleFeeds.length || downFeeds.length) ? 'stale' : 'live';
+  const fmtTs = (v?: string | null) => v && !isNaN(Date.parse(v))
+    ? new Date(v).toLocaleString([], { hour12: false }) : t('never');
 
   // Closed State Slim Bar
   if (isClosed) {
@@ -567,7 +582,8 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
               </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-              Threat-feed IOCs from abuse.ch & SANS (observed indicators, not attacks on your network)
+              {t('Real feed IOCs only — observed indicators, not attacks on your network')}
+              {lastOkAt ? ` · ${t('last feed update')} ${fmtTs(lastOkAt)}` : ` · ${t('feeds not fetched yet')}`}
             </p>
           </div>
         </div>
@@ -596,13 +612,19 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
               <h2 className="text-base font-extrabold text-slate-900 dark:text-white font-mono tracking-tight">
                 GLOBAL CYBER THREAT INTERCEPT MAP
               </h2>
-              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-emerald-50 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/80">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping mr-1" />
-                {attacks.length > 0 ? 'FEED DATA' : 'NO DATA YET'}
+              <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border ${feedState === 'live'
+                ? 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/80'
+                : feedState === 'stale'
+                ? 'bg-amber-50 dark:bg-amber-950/80 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-800/80'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'}`}>
+                <span className={`w-1.5 h-1.5 rounded-full mr-1 ${feedState === 'live' ? 'bg-emerald-500 animate-ping' : feedState === 'stale' ? 'bg-amber-500' : 'bg-slate-400'}`} />
+                {feedState === 'live' ? t('REAL FEED DATA') : feedState === 'stale' ? t('STALE FEED DATA') : t('NO FEED DATA YET')}
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-              IOC data from abuse.ch Feodo, URLhaus & SANS Internet Storm Center DShield, as returned by the server
+              {t('Real IOCs only, from verified feeds')}: {sourcesPresent.length ? sourcesPresent.join(' · ') : t('none fetched yet')}
+              {' · '}{t('last successful feed update')}: {fmtTs(lastOkAt)}
+              {mapMeta?.generatedAt ? ` · ${t('map generated')} ${fmtTs(mapMeta.generatedAt)}` : ''}
             </p>
           </div>
         </div>
@@ -611,7 +633,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         <div className="flex items-center space-x-2">
           {/* Severity Filter */}
           <div className="flex items-center space-x-1 bg-slate-100 dark:bg-slate-800/80 p-1 rounded-2xl border border-slate-200 dark:border-slate-700/80 text-xs">
-            {['ALL', 'CRITICAL', 'RANSOMWARE', 'DDOS'].map((filter) => (
+            {['ALL', 'CRITICAL', 'HIGH', 'MEDIUM'].map((filter) => (
               <button
                 key={filter}
                 onClick={() => setFilterSeverity(filter)}
@@ -634,7 +656,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 ? 'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-400 border-indigo-200 dark:border-indigo-800'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700'
             }`}
-            title={isLiveStream ? 'Pause Live Stream' : 'Resume Live Stream'}
+            title={isLiveStream ? "Pause pulse rotation" : "Resume pulse rotation"}
           >
             {isLiveStream ? <Pause size={16} /> : <Play size={16} />}
           </button>
@@ -647,7 +669,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 ? 'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-400 border-indigo-200 dark:border-indigo-800'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700'
             }`}
-            title={audioEnabled ? 'Mute Intercept Sound' : 'Enable Tactical Audio FX'}
+            title={audioEnabled ? "Mute pulse sound" : "Enable pulse sound"}
           >
             {audioEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
           </button>
@@ -656,7 +678,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           <button
             onClick={() => setStreamSpeed(s => (s === 1 ? 2 : s === 2 ? 0.5 : 1))}
             className="px-2.5 py-1.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-2xl font-mono text-xs font-bold hover:bg-slate-200 dark:hover:bg-slate-700 transition-all cursor-pointer"
-            title="Adjust Laser Intercept Velocity"
+            title="Adjust pulse rotation speed"
           >
             {streamSpeed}x
           </button>
@@ -727,6 +749,38 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         </span>
       </div>
 
+      {/* Per-feed health: source + timestamp + freshness, honestly */}
+      <div className="flex flex-wrap items-center gap-1.5 p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl text-[11px] font-mono">
+        <span className="font-bold text-slate-700 dark:text-slate-300">{t('Feed health')}:</span>
+        {health?.feeds && Object.keys(health.feeds).length > 0
+          ? Object.entries(health.feeds).map(([name, f]: any) => (
+            <span key={name} title={f.lastError || ''}
+              className={`px-2 py-0.5 rounded-md border ${f.notConfigured
+                ? 'bg-slate-100 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700'
+                : f.down || f.stale
+                ? 'bg-amber-50 dark:bg-amber-950/80 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-800'
+                : 'bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'}`}>
+              {name}: {f.notConfigured ? t('not configured')
+                : f.down ? `${t('down')} (${f.lastError})`
+                : `${f.count} · ${t('updated')} ${fmtTs(f.lastOkAt)}${f.stale ? ` · ${t('STALE')}` : ''}`}
+            </span>))
+          : <span className="text-slate-500">{t('No feed fetch has run yet — sync to load real IOCs. Nothing is simulated.')}</span>}
+        {health?.autoRefresh && (
+          <span className="text-slate-500">
+            · {health.autoRefresh.enabled
+              ? `${t('auto-refresh every')} ${health.autoRefresh.intervalHours}h`
+              : t('auto-refresh disabled by operator')}
+          </span>)}
+        {stats?.kev && (
+          <span className="text-slate-600 dark:text-slate-400">
+            · CISA KEV: {stats.kev.catalogEntries} {t('known-exploited CVEs')}
+            {stats.kev.latestDateAdded ? ` (${t('latest added')} ${stats.kev.latestDateAdded})` : ''}
+            {stats.epss?.highest ? ` · FIRST EPSS ${t('highest in sample')}: ${stats.epss.highest.cve} ${(stats.epss.highest.score * 100).toFixed(1)}% (${stats.epss.highest.date || ''}${stats.epss.highest.stale ? `, ${t('stale')}` : ''})` : ''}
+            {' · '}{t('CVEs have no geography and are not plotted')}
+          </span>)}
+        {syncStatus && <span className="w-full text-slate-600 dark:text-slate-300">{syncStatus}</span>}
+      </div>
+
       {/* Main Interactive Map Stage (Collapsible) */}
       {!isCollapsed && (
         <div 
@@ -742,23 +796,50 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           <div className="absolute bottom-3 left-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 p-2.5 rounded-2xl shadow-md text-xs font-mono flex flex-wrap items-center gap-3">
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Critical C2 / Ransom')}</span>
+              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Critical severity IOC')}</span>
             </div>
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-amber-500 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Mass Scanner')}</span>
+              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('High severity IOC')}</span>
             </div>
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-sky-500 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('DDoS / Exploit')}</span>
+              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Medium severity IOC')}</span>
             </div>
-            <div className="flex items-center space-x-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 shadow-xs" />
-              <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Feed Target')}</span>
-            </div>
+            <span className="text-slate-500 dark:text-slate-400">
+              {plottedCount} {t('plotted')} · {attacks.length - plottedCount} {t('listed without coordinates (not plotted)')}
+            </span>
           </div>
 
-          {/* Real-Time Attack Velocity Counter Badge */}
+          {/* Provenance overlay: source + timestamp + freshness on the map */}
+          <div className="absolute bottom-3 right-3 max-w-[420px] bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 p-2.5 rounded-2xl shadow-md text-[10px] font-mono text-slate-600 dark:text-slate-300">
+            {t('Real feed IOCs only — no simulated attacks. Markers use ip-api.com coordinates exactly as returned; country-only IOCs are listed, never plotted at an invented point. Pulses cycle stored IOCs; no target or live attack is claimed.')}
+            {' '}{t('Sources')}: {sourcesPresent.length ? sourcesPresent.join(', ') : t('none yet')}
+            {' · '}{t('last feed update')}: {fmtTs(lastOkAt)}
+            {feedState === 'stale' ? ` · ${t('STALE:')} ${[...staleFeeds, ...downFeeds].join(', ')}` : ''}
+          </div>
+
+          {/* Honest empty state on the map itself */}
+          {!loading && plottedCount === 0 && (
+            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+              <div className="pointer-events-auto max-w-md text-center p-5 bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 rounded-3xl shadow-lg space-y-3">
+                <p className="text-sm font-bold text-slate-800 dark:text-slate-100 font-mono">
+                  {attacks.length === 0 ? t('No threat feed data yet') : t('No IOC coordinates to plot')}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {attacks.length === 0
+                    ? t('No IOCs are stored. Sync the verified feeds to load real data — this map never simulates attacks.')
+                    : t('Stored IOCs have no GeoIP coordinates, so nothing is plotted rather than inventing locations. They are listed below.')}
+                </p>
+                <button onClick={syncFeeds} disabled={syncing}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl font-mono text-xs font-bold cursor-pointer">
+                  {syncing ? t('Syncing…') : t('Sync verified feeds')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Indexed IOC counter badge */}
           <div className="absolute top-3 right-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 px-3 py-1.5 rounded-2xl shadow-md flex items-center space-x-2 font-mono text-xs">
             <Crosshair size={14} className="text-rose-500 animate-spin" />
             <span className="text-slate-500 dark:text-slate-400">{t('Indexed Threat IOCs:')}</span>
@@ -777,23 +858,22 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             <div className="flex items-center space-x-2">
               <Activity size={14} className="text-indigo-600 dark:text-indigo-400" />
               <span className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider font-mono">
-                Attack Feed Stream
+                {t('Feed IOC Stream (most recently seen first)')}
               </span>
             </div>
             <button
-              onClick={() => {
-                loadRealAttackData();
-              }}
-              className="text-[10px] text-indigo-600 dark:text-indigo-400 hover:underline font-mono flex items-center gap-1 cursor-pointer"
+              onClick={syncFeeds}
+              disabled={syncing}
+              className="text-[10px] text-indigo-600 dark:text-indigo-400 hover:underline font-mono flex items-center gap-1 cursor-pointer disabled:opacity-50"
             >
-              <RefreshCw size={11} className={loading ? 'animate-spin' : ''} />
-              Sync abuse.ch & SANS Feeds
+              <RefreshCw size={11} className={syncing || loading ? 'animate-spin' : ''} />
+              {syncing ? t('Syncing verified feeds…') : t('Sync verified feeds')}
             </button>
           </div>
 
           <div className="space-y-1.5 max-h-[180px] overflow-y-auto custom-scrollbar pr-1">
             {recentAttacks.length === 0 && (
-              <p className="text-xs text-slate-400 dark:text-slate-500 italic py-6 text-center">No data yet — no threat feed events returned by the server.</p>
+              <p className="text-xs text-slate-400 dark:text-slate-500 italic py-6 text-center">{t('No IOCs stored yet. Sync the verified feeds — nothing here is simulated.')}</p>
             )}
             {recentAttacks.map((atk, idx) => (
               <div 
@@ -806,15 +886,15 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                   <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
                     {isNaN(new Date(atk.timestamp).getTime()) ? atk.timestamp : new Date(atk.timestamp).toLocaleTimeString([], { hour12: false })}
                   </span>
-                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200 shrink-0">
-                    {atk.sourceCountryCode}
+                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200 shrink-0" title={atk.geoNote || ''}>
+                    {atk.sourceCountryCode || '??'}
                   </span>
                   <span className="font-mono text-cyan-600 dark:text-cyan-400 font-semibold shrink-0">
                     {atk.sourceIp}
                   </span>
-                  <span className="text-slate-400 dark:text-slate-500">→</span>
-                  <span className="text-slate-700 dark:text-slate-300 truncate font-medium max-w-[130px]">
-                    {atk.targetNode}
+                  <span className="text-slate-500 dark:text-slate-400 truncate max-w-[150px]">
+                    {atk.sourceCity ? `${atk.sourceCity}, ` : ''}{atk.sourceCountry || t('country unknown')}
+                    {atk.sourceLat == null ? ` · ${t('not plotted')}` : ''}
                   </span>
                   <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 truncate max-w-[180px]">
                     {atk.malwareFamily}
@@ -825,8 +905,8 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 </div>
 
                 <div className="flex items-center space-x-2 shrink-0">
-                  <span className={`text-[9px] font-bold px-2 py-0.5 rounded-md font-mono ${atk.status === 'BLOCKED' ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-800/60' : 'bg-cyan-100 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-400 border border-cyan-300 dark:border-cyan-800/60'}`}>
-                    🛡️ {atk.status}
+                  <span className="text-[9px] font-bold px-2 py-0.5 rounded-md font-mono bg-cyan-100 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-400 border border-cyan-300 dark:border-cyan-800/60">
+                    {atk.status}{atk.freshness ? ` · ${atk.freshness}` : ''}
                   </span>
                   <ArrowUpRight size={12} className="text-slate-400 dark:text-slate-500 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors" />
                 </div>
@@ -840,9 +920,9 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider font-mono flex items-center gap-1.5">
               <Globe size={14} className="text-cyan-600 dark:text-cyan-400" />
-              Top Origin Attack Vectors
+              {t('Top IOC Origin Countries')}
             </span>
-            <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">24h Geo Profile</span>
+            <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">{t('live IOC store, ip-api.com country')}</span>
           </div>
 
           <div className="space-y-2">
@@ -855,7 +935,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
                 <div key={country.code} className="space-y-1">
                   <div className="flex justify-between text-xs font-mono">
                     <span className="text-slate-700 dark:text-slate-300 font-semibold">{country.name} ({country.code})</span>
-                    <span className="text-slate-500 dark:text-slate-400 text-[11px]">{country.count} Threats</span>
+                    <span className="text-slate-500 dark:text-slate-400 text-[11px]">{country.count} IOCs</span>
                   </div>
                   <div className="w-full h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
                     <div 
@@ -900,14 +980,23 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
                 <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">{t('Source Adversary IP')}</span>
                 <p className="font-mono font-bold text-cyan-600 dark:text-cyan-400 text-sm">{selectedAttack.sourceIp}</p>
-                <p className="text-slate-600 dark:text-slate-400">{selectedAttack.sourceCity}, {selectedAttack.sourceCountry} ({selectedAttack.sourceCountryCode})</p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-500 font-mono truncate">{selectedAttack.sourceAsn || 'No data yet'}</p>
+                <p className="text-slate-600 dark:text-slate-400">
+                  {selectedAttack.sourceCountry
+                    ? `${selectedAttack.sourceCity ? selectedAttack.sourceCity + ', ' : ''}${selectedAttack.sourceCountry} (${selectedAttack.sourceCountryCode})`
+                    : t('Country unknown — GeoIP returned none')}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-500 font-mono">
+                  {selectedAttack.sourceLat != null && selectedAttack.sourceLng != null
+                    ? `${selectedAttack.sourceLat}, ${selectedAttack.sourceLng} · ${selectedAttack.geoSource || 'ip-api.com'} (${selectedAttack.geoAccuracy || 'city'})`
+                    : (selectedAttack.geoNote || t('Not plotted: no coordinates published for this IP.'))}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-500 font-mono truncate">{selectedAttack.sourceAsn || t('ASN not provided')}</p>
               </div>
 
               <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1">
                 <span className="text-[10px] uppercase text-slate-500 dark:text-slate-400 font-mono font-bold">{t('Target Node')}</span>
-                <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400 text-sm">{selectedAttack.targetNode || 'Not provided by feed'}</p>
-                <p className="text-slate-600 dark:text-slate-400">{selectedAttack.targetCity ? `${selectedAttack.targetCity}, ${selectedAttack.targetCountry}` : 'No target is known for feed IOCs'}</p>
+                <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400 text-sm">{t('Not provided by feed')}</p>
+                <p className="text-slate-600 dark:text-slate-400">{t('No target is known for feed IOCs; none is invented.')}</p>
                 <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono font-bold">{t('As reported by the threat feed')}</p>
               </div>
 

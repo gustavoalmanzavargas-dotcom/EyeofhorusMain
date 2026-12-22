@@ -11,10 +11,9 @@
 //  * GeoIP: private/reserved ranges are classified locally (exact, RFC
 //    ranges). Public-IP location comes from the keyless ip-api.com batch
 //    service (operator-triggered, IOC IPs only) and is labelled with its
-//    source and accuracy. When only a country is known, the bundled
-//    country-centroid table supplies a COARSE map point, labelled
-//    accuracy:'country-centroid' -- never presented as a precise fix.
-//    No location is invented for an IP we could not look up.
+//    source and accuracy. When only a country is known the result is
+//    accuracy:'country-only' with NO coordinates -- no centroid point
+//    is invented for the map (2026-12-21 real-data rule).
 //  * Cold archival uploads a real gzip NDJSON object to an operator-
 //    configured S3-compatible bucket (SigV4, no SDK), then verifies it
 //    by reading it back and comparing SHA-256. Without endpoint/bucket/
@@ -268,12 +267,12 @@ export function buildFirewallBlocklist(
 }
 
 // ---------------------------------------------------------------------------
-// GeoIP: bundled coarse country centroids + keyless lookup
+// GeoIP: country reference table + keyless lookup
 // ---------------------------------------------------------------------------
-// Country centroids (public-domain style reference points, rounded).
-// Used ONLY when a lookup returns a country but no coordinates, and
-// always labelled accuracy:'country-centroid' so the map never implies
-// a precise location.
+// Country reference table. The lat/lng values are retained reference
+// data only and are NOT used as map points anymore (2026-12-21): a
+// country-only lookup result carries no coordinates. Only the country
+// name is filled from this table when the lookup omitted it.
 export const COUNTRY_CENTROIDS: Record<string, { name: string; lat: number; lng: number }> = {
   US: { name: 'United States', lat: 39.8, lng: -98.6 }, CA: { name: 'Canada', lat: 56.1, lng: -106.3 },
   MX: { name: 'Mexico', lat: 23.6, lng: -102.6 }, BR: { name: 'Brazil', lat: -14.2, lng: -51.9 },
@@ -309,18 +308,31 @@ export const COUNTRY_CENTROIDS: Record<string, { name: string; lat: number; lng:
 export interface GeoResult {
   ip: string; scope: string; country: string; countryCode: string; city: string;
   lat: number | null; lng: number | null; asn: string; org: string;
-  source: string; accuracy: 'city' | 'country-centroid' | 'none';
+  source: string; accuracy: 'city' | 'country-only' | 'none';
   note: string;
 }
 
-/** Fill a coarse centroid point when only the country is known. */
+/**
+ * Classify GeoIP accuracy WITHOUT inventing coordinates (Gustavo,
+ * 2026-12-21: real data only on the threat map). Coordinates are kept
+ * only when the lookup itself returned valid ones; a country-only
+ * result stays country-only (lat/lng null, never plotted at a made-up
+ * centroid point). The centroid table is now used solely to fill a
+ * missing country NAME from its code -- reference data, not a location.
+ * (Name kept for call-site compatibility.)
+ */
 export function withCoarseCentroid<T extends { countryCode?: string; country?: string; lat?: number | null; lng?: number | null }>(
   geo: T,
-): T & { accuracy: 'city' | 'country-centroid' | 'none' } {
-  if (typeof geo.lat === 'number' && typeof geo.lng === 'number')
-    return { ...geo, accuracy: 'city' };
+): T & { accuracy: 'city' | 'country-only' | 'none' } {
+  const valid = typeof geo.lat === 'number' && typeof geo.lng === 'number' &&
+    Number.isFinite(geo.lat) && Number.isFinite(geo.lng) &&
+    Math.abs(geo.lat) <= 90 && Math.abs(geo.lng) <= 180 &&
+    !(geo.lat === 0 && geo.lng === 0);
+  if (valid) return { ...geo, accuracy: 'city' };
   const c = COUNTRY_CENTROIDS[String(geo.countryCode || '').toUpperCase()];
-  if (c) return { ...geo, country: geo.country || c.name, lat: c.lat, lng: c.lng, accuracy: 'country-centroid' };
+  const country = geo.country || c?.name || '';
+  if (country || geo.countryCode)
+    return { ...geo, country, lat: null, lng: null, accuracy: 'country-only' };
   return { ...geo, lat: null, lng: null, accuracy: 'none' };
 }
 
@@ -379,9 +391,11 @@ export async function geoLookupBatch(ips: string[]): Promise<Map<string, GeoResu
         asn: g.as || '', org: g.org || '',
         source: 'ip-api.com (keyless)',
         accuracy: filled.accuracy,
-        note: filled.accuracy === 'country-centroid'
-          ? 'Coarse country-centroid point (lookup returned a country but no coordinates).'
-          : 'City-level GeoIP estimate from ip-api.com; GeoIP is approximate, not a device location.',
+        note: filled.accuracy === 'country-only'
+          ? 'Lookup returned a country but no coordinates; no point was invented, so this IP is not plotted on the map.'
+          : filled.accuracy === 'city'
+          ? 'City-level GeoIP estimate from ip-api.com; GeoIP is approximate, not a device location.'
+          : 'Keyless GeoIP lookup returned no location for this IP; none was invented.',
       });
     }
   }
