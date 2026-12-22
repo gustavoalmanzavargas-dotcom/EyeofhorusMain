@@ -24,6 +24,7 @@ export interface PipelineStats {
     running: number;
     queued: number;
     peakQueued: number;
+    waiting: number;
 }
 export declare class BoundedPipeline<T> {
     private opts;
@@ -33,6 +34,7 @@ export declare class BoundedPipeline<T> {
     private running;
     private closed;
     private waiters;
+    private reserved;
     private drainWaiters;
     readonly stats: PipelineStats;
     private readonly concurrency;
@@ -46,7 +48,7 @@ export declare class BoundedPipeline<T> {
     /** Fire-and-forget variant that never throws to the caller; errors go to onError/metrics. */
     emit(job: T): void;
     private pump;
-    private wakeWaiter;
+    private wakeWaiters;
     private checkDrain;
     /** Resolve when queue empty and nothing running. */
     drain(): Promise<void>;

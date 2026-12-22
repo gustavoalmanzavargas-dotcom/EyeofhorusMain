@@ -21,8 +21,9 @@ export class BoundedPipeline {
     running = 0;
     closed = false;
     waiters = [];
+    reserved = 0; // slots promised to woken waiters not yet enqueued
     drainWaiters = [];
-    stats = { submitted: 0, completed: 0, failed: 0, rejected: 0, running: 0, queued: 0, peakQueued: 0 };
+    stats = { submitted: 0, completed: 0, failed: 0, rejected: 0, running: 0, queued: 0, peakQueued: 0, waiting: 0 };
     concurrency;
     capacity;
     policy;
@@ -39,13 +40,21 @@ export class BoundedPipeline {
     async submit(job) {
         if (this.closed)
             throw new PipelineClosedError();
-        if (this.queuedCount >= this.capacity) {
+        // FIFO + reservation: a submit may only enqueue when no waiter is ahead
+        // of it and queued+reserved is below capacity, so queued can NEVER
+        // exceed capacity — even if new submits arrive (or re-enter from a
+        // handler/metrics callback) between a waiter being woken and it running.
+        if (this.waiters.length > 0 || this.queuedCount + this.reserved >= this.capacity) {
             if (this.policy === "reject") {
                 this.stats.rejected++;
                 this.metrics.counter("nova_pipeline_rejected_total", 1, { pipeline: this.opts.name });
                 throw new QueueFullError(this.capacity);
             }
-            await new Promise(res => this.waiters.push(res));
+            const waiter = { resolve: () => { }, reserved: false };
+            await new Promise(res => { waiter.resolve = res; this.waiters.push(waiter); this.stats.waiting = this.waiters.length; });
+            this.stats.waiting = this.waiters.length;
+            if (waiter.reserved)
+                this.reserved--;
             if (this.closed)
                 throw new PipelineClosedError();
         }
@@ -68,7 +77,7 @@ export class BoundedPipeline {
                 this.head = 0;
             }
             this.stats.queued = this.queuedCount;
-            this.wakeWaiter();
+            this.wakeWaiters();
             this.running++;
             this.stats.running = this.running;
             const started = Date.now();
@@ -78,12 +87,20 @@ export class BoundedPipeline {
                 this.running--;
                 this.stats.running = this.running;
                 this.pump();
+                this.wakeWaiters();
                 this.checkDrain();
             });
         }
     }
-    wakeWaiter() { const w = this.waiters.shift(); if (w)
-        w(); }
+    wakeWaiters() {
+        while (this.waiters.length > 0 && this.queuedCount + this.reserved < this.capacity) {
+            const w = this.waiters.shift();
+            w.reserved = true;
+            this.reserved++;
+            w.resolve();
+        }
+        this.stats.waiting = this.waiters.length;
+    }
     checkDrain() {
         if (this.running === 0 && this.queuedCount === 0) {
             const d = this.drainWaiters;
@@ -102,9 +119,10 @@ export class BoundedPipeline {
         this.closed = true;
         const w = this.waiters;
         this.waiters = [];
-        w.forEach(f => f());
+        this.stats.waiting = 0;
+        w.forEach(x => x.resolve());
         if (wait)
             await this.drain();
     }
-    snapshot() { return { ...this.stats, running: this.running, queued: this.queuedCount }; }
+    snapshot() { return { ...this.stats, running: this.running, queued: this.queuedCount, waiting: this.waiters.length }; }
 }

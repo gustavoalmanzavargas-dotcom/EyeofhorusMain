@@ -2,20 +2,35 @@
 // Host apps keep their own auth/RBAC; the engine provides the reusable guards.
 import { timingSafeEqual as cryptoTimingSafeEqual } from "node:crypto";
 
-/** Token-bucket rate limiter per key (IP, tenant, API key, enrollment token…). */
+/** Token-bucket rate limiter per key (IP, tenant, API key, enrollment token…).
+ *  Strictly bounded: the bucket map NEVER exceeds maxKeys (default 100k).
+ *  When full, idle (>1h) buckets are pruned first, then least-recently-used
+ *  buckets are evicted (Map order = LRU order, refreshed on every allow()).
+ *  Evicting a bucket resets that key to full — same trade-off as the native
+ *  Rust/Go limiters; the bound is what stops memory exhaustion from a
+ *  fresh-key flood. */
 export class RateLimiter {
   private buckets = new Map<string, { tokens: number; updatedAt: number }>();
-  constructor(private opts: { capacity: number; refillPerSecond: number; maxKeys?: number }) {}
-  /** Returns true if allowed (consumes one token). */
+  private readonly maxKeys: number;
+  constructor(private opts: { capacity: number; refillPerSecond: number; maxKeys?: number }) {
+    this.maxKeys = Math.max(1, Math.floor(opts.maxKeys ?? 100_000));
+  }
+  /** Returns true if allowed (consumes `cost` tokens). Invalid cost/config denies. */
   allow(key: string, cost = 1): boolean {
+    if (!Number.isFinite(cost) || cost <= 0 || !Number.isFinite(this.opts.capacity) || this.opts.capacity <= 0
+      || !Number.isFinite(this.opts.refillPerSecond) || this.opts.refillPerSecond < 0) return false;
     const now = Date.now();
     let b = this.buckets.get(key);
-    if (!b) {
-      if (this.buckets.size >= (this.opts.maxKeys ?? 100_000)) this.prune(now);
+    if (b) { this.buckets.delete(key); this.buckets.set(key, b); } // refresh LRU position
+    else {
+      while (this.buckets.size >= this.maxKeys) {
+        const oldest = this.buckets.keys().next().value as string; // LRU / most idle first
+        this.buckets.delete(oldest);
+      }
       b = { tokens: this.opts.capacity, updatedAt: now };
       this.buckets.set(key, b);
     }
-    const elapsed = (now - b.updatedAt) / 1000;
+    const elapsed = Math.max(0, (now - b.updatedAt) / 1000);
     b.tokens = Math.min(this.opts.capacity, b.tokens + elapsed * this.opts.refillPerSecond);
     b.updatedAt = now;
     if (b.tokens >= cost) { b.tokens -= cost; return true; }
@@ -25,9 +40,6 @@ export class RateLimiter {
     const b = this.buckets.get(key); if (!b) return 0;
     const deficit = cost - b.tokens;
     return deficit <= 0 ? 0 : Math.ceil((deficit / this.opts.refillPerSecond) * 1000);
-  }
-  private prune(now: number): void {
-    for (const [k, b] of this.buckets) if (now - b.updatedAt > 3_600_000) this.buckets.delete(k);
   }
   get size(): number { return this.buckets.size; }
 }

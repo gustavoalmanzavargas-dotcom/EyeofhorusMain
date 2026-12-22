@@ -1,4 +1,4 @@
-export declare const NOVA_ENGINE_VERSION = "0.1.0";
+export declare const NOVA_ENGINE_VERSION = "0.2.1";
 export { BoundedPipeline, QueueFullError, PipelineClosedError, type PipelineOptions, type PipelineStats, type BackpressurePolicy } from "./pipeline.js";
 export { NovaCache, type CacheOptions } from "./cache.js";
 export { NovaScheduler, parseCron, nextCronRun, type ScheduledTask, type ScheduleOptions, type CronExpr } from "./scheduler.js";

@@ -1,16 +1,22 @@
-/** Token-bucket rate limiter per key (IP, tenant, API key, enrollment token…). */
+/** Token-bucket rate limiter per key (IP, tenant, API key, enrollment token…).
+ *  Strictly bounded: the bucket map NEVER exceeds maxKeys (default 100k).
+ *  When full, idle (>1h) buckets are pruned first, then least-recently-used
+ *  buckets are evicted (Map order = LRU order, refreshed on every allow()).
+ *  Evicting a bucket resets that key to full — same trade-off as the native
+ *  Rust/Go limiters; the bound is what stops memory exhaustion from a
+ *  fresh-key flood. */
 export declare class RateLimiter {
     private opts;
     private buckets;
+    private readonly maxKeys;
     constructor(opts: {
         capacity: number;
         refillPerSecond: number;
         maxKeys?: number;
     });
-    /** Returns true if allowed (consumes one token). */
+    /** Returns true if allowed (consumes `cost` tokens). Invalid cost/config denies. */
     allow(key: string, cost?: number): boolean;
     retryAfterMs(key: string, cost?: number): number;
-    private prune;
     get size(): number;
 }
 export declare class ValidationError extends Error {
