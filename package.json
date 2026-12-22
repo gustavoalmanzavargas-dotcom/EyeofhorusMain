@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.29.0",
+  "version": "0.29.1",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -70,7 +70,8 @@
     "test:phase26": "node scripts/phase26-nova-engine-e2e.mjs",
     "bench:nova": "node scripts/nova-bench.mjs",
     "test:phase27": "node scripts/phase27-nova-pin-e2e.mjs",
-    "test:phase28": "node scripts/phase28-simulation-e2e.mjs"
+    "test:phase28": "node scripts/phase28-simulation-e2e.mjs",
+    "test:phase29": "node scripts/phase29-nova-v021-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

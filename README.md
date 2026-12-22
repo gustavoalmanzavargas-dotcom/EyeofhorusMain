@@ -70,6 +70,15 @@ Cloudflare Tunnel, or any provider: see
 [docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md) (with measured
 before/after benchmarks).
 
+**Phase 29 (v0.29.1):** Nova Engine vendor pin updated to
+`@cyverax/nova-engine@0.2.1` (Ceyeberkepp/NovaEngine@118513c): the
+shared `RateLimiter` is now strictly bounded at `maxKeys` (LRU
+eviction; invalid cost/config denies instead of minting tokens) and
+`BoundedPipeline` uses FIFO slot reservations so queued work can
+never exceed configured capacity under submit floods. Design
+unchanged, no fake data; 15-device lock intact. See
+[docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md).
+
 **Phase 28 (v0.29.0):** DevTools threat simulation is a full-pipeline
 dry run — decoders, filters, suppression/exceptions, IOCs, rules,
 dedupe, neural severity routing (AI 1–6, Gustavo 7+) and SOAR
@@ -79,10 +88,10 @@ storing nothing and moving no counters. See
 
 ## 📦 Getting Started
 
-### One-click installers (v0.29.0)
+### One-click installers (v0.29.1)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.29.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.29.0).
+[v0.29.1 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.29.1).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -104,7 +113,7 @@ publicly before setup is done.
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.29.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.29.1-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt and finish the wizard,
 then create the first admin in the web UI (above); program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -143,12 +152,12 @@ wget variant (bare Debian/Ubuntu):
 apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 ```
 
-Or manually download `eyeofhorus-0.29.0-linux-x64.tar.gz`, extract it,
+Or manually download `eyeofhorus-0.29.1-linux-x64.tar.gz`, extract it,
 and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.29.0-linux-x64.tar.gz
-cd eyeofhorus-0.29.0-linux-x64
+tar -xzf eyeofhorus-0.29.1-linux-x64.tar.gz
+cd eyeofhorus-0.29.1-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -175,7 +184,7 @@ installer upgrades in place and keeps existing data and secrets. See
 
 **macOS** (Apple Silicon `arm64`; Intel `x64` bundle builds on an Intel
 Mac — upstream argon2 has no darwin-x64 prebuild) — download
-`eyeofhorus-0.29.0-macos-arm64.tar.gz`, extract it, and run
+`eyeofhorus-0.29.1-macos-arm64.tar.gz`, extract it, and run
 `sudo ./install.sh` for a system install with launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`), or
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
@@ -191,10 +200,10 @@ A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 > test run on a real Mac, and they are unsigned/un-notarized until an Apple
 > Developer ID is available — Gatekeeper will warn on first open.
 
-Agent packages (`eyeofhorus-agent-0.29.0-linux-x64.tar.gz`,
-`eyeofhorus-agent_0.29.0_amd64.deb`,
-`eyeofhorus-agent-0.29.0-windows-x64-setup.exe`,
-`eyeofhorus-agent-0.29.0-macos-arm64.tar.gz` / `-macos-x64`) are
+Agent packages (`eyeofhorus-agent-0.29.1-linux-x64.tar.gz`,
+`eyeofhorus-agent_0.29.1_amd64.deb`,
+`eyeofhorus-agent-0.29.1-windows-x64-setup.exe`,
+`eyeofhorus-agent-0.29.1-macos-arm64.tar.gz` / `-macos-x64`) are
 self-contained with a bundled Node.js runtime; normally you deploy agents
 from the console's Deploy Agent flow, which binds each agent to its
 instance and license. See [`docs/AGENT.md`](docs/AGENT.md).

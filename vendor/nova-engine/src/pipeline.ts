@@ -16,7 +16,7 @@ export interface PipelineOptions<T> {
   onError?: (err: unknown, job: T) => void;
   metrics?: MetricsSink;
 }
-export interface PipelineStats { submitted: number; completed: number; failed: number; rejected: number; running: number; queued: number; peakQueued: number; }
+export interface PipelineStats { submitted: number; completed: number; failed: number; rejected: number; running: number; queued: number; peakQueued: number; waiting: number; }
 
 interface Entry<T> { job: T; resolve: () => void; reject: (e: unknown) => void; enqueuedAt: number; }
 
@@ -25,9 +25,10 @@ export class BoundedPipeline<T> {
   private head = 0; // index of next entry; avoids O(n) Array.shift on large queues
   private get queuedCount(): number { return this.queue.length - this.head; }
   private running = 0; private closed = false;
-  private waiters: Array<() => void> = [];
+  private waiters: Array<{ resolve: () => void; reserved: boolean }> = [];
+  private reserved = 0; // slots promised to woken waiters not yet enqueued
   private drainWaiters: Array<() => void> = [];
-  readonly stats: PipelineStats = { submitted: 0, completed: 0, failed: 0, rejected: 0, running: 0, queued: 0, peakQueued: 0 };
+  readonly stats: PipelineStats = { submitted: 0, completed: 0, failed: 0, rejected: 0, running: 0, queued: 0, peakQueued: 0, waiting: 0 };
   private readonly concurrency: number; private readonly capacity: number;
   private readonly policy: BackpressurePolicy; private readonly metrics: MetricsSink;
   constructor(private opts: PipelineOptions<T>) {
@@ -40,9 +41,16 @@ export class BoundedPipeline<T> {
    *  QueueFullError (reject policy), or PipelineClosedError. */
   async submit(job: T): Promise<void> {
     if (this.closed) throw new PipelineClosedError();
-    if (this.queuedCount >= this.capacity) {
+    // FIFO + reservation: a submit may only enqueue when no waiter is ahead
+    // of it and queued+reserved is below capacity, so queued can NEVER
+    // exceed capacity — even if new submits arrive (or re-enter from a
+    // handler/metrics callback) between a waiter being woken and it running.
+    if (this.waiters.length > 0 || this.queuedCount + this.reserved >= this.capacity) {
       if (this.policy === "reject") { this.stats.rejected++; this.metrics.counter("nova_pipeline_rejected_total", 1, { pipeline: this.opts.name }); throw new QueueFullError(this.capacity); }
-      await new Promise<void>(res => this.waiters.push(res));
+      const waiter = { resolve: () => {}, reserved: false };
+      await new Promise<void>(res => { waiter.resolve = res; this.waiters.push(waiter); this.stats.waiting = this.waiters.length; });
+      this.stats.waiting = this.waiters.length;
+      if (waiter.reserved) this.reserved--;
       if (this.closed) throw new PipelineClosedError();
     }
     this.stats.submitted++;
@@ -60,7 +68,7 @@ export class BoundedPipeline<T> {
       const entry = this.queue[this.head++]!;
       if (this.head > 1024 && this.head * 2 >= this.queue.length) { this.queue = this.queue.slice(this.head); this.head = 0; }
       this.stats.queued = this.queuedCount;
-      this.wakeWaiter();
+      this.wakeWaiters();
       this.running++; this.stats.running = this.running;
       const started = Date.now();
       this.metrics.observe("nova_pipeline_queue_wait_ms", started - entry.enqueuedAt, { pipeline: this.opts.name });
@@ -70,11 +78,16 @@ export class BoundedPipeline<T> {
       ).finally(() => {
         this.metrics.observe("nova_pipeline_job_ms", Date.now() - started, { pipeline: this.opts.name });
         this.running--; this.stats.running = this.running;
-        this.pump(); this.checkDrain();
+        this.pump(); this.wakeWaiters(); this.checkDrain();
       });
     }
   }
-  private wakeWaiter(): void { const w = this.waiters.shift(); if (w) w(); }
+  private wakeWaiters(): void {
+    while (this.waiters.length > 0 && this.queuedCount + this.reserved < this.capacity) {
+      const w = this.waiters.shift()!; w.reserved = true; this.reserved++; w.resolve();
+    }
+    this.stats.waiting = this.waiters.length;
+  }
   private checkDrain(): void {
     if (this.running === 0 && this.queuedCount === 0) { const d = this.drainWaiters; this.drainWaiters = []; d.forEach(f => f()); }
   }
@@ -86,8 +99,8 @@ export class BoundedPipeline<T> {
   /** Stop accepting new jobs; optionally wait for in-flight work. */
   async close(wait = true): Promise<void> {
     this.closed = true;
-    const w = this.waiters; this.waiters = []; w.forEach(f => f());
+    const w = this.waiters; this.waiters = []; this.stats.waiting = 0; w.forEach(x => x.resolve());
     if (wait) await this.drain();
   }
-  snapshot(): PipelineStats { return { ...this.stats, running: this.running, queued: this.queuedCount }; }
+  snapshot(): PipelineStats { return { ...this.stats, running: this.running, queued: this.queuedCount, waiting: this.waiters.length }; }
 }

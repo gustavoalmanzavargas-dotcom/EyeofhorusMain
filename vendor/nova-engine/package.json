@@ -1,6 +1,7 @@
 {
   "description": "Nova Engine \u2014 shared core pipeline/cache/scheduler/resilience/smart primitives for Cyverax Nova apps (Eyeofhorus, NexusRMM, LightNas, ReForge, NovaCloud, CRM, MDM, HorusSupport). Not for Nexus Workspace/NovaNexus.",
   "devDependencies": {
+    "@types/node": "^26.6.12",
     "typescript": "^5.0.0"
   },
   "engines": {
@@ -15,9 +16,11 @@
   "files": [
     "dist",
     "src",
+    "native",
     "docs",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "license": "UNLICENSED",
   "main": "./dist/index.js",
@@ -30,5 +33,5 @@
   },
   "type": "module",
   "types": "./dist/index.d.ts",
-  "version": "0.1.0"
+  "version": "0.2.1"
 }

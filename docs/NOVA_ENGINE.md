@@ -139,3 +139,31 @@ Licensing (Gustavo, 2026-12-21): Nova Engine, Eyeofhorus, and
 NexusRMM are proprietary, all rights reserved, not open source.
 Repositories staying public grants no license. The 15-device
 unlicensed lock, code protection, and rate limits are unchanged.
+
+## Phase 29 (v0.29.1): Nova Engine v0.2.1 vendor pin
+
+Eyeofhorus vendor-pins `@cyverax/nova-engine@0.2.1` at exact commit
+`118513c78254c791bcc30b3cf8202bf8012fe17f` (Ceyeberkepp/NovaEngine
+main), superseding the v0.1.0/b20758d pin from phase 27, under
+`vendor/nova-engine/` with per-file SHA-256 hashes in `PIN.json`
+(`dist/` built with `tsc` from the pinned tree; upstream tests
+28/28). `/api/metrics` reports `enginePin` 0.2.1, the new
+`engineCommit`, and `engineSource`.
+
+What v0.2.1 fixes in the shared engine:
+
+- **RateLimiter strictly bounded:** the bucket map never exceeds
+  `maxKeys` (LRU eviction, refreshed on every `allow()`); a fresh-key
+  flood can no longer grow memory past the bound. Invalid
+  (non-finite/non-positive) cost or config denies and never mints
+  tokens past capacity.
+- **BoundedPipeline queue capacity:** FIFO slot reservations mean
+  queued work can never exceed configured capacity under submit
+  floods/reentrancy; stats gain `waiting`.
+
+Native Rust/C/Go components in upstream `native/` are not vendored
+or integrated into Horus in this release (same as v0.28.0/v0.29.0);
+host hot paths keep the in-tree core where its semantics exceed the
+shared surface. Design unchanged, no fake data, 15-device lock,
+code protection, and rate limits intact. Proprietary, all rights
+reserved, not open source.
