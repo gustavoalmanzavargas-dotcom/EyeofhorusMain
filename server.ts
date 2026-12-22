@@ -155,7 +155,9 @@ import {
   clearBlocklistFeedTokens,
 } from './server/blocklistFeed';
 import { loadTlsConfig } from './server/tls';
-import { originAllowed, originGuard } from './server/proxy';
+import { originAllowed, originGuard, deploymentMode } from './server/proxy';
+import { novaMetrics, novaScheduler, registerHealthCheck } from './server/nova/engine';
+import { NOVA_ADAPTER_VERSION, NOVA_ENGINE_PIN } from './server/nova/adapter';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -1567,6 +1569,7 @@ function checkDeadLogSources(): { evaluated: any[]; alertsCreated: any[] } {
   return { evaluated, alertsCreated };
 }
 
+const dedupeIndex = new Map<string, any>();
 function createAlertFromEvent(event: any, ruleInfo: any): any {
   const level = Number(ruleInfo.level ?? event.level) || 0;
   const mitre = {
@@ -1580,9 +1583,24 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
     // discriminator so two records expiring in one sweep for the same
     // owner do not dedupe into a single alert.
     (event.dedupeDiscriminator ? `|${event.dedupeDiscriminator}` : '');
-  const existing = securityAlerts.find((a) => a.dedupeKey === dedupeKey &&
-    Date.now() - Date.parse(a.lastSeen || a.timestamp) < 5 * 60 * 1000 &&
-    !/closed|resolved/i.test(a.status || ''));
+  // Nova core (phase 26): dedupe index instead of an O(alerts) scan
+  // with Date.parse per alert on every alert creation. The index is
+  // validated on hit (same key, still open, still in window); a miss
+  // or stale entry falls back to the full scan once and re-indexes,
+  // so alerts created outside this function are still found.
+  let existing = dedupeIndex.get(dedupeKey);
+  if (existing && (existing.dedupeKey !== dedupeKey ||
+      Date.now() - Date.parse(existing.lastSeen || existing.timestamp) >= 5 * 60 * 1000 ||
+      /closed|resolved/i.test(existing.status || ''))) {
+    dedupeIndex.delete(dedupeKey);
+    existing = undefined;
+  }
+  if (!existing) {
+    existing = securityAlerts.find((a) => a.dedupeKey === dedupeKey &&
+      Date.now() - Date.parse(a.lastSeen || a.timestamp) < 5 * 60 * 1000 &&
+      !/closed|resolved/i.test(a.status || ''));
+    if (existing) dedupeIndex.set(dedupeKey, existing);
+  }
   if (existing) {
     existing.count = (existing.count || 1) + 1;
     existing.lastSeen = new Date().toISOString();
@@ -1628,6 +1646,7 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
     ...slaFields(level, createdAt, autoAck ? 'Acknowledged' : 'New'),
   };
   securityAlerts.unshift(alert);
+  dedupeIndex.set(dedupeKey, alert);
   // Auto-case from critical alerts (one open case per dedupe key).
   if (level >= 12 && !cases.some((c) => c.dedupeKey === dedupeKey && !/closed|resolved/i.test(c.status || ''))) {
     const c: any = {
@@ -1696,10 +1715,12 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
   const instanceId = opts.instanceId || 'default';
   const event = normalizeEvent(rawInput, { source: opts.source, instanceId, remoteIp: opts.remoteIp });
   ingestionCounters.total += 1;
-  ingestionCounters.bytes += Buffer.byteLength(JSON.stringify(rawInput || {}));
+  // Nova core: serialize once per event (was 2-3x on the hot path).
+  const rawBytes = Buffer.byteLength(JSON.stringify(rawInput || {}));
+  ingestionCounters.bytes += rawBytes;
   ingestionCounters.lastEventAt = new Date().toISOString();
   const src = ingestionCounters.bySource[opts.source] ||= { count: 0, bytes: 0, lastEventAt: null, parserErrors: 0 };
-  src.count += 1; src.bytes += Buffer.byteLength(JSON.stringify(rawInput || {})); src.lastEventAt = ingestionCounters.lastEventAt;
+  src.count += 1; src.bytes += rawBytes; src.lastEventAt = ingestionCounters.lastEventAt;
 
   applyDecoders(event, decoders.filter((d) => recordInstance(d) === instanceId));
   event.cdbMatches = cdbMatches(event, cdbLists.filter((c) => recordInstance(c) === instanceId));
@@ -1746,7 +1767,6 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
       if (ds !== dataset && ds !== String(opts.source).toLowerCase()) continue;
     }
     if (!eventMatchesFilter(f, event, getField)) continue;
-    const rawBytes = Buffer.byteLength(JSON.stringify(rawInput || {}));
     if (effStatus === 'Simulating') {
       f.simulatedCount = (f.simulatedCount || 0) + 1;
       f.simulatedBytes = (f.simulatedBytes || 0) + rawBytes;
@@ -1824,22 +1844,34 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
     if (!String(a.description).includes(hit.value))
       a.description = `${a.description} [IOC ${hit.type}: ${hit.value} via ${hit.source}]`;
   }
-  const allRules = [
-    ...rules.filter((r) => recordInstance(r) === instanceId)
-      .map((r) => ({ ...r, _kind: 'rule', ruleId: r.ruleId || r.id, rule: r.rule || r.description || r.name || '' })),
-    ...detectionRules.filter((r: any) => recordInstance(r) === instanceId &&
-      !/development/i.test(r.status || ''))
-      .map((r: any) => ({ ...r, _kind: 'detection', level: r.level ?? severityToLevel(r.severity),
-        ruleId: r.ruleId || r.id, rule: r.name, technique: r.mitre?.technique, tactic: r.mitre?.tactic })),
-  ];
-  for (const rule of allRules) {
+  // Nova core: iterate the stored rule records directly instead of
+  // allocating a spread copy of every rule for every event. The
+  // normalized view is built only for rules that actually match
+  // (below, where createAlertFromEvent consumes it).
+  const allRules: any[] = [];
+  for (const r of rules) if (recordInstance(r) === instanceId) allRules.push(r);
+  const plainRuleCount = allRules.length;
+  for (const r of detectionRules as any[])
+    if (recordInstance(r) === instanceId && !/development/i.test(r.status || ''))
+      allRules.push(r);
+  for (let ruleIdx = 0; ruleIdx < allRules.length; ruleIdx++) {
+    const storedRule = allRules[ruleIdx];
+    const kind = ruleIdx < plainRuleCount ? 'rule' : 'detection';
     let matched = false;
-    try { matched = ruleMatches(rule, event); } catch { matched = false; }
+    try { matched = ruleMatches(storedRule, event); } catch { matched = false; }
     // Detection rules may carry an HQL query instead of a condition.
-    if (!matched && rule._kind === 'detection' && rule.query && !rule.condition && !rule.matchField) {
-      try { matched = evaluateHqlQuery(rule.query, [event]).totalHits > 0; } catch { matched = false; }
+    if (!matched && kind === 'detection' && storedRule.query && !storedRule.condition && !storedRule.matchField) {
+      try { matched = evaluateHqlQuery(storedRule.query, [event]).totalHits > 0; } catch { matched = false; }
     }
     if (!matched) continue;
+    const rule = kind === 'detection'
+      ? { ...storedRule, _kind: kind,
+          level: storedRule.level ?? severityToLevel(storedRule.severity),
+          ruleId: storedRule.ruleId || storedRule.id, rule: storedRule.name,
+          technique: storedRule.mitre?.technique, tactic: storedRule.mitre?.tactic }
+      : { ...storedRule, _kind: kind,
+          ruleId: storedRule.ruleId || storedRule.id,
+          rule: storedRule.rule || storedRule.description || storedRule.name || '' };
     // Threshold/correlation: require N matching events in the window.
     const threshold = rule.threshold;
     if (threshold?.count > 1) {
@@ -2140,7 +2172,10 @@ function startSiemBackgroundJobs() {
     .catch((e) => console.warn('[Eyeofhorus] Syslog start failed:', e));
 
   const intervalMs = Number(process.env.DETECTION_INTERVAL_MS || 60000);
-  const timer = setInterval(() => {
+  // Nova core (phase 26): background jobs run on the coalescing Nova
+  // scheduler -- one timer, no overlapping runs, run/skip/error
+  // metrics in /api/metrics -- instead of a bare setInterval.
+  novaScheduler().register('siem-background', Math.max(5000, intervalMs), () => {
     let changed = false;
     for (const rule of detectionRules as any[]) {
       if (rule.enabled === false || /development/i.test(rule.status || '')) continue;
@@ -2169,8 +2204,7 @@ function startSiemBackgroundJobs() {
     runDueOracleSchedules()
       .catch((e) => console.warn('[Eyeofhorus] Oracle schedule run failed:', e?.message || e));
     if (changed || deadCheck.alertsCreated.length || excSweep.expired.length) saveState();
-  }, Math.max(5000, intervalMs));
-  timer.unref?.();
+  }, { initialDelayMs: Math.max(5000, intervalMs) });
 }
 
 async function startServer() {
@@ -5895,6 +5929,22 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
   // Backpressure / queue / pipeline metrics (phase 4D): real in-process
   // counters for ingest admission, pipeline latency, and the persist
   // write queue, plus store sizes and process memory.
+  // Nova observability (phase 26): real health checks, measured at
+  // read time -- queue saturation and scheduler errors, not a
+  // hardcoded ok.
+  registerHealthCheck('ingest-queue', () => {
+    const q = ingestQueueMetrics();
+    const saturated = q.queueDepth >= q.limits.maxQueue && q.limits.maxQueue > 0;
+    return { ok: !saturated,
+      detail: `inFlight=${q.inFlight}/${q.limits.maxConcurrent} queued=${q.queueDepth}/${q.limits.maxQueue} rejectedFull=${q.rejectedQueueFull}` };
+  });
+  registerHealthCheck('nova-scheduler', () => {
+    const jobs = novaScheduler().metrics().jobs;
+    const errored = jobs.filter((j: any) => j.lastError);
+    return { ok: errored.length === 0,
+      detail: jobs.length ? jobs.map((j: any) => `${j.name}: runs=${j.runs} errors=${j.errors}`).join('; ')
+        : 'no jobs registered yet' };
+  });
   app.get('/api/metrics', (req: any, res) => {
     const mem = process.memoryUsage();
     res.json({
@@ -5925,6 +5975,10 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
         rssMb: Math.round(mem.rss / 1048576 * 10) / 10,
         heapUsedMb: Math.round(mem.heapUsed / 1048576 * 10) / 10,
       },
+      // Nova engine core (phase 26): bounded queues, TTL/LRU caches,
+      // coalescing scheduler, white-noise policy -- all measured.
+      nova: { adapterVersion: NOVA_ADAPTER_VERSION, enginePin: NOVA_ENGINE_PIN, ...novaMetrics() },
+      deployment: deploymentMode(),
     });
   });
 

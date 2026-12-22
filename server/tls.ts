@@ -9,6 +9,7 @@
 // unreadable/mismatched pair, fails closed at startup -- never a
 // silent downgrade to HTTP.
 import fs from 'fs';
+import { deploymentMode } from './proxy';
 import crypto from 'crypto';
 import tls from 'tls';
 
@@ -91,6 +92,14 @@ export function loadTlsConfig(): TlsConfig | null {
 export function agentTlsPin(): {
   pinSha256: string; fingerprint256: string; certPem: string;
 } | null {
+  // Public-hostname deployments (phase 26): behind a Cloudflare
+  // Tunnel / reverse proxy with PUBLIC_BASE_URL=https://<public>,
+  // agents reach the CA-issued public certificate, not this local
+  // self-signed one -- embedding the local pin would make every
+  // public enrollment fail pin verification. Suppress the pin so
+  // agents use normal CA verification (EYEOFHORUS_AGENT_PIN=always
+  // overrides for a proxy that passes the console cert through).
+  if (deploymentMode().agentTls === 'public-ca') return null;
   let config: TlsConfig | null = null;
   try { config = loadTlsConfig(); } catch { return null; }
   if (!config || !config.selfSigned) return null;

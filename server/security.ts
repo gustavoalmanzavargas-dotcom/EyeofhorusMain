@@ -6,6 +6,7 @@
 import crypto from 'crypto';
 import dns from 'dns/promises';
 import net from 'net';
+import { novaCache } from './nova/engine';
 
 export const MAX_BATCH = 500;
 
@@ -141,9 +142,28 @@ export function regexSafetyError(pattern: unknown): string | null {
   try { new RegExp(p); } catch (e: any) { return `invalid regex: ${e.message}`; }
   return null;
 }
+// Nova core (phase 26): compiled-regex cache. Rule matching used to
+// re-run the safety scan + RegExp construction for every rule on
+// every event. Patterns are cached by pattern+flags in a bounded
+// Nova TTL/LRU cache (10 min TTL); stateful flags (g/y, which carry
+// lastIndex) are never cached. Safety verdicts are cached too --
+// a refused pattern stays refused until TTL expiry.
+const regexCache = novaCache<{ re: RegExp | null }>({
+  name: 'compiled-regex', maxEntries: 512, defaultTtlMs: 10 * 60 * 1000,
+});
 export function safeRegExp(pattern: unknown, flags = 'i'): RegExp | null {
-  if (regexSafetyError(pattern)) return null;
-  try { return new RegExp(String(pattern), flags); } catch { return null; }
+  const cacheable = !/[gy]/.test(flags);
+  const key = `${flags}\n${String(pattern)}`;
+  if (cacheable) {
+    const hit = regexCache.get(key);
+    if (hit) return hit.re;
+  }
+  let re: RegExp | null = null;
+  if (!regexSafetyError(pattern)) {
+    try { re = new RegExp(String(pattern), flags); } catch { re = null; }
+  }
+  if (cacheable) regexCache.set(key, { re }, { tags: ['regex'] });
+  return re;
 }
 
 // --- SSRF-safe outbound fetch ------------------------------------------------

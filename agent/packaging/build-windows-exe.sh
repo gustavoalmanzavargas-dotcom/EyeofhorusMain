@@ -14,7 +14,7 @@ command -v makensis >/dev/null 2>&1 || {
   echo "makensis not found. Install NSIS first (e.g. sudo apt install nsis)." >&2
   exit 1
 }
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.26.0)"
+VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.27.0)"
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 STAGE="$(mktemp -d "$OUT/.stage.XXXXXX")"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/yara"
