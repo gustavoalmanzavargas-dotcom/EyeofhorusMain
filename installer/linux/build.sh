@@ -11,7 +11,7 @@
 #                     (official PostgreSQL binaries repackaged; .sha256 on Maven)
 #
 # Usage: installer/linux/build.sh [output-dir]
-# Env:   VERSION (default 0.26.0), BUILD_CACHE (download cache dir)
+# Env:   VERSION (default 0.27.0), BUILD_CACHE (download cache dir)
 set -euo pipefail
 umask 022
 
@@ -29,7 +29,7 @@ normalize_modes() { # dir
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VERSION="${VERSION:-0.26.0}"
+VERSION="${VERSION:-0.27.0}"
 OUT_DIR="${1:-$REPO_ROOT/dist-installer}"
 CACHE="${BUILD_CACHE:-$SCRIPT_DIR/.cache}"
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/eyeofhorus-linux-build.XXXXXX")"

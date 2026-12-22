@@ -31,6 +31,10 @@ import {
   EICAR_SHA256, EICAR_MD5, type FileFeatures,
 } from './features';
 import { resolveDeliveryConfig } from '../deliveryConfig';
+import {
+  novaCache, buildWhiteNoiseProfiles, whiteNoiseDecision,
+  whiteNoiseThresholds, whiteNoiseEnabled, type WhiteNoiseProfile,
+} from '../nova/engine';
 
 export interface NeuralContext {
   getAlerts(): any[];
@@ -147,7 +151,7 @@ interface NeuralState {
   driftWindow: { malware: Array<{ id: string; x: number[]; p: number; at: string }>;
                  triage: Array<{ id: string; x: number[]; p: number; at: string }> };
   lastDriftLogAt: Record<string, string>;
-  counters: { scored: number; suppressed: number; autoTriaged: number; escalated: number; autoRemediated: number };
+  counters: { scored: number; suppressed: number; autoTriaged: number; escalated: number; autoRemediated: number; whiteNoiseSuppressed: number };
 }
 const freshState = (): NeuralState => ({
   models: {}, history: [], samples: [], actions: [], escalations: [],
@@ -155,7 +159,7 @@ const freshState = (): NeuralState => ({
   snapshots: { malware: [], triage: [] },
   challengers: { malware: [], triage: [] }, driftHistory: [], versionSeq: {},
   driftWindow: { malware: [], triage: [] }, lastDriftLogAt: {},
-  counters: { scored: 0, suppressed: 0, autoTriaged: 0, escalated: 0, autoRemediated: 0 },
+  counters: { scored: 0, suppressed: 0, autoTriaged: 0, escalated: 0, autoRemediated: 0, whiteNoiseSuppressed: 0 },
 });
 let state: NeuralState = freshState();
 export const getNeuralState = () => state;
@@ -1184,14 +1188,75 @@ export function scoreFile(buf: Buffer, filename = ''): FileVerdict {
 /** Called by server.ts for every newly created alert. Applies the severity
  *  model: 1-6 auto-handled with audit, 7+ escalated with full context.
  *  Returns the decision so the caller can gate outbound dispatch/cases. */
+// --- Learned white-noise suppression (Nova core, phase 26) ------------------
+// Profiles learned only from real analyst dispositions on stored
+// alerts; cached in Nova TTL/LRU (30 s) and invalidated immediately
+// when analyst feedback lands. Policy + guardrails live in
+// server/nova/engine.ts; severity 7+ is never suppressed.
+const whiteNoiseCache = novaCache<WhiteNoiseProfile[]>({
+  name: 'white-noise-profiles', maxEntries: 4, defaultTtlMs: 30000,
+});
+export function whiteNoiseProfiles(): WhiteNoiseProfile[] {
+  return whiteNoiseCache.getOrCompute('profiles',
+    () => buildWhiteNoiseProfiles(ctx?.getAlerts() || [], parseDispositionLabel),
+    { tags: ['white-noise'] });
+}
+export function invalidateWhiteNoiseProfiles(): void {
+  whiteNoiseCache.invalidateTag('white-noise');
+}
+export function whiteNoiseStatus() {
+  const profiles = whiteNoiseProfiles();
+  const eligible = profiles.filter((p) => p.eligible);
+  return {
+    enabled: whiteNoiseEnabled(),
+    thresholds: whiteNoiseThresholds(),
+    policy: 'Downgrades auto-handle to suppress (auditable, alert retained) only at neural severity 1-6, ' +
+      'with enough real analyst dispositions, FP rate + Wilson lower bound above threshold, and zero true positives. ' +
+      'Severity 7+ always escalates to Gustavo. Synthetic seed data never feeds profiles; AI-suppressed alerts never teach the policy.',
+    learnedFrom: 'real analyst dispositions on stored alerts only (neuralFeedback.disposition / disposition)',
+    profilesTotal: profiles.length,
+    profilesEligible: eligible.length,
+    suppressedByPolicy: state.counters.whiteNoiseSuppressed || 0,
+    profiles: profiles.slice(0, 100),
+  };
+}
+
 export function triageAlert(alert: any, event?: any): TriageDecision & { autoRemediated?: string } {
   const decision = scoreEvent({ ...alert, count: alert.count || 1 });
   const at = nowIso();
+  // Learned white-noise policy: may only downgrade auto-handle ->
+  // suppress at severity 1-6 (see nova/engine.ts guardrails).
+  let whiteNoise: ReturnType<typeof whiteNoiseDecision> | null = null;
+  if (decision.action === 'auto-handle' || decision.action === 'suppress') {
+    whiteNoise = whiteNoiseDecision(alert, whiteNoiseProfiles(), decision.severity);
+    if (whiteNoise.suppress && whiteNoise.profile) {
+      if (decision.action === 'auto-handle') {
+        decision.action = 'suppress';
+        state.counters.whiteNoiseSuppressed = (state.counters.whiteNoiseSuppressed || 0) + 1;
+      }
+      // When the model already suppressed, the profile is recorded
+      // as corroborating evidence (counter above only counts
+      // policy-caused downgrades, honestly).
+      decision.reasons = [...decision.reasons, whiteNoise.reason];
+      decision.guardrails = [...decision.guardrails,
+        'learned white-noise suppression (analyst-disposition profile; auditable; alert retained)'];
+    }
+  }
   alert.neural = {
     severity: decision.severity, action: decision.action,
     pEscalate: decision.pEscalate, modelVersion: decision.modelVersion,
     reasons: decision.reasons, guardrails: decision.guardrails,
     topFeatures: decision.topFeatures, scoredAt: at,
+    ...(whiteNoise?.suppress && whiteNoise.profile ? {
+      whiteNoise: {
+        scope: whiteNoise.profile.scope, ruleId: whiteNoise.profile.ruleId,
+        rule: whiteNoise.profile.rule, host: whiteNoise.profile.host,
+        falsePositives: whiteNoise.profile.falsePositives,
+        truePositives: whiteNoise.profile.truePositives,
+        total: whiteNoise.profile.total, fpRate: whiteNoise.profile.fpRate,
+        wilsonLower: whiteNoise.profile.wilsonLower, reason: whiteNoise.reason,
+      },
+    } : {}),
   };
   let autoRemediated: string | undefined;
   if (decision.action === 'suppress') {
@@ -1288,6 +1353,9 @@ const ANALYST_SOURCES = ['analyst-feedback', 'analyst-disposition', 'case-dispos
 export function addFeedback(kind: 'malware' | 'triage', x: number[], y: 0 | 1,
   source: string, ref = '', note = '',
   opts: { deferRetrain?: boolean; silent?: boolean; by?: string } = {}) {
+  // New analyst ground truth: learned white-noise profiles rebuild
+  // on next triage instead of waiting out the cache TTL.
+  invalidateWhiteNoiseProfiles();
   const expected = kind === 'malware' ? FILE_FEATURES.length : EVENT_FEATURES.length;
   if (!Array.isArray(x) || x.length !== expected || x.some((v) => !Number.isFinite(v)))
     throw new Error(`feature vector for ${kind} must be ${expected} finite numbers`);
@@ -1492,6 +1560,10 @@ export function neuralStatus() {
       autoRetrainAfter: retrainAfter(),
     },
     counters: state.counters,
+    whiteNoise: (() => { const w = whiteNoiseStatus();
+      return { enabled: w.enabled, thresholds: w.thresholds,
+        profilesTotal: w.profilesTotal, profilesEligible: w.profilesEligible,
+        suppressedByPolicy: w.suppressedByPolicy }; })(),
     versions: modelVersions(),
     gate: { criteria: 'challenger must not regress F1/FPR/recall/Brier beyond NEURAL_GATE_* tolerances vs champion on same held-out rows (real-only when >=20 both classes)',
       rejectedChallengers: { malware: state.challengers.malware.map((c) => c.card.version),

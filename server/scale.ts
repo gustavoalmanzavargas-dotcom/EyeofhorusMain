@@ -12,6 +12,7 @@
 // SHA-256 manifest line, so pruning never silently destroys evidence.
 // If the archive write fails, the caller must not prune.
 import crypto from 'crypto';
+import { novaQueue, acquireSlot, releaseSlot, slotMetrics } from './nova/engine';
 import fs from 'fs';
 import path from 'path';
 
@@ -28,71 +29,41 @@ export const ingestLimits = {
   queueTimeoutMs: Math.max(100, intEnv('INGEST_QUEUE_TIMEOUT_MS', 10000)),
 };
 
-interface Waiter { resolve: (ok: boolean) => void; timer: any; enqueuedAt: number }
-let inFlight = 0;
-const waiters: Waiter[] = [];
-const bp = {
-  admitted: 0, queued: 0, rejectedFull: 0, rejectedTimeout: 0,
-  maxInFlight: 0, maxQueueDepth: 0, totalQueueWaitMs: 0, queueWaits: 0,
-};
+// Nova core (phase 26): ingest admission runs on the shared Nova
+// bounded queue (priority lanes, bounded waiting room, timeout,
+// measured backpressure). The exported API and metrics shape are
+// unchanged for existing callers/tests.
+const ingestQueue = novaQueue({
+  name: 'ingest',
+  concurrency: ingestLimits.maxConcurrent,
+  maxQueue: ingestLimits.maxQueue,
+  queueTimeoutMs: ingestLimits.queueTimeoutMs,
+});
 
 /** Acquire an ingest slot. Resolves false when the queue is full/timed out. */
 export function acquireIngestSlot(): Promise<boolean> {
-  if (inFlight < ingestLimits.maxConcurrent) {
-    inFlight++;
-    bp.admitted++;
-    bp.maxInFlight = Math.max(bp.maxInFlight, inFlight);
-    return Promise.resolve(true);
-  }
-  if (waiters.length >= ingestLimits.maxQueue) {
-    bp.rejectedFull++;
-    return Promise.resolve(false);
-  }
-  bp.queued++;
-  bp.maxQueueDepth = Math.max(bp.maxQueueDepth, waiters.length + 1);
-  return new Promise<boolean>((resolve) => {
-    const waiter: Waiter = {
-      enqueuedAt: Date.now(),
-      resolve,
-      timer: setTimeout(() => {
-        const i = waiters.indexOf(waiter);
-        if (i >= 0) waiters.splice(i, 1);
-        bp.rejectedTimeout++;
-        resolve(false);
-      }, ingestLimits.queueTimeoutMs),
-    };
-    // No unref: a queued waiter must be rejected on timeout even if
-    // nothing else keeps the event loop alive.
-    waiters.push(waiter);
-  });
+  return acquireSlot(ingestQueue);
 }
 
 export function releaseIngestSlot(): void {
-  const next = waiters.shift();
-  if (next) {
-    clearTimeout(next.timer);
-    bp.admitted++;
-    bp.queueWaits++;
-    bp.totalQueueWaitMs += Date.now() - next.enqueuedAt;
-    // Slot transfers directly; inFlight stays constant.
-    next.resolve(true);
-    return;
-  }
-  inFlight = Math.max(0, inFlight - 1);
+  releaseSlot(ingestQueue);
 }
 
 export function ingestQueueMetrics() {
+  const m = ingestQueue.metrics();
+  const slots = slotMetrics(ingestQueue);
   return {
     limits: { ...ingestLimits },
-    inFlight,
-    queueDepth: waiters.length,
-    admitted: bp.admitted,
-    queuedTotal: bp.queued,
-    rejectedQueueFull: bp.rejectedFull,
-    rejectedQueueTimeout: bp.rejectedTimeout,
-    maxInFlight: bp.maxInFlight,
-    maxQueueDepth: bp.maxQueueDepth,
-    avgQueueWaitMs: bp.queueWaits ? Math.round((bp.totalQueueWaitMs / bp.queueWaits) * 10) / 10 : 0,
+    inFlight: slots.held,
+    queueDepth: slots.waiting,
+    admitted: m.admitted,
+    queuedTotal: m.queuedTotal,
+    rejectedQueueFull: m.rejectedQueueFull,
+    rejectedQueueTimeout: m.rejectedQueueTimeout,
+    maxInFlight: m.maxInFlight,
+    maxQueueDepth: m.maxQueueDepth,
+    avgQueueWaitMs: m.avgQueueWaitMs,
+    engine: 'nova-bounded-queue',
   };
 }
 

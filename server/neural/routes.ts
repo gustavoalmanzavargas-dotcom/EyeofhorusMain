@@ -11,10 +11,21 @@ import {
   getNeuralState, logAction, harvestRealSamples, datasetSummary, driftReport,
   rollbackModel, modelVersions, evaluationProbes, driftCheck,
   severityCalibration, parseDispositionLabel, listFeedback,
-  resolveFeedbackConflict, retractFeedback, type NeuralContext,
+  resolveFeedbackConflict, retractFeedback, whiteNoiseStatus, type NeuralContext,
 } from './engine';
 import { extractFileFeatures, extractEventFeatures } from './features';
 import { CHECK_BY_ID } from '../complianceCatalog';
+import { novaQueue, yieldEvery, NovaQueueFullError, NovaQueueTimeoutError } from '../nova/engine';
+
+// Nova core (phase 26): triage batches run on a bounded queue with
+// backpressure instead of an unbounded sequential loop that stalls
+// the event loop (and every other request) behind 500 items.
+const triageQueue = novaQueue({
+  name: 'neural-triage',
+  concurrency: Math.max(1, Number(process.env.NOVA_TRIAGE_CONCURRENCY) || 4),
+  maxQueue: Math.max(16, Number(process.env.NOVA_TRIAGE_MAX_QUEUE) || 1024),
+  queueTimeoutMs: Math.max(1000, Number(process.env.NOVA_TRIAGE_QUEUE_TIMEOUT_MS) || 60000),
+});
 
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
@@ -43,6 +54,10 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   };
 
   app.get('/api/neural/status', (_req: any, res: any) => res.json(neuralStatus()));
+
+  // Learned white-noise policy (Nova core): profiles from real
+  // analyst dispositions, thresholds, eligibility + blocked reasons.
+  app.get('/api/neural/white-noise', (_req: any, res: any) => res.json(whiteNoiseStatus()));
 
   app.get('/api/neural/models', (_req: any, res: any) => {
     const s = neuralStatus();
@@ -177,10 +192,12 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
     res.json(verdict);
   });
 
-  app.post('/api/neural/score/batch', (req: any, res: any) => {
+  app.post('/api/neural/score/batch', async (req: any, res: any) => {
     const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : null;
     if (!items) return res.status(400).json({ error: 'items[] is required (max 500)' });
-    const results = items.map((item: any) => scoreEvent(item));
+    const results: any[] = [];
+    let n = 0;
+    for (const item of items) { results.push(scoreEvent(item)); n = await yieldEvery(n, 64); }
     ctx.scheduleNeuralSave?.();
     res.json({ results });
   });
@@ -229,8 +246,19 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   app.post('/api/neural/triage/batch', async (req: any, res: any) => {
     const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : null;
     if (!items) return res.status(400).json({ error: 'items[] is required (max 500)' });
-    const results = [];
-    for (const item of items) results.push(await triageOne(req, item));
+    // Bounded-queue pipeline (Nova core): bounded concurrency,
+    // backpressure with honest 429, results in request order.
+    let results: any[];
+    try {
+      results = await Promise.all(items.map((item: any) =>
+        triageQueue.submit(() => triageOne(req, item))));
+    } catch (e: any) {
+      if (e instanceof NovaQueueFullError || e instanceof NovaQueueTimeoutError) {
+        res.setHeader('Retry-After', '2');
+        return res.status(429).json({ error: e.message, queue: triageQueue.metrics() });
+      }
+      throw e;
+    }
     const summary = {
       total: results.length,
       suppressed: results.filter((r) => r.action === 'suppress').length,

@@ -41,6 +41,7 @@ import {
   type DeliveryAttempt,
 } from '../alertDeliveries';
 import { resolveDeliveryConfig } from '../deliveryConfig';
+import { novaBreaker, NovaCircuitOpenError } from '../nova/engine';
 
 export interface DeliveryResult {
   channel: string; ok: boolean; configured: boolean;
@@ -125,6 +126,30 @@ export function urlSecrets(url: string): string[] {
 }
 
 async function postJson(channel: string, url: string, body: any, headers: any = {},
+  opts: { retryable?: boolean; redact?: string[] } = {}): Promise<DeliveryResult> {
+  // Nova core resilience (phase 26): per channel+origin circuit
+  // breaker. A destination that keeps failing fails fast (honest
+  // error, recorded as a failed delivery/dead letter upstream)
+  // instead of burning retry budget on every alert during an outage.
+  // Keyed by origin only -- webhook URLs carry secrets in the path.
+  let origin = 'unparseable';
+  try { origin = new URL(url).origin; } catch { /* handled below */ }
+  const breaker = novaBreaker(`delivery:${channel}:${origin}`, {
+    failureThreshold: Math.max(1, Number(process.env.NOVA_BREAKER_FAILURES) || 10),
+    cooldownMs: Math.max(1000, Number(process.env.NOVA_BREAKER_COOLDOWN_MS) || 30000),
+  });
+  try {
+    return await breaker.run(
+      () => postJsonInner(channel, url, body, headers, opts),
+      (r) => !r.ok && r.configured);
+  } catch (e: any) {
+    if (e instanceof NovaCircuitOpenError)
+      return { channel, ok: false, configured: true, error: e.message, attempts: 0, attemptHistory: [] };
+    throw e;
+  }
+}
+
+async function postJsonInner(channel: string, url: string, body: any, headers: any = {},
   opts: { retryable?: boolean; redact?: string[] } = {}): Promise<DeliveryResult> {
   const clean = (v: string | undefined) =>
     v === undefined ? undefined : redactSecrets(v, opts.redact || []);

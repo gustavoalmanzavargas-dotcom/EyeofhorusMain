@@ -75,12 +75,99 @@ function firstHeader(req: any, name: string): string {
   return String(text || '').split(',')[0].trim();
 }
 
+
+/** Is this socket peer inside the trusted-proxy set? Only meaningful
+ *  for list-form TRUST_PROXY / CLOUDFLARE_TUNNEL (loopback): a direct
+ *  LAN client must not be able to present forwarded headers just
+ *  because tunnel mode is on (phase 26 hardening -- previously the
+ *  host helper trusted X-Forwarded-Host from ANY peer once trusted
+ *  mode was enabled, while Express only governed ip/protocol).
+ *  Hop-count form (TRUST_PROXY=1) cannot identify the proxy by
+ *  address; it keeps Express semantics and the operator must ensure
+ *  only the proxy can reach the console port (documented). */
+export function peerIsTrustedProxy(req: any): boolean {
+  const cfg = proxyConfig();
+  if (!cfg.trusted) return false;
+  if (!Array.isArray(cfg.trustProxy)) return true; // hop-count form
+  const peer = String(req?.socket?.remoteAddress || req?.connection?.remoteAddress || '')
+    .replace(/^::ffff:/i, '');
+  if (!peer) return false;
+  return cfg.trustProxy.some((entry) => ipMatchesTrustEntry(peer, entry));
+}
+
+function ipToInt(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const part of parts) {
+    const v = Number(part);
+    if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+    n = n * 256 + v;
+  }
+  return n >>> 0;
+}
+function ipMatchesTrustEntry(peer: string, entryRaw: string): boolean {
+  const entry = entryRaw.trim().toLowerCase();
+  const isV6 = peer.includes(':');
+  if (entry === 'loopback')
+    return peer === '::1' || peer.startsWith('127.');
+  if (entry === 'linklocal')
+    return peer.startsWith('169.254.') || /^fe[89ab]/i.test(peer);
+  if (entry === 'uniquelocal')
+    return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(peer) || /^f[cd]/i.test(peer);
+  if (entry.includes('/')) {
+    const [base, bitsRaw] = entry.split('/');
+    const bits = Number(bitsRaw);
+    if (isV6 || base.includes(':')) return false; // v6 CIDR: exact/named only
+    const peerInt = ipToInt(peer); const baseInt = ipToInt(base);
+    if (peerInt === null || baseInt === null || !(bits >= 0 && bits <= 32)) return false;
+    if (bits === 0) return true;
+    const mask = (0xffffffff << (32 - bits)) >>> 0;
+    return (peerInt & mask) === (baseInt & mask);
+  }
+  return peer.toLowerCase() === entry;
+}
+
+export interface DeploymentMode {
+  mode: 'direct' | 'cloudflare-tunnel' | 'reverse-proxy';
+  publicBaseUrl: string;
+  /** How agents verify the console TLS certificate:
+   *  pin-self-signed = direct self-signed console, pin embedded;
+   *  public-ca = TLS terminated by tunnel/proxy with a CA cert,
+   *  agents use normal CA verification and NO pin is embedded
+   *  (embedding the local self-signed pin would break enrollment
+   *  through the public hostname); plain-http = no TLS. */
+  agentTls: 'pin-self-signed' | 'public-ca' | 'plain-http';
+  detail: string;
+}
+export function deploymentMode(): DeploymentMode {
+  const cfg = proxyConfig();
+  const configured = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  const mode = cfg.cloudflareTunnel ? 'cloudflare-tunnel'
+    : cfg.trusted ? 'reverse-proxy' : 'direct';
+  const pinOverride = (process.env.EYEOFHORUS_AGENT_PIN || '').trim().toLowerCase();
+  const publicHttps = /^https:\/\//i.test(configured);
+  const agentTls = pinOverride === 'always' ? 'pin-self-signed'
+    : pinOverride === 'never' ? 'public-ca'
+    : (mode !== 'direct' && publicHttps) ? 'public-ca'
+    : 'pin-self-signed';
+  return {
+    mode, publicBaseUrl: configured, agentTls,
+    detail: mode === 'direct'
+      ? 'Direct console access (LAN/VPN); agents pin the self-signed console certificate.'
+      : `${mode === 'cloudflare-tunnel' ? 'Cloudflare Tunnel' : 'Reverse proxy'} deployment; ` +
+        (agentTls === 'public-ca'
+          ? 'public TLS is CA-verified, agent pin is not embedded.'
+          : 'agent pin embedded (set PUBLIC_BASE_URL to the public https origin for CA verification).'),
+  };
+}
+
 /**
  * The host the browser actually used: X-Forwarded-Host when a
  * trusted proxy presented a valid one, otherwise the raw Host.
  */
 export function effectiveHost(req: any): string {
-  if (proxyConfig().trusted) {
+  if (proxyConfig().trusted && peerIsTrustedProxy(req)) {
     const forwarded = firstHeader(req, 'x-forwarded-host');
     if (forwarded && isValidHost(forwarded)) return forwarded;
   }
