@@ -35,8 +35,8 @@ The current builds are for authorized development and testing. Production, comme
 > per-feature truth table — nothing there is labeled production
 > unless it is verified working.
 
-- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (PostgreSQL/MySQL/SQLite/SQL Server live-tested), one-click Linux/Windows/macOS installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, EN/ES console (navigation, titles, table headers, and static body copy of every view; `npm run i18n-check` guards coverage), keyboard/screen-reader accessibility basics (skip link, labelled controls, dialog semantics, focus-visible, reduced motion). Operations runbooks: [`docs/runbooks/`](docs/runbooks/README.md) (OVH/NovaCloud deployment, client onboarding, suite delivery, severity escalation).
-- **Threat-feed map & dashboard**: Dashboard counts from stored alerts; global map of abuse.ch Feodo/URLhaus + SANS DShield IOCs (observed indicators only — no perimeter enforcement is claimed).
+- **Self-hosted console**: Local operator accounts (argon2 + JWT), PostgreSQL-first storage (PostgreSQL/MySQL/SQLite/SQL Server live-tested), one-click Linux/Windows/macOS installers with bundled PostgreSQL, fully styled offline (Tailwind bundled, no CDN), dark/light/auto themes, username-or-email sign-in, installable PWA (logo favicon/maskable icons, offline shell, never caches `/api`), mobile-responsive console (off-canvas nav on phones), EN/ES console (navigation, titles, table headers, and static body copy of every view; `npm run i18n-check` guards coverage), keyboard/screen-reader accessibility basics (skip link, labelled controls, dialog semantics, focus-visible, reduced motion). Operations runbooks: [`docs/runbooks/`](docs/runbooks/README.md) (OVH/NovaCloud deployment, client onboarding, suite delivery, severity escalation).
+- **Threat-feed map & dashboard**: Dashboard counts from stored alerts; global map of **real IOCs only** from verified keyless feeds (abuse.ch Feodo, SANS DShield, Emerging Threats, blocklist.de, OpenPhish, Spamhaus DROP, ipsum, Tor exit list, CISA KEV + FIRST EPSS context; URLhaus/ThreatFox/MalwareBazaar with an abuse.ch Auth-Key). No simulated attacks, no invented coordinates/countries — country-only IOCs are listed, never plotted; source + timestamp + freshness are labelled on the map, with honest empty/stale states. See [docs/THREAT-MAP.md](docs/THREAT-MAP.md).
 - **Signed firewall blocklist feed**: Per-instance, admin-issued feed tokens let a pfSense/OPNsense URL-table alias or a Linux cron job auto-poll the current IOC + instance-blacklist entries (pfSense/OPNsense/iptables/nftables/plain/JSON) with ETag conditional GET and an Ed25519 signature header verifiable offline (`scripts/verify-blocklist-feed.mjs`); whitelist and non-public ranges — including CIDRs that merely overlap them — are always excluded, fetches are rate-limited and audit-logged. Still export-only: the polling firewall/host applies the file. See [`docs/BLOCKLIST_FEED.md`](docs/BLOCKLIST_FEED.md).
 - **SIEM + SOC**: REST/syslog ingestion with normalization, CDB lists, suppression/exception enforcement, rule engine and scheduled detection evaluation, correlation, alert acknowledge/notes, cases, and webhook/email/Slack/Teams/PagerDuty/Jira alerting when configured.
 - **Horus Search (HQL)**: Query parser and Discover explorer over the HSC dataset populated by ingestion, with saved queries.
@@ -60,10 +60,10 @@ The current builds are for authorized development and testing. Production, comme
 
 ## 📦 Getting Started
 
-### One-click installers (v0.25.0)
+### One-click installers (v0.26.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.25.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.25.0).
+[v0.26.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.26.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -85,7 +85,7 @@ publicly before setup is done.
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.25.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.26.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt and finish the wizard,
 then create the first admin in the web UI (above); program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -124,12 +124,12 @@ wget variant (bare Debian/Ubuntu):
 apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 ```
 
-Or manually download `eyeofhorus-0.25.0-linux-x64.tar.gz`, extract it,
+Or manually download `eyeofhorus-0.26.0-linux-x64.tar.gz`, extract it,
 and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.25.0-linux-x64.tar.gz
-cd eyeofhorus-0.25.0-linux-x64
+tar -xzf eyeofhorus-0.26.0-linux-x64.tar.gz
+cd eyeofhorus-0.26.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -156,7 +156,7 @@ installer upgrades in place and keeps existing data and secrets. See
 
 **macOS** (Apple Silicon `arm64`; Intel `x64` bundle builds on an Intel
 Mac — upstream argon2 has no darwin-x64 prebuild) — download
-`eyeofhorus-0.25.0-macos-arm64.tar.gz`, extract it, and run
+`eyeofhorus-0.26.0-macos-arm64.tar.gz`, extract it, and run
 `sudo ./install.sh` for a system install with launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`), or
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
@@ -172,10 +172,10 @@ A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 > test run on a real Mac, and they are unsigned/un-notarized until an Apple
 > Developer ID is available — Gatekeeper will warn on first open.
 
-Agent packages (`eyeofhorus-agent-0.25.0-linux-x64.tar.gz`,
-`eyeofhorus-agent_0.25.0_amd64.deb`,
-`eyeofhorus-agent-0.25.0-windows-x64-setup.exe`,
-`eyeofhorus-agent-0.25.0-macos-arm64.tar.gz` / `-macos-x64`) are
+Agent packages (`eyeofhorus-agent-0.26.0-linux-x64.tar.gz`,
+`eyeofhorus-agent_0.26.0_amd64.deb`,
+`eyeofhorus-agent-0.26.0-windows-x64-setup.exe`,
+`eyeofhorus-agent-0.26.0-macos-arm64.tar.gz` / `-macos-x64`) are
 self-contained with a bundled Node.js runtime; normally you deploy agents
 from the console's Deploy Agent flow, which binds each agent to its
 instance and license. See [`docs/AGENT.md`](docs/AGENT.md).
@@ -381,6 +381,17 @@ requests, plus CSP/`X-Frame-Options: DENY`/`nosniff` and friends on every
 response. If the console is served from a different origin than the API,
 allowlist it with `CORS_ORIGINS=https://console.example.com`.
 
+**Cloudflare Tunnel** is supported directly: run `cloudflared` beside
+the console, point the public hostname at `https://localhost:3000`
+(`noTLSVerify` for the self-signed origin), and set
+`CLOUDFLARE_TUNNEL=true` + `PUBLIC_BASE_URL=https://<hostname>`.
+Forwarded host/proto/IP are then trusted from loopback only, sign-in
+works on the public hostname with no CORS allowlist entry, HSTS is
+sent, and generated links use the public hostname. Finish first-run
+setup before exposing the tunnel. Full guide, including what does
+not go through the tunnel (syslog UDP, agents):
+[`docs/CLOUDFLARE.md`](docs/CLOUDFLARE.md).
+
 #### Backup and restore
 
 PostgreSQL (scripts wrap `pg_dump`/`pg_restore`, custom format):
@@ -464,6 +475,8 @@ Scale/load numbers, the load harness, scheduled reporting
 | `AGENT_ENROLLMENT_KEY` | no | Shared agent enrollment key |
 | `CORS_ORIGINS` | no | Cross-origin browser allowlist |
 | `TRUST_PROXY` | behind a proxy | Trust `X-Forwarded-*` from your proxy (see above) |
+| `CLOUDFLARE_TUNNEL`, `PUBLIC_BASE_URL` | behind a tunnel | Cloudflare Tunnel mode + public hostname for generated links (see `docs/CLOUDFLARE.md`) |
+| `SYSLOG_FALLBACK_PORT` | no | Fallback when syslog 514 is refused EACCES (default 5514; 0 disables) |
 | `BODY_LIMIT`, `RATE_LIMIT_*`, `REQUEST_LOG`, `CONTENT_SECURITY_POLICY`, `SHUTDOWN_TIMEOUT_MS` | no | Hardening knobs (see `.env.example`) |
 | `GEMINI_API_KEY` | no | Server-only AI triaging key |
 | `WEBHOOK_URL`, `LDAPS_BIND_PASSWORD`, `SAML_IDP_CERTIFICATE`, `JIRA_API_TOKEN`, `JIRA_SITE_URL`, `JIRA_USER_EMAIL`, `JIRA_PROJECT_KEY`, `JIRA_ISSUE_TYPE`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `PAGERDUTY_KEY`, `PAGERDUTY_EVENTS_URL` | no | Initial integration secrets/config (secrets masked in API; `PAGERDUTY_EVENTS_URL` overrides the Events API v2 endpoint, e.g. EU region) |

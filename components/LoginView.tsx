@@ -35,6 +35,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
   const [setupMinLength, setSetupMinLength] = useState(12);
   const [confirmPassword, setConfirmPassword] = useState('');
+  // MFA second step: shown when the server answers mfaRequired.
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
 
   useEffect(() => {
     fetchSetupStatus().then((st) => {
@@ -85,7 +88,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       return;
     }
     if (!isInvite && !operatorEmail) {
-      setError(t('Please enter your email address.'));
+      setError(setupRequired || isSignUp
+        ? t('Please enter your email address.')
+        : t('Please enter your username or email address.'));
+      return;
+    }
+    if (mfaRequired && !mfaCode.trim()) {
+      setError(t('Enter the 6-digit code from your authenticator app.'));
       return;
     }
     if (!password) {
@@ -110,14 +119,23 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           ? await register(operatorEmail, password, operatorName)
           : ldapMode
             ? await loginLdap(operatorEmail, password)
-            : await login(operatorEmail, password);
+            : await login(operatorEmail, password, mfaRequired ? mfaCode.trim() : undefined);
       onLoginSuccess({
         email: user.email,
         name: user.name || operatorName,
         uid: user.uid
       });
     } catch (err: any) {
-      setError(err?.message || t('Authentication failed. Please check your credentials and try again.'));
+      if (err?.mfaRequired) {
+        // Password accepted; ask for the authenticator code and let
+        // the operator resubmit (the code field appears below).
+        setMfaRequired(true);
+        setError(mfaRequired
+          ? t('Invalid or already-used MFA code')
+          : t('Enter the 6-digit code from your authenticator app.'));
+      } else {
+        setError(err?.message || t('Authentication failed. Please check your credentials and try again.'));
+      }
     } finally {
       setLoading(false);
     }
@@ -137,14 +155,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   ];
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white flex flex-col justify-center items-center p-4 relative overflow-hidden select-none transition-colors duration-300">
+    <div className="min-h-dvh bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white flex flex-col justify-center items-center p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] relative overflow-x-hidden select-none transition-colors duration-300">
       {/* Background Cyber Grid & Glow FX */}
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-indigo-200/40 via-slate-50 to-slate-100 dark:from-indigo-950/40 dark:via-slate-950 dark:to-slate-950 pointer-events-none" />
       <div className="absolute -top-40 -left-40 w-96 h-96 bg-indigo-500/10 dark:bg-indigo-600/10 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute -bottom-40 -right-40 w-96 h-96 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
 
       {/* Top Right Theme Selector */}
-      <div className="absolute top-6 right-6 z-20 flex items-center gap-2">
+      <div className="absolute top-4 right-4 sm:top-6 sm:right-6 z-20 flex flex-wrap justify-end items-center gap-2 max-w-[calc(100vw-2rem)]">
         <div className="flex items-center bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-2xl p-1 shadow-lg backdrop-blur-md" title={t('Language / Idioma')}>
           {(['en', 'es'] as Language[]).map((lang) => (
             <button
@@ -185,7 +203,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       </div>
 
       {/* Main Container */}
-      <div className="w-full max-w-md bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl backdrop-blur-xl p-8 relative z-10 space-y-6">
+      <div className="w-full max-w-md bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl backdrop-blur-xl p-5 sm:p-8 mt-14 sm:mt-0 relative z-10 space-y-6">
         
         {/* Corporate Header Logo */}
         <div className="flex flex-col items-center text-center space-y-3">
@@ -225,21 +243,21 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           <button
             type="button"
             onClick={() => { setIsSignUp(false); setIsInvite(false); setLdapMode(false); setError(null); }}
-            className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${!isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
+            className={`flex-1 py-2 px-1 text-[11px] sm:text-xs font-bold rounded-lg transition-all ${!isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Operator Sign In')}
           </button>
           <button
             type="button"
             onClick={() => { setIsSignUp(true); setIsInvite(false); setLdapMode(false); setError(null); }}
-            className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
+            className={`flex-1 py-2 px-1 text-[11px] sm:text-xs font-bold rounded-lg transition-all ${isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Register Account')}
           </button>
           <button
             type="button"
             onClick={() => { setIsInvite(true); setLdapMode(false); setError(null); }}
-            className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${isInvite ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
+            className={`flex-1 py-2 px-1 text-[11px] sm:text-xs font-bold rounded-lg transition-all ${isInvite ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Accept Invite')}
           </button>
@@ -269,7 +287,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder={t('e.g. SOC Analyst')}
-                  className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                  className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
                 />
               </div>
             </div>
@@ -285,23 +303,23 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
                 value={inviteToken}
                 onChange={(e) => setInviteToken(e.target.value)}
                 placeholder="eoh_inv_…"
-                className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
+                className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl px-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
               />
             </div>
           ) : (
           <div>
-            <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{ldapMode ? t('Directory Username or Email') : t('Email Address')}</label>
+            <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{ldapMode ? t('Directory Username or Email') : (setupRequired || isSignUp) ? t('Email Address') : t('Username or Email')}</label>
             <div className="relative">
               <Mail size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
               <input
                 id="login-email"
-                type={ldapMode ? 'text' : 'email'}
-                autoComplete={ldapMode ? 'username' : 'email'}
+                type={(setupRequired || isSignUp) && !ldapMode ? 'email' : 'text'}
+                autoComplete={(setupRequired || isSignUp) && !ldapMode ? 'email' : 'username'}
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder={t('operator@company.com')}
-                className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                placeholder={(setupRequired || isSignUp) && !ldapMode ? t('operator@company.com') : t('operator or operator@company.com')}
+                className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
               />
             </div>
           </div>
@@ -319,10 +337,30 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••••••"
-                className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
               />
             </div>
           </div>
+
+          {mfaRequired && !setupRequired && !isInvite && !isSignUp && (
+            <div>
+              <label htmlFor="login-mfa-code" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Authenticator Code')}</label>
+              <div className="relative">
+                <Shield size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
+                <input
+                  id="login-mfa-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  autoFocus
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 8))}
+                  placeholder="123456"
+                  className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-sm tracking-[0.3em] text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                />
+              </div>
+            </div>
+          )}
 
           {setupRequired && (
             <>
@@ -338,7 +376,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="••••••••••••"
-                    className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                    className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
                   />
                 </div>
               </div>

@@ -24,7 +24,7 @@ import {
   securityContentPacks
 } from './services/elasticSecurityService';
 import {
-  registerThreatFeedRoutes, refreshThreatFeeds, matchEventIocs, recordIocMatches,
+  registerThreatFeedRoutes, refreshThreatFeeds, startThreatFeedAutoRefresh, matchEventIocs, recordIocMatches,
   persistedAttacksPage, persistedStats, listIocs, enrichIocGeo, iocConfidence,
   ensureThreatIndex, lookupHashIoc, listHashIocs, scopeOfReq, ATTACK_LIMIT_MAX,
 } from './server/threatFeed';
@@ -46,6 +46,7 @@ import {
 } from './server/scale';
 import {
   verifyCredentials,
+  resolveLoginAccount,
   createAuthUser,
   findAuthUserByEmail,
   findAuthUserById,
@@ -154,6 +155,7 @@ import {
   clearBlocklistFeedTokens,
 } from './server/blocklistFeed';
 import { loadTlsConfig } from './server/tls';
+import { originAllowed, originGuard } from './server/proxy';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -2188,20 +2190,22 @@ async function startServer() {
       (integrity.watermark ? ` (watermark ${integrity.watermark})` : ''));
   app.use(cors((req: any, callback: any) => {
     // Same-origin requests (the console UI itself, including first-run
-    // setup from https://<lan-ip>:<port>) are always allowed: browsers
-    // send an Origin header on same-origin POSTs too, and it must never
-    // be blocked just because that LAN origin is not in CORS_ORIGINS.
-    // Non-browser requests send no Origin. Cross-origin browser access
-    // must be allowlisted via CORS_ORIGINS.
-    const origin = req.headers?.origin as string | undefined;
-    let allowed = !origin || CORS_ORIGINS.includes(origin);
-    if (!allowed && origin) {
-      try {
-        allowed = new URL(origin).host === String(req.headers?.host || '');
-      } catch { allowed = false; }
-    }
-    callback(null, { origin: allowed, credentials: false });
+    // setup from https://<lan-ip>:<port> and sign-in through a
+    // Cloudflare Tunnel hostname) are always allowed: browsers send
+    // an Origin header on same-origin POSTs too, and it must never be
+    // blocked just because that origin is not in CORS_ORIGINS. The
+    // comparison is forwarded-host aware (server/proxy.ts) so a
+    // tunnel/reverse-proxy public hostname matches even when the
+    // origin Host seen here is localhost:3000. Non-browser requests
+    // send no Origin. Cross-origin browser access must be
+    // allowlisted via CORS_ORIGINS.
+    callback(null, { origin: originAllowed(req, CORS_ORIGINS), credentials: false });
   }));
+  // CSRF / DNS-rebinding guard (phase 25): mutating /api requests
+  // with a foreign Origin are refused outright (SAML ACS/SLO exempt;
+  // they authenticate by signed assertion). Same-origin console and
+  // no-Origin machine traffic pass untouched.
+  app.use(originGuard(CORS_ORIGINS));
 
   // Write-through persistence: after any successful mutating /api request,
   // store the full state snapshot in the database before the response is
@@ -2810,11 +2814,23 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', async (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase();
+    // Username or email (phase 25): `identifier` is the current
+    // field; `email` / `username` are accepted for older clients.
+    // Resolution is case-insensitive and ambiguous usernames fail
+    // generically (server/auth.ts resolveLoginAccount).
+    const identifier = String(
+      req.body?.identifier || req.body?.username || req.body?.email || '',
+    ).trim().toLowerCase();
     const password = String(req.body?.password || '');
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required.' });
+    if (!identifier || !password) {
+      return res.status(400).json({ error: 'Username/email and password are required.' });
     }
+    // Lockouts key on the canonical account when the identifier
+    // resolves to one, so guessing via the username and via the
+    // email share one budget; unresolved identifiers key on
+    // themselves and lock out identically (no enumeration).
+    const resolved = await resolveLoginAccount(identifier).catch(() => null);
+    const email = resolved ? String(resolved.email).toLowerCase() : identifier;
     const lockKey = `${req.ip}:${email}`;
     const retryAfter = await loginLockoutRetryAfter(lockKey);
     if (retryAfter) {
@@ -2825,11 +2841,11 @@ async function startServer() {
         retryAfterSeconds: retryAfter,
       });
     }
-    const account = await verifyCredentials(email, password);
+    const account = await verifyCredentials(identifier, password);
     if (!account) {
       await recordLoginFailure(lockKey);
       audit(req, 'auth.login.failed', email);
-      return res.status(401).json({ error: 'Invalid security credentials. Please check your email and password.' });
+      return res.status(401).json({ error: 'Invalid security credentials. Please check your username/email and password.' });
     }
     if ((ALLOWED_USER_EMAILS.length || ALLOWED_USER_UIDS.length) &&
         !ALLOWED_USER_UIDS.includes(account.id) &&
@@ -2848,6 +2864,11 @@ async function startServer() {
     }
     loginFailures.delete(lockKey);
     await clearPersistedBucket(LOGIN_PAIR_STORE, lockKey).catch(() => {});
+    if (identifier !== email) {
+      const identifierKey = `${req.ip}:${identifier}`;
+      loginFailures.delete(identifierKey);
+      await clearPersistedBucket(LOGIN_PAIR_STORE, identifierKey).catch(() => {});
+    }
     audit(req, 'auth.login', email);
     const token = await issueToken(account);
     res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: mfa.enabled } });
@@ -3564,7 +3585,7 @@ async function startServer() {
     audit(req, 'geoip.lookup', `${clean.length} IPs`);
     res.json({
       source: 'ip-api.com (keyless) for public IPs; local RFC classification for private/reserved',
-      note: 'GeoIP is approximate. accuracy=country-centroid is a coarse country point, not a device location.',
+      note: 'GeoIP is approximate. accuracy=country-only means the lookup returned a country but no coordinates; no point was invented.',
       results: clean.map((ip) => results.get(ip)),
     });
   };
@@ -6037,7 +6058,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
       res.setHeader('X-Truncated', String(page.truncated));
       res.json(page);
     } catch (e: any) {
-      res.status(500).json({ error: 'Failed to fetch live attacks', details: e.message });
+      res.status(500).json({ error: 'Could not load live attacks', details: e.message });
     }
   });
 
@@ -6045,7 +6066,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     try {
       res.json(await persistedStats(scopeOfReq(req)));
     } catch (e: any) {
-      res.status(500).json({ error: 'Failed to fetch threat stats', details: e.message });
+      res.status(500).json({ error: 'Could not load threat stats', details: e.message });
     }
   });
 
@@ -6419,7 +6440,23 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     });
     // dotfiles:'allow' -- the install prefix may live under a dot-directory
     // (e.g. ~/.local/share/eyeofhorus); send's default would 404 the UI.
-    app.use(express.static(distPath, { index: false, dotfiles: 'allow' }));
+    app.use(express.static(distPath, {
+      index: false, dotfiles: 'allow',
+      setHeaders: (res: any, filePath: string) => {
+        // PWA (phase 25): correct manifest type, and the service
+        // worker + manifest must never be served stale after an
+        // upgrade; icons are content-stable and cacheable.
+        if (filePath.endsWith('.webmanifest')) {
+          res.setHeader('Content-Type', 'application/manifest+json');
+          res.setHeader('Cache-Control', 'no-cache');
+        } else if (filePath.endsWith('sw.js')) {
+          res.setHeader('Cache-Control', 'no-cache');
+          res.setHeader('Service-Worker-Allowed', '/');
+        } else if (/\.(?:png|svg|ico)$/.test(filePath)) {
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+        }
+      },
+    }));
     app.get('*all', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'), { dotfiles: 'allow' });
     });
@@ -6446,6 +6483,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     }
   });
   startSiemBackgroundJobs();
+  startThreatFeedAutoRefresh();
   installGracefulShutdown(server);
 }
 

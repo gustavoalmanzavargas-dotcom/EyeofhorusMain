@@ -43,3 +43,9 @@ backups/
 agent/native/
 native/horus-scan/target/
 .eoh-bench-*/
+
+# Phase 25 generated PWA/favicon binaries (scripts/generate-icons.mjs
+# regenerates them from the SVG logo geometry on every build; the
+# SVG masters + manifest + service worker are committed)
+public/favicon.ico
+public/icons/*.png

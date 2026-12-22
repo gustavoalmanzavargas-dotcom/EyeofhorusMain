@@ -54,6 +54,11 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-}
       # Set to 1 only behind a reverse proxy you control (see README).
       TRUST_PROXY: ${TRUST_PROXY:-}
+      # Cloudflare Tunnel: CLOUDFLARE_TUNNEL=true trusts loopback
+      # forwarded headers; PUBLIC_BASE_URL is the public hostname
+      # (see docs/CLOUDFLARE.md).
+      CLOUDFLARE_TUNNEL: ${CLOUDFLARE_TUNNEL:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     ports:
       - "${APP_PORT:-3000}:3000"
     volumes:
@@ -61,6 +66,17 @@ services:
       - eyeofhorus-data:/app/data
     cap_drop:
       - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    # Syslog listener defaults to privileged UDP/TCP 514 (phase 25).
+    # The app runs non-root with no-new-privileges, which defeats
+    # file/ambient capabilities, so the container-scoped sysctl below
+    # is what actually lets it bind 514. Publish it by adding
+    # "514:514/udp" + "514:514/tcp" to ports above if senders should
+    # reach it from outside the container; without the sysctl the
+    # listener honestly falls back to 5514.
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=0
     security_opt:
       - no-new-privileges:true
     healthcheck:

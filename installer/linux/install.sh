@@ -615,6 +615,45 @@ chmod 755 "$INSTALL_DIR" "$INSTALL_DIR/uninstall.sh" 2>/dev/null || true
 chmod 644 "$INSTALL_DIR/.install.conf" 2>/dev/null || true
 verify_service_user_can_execute "$INSTALL_DIR"
 
+# --- Syslog privileged port (phase 25) ---------------------------------------
+# The syslog listener defaults to UDP/TCP 514 (<1024), which the
+# unprivileged service user cannot bind without CAP_NET_BIND_SERVICE.
+# systemd installs get it via AmbientCapabilities in the unit below.
+# Direct/container installs (no systemd) get it as a file capability
+# on the bundled Node binary -- applied here, AFTER the final
+# normalize_modes/chmod pass above (chmod clears file capabilities).
+# If setcap is unavailable or refused, the app falls back to syslog
+# port 5514 and reports it honestly in status/logs; install continues.
+SYSLOG_CAP="none"
+if [ "$USE_SYSTEMD" = "1" ]; then
+  SYSLOG_CAP="systemd AmbientCapabilities=CAP_NET_BIND_SERVICE"
+elif command -v setcap >/dev/null 2>&1; then
+  if setcap 'cap_net_bind_service=+ep' "$NODE_BIN" 2>/dev/null; then
+    # Prove the grant actually works for the service user: a file
+    # capability is still bounded by the container's capability
+    # bounding set, so setcap can succeed while bind(514) is still
+    # refused. Probe it; EADDRINUSE also proves the privilege (the
+    # running instance holds the port on upgrade).
+    _probe="$(as_service_user "$NODE_BIN" -e '
+      const s = require("dgram").createSocket("udp4");
+      s.once("error", (e) => { console.log(e.code || "error"); process.exit(0); });
+      s.bind(514, "0.0.0.0", () => { console.log("ok"); s.close(); });
+    ' 2>/dev/null || echo error)"
+    case "$_probe" in
+      ok|EADDRINUSE) SYSLOG_CAP="setcap cap_net_bind_service on bundled node (bind verified)" ;;
+      *) echo "Note: setcap applied but bind(514) still refused for $SERVICE_USER"
+         echo "      (container capability bounding set?); syslog will use fallback 5514." ;;
+    esac
+  fi
+fi
+if [ "$SYSLOG_CAP" = "none" ]; then
+  echo "Note: could not grant CAP_NET_BIND_SERVICE (no systemd, setcap unavailable/refused)."
+  echo "      Syslog will listen on fallback port 5514 instead of 514;"
+  echo "      point senders there, or set a syslog port >=1024 in System Config."
+else
+  echo "Syslog port 514 enabled via $SYSLOG_CAP."
+fi
+
 # --- PostgreSQL cluster -----------------------------------------------------------
 repair_pg_conf() {
   # Idempotently enforce the managed settings; operator lines are kept,
@@ -703,7 +742,12 @@ EnvironmentFile=$CONFIG_FILE
 ExecStart=$NODE_BIN dist/server.cjs
 Restart=on-failure
 RestartSec=5
-NoNewPrivileges=true
+# Syslog UDP/TCP 514 is a privileged port: grant exactly
+# CAP_NET_BIND_SERVICE to the unprivileged service user (phase 25).
+# NoNewPrivileges is deliberately NOT set: it makes the kernel clear
+# ambient capabilities on exec, which would break the grant.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 PrivateTmp=true
 
 [Install]

@@ -136,10 +136,10 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-slate-800 dark:text-gray-100 z-30 transition-all duration-300 ease-in-out select-none">
-      <div className="flex items-center justify-between h-16 px-4 md:px-6">
+      <div className="flex items-center justify-between h-16 px-3 sm:px-4 md:px-6 gap-2">
         
         {/* Left Section: Sidebar Toggle & Global Search */}
-        <div className="flex items-center space-x-3 md:space-x-4">
+        <div className="flex items-center space-x-2 sm:space-x-3 md:space-x-4 min-w-0 flex-1">
           
           {/* Sidebar Toggle Button */}
           {onToggleSidebar && (
@@ -155,8 +155,8 @@ export const Header: React.FC<HeaderProps> = ({
           )}
 
           {/* Search Input with Live Dropdown */}
-          <div className="relative" ref={searchRef}>
-            <div className="flex items-center bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-3.5 py-1.5 hover:border-indigo-500/60 transition-colors w-64 md:w-80 shadow-xs">
+          <div className="relative min-w-0 flex-1 sm:flex-none" ref={searchRef}>
+            <div className="flex items-center bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-3.5 py-1.5 hover:border-indigo-500/60 transition-colors w-full min-w-0 max-w-[11rem] sm:max-w-none sm:w-64 md:w-80 shadow-xs">
               <Search className="text-slate-400 dark:text-gray-400 shrink-0" size={16} />
               <input 
                 type="text" 
@@ -178,7 +178,7 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Search Dropdown Popover */}
             {showSearchDropdown && searchResults && (
-              <div className="absolute top-11 left-0 w-96 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-3 z-50 max-h-96 overflow-y-auto space-y-3">
+              <div className="absolute top-11 left-0 w-[min(24rem,calc(100vw-1.5rem))] bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-3 z-50 max-h-96 overflow-y-auto space-y-3">
                 {searchResults.agents.length > 0 && (
                   <div>
                     <div className="text-[10px] font-bold text-slate-400 dark:text-gray-400 uppercase tracking-wider mb-1.5 flex items-center">
@@ -270,11 +270,11 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         {/* Right Section: Theme Switcher, Notifications, Profile */}
-        <div className="flex items-center space-x-3 md:space-x-4">
+        <div className="flex items-center space-x-2 sm:space-x-3 md:space-x-4 min-w-0 flex-1">
           
           {/* Language Toggle (EN/ES core navigation & labels) */}
           <div
-            className="flex items-center bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl p-1 shadow-xs"
+            className="hidden min-[420px]:flex items-center bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl p-1 shadow-xs"
             title={t('Language / Idioma')}
           >
             {(['en', 'es'] as Language[]).map((lang) => (
@@ -339,7 +339,7 @@ export const Header: React.FC<HeaderProps> = ({
           {instances.length > 1 && (
             <select value={instanceId} title={t('Instance')} aria-label={t('Instance')}
               onChange={(e) => { setInstanceId(e.target.value); localStorage.setItem('eoh-instance-id', e.target.value); window.location.reload(); }}
-              className="bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-2 py-2 text-xs font-bold text-slate-700 dark:text-gray-300">
+              className="hidden sm:block max-w-[9rem] bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-2 py-2 text-xs font-bold text-slate-700 dark:text-gray-300">
               <option value="all">{t('All instances')}</option>
               {instances.map((i: any) => <option key={i.id} value={i.id}>{i.name}</option>)}
             </select>
@@ -362,7 +362,7 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Notifications Dropdown */}
             {notificationsOpen && (
-              <div className="absolute right-0 top-11 w-80 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-4 z-50 space-y-3">
+              <div className="absolute right-0 top-11 w-[min(20rem,calc(100vw-1.5rem))] bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-4 z-50 space-y-3">
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-800 pb-2">
                   <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center">
                     <AlertTriangle size={14} className="text-red-500 dark:text-red-400 mr-2" /> {t('Critical Alerts')} ({alertsList.length})
