@@ -45,11 +45,18 @@ export const NOVA_ENGINE_SOURCE = 'vendor-pin @cyverax/nova-engine@0.2.1 (Ceyebe
 export {
   NOVA_ENGINE_VERSION as SHARED_NOVA_ENGINE_VERSION,
   SeverityRouter,
+  BoundedPipeline as SharedBoundedPipeline,
+  QueueFullError as SharedQueueFullError,
+  RateLimiter as SharedRateLimiter,
   NovaCache as SharedNovaCache,
   HealthRegistry as SharedHealthRegistry,
   MetricsRegistry as SharedMetricsRegistry,
   type SeverityDecision,
 } from '../../vendor/nova-engine/dist/index.js';
+// Phase 30: neural batch paths run on the shared BoundedPipeline
+// through this host wrapper (result/timeout/cancel semantics).
+export { sharedPipeline, sharedPipelineMetrics, SharedPipeline,
+  SharedPipelineFullError, SharedPipelineTimeoutError } from './sharedPipeline';
 import { SeverityRouter as SharedSeverityRouter } from '../../vendor/nova-engine/dist/index.js';
 /** Gustavo severity rule via the shared engine: AI 1-6, human 7+. */
 export const sharedSeverityRouter = new SharedSeverityRouter({ aiMaxSeverity: 6, minConfidence: 0.6 });

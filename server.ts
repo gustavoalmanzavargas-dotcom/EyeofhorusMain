@@ -157,7 +157,7 @@ import {
 import { loadTlsConfig } from './server/tls';
 import { originAllowed, originGuard, deploymentMode } from './server/proxy';
 import { novaMetrics, novaScheduler, registerHealthCheck } from './server/nova/engine';
-import { NOVA_ADAPTER_VERSION, NOVA_ENGINE_PIN, NOVA_ENGINE_COMMIT, NOVA_ENGINE_SOURCE } from './server/nova/adapter';
+import { NOVA_ADAPTER_VERSION, NOVA_ENGINE_PIN, NOVA_ENGINE_COMMIT, NOVA_ENGINE_SOURCE, sharedPipelineMetrics } from './server/nova/adapter';
 
 const portFromEnv = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const PORT = isNaN(portFromEnv) ? 3000 : portFromEnv;
@@ -6248,7 +6248,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       },
       // Nova engine core (phase 26): bounded queues, TTL/LRU caches,
       // coalescing scheduler, white-noise policy -- all measured.
-      nova: { adapterVersion: NOVA_ADAPTER_VERSION, enginePin: NOVA_ENGINE_PIN, engineCommit: NOVA_ENGINE_COMMIT, engineSource: NOVA_ENGINE_SOURCE, ...novaMetrics() },
+      nova: { adapterVersion: NOVA_ADAPTER_VERSION, enginePin: NOVA_ENGINE_PIN, engineCommit: NOVA_ENGINE_COMMIT, engineSource: NOVA_ENGINE_SOURCE, ...novaMetrics(), sharedPipelines: sharedPipelineMetrics() },
       deployment: deploymentMode(),
     });
   });

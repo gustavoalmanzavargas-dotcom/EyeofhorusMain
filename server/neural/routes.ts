@@ -15,16 +15,24 @@ import {
 } from './engine';
 import { extractFileFeatures, extractEventFeatures } from './features';
 import { CHECK_BY_ID } from '../complianceCatalog';
-import { novaQueue, yieldEvery, NovaQueueFullError, NovaQueueTimeoutError } from '../nova/engine';
+import { sharedPipeline, SharedPipelineFullError, SharedPipelineTimeoutError } from '../nova/sharedPipeline';
 
-// Nova core (phase 26): triage batches run on a bounded queue with
-// backpressure instead of an unbounded sequential loop that stalls
-// the event loop (and every other request) behind 500 items.
-const triageQueue = novaQueue({
+// Phase 30: triage + score batches run on the SHARED Nova Engine
+// BoundedPipeline (vendored @cyverax/nova-engine v0.2.1) instead of
+// the in-tree queue / sequential loop. Bounded concurrency,
+// reject-policy backpressure (honest 429), queue-wait timeout with
+// cancel-before-start, results in request order.
+const triageQueue = sharedPipeline({
   name: 'neural-triage',
   concurrency: Math.max(1, Number(process.env.NOVA_TRIAGE_CONCURRENCY) || 4),
-  maxQueue: Math.max(16, Number(process.env.NOVA_TRIAGE_MAX_QUEUE) || 1024),
+  capacity: Math.max(16, Number(process.env.NOVA_TRIAGE_MAX_QUEUE) || 1024),
   queueTimeoutMs: Math.max(1000, Number(process.env.NOVA_TRIAGE_QUEUE_TIMEOUT_MS) || 60000),
+});
+const scoreQueue = sharedPipeline({
+  name: 'neural-score',
+  concurrency: Math.max(1, Number(process.env.NOVA_SCORE_CONCURRENCY) || 4),
+  capacity: Math.max(16, Number(process.env.NOVA_SCORE_MAX_QUEUE) || 1024),
+  queueTimeoutMs: Math.max(1000, Number(process.env.NOVA_SCORE_QUEUE_TIMEOUT_MS) || 60000),
 });
 
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
@@ -195,9 +203,16 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   app.post('/api/neural/score/batch', async (req: any, res: any) => {
     const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : null;
     if (!items) return res.status(400).json({ error: 'items[] is required (max 500)' });
-    const results: any[] = [];
-    let n = 0;
-    for (const item of items) { results.push(scoreEvent(item)); n = await yieldEvery(n, 64); }
+    let results: any[];
+    try {
+      results = await scoreQueue.submitBatch(items.map((item: any) => () => scoreEvent(item)));
+    } catch (e: any) {
+      if (e instanceof SharedPipelineFullError || e instanceof SharedPipelineTimeoutError) {
+        res.setHeader('Retry-After', '2');
+        return res.status(429).json({ error: e.message, queue: scoreQueue.metrics() });
+      }
+      throw e;
+    }
     ctx.scheduleNeuralSave?.();
     res.json({ results });
   });
@@ -246,14 +261,14 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
   app.post('/api/neural/triage/batch', async (req: any, res: any) => {
     const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : null;
     if (!items) return res.status(400).json({ error: 'items[] is required (max 500)' });
-    // Bounded-queue pipeline (Nova core): bounded concurrency,
+    // Shared BoundedPipeline (phase 30): bounded concurrency,
     // backpressure with honest 429, results in request order.
     let results: any[];
     try {
-      results = await Promise.all(items.map((item: any) =>
-        triageQueue.submit(() => triageOne(req, item))));
+      results = await triageQueue.submitBatch(items.map((item: any) => () => triageOne(req, item)));
     } catch (e: any) {
-      if (e instanceof NovaQueueFullError || e instanceof NovaQueueTimeoutError) {
+      if (e instanceof SharedPipelineFullError || e instanceof SharedPipelineTimeoutError) {
+        await ctx.saveNeuralIncremental?.();
         res.setHeader('Retry-After', '2');
         return res.status(429).json({ error: e.message, queue: triageQueue.metrics() });
       }
