@@ -1,7 +1,7 @@
 // @cyverax/nova-engine — shared core for Cyverax Nova apps.
 // EXCLUDED by Gustavo's direction: Nexus Workspace / NovaNexus has its own
 // engine and must not integrate this package.
-export const NOVA_ENGINE_VERSION = "0.2.1";
+export const NOVA_ENGINE_VERSION = "0.2.2";
 export { BoundedPipeline, QueueFullError, PipelineClosedError, type PipelineOptions, type PipelineStats, type BackpressurePolicy } from "./pipeline.js";
 export { NovaCache, type CacheOptions } from "./cache.js";
 export { NovaScheduler, parseCron, nextCronRun, type ScheduledTask, type ScheduleOptions, type CronExpr } from "./scheduler.js";

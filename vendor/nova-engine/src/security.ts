@@ -4,16 +4,26 @@ import { timingSafeEqual as cryptoTimingSafeEqual } from "node:crypto";
 
 /** Token-bucket rate limiter per key (IP, tenant, API key, enrollment token…).
  *  Strictly bounded: the bucket map NEVER exceeds maxKeys (default 100k).
- *  When full, idle (>1h) buckets are pruned first, then least-recently-used
- *  buckets are evicted (Map order = LRU order, refreshed on every allow()).
- *  Evicting a bucket resets that key to full — same trade-off as the native
- *  Rust/Go limiters; the bound is what stops memory exhaustion from a
- *  fresh-key flood. */
+ *  Eviction can never reset a client's quota: when the map is full, only a
+ *  bucket that has fully refilled by now may be evicted (recreating it later
+ *  yields the same full bucket, so nothing is gained by evicting it). If no
+ *  bucket is fully refilled, a NEW key is denied (fail-closed) instead of
+ *  evicting a depleted bucket — a fresh-key flood therefore cannot flush a
+ *  victim's spent quota back to full. Existing keys are never denied by the
+ *  bound. Trade-off: under a sustained fresh-key flood, legitimate new keys
+ *  are denied until some bucket fully refills; size maxKeys for the real
+ *  key population. Same semantics in the native Rust/Go limiters. */
 export class RateLimiter {
   private buckets = new Map<string, { tokens: number; updatedAt: number }>();
   private readonly maxKeys: number;
+  // Earliest time any bucket could become fully refilled, cached after a
+  // full-map scan found none evictable, so a fresh-key flood is denied in
+  // O(1) instead of rescanning the whole map per key. Existing-key spends
+  // only push real refill times later, so this stays a safe lower bound.
+  private blockedUntilMs = 0;
   constructor(private opts: { capacity: number; refillPerSecond: number; maxKeys?: number }) {
-    this.maxKeys = Math.max(1, Math.floor(opts.maxKeys ?? 100_000));
+    // Non-finite maxKeys must not unbound the map (size >= NaN is false).
+    this.maxKeys = Number.isFinite(opts.maxKeys) ? Math.max(1, Math.floor(opts.maxKeys!)) : 100_000;
   }
   /** Returns true if allowed (consumes `cost` tokens). Invalid cost/config denies. */
   allow(key: string, cost = 1): boolean {
@@ -23,10 +33,7 @@ export class RateLimiter {
     let b = this.buckets.get(key);
     if (b) { this.buckets.delete(key); this.buckets.set(key, b); } // refresh LRU position
     else {
-      while (this.buckets.size >= this.maxKeys) {
-        const oldest = this.buckets.keys().next().value as string; // LRU / most idle first
-        this.buckets.delete(oldest);
-      }
+      if (this.buckets.size >= this.maxKeys && !this.evictFullyRefilled(now)) return false; // fail-closed
       b = { tokens: this.opts.capacity, updatedAt: now };
       this.buckets.set(key, b);
     }
@@ -34,6 +41,21 @@ export class RateLimiter {
     b.tokens = Math.min(this.opts.capacity, b.tokens + elapsed * this.opts.refillPerSecond);
     b.updatedAt = now;
     if (b.tokens >= cost) { b.tokens -= cost; return true; }
+    return false;
+  }
+  /** Evict one fully-refilled bucket (least-recently-used first; Map order).
+   *  Returns false when none is evictable — the caller then denies the new
+   *  key rather than resetting anyone's quota. */
+  private evictFullyRefilled(now: number): boolean {
+    if (now < this.blockedUntilMs) return false;
+    const { capacity, refillPerSecond } = this.opts;
+    let earliest = Infinity;
+    for (const [k, b] of this.buckets) {
+      const refilled = b.tokens + Math.max(0, (now - b.updatedAt) / 1000) * refillPerSecond;
+      if (refilled >= capacity - 1e-9) { this.buckets.delete(k); this.blockedUntilMs = 0; return true; }
+      if (refillPerSecond > 0) earliest = Math.min(earliest, b.updatedAt + ((capacity - b.tokens) / refillPerSecond) * 1000);
+    }
+    this.blockedUntilMs = earliest; // Infinity when refill is 0: nothing ever refills
     return false;
   }
   retryAfterMs(key: string, cost = 1): number {

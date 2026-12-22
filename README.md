@@ -71,7 +71,10 @@ Cloudflare Tunnel, or any provider: see
 before/after benchmarks).
 
 **Phase 30 (v0.30.0):** Neural triage and score batches now run on
-the **shared** Nova Engine `BoundedPipeline` (vendored v0.2.1)
+the **shared** Nova Engine `BoundedPipeline` (vendored v0.2.2,
+Ceyeberkepp/NovaEngine@7744e91 — bounded pipeline waiters and
+fail-closed rate-limiter eviction, so a fresh-key flood cannot
+reset a client's quota)
 instead of the in-tree queue / sequential loop: bounded concurrency
 (4), reject-policy backpressure with honest 429 + Retry-After,
 atomic batch admission (an oversized batch runs nothing, so a retry

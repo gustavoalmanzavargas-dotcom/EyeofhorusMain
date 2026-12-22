@@ -4,7 +4,14 @@
 import { noopMetrics, type MetricsSink } from "./metrics.js";
 
 export type BackpressurePolicy = "reject" | "wait";
-export class QueueFullError extends Error { constructor(public capacity: number) { super(`nova pipeline queue full (capacity ${capacity})`); this.name = "QueueFullError"; } }
+export class QueueFullError extends Error {
+  constructor(public capacity: number, public maxWaiters?: number) {
+    super(maxWaiters === undefined
+      ? `nova pipeline queue full (capacity ${capacity})`
+      : `nova pipeline queue full (capacity ${capacity}, maxWaiters ${maxWaiters})`);
+    this.name = "QueueFullError";
+  }
+}
 export class PipelineClosedError extends Error { constructor() { super("nova pipeline closed"); this.name = "PipelineClosedError"; } }
 
 export interface PipelineOptions<T> {
@@ -12,11 +19,15 @@ export interface PipelineOptions<T> {
   concurrency?: number;          // parallel workers (default 4)
   capacity?: number;             // max queued (not running) jobs (default 1024)
   backpressure?: BackpressurePolicy; // reject: throw QueueFullError; wait: submit() waits for space (default reject)
+  maxWaiters?: number;           // wait policy only: max submits parked waiting for queue space
+                                 // (default = capacity; 0 = never wait). Beyond it, submit()
+                                 // throws QueueFullError instead of parking unboundedly.
+                                 // Must be finite; invalid values fail closed to 0.
   handler: (job: T) => Promise<void> | void;
   onError?: (err: unknown, job: T) => void;
   metrics?: MetricsSink;
 }
-export interface PipelineStats { submitted: number; completed: number; failed: number; rejected: number; running: number; queued: number; peakQueued: number; waiting: number; }
+export interface PipelineStats { submitted: number; completed: number; failed: number; rejected: number; running: number; queued: number; peakQueued: number; waiting: number; peakWaiting: number; }
 
 interface Entry<T> { job: T; resolve: () => void; reject: (e: unknown) => void; enqueuedAt: number; }
 
@@ -28,17 +39,24 @@ export class BoundedPipeline<T> {
   private waiters: Array<{ resolve: () => void; reserved: boolean }> = [];
   private reserved = 0; // slots promised to woken waiters not yet enqueued
   private drainWaiters: Array<() => void> = [];
-  readonly stats: PipelineStats = { submitted: 0, completed: 0, failed: 0, rejected: 0, running: 0, queued: 0, peakQueued: 0, waiting: 0 };
-  private readonly concurrency: number; private readonly capacity: number;
+  readonly stats: PipelineStats = { submitted: 0, completed: 0, failed: 0, rejected: 0, running: 0, queued: 0, peakQueued: 0, waiting: 0, peakWaiting: 0 };
+  private readonly concurrency: number; private readonly capacity: number; private readonly maxWaiters: number;
   private readonly policy: BackpressurePolicy; private readonly metrics: MetricsSink;
   constructor(private opts: PipelineOptions<T>) {
-    this.concurrency = Math.max(1, opts.concurrency ?? 4);
-    this.capacity = Math.max(1, opts.capacity ?? 1024);
+    // Non-finite config must never silently unbound the pipeline (NaN
+    // comparisons are all false): fall back to the finite defaults, and an
+    // invalid maxWaiters fails closed to 0 (never park a waiter).
+    this.concurrency = Number.isFinite(opts.concurrency) ? Math.max(1, Math.floor(opts.concurrency!)) : 4;
+    this.capacity = Number.isFinite(opts.capacity) ? Math.max(1, Math.floor(opts.capacity!)) : 1024;
+    this.maxWaiters = opts.maxWaiters === undefined ? this.capacity
+      : Number.isFinite(opts.maxWaiters) ? Math.max(0, Math.floor(opts.maxWaiters)) : 0;
     this.policy = opts.backpressure ?? "reject";
     this.metrics = opts.metrics ?? noopMetrics;
   }
   /** Submit a job. Resolves when the handler finishes; rejects on handler error,
-   *  QueueFullError (reject policy), or PipelineClosedError. */
+   *  QueueFullError (reject policy, or wait policy with maxWaiters already
+   *  parked), or PipelineClosedError. Total pending work is always bounded:
+   *  concurrency running + capacity queued + maxWaiters waiting. */
   async submit(job: T): Promise<void> {
     if (this.closed) throw new PipelineClosedError();
     // FIFO + reservation: a submit may only enqueue when no waiter is ahead
@@ -46,9 +64,14 @@ export class BoundedPipeline<T> {
     // exceed capacity — even if new submits arrive (or re-enter from a
     // handler/metrics callback) between a waiter being woken and it running.
     if (this.waiters.length > 0 || this.queuedCount + this.reserved >= this.capacity) {
-      if (this.policy === "reject") { this.stats.rejected++; this.metrics.counter("nova_pipeline_rejected_total", 1, { pipeline: this.opts.name }); throw new QueueFullError(this.capacity); }
+      if (this.policy === "reject" || this.waiters.length >= this.maxWaiters) {
+        this.stats.rejected++; this.metrics.counter("nova_pipeline_rejected_total", 1, { pipeline: this.opts.name });
+        throw new QueueFullError(this.capacity, this.maxWaiters);
+      }
       const waiter = { resolve: () => {}, reserved: false };
-      await new Promise<void>(res => { waiter.resolve = res; this.waiters.push(waiter); this.stats.waiting = this.waiters.length; });
+      await new Promise<void>(res => { waiter.resolve = res; this.waiters.push(waiter);
+        this.stats.waiting = this.waiters.length;
+        this.stats.peakWaiting = Math.max(this.stats.peakWaiting, this.waiters.length); });
       this.stats.waiting = this.waiters.length;
       if (waiter.reserved) this.reserved--;
       if (this.closed) throw new PipelineClosedError();
