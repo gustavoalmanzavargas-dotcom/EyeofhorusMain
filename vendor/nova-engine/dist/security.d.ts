@@ -1,14 +1,19 @@
 /** Token-bucket rate limiter per key (IP, tenant, API key, enrollment token…).
  *  Strictly bounded: the bucket map NEVER exceeds maxKeys (default 100k).
- *  When full, idle (>1h) buckets are pruned first, then least-recently-used
- *  buckets are evicted (Map order = LRU order, refreshed on every allow()).
- *  Evicting a bucket resets that key to full — same trade-off as the native
- *  Rust/Go limiters; the bound is what stops memory exhaustion from a
- *  fresh-key flood. */
+ *  Eviction can never reset a client's quota: when the map is full, only a
+ *  bucket that has fully refilled by now may be evicted (recreating it later
+ *  yields the same full bucket, so nothing is gained by evicting it). If no
+ *  bucket is fully refilled, a NEW key is denied (fail-closed) instead of
+ *  evicting a depleted bucket — a fresh-key flood therefore cannot flush a
+ *  victim's spent quota back to full. Existing keys are never denied by the
+ *  bound. Trade-off: under a sustained fresh-key flood, legitimate new keys
+ *  are denied until some bucket fully refills; size maxKeys for the real
+ *  key population. Same semantics in the native Rust/Go limiters. */
 export declare class RateLimiter {
     private opts;
     private buckets;
     private readonly maxKeys;
+    private blockedUntilMs;
     constructor(opts: {
         capacity: number;
         refillPerSecond: number;
@@ -16,6 +21,10 @@ export declare class RateLimiter {
     });
     /** Returns true if allowed (consumes `cost` tokens). Invalid cost/config denies. */
     allow(key: string, cost?: number): boolean;
+    /** Evict one fully-refilled bucket (least-recently-used first; Map order).
+     *  Returns false when none is evictable — the caller then denies the new
+     *  key rather than resetting anyone's quota. */
+    private evictFullyRefilled;
     retryAfterMs(key: string, cost?: number): number;
     get size(): number;
 }

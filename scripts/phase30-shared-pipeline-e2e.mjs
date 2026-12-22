@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Phase 30 E2E: neural triage/score batches on the SHARED Nova
-// Engine BoundedPipeline (vendored v0.2.1), not the in-tree queue.
+// Engine BoundedPipeline (vendored v0.2.2), not the in-tree queue.
 // Proves: ordered results, severity routing AI 1-6 / Gustavo 7+,
 // atomic batch admission (oversized batch -> 429, nothing runs),
 // queue-wait timeout cancels before start (unit), and measured
@@ -155,7 +155,7 @@ try {
     JSON.stringify(tri));
   check('score pipeline completed counted', sco?.completed >= 5 && sco?.rejectedQueueFull >= 1,
     JSON.stringify(sco));
-  check('engine pin 0.2.1 in metrics', m.nova?.enginePin === '0.2.1', m.nova?.enginePin);
+  check('engine pin 0.2.2 in metrics', m.nova?.enginePin === '0.2.2', m.nova?.enginePin);
   check('actions grew only from real batch', mid > actionsBefore, `${actionsBefore} -> ${mid}`);
 } finally {
   srv.kill('SIGTERM');

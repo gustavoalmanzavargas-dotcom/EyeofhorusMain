@@ -176,4 +176,14 @@ atomic batch admission (oversized batch → 429, nothing runs),
 queue-wait timeout with cancel-before-start, ordered results, and
 measured `nova.sharedPipelines` metrics in `/api/metrics`. Ingest
 admission/caches/scheduler/breakers remain in-tree where their
-semantics exceed shared v0.2.1. See `docs/PHASE30.md`.
+semantics exceed shared v0.2.2. See `docs/PHASE30.md`.
+
+The vendor pin was updated in the same release to
+`@cyverax/nova-engine@0.2.2` at exact commit
+`7744e91769f89e737a8f464dd4a1e41ad4711fa9` (upstream tests 32/32):
+`BoundedPipeline` wait backpressure now bounds parked waiters
+(`maxWaiters`, default = capacity; beyond it `QueueFullError`,
+stats gain `peakWaiting`), and `RateLimiter` eviction only evicts
+fully-refilled buckets — under a fresh-key flood new keys are
+denied fail-closed instead of resetting a victim's quota.
+Native Rust/C/Go components remain not vendored/integrated.

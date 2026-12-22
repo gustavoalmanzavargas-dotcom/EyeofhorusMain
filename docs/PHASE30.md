@@ -1,7 +1,9 @@
 # Phase 30 (v0.30.0): neural batches on the shared Nova BoundedPipeline
 
-The vendored shared Nova Engine (`@cyverax/nova-engine@0.2.1`,
-Ceyeberkepp/NovaEngine@118513c) was pinned in phase 29, but its
+The vendored shared Nova Engine (`@cyverax/nova-engine@0.2.2`,
+Ceyeberkepp/NovaEngine@7744e91, pin updated in this release from
+the phase-29 v0.2.1 pin: bounded pipeline waiters, fail-closed
+rate-limiter eviction) — its
 `BoundedPipeline` was only exercised by the pin test — the neural
 triage batch still ran on the in-tree `BoundedQueue` and
 `POST /api/neural/score/batch` ran as a sequential loop. Gustavo's
@@ -56,14 +58,14 @@ nothing, queue-wait timeout cancels before start while the running
 job completes, handler errors propagate) plus a live server
 (triage/score batches ordered with honest severity routing,
 oversized batches → 429 + Retry-After with zero items triaged,
-shared-pipeline metrics counted, engine pin 0.2.1).
+shared-pipeline metrics counted, engine pin 0.2.2).
 
 ## Honest limits
 
 Ingest admission, HQL/regex caches, the coalescing scheduler and
 circuit breakers still use the in-tree Nova core where its semantics
 (priority lanes, slot admission, tag invalidation, coalescing)
-exceed the shared v0.2.1 surface; that divergence remains deliberate
+exceed the shared v0.2.2 surface; that divergence remains deliberate
 and documented in `docs/NOVA_ENGINE.md`. Native Rust/C/Go Nova
 components are not vendored/integrated. Production-ready claim
 remains **Linux self-hosted console + Linux endpoints only**;

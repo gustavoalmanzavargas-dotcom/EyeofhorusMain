@@ -18,7 +18,7 @@ import { CHECK_BY_ID } from '../complianceCatalog';
 import { sharedPipeline, SharedPipelineFullError, SharedPipelineTimeoutError } from '../nova/sharedPipeline';
 
 // Phase 30: triage + score batches run on the SHARED Nova Engine
-// BoundedPipeline (vendored @cyverax/nova-engine v0.2.1) instead of
+// BoundedPipeline (vendored @cyverax/nova-engine v0.2.2) instead of
 // the in-tree queue / sequential loop. Bounded concurrency,
 // reject-policy backpressure (honest 429), queue-wait timeout with
 // cancel-before-start, results in request order.

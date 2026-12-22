@@ -4,8 +4,8 @@
 // only exercised by its pin test; the neural triage batch ran on the
 // in-tree BoundedQueue and score/batch ran as a sequential loop.
 // Gustavo's direction is one unified engine for all his apps, so the
-// neural batch paths now run on the shared pipeline (v0.2.1 FIFO
-// slot reservations: queued work can never exceed capacity).
+// neural batch paths now run on the shared pipeline (v0.2.2: FIFO
+// slot reservations + bounded waiters; queued work can never exceed capacity).
 //
 // This wrapper preserves the host semantics the routes already had:
 //   - submit<T>(fn) resolves with fn's result, in caller order via

@@ -4,9 +4,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { SeverityRouter, NOVA_ENGINE_VERSION } from '../vendor/nova-engine/dist/index.js';
 const pin = JSON.parse(readFileSync(new URL('../vendor/nova-engine/PIN.json', import.meta.url), 'utf8'));
-assert.equal(pin.version, '0.2.1');
-assert.equal(pin.commit, '118513c78254c791bcc30b3cf8202bf8012fe17f');
-assert.equal(NOVA_ENGINE_VERSION, '0.2.1');
+assert.equal(pin.version, '0.2.2');
+assert.equal(pin.commit, '7744e91769f89e737a8f464dd4a1e41ad4711fa9');
+assert.equal(NOVA_ENGINE_VERSION, '0.2.2');
 for (const [rel, hash] of Object.entries(pin.files)) {
   const data = readFileSync(new URL('../vendor/nova-engine/' + rel, import.meta.url));
   assert.equal(createHash('sha256').update(data).digest('hex'), hash, rel);
