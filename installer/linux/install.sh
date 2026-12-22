@@ -629,7 +629,21 @@ if [ "$USE_SYSTEMD" = "1" ]; then
   SYSLOG_CAP="systemd AmbientCapabilities=CAP_NET_BIND_SERVICE"
 elif command -v setcap >/dev/null 2>&1; then
   if setcap 'cap_net_bind_service=+ep' "$NODE_BIN" 2>/dev/null; then
-    SYSLOG_CAP="setcap cap_net_bind_service on bundled node"
+    # Prove the grant actually works for the service user: a file
+    # capability is still bounded by the container's capability
+    # bounding set, so setcap can succeed while bind(514) is still
+    # refused. Probe it; EADDRINUSE also proves the privilege (the
+    # running instance holds the port on upgrade).
+    _probe="$(as_service_user "$NODE_BIN" -e '
+      const s = require("dgram").createSocket("udp4");
+      s.once("error", (e) => { console.log(e.code || "error"); process.exit(0); });
+      s.bind(514, "0.0.0.0", () => { console.log("ok"); s.close(); });
+    ' 2>/dev/null || echo error)"
+    case "$_probe" in
+      ok|EADDRINUSE) SYSLOG_CAP="setcap cap_net_bind_service on bundled node (bind verified)" ;;
+      *) echo "Note: setcap applied but bind(514) still refused for $SERVICE_USER"
+         echo "      (container capability bounding set?); syslog will use fallback 5514." ;;
+    esac
   fi
 fi
 if [ "$SYSLOG_CAP" = "none" ]; then
