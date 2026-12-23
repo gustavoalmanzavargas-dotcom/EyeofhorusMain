@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.32.1",
+  "version": "0.33.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -65,7 +65,6 @@
     "test:phase23": "node scripts/phase23-https-console-e2e.mjs",
     "test:phase24": "node scripts/phase24-persisted-rate-buckets-e2e.mjs",
     "icons": "node scripts/generate-icons.mjs",
-    "test:desktop-tray": "node scripts/desktop-tray-e2e.mjs",
     "test:phase25": "node scripts/phase25-login-pwa-cloudflare-e2e.mjs",
     "test:threatmap-realdata": "node scripts/threatmap-realdata-e2e.mjs",
     "test:phase26": "node scripts/phase26-nova-engine-e2e.mjs",
@@ -75,7 +74,8 @@
     "test:phase29": "node scripts/phase29-nova-v021-e2e.mjs",
     "test:phase30": "node scripts/phase30-shared-pipeline-e2e.mjs",
     "test:phase31": "node scripts/phase31-bounded-buckets-e2e.mjs",
-    "test:phase32": "node scripts/phase32-sidebar-scroll-e2e.mjs"
+    "test:phase32": "node scripts/phase32-sidebar-scroll-e2e.mjs",
+    "test:phase33": "node scripts/phase33-ca-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

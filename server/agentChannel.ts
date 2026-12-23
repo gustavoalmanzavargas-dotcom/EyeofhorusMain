@@ -17,6 +17,7 @@ import { addFeedback } from './neural/engine';
 import { EICAR_SHA256 } from './neural/features';
 import { agentKeyMatches, sha256Hex, withLock, sanitizeValue } from './security';
 import { agentTlsPin } from './tls';
+import { issueAgentCert, revokeAgentCerts } from './ca';
 
 export interface AgentChannelContext {
   getAgents: () => any[];
@@ -552,13 +553,16 @@ const BUNDLE_FILES: Record<string, string> = {
   'native/macos-x64/horus-scan': path.join('native', 'macos-x64', 'horus-scan'),
 };
 function installerSh(): string {
-  // Self-signed console (phase 23): embed the cert pin + cert so curl
-  // downloads verify against the console cert itself (--cacert) and
-  // the agent pins the same cert for enroll/heartbeat. Empty over
-  // HTTP or with a CA-issued cert (normal verification applies).
+  // Own CA (phase 33): embed the ROOT CA certificate + root pin so
+  // curl downloads verify the console chain (--cacert root) and the
+  // agent verifies chain + pinned root for enroll/heartbeat, then
+  // presents its per-agent mTLS client certificate. Legacy
+  // self-signed consoles embed the leaf cert/pin instead. Empty
+  // over HTTP or with an operator public-CA cert.
   const pin = agentTlsPin();
   const embeddedPin = pin?.pinSha256 || '';
   const embeddedCert = pin?.certPem || '';
+  const caIssued = pin?.caIssued ? '1' : '';
   return `#!/usr/bin/env bash
 # Eye of Horus agent installer for Linux & macOS.
 # Installs the real endpoint daemon (enroll + heartbeat + inventory +
@@ -573,10 +577,13 @@ SERVER_URL="\${EOH_SERVER:-http://localhost:3000}"
 REG_KEY="\${EOH_KEY:-}"
 SERVER_URL="\${SERVER_URL%/}"
 if [ -z "$REG_KEY" ]; then echo "[!] EOH_KEY (registration key) is required" >&2; exit 2; fi
-# Console TLS pin (self-signed console cert; embedded by the console,
-# EOH_TLS_PIN overrides). Downloads from the console verify against
-# the embedded console certificate; the agent pins the same cert.
+# Console TLS trust (embedded by the console; EOH_TLS_PIN overrides).
+# CA-issued console: TLS_PIN is the root CA pin and the embedded
+# certificate is the root CA -- downloads and the agent verify the
+# full chain to that root. Legacy self-signed: leaf pin/cert.
 TLS_PIN="\${EOH_TLS_PIN:-${embeddedPin}}"
+CA_ISSUED="${caIssued}"
+CA_CERT_FILE=""
 
 OS_NAME="$(uname -s)"
 if [ "$(id -u)" = "0" ]; then
@@ -593,9 +600,16 @@ if [ -n "$TLS_PIN" ]; then
   case "$SERVER_URL" in
     https://*)
       if [ "$TLS_PIN" = "${embeddedPin}" ] && [ -n "${embeddedCert ? '1' : ''}" ]; then
-        cat > "$CONFIG_DIR/console-cert.pem" <<'EOH_CONSOLE_CERT'
+        if [ -n "$CA_ISSUED" ]; then
+          cat > "$CONFIG_DIR/root-ca.pem" <<'EOH_ROOT_CA'
+${embeddedCert}EOH_ROOT_CA
+          CA_CERT_FILE="$CONFIG_DIR/root-ca.pem"
+          CURL_TLS_ARGS=(--cacert "$CONFIG_DIR/root-ca.pem")
+        else
+          cat > "$CONFIG_DIR/console-cert.pem" <<'EOH_CONSOLE_CERT'
 ${embeddedCert}EOH_CONSOLE_CERT
-        CURL_TLS_ARGS=(--cacert "$CONFIG_DIR/console-cert.pem")
+          CURL_TLS_ARGS=(--cacert "$CONFIG_DIR/console-cert.pem")
+        fi
       else
         # Operator-supplied pin without the embedded cert: -k disables
         # CA verification only; the pinned public key is still checked.
@@ -745,6 +759,7 @@ cat > "$CONFIG_DIR/config.json" <<EOF
 {
   "server": "$SERVER_URL",
   "tlsPin": "$TLS_PIN",
+  "caCertFile": "$CA_CERT_FILE",
   "key": "$REG_KEY",
   "instanceId": "\${EOH_INSTANCE_ID:-}",
   "licenseId": "\${EOH_LICENSE_ID:-}",
@@ -818,6 +833,7 @@ function installerPs1(): string {
   const pin = agentTlsPin();
   const embeddedPin = pin?.pinSha256 || '';
   const embeddedFingerprint = (pin?.fingerprint256 || '').replace(/:/g, '');
+  const embeddedRootPem = pin?.caIssued ? pin.certPem : '';
   return `# Eye of Horus agent installer for Windows PowerShell.
 # Installs the real endpoint daemon as the EyeOfHorusAgent Windows service.
 # NOTE: built/inspected on Linux; not yet live-tested on real Windows.
@@ -830,11 +846,14 @@ Param(
 $ErrorActionPreference = "Stop"
 $Server = $Server.TrimEnd('/')
 if (-not $RegistrationKey) { throw "RegistrationKey is required" }
-# Console TLS pin (self-signed console cert; embedded by the console,
-# -TlsPin / EOH_TLS_PIN override). Console downloads verify the cert
-# SHA-256 fingerprint; the agent pins the cert public key.
+# Console TLS trust (embedded by the console; -TlsPin / EOH_TLS_PIN
+# override). CA-issued console: the embedded certificate is the root
+# CA -- downloads verify the chain to that root and the agent pins
+# the root. Legacy self-signed: leaf fingerprint/pin.
 $EmbeddedTlsPin = "${embeddedPin}"
 $EmbeddedTlsFingerprint = "${embeddedFingerprint}"
+$EmbeddedRootCaPem = @'
+${embeddedRootPem}'@
 $TlsPinValue = if ($TlsPin) { $TlsPin } elseif ($env:EOH_TLS_PIN) { $env:EOH_TLS_PIN } else { $EmbeddedTlsPin }
 $TlsFingerprint = if ($TlsPinValue -match '^[0-9a-fA-F]{64}$') { $TlsPinValue.ToUpper() } elseif ($TlsPinValue -eq $EmbeddedTlsPin) { $EmbeddedTlsFingerprint } else { "" }
 if ($TlsPinValue -and $Server -notmatch '^https://') { throw "A TLS pin is set but -Server is not https; refusing plaintext downgrade" }
@@ -872,7 +891,33 @@ if (-not (Test-Path $node)) {
 }
 if (-not (Test-Path $node)) { throw "Node.js runtime unavailable; install Node.js >= 18 from https://nodejs.org and re-run" }
 Write-Host "[+] Downloading agent daemon from $Server"
-if ($TlsFingerprint) {
+$caCertFile = ""
+if ($EmbeddedRootCaPem -match 'BEGIN CERTIFICATE') {
+    $caCertFile = "$configDir\\root-ca.pem"
+    Set-Content -Path $caCertFile -Value $EmbeddedRootCaPem -Encoding ASCII
+    # Verify the console chain terminates at the embedded root CA
+    # (signature chain built with the root as the only extra store;
+    # the final element must be that exact root). No global bypass.
+    $script:EohRootCaPem = $EmbeddedRootCaPem
+    $script:EohRootFingerprint = $EmbeddedTlsFingerprint
+    [Net.ServicePointManager]::ServerCertificateValidationCallback = {
+        param($sender, $cert, $chain, $errors)
+        try {
+            $rootBytes = [Convert]::FromBase64String(($script:EohRootCaPem -replace '-----[^-]+-----','' -replace '\s',''))
+            $rootCert = New-Object Security.Cryptography.X509Certificates.X509Certificate2(,$rootBytes)
+            $leaf = New-Object Security.Cryptography.X509Certificates.X509Certificate2(,$cert.RawData)
+            $policy = New-Object Security.Cryptography.X509Certificates.X509Chain
+            $policy.ChainPolicy.RevocationMode = 'NoCheck'
+            $policy.ChainPolicy.VerificationFlags = 'AllowUnknownCertificateAuthority'
+            [void]$policy.ChainPolicy.ExtraStore.Add($rootCert)
+            if (-not $policy.Build($leaf)) { return $false }
+            $top = $policy.ChainElements[$policy.ChainElements.Count - 1].Certificate
+            $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($top.RawData)
+            return (([BitConverter]::ToString($hash)) -replace '-', '') -eq $script:EohRootFingerprint
+        } catch { return $false }
+    }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+} elseif ($TlsFingerprint) {
     $script:EohTlsFingerprint = $TlsFingerprint
     [Net.ServicePointManager]::ServerCertificateValidationCallback = {
         param($sender, $cert, $chain, $errors)
@@ -908,7 +953,7 @@ if (-not (Get-Command clamscan -ErrorAction SilentlyContinue)) {
     catch { Write-Warning "ClamAV install failed; agent will report it missing. Install manually per docs/AGENT.md." }
 }
 [Net.ServicePointManager]::ServerCertificateValidationCallback = $null
-$config = @{ server = $Server; tlsPin = $TlsPinValue; key = $RegistrationKey; instanceId = "$env:EOH_INSTANCE_ID"; licenseId = "$env:EOH_LICENSE_ID"; updateServerUrl = "$env:EOH_UPDATE_SERVER"; installDir = $installDir; stateDir = "$configDir\\state" } | ConvertTo-Json
+$config = @{ server = $Server; tlsPin = $TlsPinValue; caCertFile = $caCertFile; key = $RegistrationKey; instanceId = "$env:EOH_INSTANCE_ID"; licenseId = "$env:EOH_LICENSE_ID"; updateServerUrl = "$env:EOH_UPDATE_SERVER"; installDir = $installDir; stateDir = "$configDir\\state" } | ConvertTo-Json
 Set-Content -Path "$configDir\\config.json" -Value $config
 # Restrict config (contains the agent key) to SYSTEM + Administrators.
 icacls $configDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
@@ -1076,9 +1121,24 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
         level: 3, ruleId: '80100', rule: 'Endpoint Agent Registration Succeeded',
       });
     }
+    // mTLS client certificate from the internal CA (phase 33), bound
+    // to this agent id. Any previous certificate for the device is
+    // revoked first, so exactly one live client cert exists per
+    // agent. The private key is returned once, over this enrollment
+    // connection; only the public registry record stays server-side.
+    let mtls: any = null;
+    try {
+      revokeAgentCerts(agent.id, 'superseded by re-enrollment');
+      mtls = issueAgentCert(agent.id, agent.name);
+      agent.certSerial = mtls.serial;
+      agent.certExpiresAt = mtls.expiresAt;
+    } catch (e: any) {
+      console.error('[Eyeofhorus] agent cert issuance failed:', e.message);
+    }
     ctx.saveState();
     return res.status(201).json({
       success: true, agent: enrichAgent(ctx, agent), agentId: agent.id,
+      mtls,
       // Plaintext per-agent key is returned exactly once, only when newly
       // minted for a brand-new agent. Existing agents keep their key; it
       // is never echoed back (stored hashed at rest).
@@ -1276,6 +1336,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const force = req.query.force === 'true' || req.body?.force === true;
     if (isAgentOnline(agent) && !force) {
       agent.pendingRemoval = true;
+      // mTLS cert is revoked when the agent acks the uninstall (or on
+      // force record removal) -- revoking now would lock it out
+      // before it can receive/ack the uninstall command.
       const cmd = queueCommand(ctx, agent, 'uninstall', {}, req.auth?.email || '');
       pushAlert(ctx, {
         agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
@@ -1294,6 +1357,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
         error: `Agent "${agent.name}" is offline, so the console cannot uninstall it from the host. Retry with force=true to remove only the console record (the daemon remains on the host and will re-enroll if it reconnects).`,
       });
     }
+    revokeAgentCerts(agent.id, 'device removed');
     ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
     delete ctx.getInventories()[agent.id];
     pushAlert(ctx, {
@@ -1506,6 +1570,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
           description: `Agent "${agent.name}" acked console uninstall and is removing itself; device removed from console.`,
           level: 7, ruleId: '80122', rule: 'Console Uninstall Completed',
         });
+        revokeAgentCerts(agent.id, 'device removed (uninstall acked)');
         ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
         delete ctx.getInventories()[agent.id];
       }

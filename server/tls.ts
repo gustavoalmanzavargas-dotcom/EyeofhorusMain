@@ -12,6 +12,7 @@ import fs from 'fs';
 import { deploymentMode } from './proxy';
 import crypto from 'crypto';
 import tls from 'tls';
+import { rootCaInfo } from './ca';
 
 export interface TlsConfig {
   cert: Buffer;
@@ -86,28 +87,46 @@ export function loadTlsConfig(): TlsConfig | null {
   return config;
 }
 
-/** Pin material for agent deploy scripts, only when the console cert is
- *  self-signed (a CA-issued cert verifies normally and may rotate, so
- *  pinning it would break agents for no gain). Null over HTTP / CA cert. */
+/** Pin material for agent deploy scripts (phase 33): when the console
+ *  cert is issued by the internal Eyeofhorus CA, embed the ROOT CA
+ *  certificate + root pin so agents verify the full chain
+ *  (leaf -> issuing -> root) and the pinned root, with no manual
+ *  trust step and no global TLS bypass. Legacy self-signed consoles
+ *  keep the old leaf pin. Operator public-CA certs / HTTP: null
+ *  (normal public verification applies). */
 export function agentTlsPin(): {
-  pinSha256: string; fingerprint256: string; certPem: string;
+  pinSha256: string; fingerprint256: string; certPem: string; caIssued: boolean;
 } | null {
   // Public-hostname deployments (phase 26): behind a Cloudflare
   // Tunnel / reverse proxy with PUBLIC_BASE_URL=https://<public>,
   // agents reach the CA-issued public certificate, not this local
-  // self-signed one -- embedding the local pin would make every
-  // public enrollment fail pin verification. Suppress the pin so
-  // agents use normal CA verification (EYEOFHORUS_AGENT_PIN=always
-  // overrides for a proxy that passes the console cert through).
+  // one -- embedding the local root/pin would make every public
+  // enrollment fail verification. Suppress it so agents use normal
+  // public CA verification (EYEOFHORUS_AGENT_PIN=always overrides
+  // for a proxy that passes the console cert through).
   if (deploymentMode().agentTls === 'public-ca') return null;
   let config: TlsConfig | null = null;
   try { config = loadTlsConfig(); } catch { return null; }
-  if (!config || !config.selfSigned) return null;
-  const firstCert = config.certPem.match(
-    /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
-  return {
-    pinSha256: config.pinSha256,
-    fingerprint256: config.fingerprint256,
-    certPem: firstCert ? `${firstCert[0]}\n` : config.certPem,
-  };
+  if (!config) return null;
+  if (config.selfSigned) {
+    const firstCert = config.certPem.match(
+      /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
+    return {
+      pinSha256: config.pinSha256,
+      fingerprint256: config.fingerprint256,
+      certPem: firstCert ? `${firstCert[0]}\n` : config.certPem,
+      caIssued: false,
+    };
+  }
+  try {
+    const leaf = new crypto.X509Certificate(config.certPem);
+    if (!/CN=Eyeofhorus Issuing CA/.test(leaf.issuer)) return null;
+    const root = rootCaInfo();
+    return {
+      pinSha256: root.pinSha256,
+      fingerprint256: root.fingerprint256,
+      certPem: root.certPem,
+      caIssued: true,
+    };
+  } catch { return null; }
 }
