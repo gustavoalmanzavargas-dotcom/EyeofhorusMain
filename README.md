@@ -70,6 +70,26 @@ Cloudflare Tunnel, or any provider: see
 [docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md) (with measured
 before/after benchmarks).
 
+**Phase 33 (v0.33.0):** Eyeofhorus has **its own Certificate
+Authority**. On first install/boot the console generates an internal
+root CA (ECDSA P-384, 10 years) + issuing intermediate (P-384,
+5 years) in `<config>/ca` (keys mode 600, never exposed by API/UI)
+and issues from it: the console TLS server certificate (SANs
+localhost/hostname/LAN IPs/public hostname, auto-renewed; legacy
+self-signed certs are backed up and replaced), per-agent **mTLS
+client certificates** on enrollment (bound to the agent id, revoked
+on device removal/re-enrollment; wrong-CA/revoked/expired certs are
+refused), and a code-signing certificate with a signing pipeline
+(`scripts/sign-code.mjs`). Deploy Agent installers embed the root CA
++ pin, so agents verify the chain with no manual step and no TLS
+bypass. Admins manage it in System Configuration → Certificate
+Authority (fingerprints, issued certs, revoke, renew, root download)
+and install root trust on workstations with
+`scripts/install-root-ca.sh` / `.ps1`. Honest limit: internal trust
+only — browsers/endpoints must install the root; SmartScreen and
+Gatekeeper public trust still need paid OV/EV + Apple Developer ID.
+See [docs/CA.md](docs/CA.md) and [docs/PHASE33.md](docs/PHASE33.md).
+
 **Phase 32 (v0.32.0):** Sidebar navigation no longer jumps back to
 the top on click. `NavGroup`/`NavItem` were defined inside
 `Sidebar`'s render, so every render (a click changes the current
@@ -122,20 +142,23 @@ storing nothing and moving no counters. See
 
 ## 📦 Getting Started
 
-### One-click installers (v0.32.0)
+### One-click installers (v0.33.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.32.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.32.0).
+[v0.33.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.33.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
 installer generates per-install database and session secrets, installs
 Eyeofhorus as a service, and finishes at the web UI over **HTTPS**:
 `https://<lan-ip>:3000` (also `https://localhost:3000`; app port
-**3000**). The certificate is self-signed and generated on the host at
-install time, so your browser will warn on first open — that is
-expected; the installer prints the cert SHA-256 fingerprint to verify.
-Agents deployed from the console pin that certificate automatically.
+**3000**). The certificate is issued by Eyeofhorus's own internal CA,
+generated on the host at first boot, so your browser will warn until
+you install the root CA certificate (System Configuration →
+Certificate Authority → Download root CA certificate; the installer
+prints the root SHA-256 fingerprint to verify). Agents deployed from
+the console embed and pin that root automatically and present mTLS
+client certificates.
 Pass `--no-tls` (Linux/macOS) / `-NoTls` (Windows setup) for plain
 HTTP behind your own TLS reverse proxy. No installer asks for or
 seeds an admin account and there is no install token: **open the web UI
@@ -147,7 +170,7 @@ publicly before setup is done.
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.32.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.33.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt and finish the wizard,
 then create the first admin in the web UI (above); program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -163,9 +186,9 @@ in the install folder.
 **Linux** (x86_64, glibc) — one-click, downloads the latest release,
 verifies its SHA-256, and installs (system-wide as root, `~/eyeofhorus`
 as a regular user). The console serves **HTTPS at
-`https://<lan-ip>:3000`** with a self-signed certificate generated at
-install time (browser warning expected); first-run GUI setup works from
-LAN IPs:
+`https://<lan-ip>:3000`** with a certificate issued by its own
+internal CA (browser warning until the root CA is installed);
+first-run GUI setup works from LAN IPs:
 
 Bare Debian/Ubuntu container/VM with no curl yet (the official
 one-liner — installs curl first, then Eyeofhorus):
@@ -186,12 +209,12 @@ wget variant (bare Debian/Ubuntu):
 apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 ```
 
-Or manually download `eyeofhorus-0.32.0-linux-x64.tar.gz`, extract it,
+Or manually download `eyeofhorus-0.33.0-linux-x64.tar.gz`, extract it,
 and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.32.0-linux-x64.tar.gz
-cd eyeofhorus-0.32.0-linux-x64
+tar -xzf eyeofhorus-0.33.0-linux-x64.tar.gz
+cd eyeofhorus-0.33.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -218,7 +241,7 @@ installer upgrades in place and keeps existing data and secrets. See
 
 **macOS** (Apple Silicon `arm64`; Intel `x64` bundle builds on an Intel
 Mac — upstream argon2 has no darwin-x64 prebuild) — download
-`eyeofhorus-0.32.0-macos-arm64.tar.gz`, extract it, and run
+`eyeofhorus-0.33.0-macos-arm64.tar.gz`, extract it, and run
 `sudo ./install.sh` for a system install with launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`), or
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
@@ -234,10 +257,10 @@ A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 > test run on a real Mac, and they are unsigned/un-notarized until an Apple
 > Developer ID is available — Gatekeeper will warn on first open.
 
-Agent packages (`eyeofhorus-agent-0.32.0-linux-x64.tar.gz`,
-`eyeofhorus-agent_0.32.0_amd64.deb`,
-`eyeofhorus-agent-0.32.0-windows-x64-setup.exe`,
-`eyeofhorus-agent-0.32.0-macos-arm64.tar.gz` / `-macos-x64`) are
+Agent packages (`eyeofhorus-agent-0.33.0-linux-x64.tar.gz`,
+`eyeofhorus-agent_0.33.0_amd64.deb`,
+`eyeofhorus-agent-0.33.0-windows-x64-setup.exe`,
+`eyeofhorus-agent-0.33.0-macos-arm64.tar.gz` / `-macos-x64`) are
 self-contained with a bundled Node.js runtime; normally you deploy agents
 from the console's Deploy Agent flow, which binds each agent to its
 instance and license. See [`docs/AGENT.md`](docs/AGENT.md).

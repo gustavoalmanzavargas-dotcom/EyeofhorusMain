@@ -17,10 +17,11 @@
 # and no seeded admin. When it finishes, open the printed URL and create
 # the first administrator account in the web UI.
 #
-# The console serves HTTPS on https://<lan-ip>:3000 with a self-signed
-# certificate generated at install time (browser warning expected, like
-# NexusRMM). First-run GUI setup works from LAN IPs. Pass --no-tls to
-# serve plain HTTP instead.
+# The console serves HTTPS on https://<lan-ip>:3000 with a certificate
+# issued by Eyeofhorus's own internal CA, generated at first boot
+# (browser warning until the root CA certificate is installed; agents
+# trust it automatically). First-run GUI setup works from LAN IPs.
+# Pass --no-tls to serve plain HTTP instead.
 #
 # Environment overrides:
 #   EYEOFHORUS_VERSION   Pin a release version, e.g. 0.30.0 (default: latest)
@@ -170,7 +171,10 @@ if [ -n "$LAN_IP" ]; then
 fi
 say "Local: $SCHEME://localhost:$PORT"
 if [ "$SCHEME" = "https" ]; then
-  say "Self-signed certificate: your browser will warn once — proceed/accept it."
+  say "Certificate issued by your own Eyeofhorus CA: browsers warn until"
+  say "the root CA certificate is installed (System Configuration ->"
+  say "Certificate Authority -> Download root CA certificate)."
+  say "Agents deployed from the console trust it automatically."
 fi
 say "Create the first administrator account in the web UI now — whoever"
 say "opens an unconfigured console first can claim that account, so do"

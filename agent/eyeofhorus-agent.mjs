@@ -207,6 +207,15 @@ function loadConfig(args) {
     // value), or the cert SHA-256 fingerprint as hex. Set by the Deploy
     // Agent script; persisted in config so heartbeats keep pinning.
     tlsPin: String(args['tls-pin'] || cfg.tlsPin || process.env.EOH_TLS_PIN || '').trim(),
+    // Own CA (phase 33): root CA certificate embedded by the Deploy
+    // Agent installer (file) or returned at enrollment (PEM in
+    // config), plus the per-agent mTLS client cert/key issued at
+    // enrollment. Config file is mode 0600.
+    caCertFile: String(args['ca-cert'] || cfg.caCertFile || process.env.EOH_CA_CERT || '').trim(),
+    caCertPem: cfg.caCertPem || '',
+    clientCertPem: cfg.clientCertPem || '',
+    clientKeyPem: cfg.clientKeyPem || '',
+    clientChainPem: cfg.clientChainPem || '',
     key: args.key || cfg.key || process.env.EOH_KEY || '',
     agentId: cfg.agentId || '',
     machineId: cfg.machineId || machineId(),
@@ -643,18 +652,37 @@ function parseHttpResponse(buf) {
   }
   return { status, text: body.toString('utf8') };
 }
+function rootCaPem(cfg) {
+  if (cfg.caCertPem) return cfg.caCertPem;
+  if (cfg.caCertFile) {
+    try { return fs.readFileSync(cfg.caCertFile, 'utf8'); } catch { return ''; }
+  }
+  return '';
+}
 function pinnedRequest(cfg, method, urlPath, body) {
   const url = new URL(`${cfg.server}${urlPath}`);
   const payload = body === undefined ? null : JSON.stringify(body);
+  const rootPem = rootCaPem(cfg);
   return new Promise((resolve, reject) => {
     const socket = tls.connect({
       host: url.hostname,
       port: Number(url.port || 443),
       servername: tls.checkServerIdentity && !/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) && !url.hostname.includes(':')
         ? url.hostname : undefined,
-      // CA chain is not the trust anchor here; the pin check below is,
-      // and it runs before the request is written.
-      rejectUnauthorized: false,
+      // Own CA (phase 33): when the root CA cert is embedded, the
+      // console chain is verified against that root (rejectUnauthorized
+      // stays ON, hostname/IP SAN checked) and the pinned root is
+      // confirmed below before credentials are sent. Legacy
+      // self-signed consoles have no root: the leaf pin check below
+      // is the trust anchor and also runs pre-send. Never a global
+      // TLS bypass.
+      ...(rootPem
+        ? { ca: rootPem, rejectUnauthorized: true }
+        : { rejectUnauthorized: false }),
+      // mTLS client certificate issued at enrollment (if any).
+      ...(cfg.clientCertPem && cfg.clientKeyPem
+        ? { cert: cfg.clientChainPem || cfg.clientCertPem, key: cfg.clientKeyPem }
+        : {}),
       timeout: 30000,
     });
     const fail = (err) => { try { socket.destroy(); } catch { /* gone */ } reject(err); };
@@ -662,7 +690,29 @@ function pinnedRequest(cfg, method, urlPath, body) {
     socket.once('timeout', () => fail(new Error(`TLS connect to ${url.host} timed out`)));
     socket.once('secureConnect', () => {
       const peer = socket.getPeerCertificate(true);
-      if (!peerMatchesPin(peer?.raw, cfg.tlsPin)) {
+      // Pin check: leaf pin (legacy self-signed) or any cert in the
+      // presented chain matching the pinned root (own CA).
+      let pinOk = peerMatchesPin(peer?.raw, cfg.tlsPin);
+      if (!pinOk && rootPem) {
+        let node = peer?.issuerCertificate;
+        const seen = new Set();
+        while (node?.raw && !seen.has(node.fingerprint256)) {
+          seen.add(node.fingerprint256);
+          if (peerMatchesPin(node.raw, cfg.tlsPin)) { pinOk = true; break; }
+          if (node.issuerCertificate === node) break;
+          node = node.issuerCertificate;
+        }
+        // Chain verified against the embedded root but the root
+        // itself is not presented: the verified chain + root file
+        // is the trust anchor; confirm the root file matches the pin.
+        if (!pinOk) {
+          try {
+            const rootCert = new crypto.X509Certificate(rootPem);
+            pinOk = peerMatchesPin(rootCert.raw, cfg.tlsPin);
+          } catch { pinOk = false; }
+        }
+      }
+      if (!pinOk) {
         fail(new Error(
           `console TLS pin mismatch for ${url.host}: the certificate presented does not match ` +
           'the pinned console certificate; refusing to send credentials. If the console ' +
@@ -709,7 +759,7 @@ async function api(cfg, method, urlPath, body) {
       `a TLS pin is configured but the server URL is not https (${cfg.server}); ` +
       'refusing a plaintext downgrade. Fix the server URL or remove the pin.');
   }
-  if (cfg.tlsPin && isHttps) {
+  if ((cfg.tlsPin || rootCaPem(cfg) || cfg.clientCertPem) && isHttps) {
     ({ status, text } = await pinnedRequest(cfg, method, urlPath, body));
   } else {
     let res;
@@ -753,6 +803,15 @@ async function enroll(cfg) {
   cfg.agentId = res.agentId || res.agent?.id || cfg.agentId;
   if (res.instanceId) cfg.instanceId = res.instanceId;
   if (res.agentKey) cfg.key = res.agentKey; // per-agent key minted from shared/binding key
+  // mTLS client certificate from the console CA (phase 33): stored
+  // in the 0600 config and presented on every console request.
+  if (res.mtls?.certPem && res.mtls?.keyPem) {
+    cfg.clientCertPem = res.mtls.certPem;
+    cfg.clientKeyPem = res.mtls.keyPem;
+    cfg.clientChainPem = res.mtls.chainPem || res.mtls.certPem;
+    if (res.mtls.caCertPem) cfg.caCertPem = res.mtls.caCertPem;
+    log(`mTLS client certificate issued by console CA (serial ${res.mtls.serial}, expires ${res.mtls.expiresAt})`);
+  }
   applyUpdateDirective(cfg, res.updateDirective);
   saveConfig(cfg);
   log(`enrolled as agent ${cfg.agentId} (${os.hostname()})`);

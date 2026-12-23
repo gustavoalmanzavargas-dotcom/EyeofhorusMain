@@ -313,35 +313,32 @@ try {
   }
   if (-not $dbPassword) { $dbPassword = New-AlnumSecret 32 }
 
-  # --- Console TLS (HTTPS by default, self-signed, generated on-host) ------
+  # --- Console TLS + own Certificate Authority (phase 33) -------------
+  # The console generates its own internal CA on first boot in
+  # <config>\ca and issues the console TLS certificate from it.
   # Respect a previous -NoTls choice (marker in config); pre-HTTPS
   # installs upgrade to HTTPS. Cert/key persist in config\tls.
   $wantTls = -not $NoTls
   if (-not $PSBoundParameters.ContainsKey('NoTls') -and
       (Get-ConfigValue 'EYEOFHORUS_TLS_DISABLED') -eq '1') { $wantTls = $false }
   if ($RegenTlsCert) { $wantTls = $true }
+  $CaDir = Join-Path $ConfigDir 'ca'
+  New-Item -ItemType Directory -Force -Path $CaDir | Out-Null
+  Set-RestrictedAcl $CaDir -Directory
+  Set-ConfigValue 'EYEOFHORUS_CA_DIR' $CaDir
   if ($wantTls) {
     $script:Scheme = 'https'
     New-Item -ItemType Directory -Force -Path $TlsDir | Out-Null
     Set-RestrictedAcl $TlsDir -Directory
-    $genScript = Join-Path $InstallDir 'scripts\gen-self-signed-cert.cjs'
-    $genArgs = @($genScript, '--cert', $TlsCertFile, '--key', $TlsKeyFile,
-                 '--hostname', $env:COMPUTERNAME)
-    if ($RegenTlsCert) { $genArgs += '--force' }
-    $genOut = & $NodeExe @genArgs
-    if ($LASTEXITCODE -ne 0) {
-      throw "Failed to generate the self-signed TLS certificate; re-run setup with -NoTls for plain HTTP."
+    if ($RegenTlsCert) {
+      Remove-Item -LiteralPath $TlsCertFile, $TlsKeyFile -Force -ErrorAction SilentlyContinue
+      Log "Console TLS certificate will be re-issued from the internal CA on start."
     }
-    foreach ($line in $genOut) {
-      if ($line -match '^PIN_SHA256=(.+)$') { $script:TlsPin = $Matches[1] }
-      if ($line -match '^FINGERPRINT_SHA256=(.+)$') { $script:TlsFingerprint = $Matches[1] }
-    }
-    Set-RestrictedAcl $TlsKeyFile
     Set-ConfigValue 'EYEOFHORUS_TLS_CERT' $TlsCertFile
     Set-ConfigValue 'EYEOFHORUS_TLS_KEY' $TlsKeyFile
-    Set-ConfigValue 'EYEOFHORUS_TLS_PIN' $script:TlsPin
+    Remove-ConfigValue 'EYEOFHORUS_TLS_PIN'
     Remove-ConfigValue 'EYEOFHORUS_TLS_DISABLED'
-    Log "Console TLS enabled (self-signed cert $TlsCertFile, SHA-256 fingerprint $script:TlsFingerprint)"
+    Log "Console HTTPS enabled: certificate issued by the Eyeofhorus internal CA ($CaDir)"
   } else {
     $script:Scheme = 'http'
     Remove-ConfigValue 'EYEOFHORUS_TLS_CERT'
