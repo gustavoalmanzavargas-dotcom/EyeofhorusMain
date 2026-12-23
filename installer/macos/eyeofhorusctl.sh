@@ -36,6 +36,8 @@ fi
 TLS_ENABLED="${TLS_ENABLED:-0}"
 TLS_PIN="${TLS_PIN:-}"
 TLS_CERT_FILE="${TLS_CERT_FILE:-$CONFIG_DIR/tls/cert.pem}"
+# Phase 34: own-CA chain does not terminate at the leaf; trust the root.
+if [ -z "$TLS_PIN" ] && [ -f "$CONFIG_DIR/ca/root-ca.pem" ]; then TLS_CERT_FILE="$CONFIG_DIR/ca/root-ca.pem"; fi
 SCHEME="http"; [ "$TLS_ENABLED" = "1" ] && SCHEME="https"
 
 NODE_BIN="$INSTALL_DIR/runtime/node/bin/node"

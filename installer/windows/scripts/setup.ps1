@@ -157,7 +157,10 @@ namespace Eyeofhorus {
 function Invoke-ConsoleGet([string]$Path) {
   # Pin-verified loopback probe via the bundled Node (console-get.js).
   $probe = Join-Path $InstallDir 'scripts\console-get.js'
-  $out = & $NodeExe $probe $AppPort $script:Scheme $script:TlsPin $TlsCertFile $Path 2>$null
+  $trustFile = $TlsCertFile
+  $rootCa = Join-Path $ConfigDir 'ca\root-ca.pem'
+  if (-not $script:TlsPin -and (Test-Path $rootCa)) { $trustFile = $rootCa }
+  $out = & $NodeExe $probe $AppPort $script:Scheme $script:TlsPin $trustFile $Path 2>$null
   if ($LASTEXITCODE -ne 0) { return $null }
   return ($out -join "`n")
 }

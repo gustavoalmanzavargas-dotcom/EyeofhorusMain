@@ -68,6 +68,8 @@ $TlsCertFile = Get-ConfigValue 'EYEOFHORUS_TLS_CERT'
 $TlsPin = Get-ConfigValue 'EYEOFHORUS_TLS_PIN'
 if (-not $TlsPin) { $TlsPin = '' }
 if (-not $TlsCertFile) { $TlsCertFile = Join-Path $ConfigDir 'tls\cert.pem' }
+$RootCa = Join-Path $ConfigDir 'ca\root-ca.pem'
+if (-not $TlsPin -and (Test-Path $RootCa)) { $TlsCertFile = $RootCa }
 $Scheme = if (Get-ConfigValue 'EYEOFHORUS_TLS_CERT') { 'https' } else { 'http' }
 
 function Test-Admin {
