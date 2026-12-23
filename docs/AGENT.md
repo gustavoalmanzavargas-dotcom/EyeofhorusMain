@@ -38,14 +38,21 @@ is available).
 
 Local status UI (tray/desktop presence): `http://127.0.0.1:8917` —
 protection state, signature freshness, last scan, FIM + persistence
-state, **Scan now**. Linux ships a `.desktop` launcher. Windows ships a
-tray icon (`eyeofhorus-tray.ps1`, registered under HKLM Run at install:
-protection state, balloon alerts on isolation/stale signatures, status
-page + Scan now; it cannot stop/uninstall the agent). macOS ships a
-status notifier (`eyeofhorus-tray.sh`, user-session LaunchAgent
-`com.eyeofhorus.agent.tray`: Notification Center alerts on
-isolation/stale signatures). Tray/notifier are built/inspected on Linux
-and **not live-tested on real Windows/Mac**; unsigned/un-notarized.
+state, **Scan now**; `/api/status` also serves `state`
+(protected|attention), real `alerts[]`, `consoleUrl` and
+`lastHeartbeatAt` for the desktop apps. The **Horus logo is always
+visible** in the Windows system tray (`eyeofhorus-tray.ps1`, HKLM Run
+at install + HKCU self-heal, single instance), the macOS menu bar
+(`eyeofhorus-menubar.js` via the `com.eyeofhorus.agent.tray`
+LaunchAgent, notification-poller fallback) and the Linux tray
+(`eyeofhorus-tray.py`, autostart `.desktop`; launcher
+`Icon=eyeofhorus`), with a status dot on the logo (green Protected /
+amber Attention / red Offline), a clean status popover/menu (device,
+last heartbeat/scan, agent version, alerts) and Scan now / Open
+console / View alerts. No tray can stop/uninstall the agent (tamper
+lock). See [DESKTOP_TRAY.md](DESKTOP_TRAY.md). Tray GUIs are
+built/inspected on Linux and **not live-tested on real
+Windows/Mac/desktop**; unsigned/un-notarized.
 
 ## What the agent does
 

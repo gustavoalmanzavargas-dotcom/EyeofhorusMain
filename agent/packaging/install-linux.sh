@@ -25,6 +25,22 @@ if [ -f native/horus-scan ]; then
   mkdir -p "$INSTALL_DIR/native"; cp native/horus-scan "$INSTALL_DIR/native/"; chmod 755 "$INSTALL_DIR/native/horus-scan"
 fi
 if [ -f INTEGRITY.json ]; then cp INTEGRITY.json "$INSTALL_DIR/"; fi
+# Horus logo tray + launcher icon (status dot: green/amber/red).
+if [ -f eyeofhorus-tray.py ]; then cp eyeofhorus-tray.py "$INSTALL_DIR/"; chmod 755 "$INSTALL_DIR/eyeofhorus-tray.py"; fi
+if [ -d icons ]; then mkdir -p "$INSTALL_DIR/icons"; cp icons/* "$INSTALL_DIR/icons/"; fi
+if [ "$(id -u)" = "0" ]; then
+  ICON_BASE=/usr/share/icons/hicolor; APP_DIR=/usr/share/applications; AUTOSTART_DIR=/etc/xdg/autostart
+else
+  ICON_BASE="$HOME/.local/share/icons/hicolor"; APP_DIR="$HOME/.local/share/applications"; AUTOSTART_DIR="$HOME/.config/autostart"
+fi
+mkdir -p "$ICON_BASE/256x256/apps" "$ICON_BASE/64x64/apps" "$APP_DIR" "$AUTOSTART_DIR"
+[ -f icons/eyeofhorus.png ] && cp icons/eyeofhorus.png "$ICON_BASE/256x256/apps/eyeofhorus.png"
+[ -f icons/eyeofhorus-64.png ] && cp icons/eyeofhorus-64.png "$ICON_BASE/64x64/apps/eyeofhorus.png"
+if [ -f eyeofhorus-agent-status.desktop ]; then cp eyeofhorus-agent-status.desktop "$APP_DIR/"; fi
+if [ -f eyeofhorus-agent-tray.desktop ]; then
+  sed "s|^Exec=.*|Exec=$INSTALL_DIR/eyeofhorus-tray.py|" eyeofhorus-agent-tray.desktop > "$AUTOSTART_DIR/eyeofhorus-agent-tray.desktop"
+  echo "Horus logo tray autostart installed (starts at login)"
+fi
 # Install the bundled runtime next to the daemon (service uses it directly).
 if [ -d "./runtime" ]; then
   rm -rf "$INSTALL_DIR/runtime"

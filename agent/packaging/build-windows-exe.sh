@@ -21,7 +21,16 @@ mkdir -p "$STAGE/yara"
 cp agent/eyeofhorus-agent.mjs "$STAGE/"
 stage_native "windows-x64" "$STAGE"
 VERSION="$VERSION" node scripts/protect-bundle.mjs agent "$STAGE"
+# Horus logo tray icons (green/amber/red status dot), generated from
+# the logo geometry -- never a generic shield.
+node scripts/generate-icons.mjs >/dev/null
 cp agent/packaging/eyeofhorus-tray.ps1 "$STAGE/"
+mkdir -p "$STAGE/icons"
+cp agent/packaging/icons/eyeofhorus.ico agent/packaging/icons/eyeofhorus-protected.ico \
+   agent/packaging/icons/eyeofhorus-attention.ico agent/packaging/icons/eyeofhorus-offline.ico \
+   agent/packaging/icons/eyeofhorus.png agent/packaging/icons/eyeofhorus-protected.png \
+   agent/packaging/icons/eyeofhorus-attention.png agent/packaging/icons/eyeofhorus-offline.png \
+   "$STAGE/icons/"
 cp agent/yara/eyeofhorus.yar "$STAGE/yara/"
 stage_node_runtime "win-x64" "$STAGE"
 cat > "$STAGE/VERSION" <<EOF

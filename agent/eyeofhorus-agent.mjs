@@ -5549,9 +5549,23 @@ async function pollCommands(cfg) {
     } catch (e) { log(`could not post result for ${cmd.id}: ${e.message}`); }
   }
 }
+// Last console heartbeat outcome, surfaced on the loopback status API
+// so the desktop tray/menu-bar popover can show a real "last
+// heartbeat" instead of guessing. In-memory only: after a daemon
+// restart it honestly reads null until the next heartbeat succeeds.
+let lastHeartbeatAt = null;
+let lastHeartbeatError = '';
 async function heartbeat(cfg) {
   await flushTamperQueue(cfg).catch(() => {});
-  const res = await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/heartbeat`, telemetry(cfg));
+  let res;
+  try {
+    res = await api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/heartbeat`, telemetry(cfg));
+  } catch (e) {
+    lastHeartbeatError = String(e?.message || e);
+    throw e;
+  }
+  lastHeartbeatAt = new Date().toISOString();
+  lastHeartbeatError = '';
   // A successful heartbeat on a pending build confirms the update;
   // confirm before acting on any new directive.
   await confirmPendingUpdate(cfg).catch((e) => log(`update confirm failed: ${e.message}`));
@@ -5567,13 +5581,41 @@ async function heartbeat(cfg) {
 // ---------------------------------------------------------------------------
 // Local status UI (tray/desktop presence): loopback-only web page.
 // ---------------------------------------------------------------------------
+// Desktop presence summary for the tray/menu-bar apps: one honest
+// state (protected | attention; "offline" is what the tray shows
+// when this API is unreachable), the real alerts behind it, and the
+// fields the popover renders. Derived only from live telemetry --
+// nothing invented.
+function desktopStatus(cfg) {
+  const t = telemetry(cfg);
+  const alerts = [];
+  if (!cfg.agentId) alerts.push({ level: 'attention', message: 'Not enrolled with a console yet.' });
+  if (t.protection.isolated) alerts.push({ level: 'critical', message: 'This host is isolated by the Eyeofhorus console.' });
+  if (t.signatures.stale) alerts.push({ level: 'attention', message: 'Antivirus signatures are stale or missing.' });
+  if (!t.signatures.clamav.installed) alerts.push({ level: 'attention', message: 'ClamAV is not installed on this device.' });
+  if (t.lastScan?.detections > 0) alerts.push({ level: 'critical', message: `Last scan found ${t.lastScan.detections} detection(s).` });
+  if (t.persistence?.suspicious > 0) alerts.push({ level: 'attention', message: `${t.persistence.suspicious} suspicious autostart entr${t.persistence.suspicious === 1 ? 'y' : 'ies'} found.` });
+  if (t.quarantineCount > 0) alerts.push({ level: 'info', message: `${t.quarantineCount} file(s) in quarantine.` });
+  const heartbeatStale = !!cfg.agentId && (!lastHeartbeatAt ||
+    Date.now() - Date.parse(lastHeartbeatAt) > Math.max(180, cfg.heartbeatSec * 6) * 1000);
+  if (heartbeatStale && lastHeartbeatError)
+    alerts.push({ level: 'attention', message: `Console heartbeat failing: ${lastHeartbeatError}` });
+  const attention = alerts.some((a) => a.level !== 'info');
+  return {
+    hostname: os.hostname(), agentId: cfg.agentId, server: cfg.server,
+    consoleUrl: cfg.server, enrolled: !!cfg.agentId,
+    state: attention ? 'attention' : 'protected',
+    alerts, lastHeartbeatAt, lastHeartbeatError: lastHeartbeatError || null,
+    ...t,
+  };
+}
 function startStatusServer(cfg) {
   if (!cfg.statusPort) return null;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     if (url.pathname === '/api/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ hostname: os.hostname(), agentId: cfg.agentId, server: cfg.server, ...telemetry(cfg) }, null, 2));
+      return res.end(JSON.stringify(desktopStatus(cfg), null, 2));
     }
     if (url.pathname === '/api/scan' && req.method === 'POST') {
       res.writeHead(202, { 'Content-Type': 'application/json' });

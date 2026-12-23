@@ -1,15 +1,27 @@
 #!/bin/bash
-# Eyeofhorus agent status notifier (macOS LaunchAgent, user session).
-# Polls the agent loopback status API and posts a Notification Center
-# alert when the host is isolated or signatures go stale. Clicking the
-# "EyeOfHorus Status" app opens http://127.0.0.1:8917. This is a status
-# notifier, not a native menu-bar app, and it cannot stop/uninstall the
-# agent (tamper lock: console only).
-# HONEST STATUS: built/inspected on Linux, NOT live-tested on a real Mac;
-# unsigned/un-notarized.
+# Eyeofhorus agent menu-bar app launcher (macOS LaunchAgent, user
+# session, starts at login). Runs the Horus-logo menu-bar app
+# (eyeofhorus-menubar.js via osascript/JXA: logo always in the menu
+# bar, green/amber/red status dot, real device state, Scan now /
+# Open console / View alerts). If the menu-bar app cannot run, falls
+# back to the notification poller below. It cannot stop/uninstall
+# the agent (tamper lock: console only).
+# HONEST STATUS: built/inspected on Linux, NOT live-tested on a real
+# Mac; unsigned/un-notarized.
 set -u
 PORT="${EOH_STATUS_PORT:-8917}"
-LAST=""
+DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ "${EOH_TRAY_NOTIFIER:-}" != "1" ] && command -v osascript >/dev/null 2>&1 \
+   && [ -f "$DIR/eyeofhorus-menubar.js" ] \
+   && [ -f "$DIR/icons/eyeofhorus-menubar-protected.png" ]; then
+  EOH_TRAY_DIR="$DIR" EOH_STATUS_PORT="$PORT" \
+    osascript -l JavaScript "$DIR/eyeofhorus-menubar.js"
+  # Menu-bar app exited (error or session end): fall through to the
+  # notifier so the user still gets isolation/stale alerts. The
+  # LaunchAgent KeepAlive restarts this script at next login.
+  echo "eyeofhorus-tray: menu-bar app exited; running notification fallback" >&2
+fi
+LAST="init"
 while true; do
   STATUS="$(curl -fsS --max-time 5 "http://127.0.0.1:$PORT/api/status" 2>/dev/null || true)"
   ALERT=""
@@ -19,9 +31,13 @@ while true; do
   elif printf '%s' "$STATUS" | grep -q '"stale": true'; then
     ALERT="stale"
     MSG="Antivirus signatures are stale or missing."
+  elif [ -z "$STATUS" ]; then
+    ALERT="offline"
+    MSG="Eyeofhorus agent status service is unreachable."
   fi
-  if [ -n "$ALERT" ] && [ "$ALERT" != "$LAST" ] && command -v osascript >/dev/null 2>&1; then
-    osascript -e "display notification \"$MSG\" with title \"Eyeofhorus Agent\"" >/dev/null 2>&1 || true
+  if [ -n "$ALERT" ] && [ "$ALERT" != "$LAST" ] && [ "$LAST" != "init" ] \
+     && command -v osascript >/dev/null 2>&1; then
+    osascript -e "display notification \"$MSG\" with title \"Eye of Horus\"" >/dev/null 2>&1 || true
   fi
   LAST="$ALERT"
   sleep 60

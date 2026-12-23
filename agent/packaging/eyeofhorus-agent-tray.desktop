@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Eyeofhorus Agent Tray
+Comment=Horus logo in the system tray with protection status
+Exec=/opt/eyeofhorus-agent/eyeofhorus-tray.py
+Icon=eyeofhorus
+Categories=Security;System;
+Terminal=false
+X-GNOME-Autostart-enabled=true

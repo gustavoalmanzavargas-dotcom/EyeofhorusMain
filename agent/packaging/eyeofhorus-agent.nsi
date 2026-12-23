@@ -22,6 +22,9 @@ Unicode True
   !define OUTFILE "eyeofhorus-agent-${VERSION}-windows-x64-setup.exe"
 !endif
 Name "Eyeofhorus Agent ${VERSION}"
+; Installer/uninstaller carry the Horus logo, same as the tray.
+Icon "${STAGE_DIR}\icons\eyeofhorus.ico"
+UninstallIcon "${STAGE_DIR}\icons\eyeofhorus.ico"
 OutFile "${OUTFILE}"
 InstallDir "$PROGRAMFILES64\EyeOfHorusAgent"
 RequestExecutionLevel admin
@@ -32,6 +35,21 @@ Section "Agent"
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\eyeofhorus-agent.mjs"
   File "${STAGE_DIR}\eyeofhorus-tray.ps1"
+  ; Horus logo tray icons: protected (green dot) / attention (amber)
+  ; / offline (red), multi-size .ico + popover PNGs.
+  SetOutPath "$INSTDIR\icons"
+  File "${STAGE_DIR}\icons\eyeofhorus.ico"
+  File "${STAGE_DIR}\icons\eyeofhorus-protected.ico"
+  File "${STAGE_DIR}\icons\eyeofhorus-attention.ico"
+  File "${STAGE_DIR}\icons\eyeofhorus-offline.ico"
+  File "${STAGE_DIR}\icons\eyeofhorus.png"
+  File "${STAGE_DIR}\icons\eyeofhorus-protected.png"
+  File "${STAGE_DIR}\icons\eyeofhorus-attention.png"
+  File "${STAGE_DIR}\icons\eyeofhorus-offline.png"
+  SetOutPath "$INSTDIR"
+  ; Start Menu entry with the Horus logo (opens the tray status).
+  CreateDirectory "$SMPROGRAMS\EyeOfHorus"
+  CreateShortCut "$SMPROGRAMS\EyeOfHorus\Eyeofhorus Agent Status.lnk" "powershell.exe" '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"' "$INSTDIR\icons\eyeofhorus.ico"
   ; Tray icon at every user logon (status only; cannot stop/uninstall).
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "EyeOfHorusAgentTray" 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"'
   File "${STAGE_DIR}\VERSION"
@@ -77,6 +95,9 @@ Section "Agent"
   no_enroll:
     DetailPrint "Files installed (bundled Node runtime included). Run the console Deploy Agent PowerShell command, or re-run with /SERVER=<console-url> /KEY=<registration-key>, to enroll and start the EyeOfHorusAgent service."
   done:
+  ; Show the Horus logo in the tray right away (also starts at every
+  ; logon via the HKLM Run entry above).
+  Exec 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"'
 SectionEnd
 Section "Uninstall"
   ; Tamper lock: refuse local uninstall; use the web console.

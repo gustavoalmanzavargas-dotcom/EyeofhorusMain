@@ -33,7 +33,15 @@ stage_native "linux-$ARCH" "$STAGE/eyeofhorus-agent"
 VERSION="$VERSION" node scripts/protect-bundle.mjs agent "$STAGE/eyeofhorus-agent"
 cp agent/yara/eyeofhorus.yar "$STAGE/eyeofhorus-agent/yara/"
 cp agent/packaging/install-linux.sh "$STAGE/eyeofhorus-agent/install.sh"
-cp agent/packaging/eyeofhorus-agent-status.desktop "$STAGE/eyeofhorus-agent/"
+node scripts/generate-icons.mjs >/dev/null
+cp agent/packaging/eyeofhorus-agent-status.desktop agent/packaging/eyeofhorus-agent-tray.desktop \
+   agent/packaging/eyeofhorus-tray.py "$STAGE/eyeofhorus-agent/"
+chmod 755 "$STAGE/eyeofhorus-agent/eyeofhorus-tray.py"
+mkdir -p "$STAGE/eyeofhorus-agent/icons"
+cp agent/packaging/icons/eyeofhorus.png agent/packaging/icons/eyeofhorus-64.png \
+   agent/packaging/icons/eyeofhorus-protected-64.png agent/packaging/icons/eyeofhorus-attention-64.png \
+   agent/packaging/icons/eyeofhorus-offline-64.png \
+   "$STAGE/eyeofhorus-agent/icons/"
 chmod +x "$STAGE/eyeofhorus-agent/install.sh" "$STAGE/eyeofhorus-agent/eyeofhorus-agent.mjs"
 stage_node_runtime "linux-$ARCH" "$STAGE/eyeofhorus-agent"
 cat > "$STAGE/eyeofhorus-agent/VERSION" <<EOF

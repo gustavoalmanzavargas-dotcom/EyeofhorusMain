@@ -32,12 +32,26 @@ esac
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 STAGE="$(mktemp -d "$OUT/.stage.XXXXXX")"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/DEBIAN" "$STAGE/opt/eyeofhorus-agent/yara" "$STAGE/etc/eyeofhorus-agent" \
-  "$STAGE/lib/systemd/system" "$STAGE/usr/share/applications"
+  "$STAGE/lib/systemd/system" "$STAGE/usr/share/applications" \
+  "$STAGE/etc/xdg/autostart" "$STAGE/opt/eyeofhorus-agent/icons" \
+  "$STAGE/usr/share/icons/hicolor/256x256/apps" \
+  "$STAGE/usr/share/icons/hicolor/64x64/apps"
 cp agent/eyeofhorus-agent.mjs "$STAGE/opt/eyeofhorus-agent/"
 stage_native "linux-$NODE_ARCH" "$STAGE/opt/eyeofhorus-agent"
 VERSION="$VERSION" node scripts/protect-bundle.mjs agent "$STAGE/opt/eyeofhorus-agent"
 cp agent/yara/eyeofhorus.yar "$STAGE/opt/eyeofhorus-agent/yara/"
+node scripts/generate-icons.mjs >/dev/null
 cp agent/packaging/eyeofhorus-agent-status.desktop "$STAGE/usr/share/applications/"
+# Horus logo tray (autostart at login) + launcher/tray icons.
+cp agent/packaging/eyeofhorus-agent-tray.desktop "$STAGE/etc/xdg/autostart/"
+cp agent/packaging/eyeofhorus-tray.py "$STAGE/opt/eyeofhorus-agent/"
+chmod 755 "$STAGE/opt/eyeofhorus-agent/eyeofhorus-tray.py"
+cp agent/packaging/icons/eyeofhorus.png "$STAGE/usr/share/icons/hicolor/256x256/apps/eyeofhorus.png"
+cp agent/packaging/icons/eyeofhorus-64.png "$STAGE/usr/share/icons/hicolor/64x64/apps/eyeofhorus.png"
+cp agent/packaging/icons/eyeofhorus.png agent/packaging/icons/eyeofhorus-64.png \
+   agent/packaging/icons/eyeofhorus-protected-64.png agent/packaging/icons/eyeofhorus-attention-64.png \
+   agent/packaging/icons/eyeofhorus-offline-64.png \
+   "$STAGE/opt/eyeofhorus-agent/icons/"
 stage_node_runtime "linux-$NODE_ARCH" "$STAGE/opt/eyeofhorus-agent"
 cat > "$STAGE/opt/eyeofhorus-agent/VERSION" <<EOF
 eyeofhorus-agent $VERSION (linux-$NODE_ARCH, self-contained: bundled Node $EOH_NODE_VERSION)
