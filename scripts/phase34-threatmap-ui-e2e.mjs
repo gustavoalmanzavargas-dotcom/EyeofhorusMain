@@ -1,0 +1,11 @@
+import fs from 'node:fs';
+const s = fs.readFileSync(new URL('../components/WorldAttackMap.tsx', import.meta.url), 'utf8');
+let pass = 0, fail = 0;
+const check = (name, ok) => { ok ? pass++ : fail++; console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`); };
+check('feed health collapsed by default', /useState\(false\)/.test(s) && s.includes('feedHealthOpen'));
+check('feed health toggle button aria-expanded', s.includes('aria-expanded={feedHealthOpen}'));
+check('feed chips only when open', s.includes('{feedHealthOpen && ('));
+check('provenance explanation overlay removed', !s.includes('Provenance overlay') && !s.includes('no simulated attacks. Markers use'));
+check('real feed data still labelled', s.includes('REAL FEED DATA'));
+console.log(`${pass}/${pass + fail}`);
+process.exit(fail ? 1 : 0);

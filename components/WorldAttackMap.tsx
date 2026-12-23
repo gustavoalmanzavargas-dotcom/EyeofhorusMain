@@ -189,6 +189,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
   const [mapObservedOnly, setMapObservedOnly] = useState(false);
   const [syncStatus, setSyncStatus] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [feedHealthOpen, setFeedHealthOpen] = useState(false);
 
   const handleBlockIp = async (ip: string) => {
     try {
@@ -749,9 +750,19 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         </span>
       </div>
 
-      {/* Per-feed health: source + timestamp + freshness, honestly */}
-      <div className="flex flex-wrap items-center gap-1.5 p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl text-[11px] font-mono">
-        <span className="font-bold text-slate-700 dark:text-slate-300">{t('Feed health')}:</span>
+      {/* Per-feed health: collapsible, collapsed by default */}
+      <div className="p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl text-[11px] font-mono">
+        <button type="button" aria-expanded={feedHealthOpen} onClick={() => setFeedHealthOpen(!feedHealthOpen)}
+          className="flex items-center gap-1.5 font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+          {feedHealthOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          {t('Feed health')}
+          <span className="font-normal text-slate-500">
+            {health?.feeds ? `(${Object.keys(health.feeds).length})` : ''}
+            {staleFeeds.length || downFeeds.length ? ` · ${t('STALE')}: ${[...staleFeeds, ...downFeeds].join(', ')}` : ''}
+          </span>
+        </button>
+        {feedHealthOpen && (
+        <div className="flex flex-wrap items-center gap-1.5 mt-2">
         {health?.feeds && Object.keys(health.feeds).length > 0
           ? Object.entries(health.feeds).map(([name, f]: any) => (
             <span key={name} title={f.lastError || ''}
@@ -779,6 +790,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             {' · '}{t('CVEs have no geography and are not plotted')}
           </span>)}
         {syncStatus && <span className="w-full text-slate-600 dark:text-slate-300">{syncStatus}</span>}
+        </div>)}
       </div>
 
       {/* Main Interactive Map Stage (Collapsible) */}
@@ -809,14 +821,6 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             <span className="text-slate-500 dark:text-slate-400">
               {plottedCount} {t('plotted')} · {attacks.length - plottedCount} {t('listed without coordinates (not plotted)')}
             </span>
-          </div>
-
-          {/* Provenance overlay: source + timestamp + freshness on the map */}
-          <div className="absolute bottom-3 right-3 max-w-[420px] bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 p-2.5 rounded-2xl shadow-md text-[10px] font-mono text-slate-600 dark:text-slate-300">
-            {t('Real feed IOCs only — no simulated attacks. Markers use ip-api.com coordinates exactly as returned; country-only IOCs are listed, never plotted at an invented point. Pulses cycle stored IOCs; no target or live attack is claimed.')}
-            {' '}{t('Sources')}: {sourcesPresent.length ? sourcesPresent.join(', ') : t('none yet')}
-            {' · '}{t('last feed update')}: {fmtTs(lastOkAt)}
-            {feedState === 'stale' ? ` · ${t('STALE:')} ${[...staleFeeds, ...downFeeds].join(', ')}` : ''}
           </div>
 
           {/* Honest empty state on the map itself */}
