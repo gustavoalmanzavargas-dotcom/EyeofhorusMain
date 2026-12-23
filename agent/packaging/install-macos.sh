@@ -34,6 +34,9 @@ if [ -f native/horus-scan ]; then
 fi
 if [ -f INTEGRITY.json ]; then cp INTEGRITY.json "$INSTALL_DIR/"; fi
 if [ -f eyeofhorus-tray.sh ]; then cp eyeofhorus-tray.sh "$INSTALL_DIR/"; chmod 755 "$INSTALL_DIR/eyeofhorus-tray.sh"; fi
+# Horus logo menu-bar app + status-dot icons.
+if [ -f eyeofhorus-menubar.js ]; then cp eyeofhorus-menubar.js "$INSTALL_DIR/"; fi
+if [ -d icons ]; then mkdir -p "$INSTALL_DIR/icons"; cp icons/* "$INSTALL_DIR/icons/"; fi
 if [ -d "./runtime" ]; then
   rm -rf "$INSTALL_DIR/runtime"
   cp -R ./runtime "$INSTALL_DIR/runtime"
@@ -92,6 +95,6 @@ if [ -f "$INSTALL_DIR/eyeofhorus-tray.sh" ]; then
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>
 EOF
-  echo "macOS status notifier LaunchAgent installed (starts at user login)"
+  echo "macOS menu-bar app LaunchAgent installed (Horus logo, starts at user login)"
 fi
 echo "Status UI: http://127.0.0.1:8917 — uninstall only from the web console (tamper lock)"

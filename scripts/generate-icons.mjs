@@ -13,12 +13,42 @@
 //   public/icons/icon-512.png          PWA "any"
 //   public/icons/maskable-512.png      PWA "maskable" (safe-zone pad)
 //   public/icons/apple-touch-icon.png  180, full-bleed for iOS
+//   agent/packaging/icons/eyeofhorus{,-protected,-attention,-offline}.ico
+//                                      Windows tray (16..256, status dot)
+//   agent/packaging/icons/eyeofhorus{,-protected,-attention,-offline}.png
+//                                      256 logo / Linux hicolor + popover
+//   agent/packaging/icons/eyeofhorus-menubar{,-protected,-attention,-offline}.png
+//                                      36 (18pt @2x) macOS menu bar
+//   agent/packaging/icons/eyeofhorus.icns  macOS app icon (PNG entries)
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Fast path: every packaging script calls this; skip the rasterizer
+// when all outputs already exist and are newer than this script
+// (the logo geometry lives in this file, so its mtime is the key).
+{
+  const self = fileURLToPath(import.meta.url);
+  const expected = [
+    'public/favicon.ico', 'public/icons/favicon-32.png',
+    'public/icons/icon-192.png', 'public/icons/icon-512.png',
+    'public/icons/maskable-512.png', 'public/icons/apple-touch-icon.png',
+    ...['', '-protected', '-attention', '-offline'].flatMap((sfx) => [
+      `agent/packaging/icons/eyeofhorus${sfx}.ico`,
+      `agent/packaging/icons/eyeofhorus${sfx}.png`,
+      `agent/packaging/icons/eyeofhorus${sfx}-64.png`,
+      `agent/packaging/icons/eyeofhorus-menubar${sfx}.png`,
+    ]),
+    'agent/packaging/icons/eyeofhorus.icns',
+  ].map((rel) => path.join(root, rel));
+  const scriptMtime = fs.statSync(self).mtimeMs;
+  if (expected.every((f) => fs.existsSync(f) && fs.statSync(f).mtimeMs >= scriptMtime)) {
+    console.log('icons: up to date (skipped rasterizer)');
+    process.exit(0);
+  }
+}
 const iconsDir = path.join(root, 'public', 'icons');
 fs.mkdirSync(iconsDir, { recursive: true });
 
@@ -117,7 +147,7 @@ function inPolygon(px, py, pts) {
 const lerp = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
 
 /** Colour at a point in 100x100 canvas space; null = transparent. */
-function sample(x, y, { rounded, scale, offset }) {
+function sample(x, y, { rounded, scale, offset, badge }) {
   // Background tile.
   if (rounded) {
     const r = 20;
@@ -141,6 +171,14 @@ function sample(x, y, { rounded, scale, offset }) {
   if (strokeHit(lx, ly, tailStroke)) color = tailStroke.color;
   if (strokeHit(lx, ly, markerStroke)) color = markerStroke.color;
   if (Math.hypot(lx - 50, ly - 20) <= 2) color = [34, 211, 238];
+  // Status dot (tray/menu-bar variants): white ring + coloured core in
+  // the bottom-right corner, drawn in canvas space so it stays put at
+  // every icon size. Green=protected, amber=attention, red=offline.
+  if (badge) {
+    const d = Math.hypot(x - 82, y - 82);
+    if (d <= 13.5) color = [248, 250, 252];
+    if (d <= 10.5) color = badge;
+  }
   return color;
 }
 
@@ -206,6 +244,11 @@ const png = (size, opts) => encodePng(size, render(size, opts));
 const anyIcon = { rounded: true, scale: 0.88, offset: 6 };
 const maskable = { rounded: false, scale: 0.72, offset: 14 };
 const apple = { rounded: false, scale: 0.88, offset: 6 };
+const BADGES = {
+  protected: [34, 197, 94],   // green
+  attention: [245, 158, 11],  // amber
+  offline: [220, 38, 38],     // red (agent unreachable)
+};
 
 const outputs = [
   ['icons/favicon-32.png', png(32, anyIcon)],
@@ -218,22 +261,67 @@ for (const [rel, data] of outputs) {
   fs.writeFileSync(path.join(root, 'public', rel), data);
   console.log(`icons: public/${rel} (${data.length} bytes)`);
 }
-// favicon.ico with PNG-embedded 16/32/48 entries.
-const icoSizes = [16, 32, 48];
-const icoPngs = icoSizes.map((size) => png(size, anyIcon));
-const header = Buffer.alloc(6 + icoSizes.length * 16);
-header.writeUInt16LE(0, 0); header.writeUInt16LE(1, 2);
-header.writeUInt16LE(icoSizes.length, 4);
-let offset = header.length;
-icoSizes.forEach((size, i) => {
-  const entry = 6 + i * 16;
-  header[entry] = size; header[entry + 1] = size;
-  header.writeUInt16LE(1, entry + 4); // planes
-  header.writeUInt16LE(32, entry + 6); // bpp
-  header.writeUInt32LE(icoPngs[i].length, entry + 8);
-  header.writeUInt32LE(offset, entry + 12);
-  offset += icoPngs[i].length;
+// PNG-embedded ICO. Size byte 0 means 256 in the ICO directory.
+function ico(sizes, opts) {
+  const pngs = sizes.map((size) => png(size, opts));
+  const header = Buffer.alloc(6 + sizes.length * 16);
+  header.writeUInt16LE(0, 0); header.writeUInt16LE(1, 2);
+  header.writeUInt16LE(sizes.length, 4);
+  let offset = header.length;
+  sizes.forEach((size, i) => {
+    const entry = 6 + i * 16;
+    header[entry] = size >= 256 ? 0 : size;
+    header[entry + 1] = size >= 256 ? 0 : size;
+    header.writeUInt16LE(1, entry + 4); // planes
+    header.writeUInt16LE(32, entry + 6); // bpp
+    header.writeUInt32LE(pngs[i].length, entry + 8);
+    header.writeUInt32LE(offset, entry + 12);
+    offset += pngs[i].length;
+  });
+  return Buffer.concat([header, ...pngs]);
+}
+const faviconIco = ico([16, 32, 48], anyIcon);
+fs.writeFileSync(path.join(root, 'public', 'favicon.ico'), faviconIco);
+console.log(`icons: public/favicon.ico (${faviconIco.length} bytes)`);
+
+// --- Desktop endpoint tray / menu-bar / launcher icons -------------
+// Same Horus logo, always visible in the Windows system tray (right
+// status bar), macOS menu bar and Linux launcher/tray, with a status
+// dot. Generated here so agent packaging + the console agent bundle
+// ship real logo files without binary blobs in git.
+const trayDir = path.join(root, 'agent', 'packaging', 'icons');
+fs.mkdirSync(trayDir, { recursive: true });
+const traySizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+for (const [name, badge] of [['', null], ...Object.entries(BADGES)]) {
+  const opts = badge ? { ...anyIcon, badge } : anyIcon;
+  const suffix = name ? `-${name}` : '';
+  const icoData = ico(traySizes, opts);
+  fs.writeFileSync(path.join(trayDir, `eyeofhorus${suffix}.ico`), icoData);
+  console.log(`icons: agent/packaging/icons/eyeofhorus${suffix}.ico (${icoData.length} bytes)`);
+  for (const [file, size] of [
+    [`eyeofhorus${suffix}.png`, 256],
+    [`eyeofhorus${suffix}-64.png`, 64],
+    [`eyeofhorus-menubar${suffix}.png`, 36],
+  ]) {
+    const data = png(size, opts);
+    fs.writeFileSync(path.join(trayDir, file), data);
+    console.log(`icons: agent/packaging/icons/${file} (${data.length} bytes)`);
+  }
+}
+// macOS .icns (PNG-compressed entries; no iconutil needed).
+const icnsEntries = [['icp4', 16], ['icp5', 32], ['icp6', 64],
+  ['ic07', 128], ['ic08', 256], ['ic09', 512]];
+const icnsParts = icnsEntries.map(([type, size]) => {
+  const data = png(size, anyIcon);
+  const head = Buffer.alloc(8);
+  head.write(type, 0, 'ascii');
+  head.writeUInt32BE(data.length + 8, 4);
+  return Buffer.concat([head, data]);
 });
-const ico = Buffer.concat([header, ...icoPngs]);
-fs.writeFileSync(path.join(root, 'public', 'favicon.ico'), ico);
-console.log(`icons: public/favicon.ico (${ico.length} bytes)`);
+const icnsBody = Buffer.concat(icnsParts);
+const icnsHead = Buffer.alloc(8);
+icnsHead.write('icns', 0, 'ascii');
+icnsHead.writeUInt32BE(icnsBody.length + 8, 4);
+const icns = Buffer.concat([icnsHead, icnsBody]);
+fs.writeFileSync(path.join(trayDir, 'eyeofhorus.icns'), icns);
+console.log(`icons: agent/packaging/icons/eyeofhorus.icns (${icns.length} bytes)`);

@@ -44,7 +44,13 @@ for ARCH in $ARCHES; do
   VERSION="$VERSION" node scripts/protect-bundle.mjs agent "$STAGE/tar/eyeofhorus-agent"
   cp agent/yara/eyeofhorus.yar "$STAGE/tar/eyeofhorus-agent/yara/"
   cp agent/packaging/install-macos.sh "$STAGE/tar/eyeofhorus-agent/install.sh"
-  cp agent/packaging/eyeofhorus-tray.sh "$STAGE/tar/eyeofhorus-agent/"
+  node scripts/generate-icons.mjs >/dev/null
+cp agent/packaging/eyeofhorus-tray.sh agent/packaging/eyeofhorus-menubar.js "$STAGE/tar/eyeofhorus-agent/"
+mkdir -p "$STAGE/tar/eyeofhorus-agent/icons"
+cp agent/packaging/icons/eyeofhorus-menubar.png agent/packaging/icons/eyeofhorus-menubar-protected.png \
+   agent/packaging/icons/eyeofhorus-menubar-attention.png agent/packaging/icons/eyeofhorus-menubar-offline.png \
+   agent/packaging/icons/eyeofhorus.png agent/packaging/icons/eyeofhorus.icns \
+   "$STAGE/tar/eyeofhorus-agent/icons/"
   chmod +x "$STAGE/tar/eyeofhorus-agent/install.sh" \
            "$STAGE/tar/eyeofhorus-agent/eyeofhorus-agent.mjs"
   stage_node_runtime "darwin-$ARCH" "$STAGE/tar/eyeofhorus-agent"
@@ -78,8 +84,13 @@ EOF
     cp "$STAGE/tar/eyeofhorus-agent/native/horus-scan" "$PAYLOAD/opt/eyeofhorus-agent/native/"
     chmod 755 "$PAYLOAD/opt/eyeofhorus-agent/native/horus-scan"
   fi
-  cp agent/packaging/eyeofhorus-tray.sh "$PAYLOAD/opt/eyeofhorus-agent/"
+  cp agent/packaging/eyeofhorus-tray.sh agent/packaging/eyeofhorus-menubar.js "$PAYLOAD/opt/eyeofhorus-agent/"
   chmod 755 "$PAYLOAD/opt/eyeofhorus-agent/eyeofhorus-tray.sh"
+  mkdir -p "$PAYLOAD/opt/eyeofhorus-agent/icons"
+  cp agent/packaging/icons/eyeofhorus-menubar.png agent/packaging/icons/eyeofhorus-menubar-protected.png \
+     agent/packaging/icons/eyeofhorus-menubar-attention.png agent/packaging/icons/eyeofhorus-menubar-offline.png \
+     agent/packaging/icons/eyeofhorus.png agent/packaging/icons/eyeofhorus.icns \
+     "$PAYLOAD/opt/eyeofhorus-agent/icons/"
   cat > "$PAYLOAD/Library/LaunchAgents/com.eyeofhorus.agent.tray.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

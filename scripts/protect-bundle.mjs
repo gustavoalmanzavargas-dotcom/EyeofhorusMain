@@ -105,7 +105,7 @@ if (mode === 'app') {
   const packaging = path.join(stage, 'agent', 'packaging');
   if (fs.existsSync(packaging)) {
     for (const f of fs.readdirSync(packaging)) {
-      if (!/^eyeofhorus-tray\.(sh|ps1)$/.test(f))
+      if (!/^eyeofhorus-(tray\.(sh|ps1|py)|menubar\.js|agent-(status|tray)\.desktop)$/.test(f) && f !== 'icons')
         fs.rmSync(path.join(packaging, f), { recursive: true, force: true });
     }
   }
