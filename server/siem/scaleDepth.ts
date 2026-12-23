@@ -362,11 +362,11 @@ export async function geoLookupBatch(ips: string[]): Promise<Map<string, GeoResu
     const batch = publicIps.slice(i, i + 100);
     let data: any = null;
     try {
-      const res = await fetch('http://ip-api.com/batch', {
+      const res = await safeFetch('http://ip-api.com/batch', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(batch.map((query) => ({ query, fields: 'status,country,countryCode,regionName,city,lat,lon,as,org,query' }))),
         signal: AbortSignal.timeout(8000),
-      });
+      }, 2_000_000, { allowHttp: true });
       data = res.ok ? await res.json().catch(() => null) : null;
     } catch { data = null; }
     const byQuery = new Map<string, any>(

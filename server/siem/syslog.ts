@@ -8,6 +8,18 @@
 // listener falls back to 5514 and says so in status + logs --
 // ingestion keeps working on the fallback port, never silently
 // dead. SYSLOG_FALLBACK_PORT overrides the fallback (0 disables).
+//
+// Phase 35 source allowlist: syslog has no authentication, so who may
+// inject lines is bounded by source address. Default: loopback +
+// private (RFC1918 / ULA / link-local) sources only -- public
+// internet sources are dropped. SYSLOG_ALLOW_IPS="203.0.113.7,
+// 198.51.100.0/24,2001:db8::/32" replaces the default with exactly
+// those IPs/CIDRs (use it to admit a public branch sender, or to
+// narrow to known senders). SYSLOG_ALLOW_ALL=1 restores the old
+// accept-anyone behaviour for operators who firewall the port
+// themselves. The active mode + dropped count are in status
+// (GET /api/config syslogStatus). Invalid allowlist entries fail
+// closed: they match nothing and are reported in status.
 import dgram from 'dgram';
 import net from 'net';
 
@@ -21,11 +33,87 @@ export interface SyslogStatus {
   fallback?: boolean;
   udp: 'listening' | 'error' | 'stopped';
   tcp: 'listening' | 'error' | 'stopped'; error?: string; received: number; dropped?: number;
+  /** Source allowlist in force: 'private' (default), the configured
+   *  SYSLOG_ALLOW_IPS entries, or 'all' (SYSLOG_ALLOW_ALL=1). */
+  allowlist?: string[] | 'private' | 'all';
+  /** Lines/connections refused by the allowlist (subset of dropped). */
+  allowlistDropped?: number;
 }
 
 let udp: dgram.Socket | null = null;
 let tcp: net.Server | null = null;
 let status: SyslogStatus = { port: 0, udp: 'stopped', tcp: 'stopped', received: 0, dropped: 0 };
+
+// --- Source allowlist (phase 35) -------------------------------------------
+function ipBytes(ip: string): Buffer | null {
+  const v = String(ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+    .replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, '');
+  if (net.isIPv4(v)) return Buffer.from(v.split('.').map(Number));
+  if (!net.isIPv6(v)) return null;
+  const [head, tail] = v.split('::');
+  const parse = (part: string) => part ? part.split(':').flatMap((g) => {
+    if (g.includes('.')) return g.split('.').map(Number);
+    const n = parseInt(g, 16); return [n >> 8, n & 0xff];
+  }) : [];
+  const h = parse(head || ''), t = tail === undefined ? [] : parse(tail);
+  if (tail === undefined && h.length !== 16) return null;
+  const bytes = [...h, ...Array(Math.max(0, 16 - h.length - t.length)).fill(0), ...t];
+  return bytes.length === 16 ? Buffer.from(bytes) : null;
+}
+interface AllowRule { bytes: Buffer; prefix: number }
+function parseAllowRule(entry: string): AllowRule | null {
+  const [addr, prefixRaw, ...rest] = entry.split('/');
+  if (rest.length) return null;
+  const bytes = ipBytes(addr);
+  if (!bytes) return null;
+  const max = bytes.length * 8;
+  const prefix = prefixRaw === undefined ? max : Number(prefixRaw);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > max) return null;
+  return { bytes, prefix };
+}
+function ruleMatches(rule: AllowRule, bytes: Buffer): boolean {
+  if (rule.bytes.length !== bytes.length) return false;
+  const full = Math.floor(rule.prefix / 8), rem = rule.prefix % 8;
+  for (let i = 0; i < full; i++) if (rule.bytes[i] !== bytes[i]) return false;
+  if (!rem) return true;
+  const mask = (0xff << (8 - rem)) & 0xff;
+  return (rule.bytes[full] & mask) === (bytes[full] & mask);
+}
+const PRIVATE_RULES = [
+  '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+  '169.254.0.0/16', '::1/128', 'fc00::/7', 'fe80::/10',
+].map((r) => parseAllowRule(r)!);
+export interface SyslogAllowlist {
+  mode: 'private' | 'all' | 'configured';
+  entries: string[]; invalid: string[]; rules: AllowRule[];
+}
+export function syslogAllowlist(env: NodeJS.ProcessEnv = process.env): SyslogAllowlist {
+  if (/^(1|true|yes)$/i.test(env.SYSLOG_ALLOW_ALL || ''))
+    return { mode: 'all', entries: [], invalid: [], rules: [] };
+  const entries = (env.SYSLOG_ALLOW_IPS || '').split(',')
+    .map((x) => x.trim()).filter(Boolean);
+  if (!entries.length)
+    return { mode: 'private', entries: [], invalid: [], rules: PRIVATE_RULES };
+  const rules: AllowRule[] = [], invalid: string[] = [];
+  for (const e of entries) {
+    const r = parseAllowRule(e);
+    if (r) rules.push(r); else invalid.push(e);
+  }
+  return { mode: 'configured', entries, invalid, rules };
+}
+export function syslogSourceAllowed(ip: string, list = syslogAllowlist()): boolean {
+  if (list.mode === 'all') return true;
+  const bytes = ipBytes(ip);
+  if (!bytes) return false;
+  return list.rules.some((r) => ruleMatches(r, bytes));
+}
+let activeAllowlist = syslogAllowlist();
+function sourceAllowed(ip: string): boolean {
+  if (syslogSourceAllowed(ip, activeAllowlist)) return true;
+  status.dropped = (status.dropped || 0) + 1;
+  status.allowlistDropped = (status.allowlistDropped || 0) + 1;
+  return false;
+}
 // Abuse caps: syslog is unauthenticated by design (trusted network only),
 // so bound per-source and global ingest rates and line size.
 const perIp = new Map<string, { windowStart: number; count: number }>();
@@ -65,6 +153,7 @@ async function bindSyslog(
         status.udp = 'error'; resolve();
       });
       sock.on('message', (msg, rinfo) => {
+        if (!sourceAllowed(rinfo.address)) return;
         for (const line of msg.toString('utf8').split(/\r?\n/).filter(Boolean).slice(0, 100)) {
           if (!allowLine(rinfo.address)) continue;
           status.received += 1;
@@ -76,6 +165,7 @@ async function bindSyslog(
     new Promise<void>((resolve) => {
       let tcpConns = 0;
       const server = net.createServer((conn) => {
+        if (!sourceAllowed(conn.remoteAddress || '')) { conn.destroy(); return; }
         if (++tcpConns > 100) { tcpConns--; conn.destroy(); return; }
         conn.on('close', () => { tcpConns--; });
         let buf = '';
@@ -107,9 +197,15 @@ export async function startSyslog(
   onMessage: (line: string, remoteIp: string, transport: 'udp' | 'tcp') => void,
 ): Promise<SyslogStatus> {
   await stopSyslog();
+  activeAllowlist = syslogAllowlist();
+  if (activeAllowlist.invalid.length)
+    console.warn(`[Eyeofhorus] SYSLOG_ALLOW_IPS has invalid entries (ignored, fail-closed): ${activeAllowlist.invalid.join(', ')}`);
   status = {
     port, requestedPort: port, fallback: false,
     udp: 'stopped', tcp: 'stopped', received: status.received, dropped: status.dropped || 0,
+    allowlist: activeAllowlist.mode === 'configured'
+      ? activeAllowlist.entries : activeAllowlist.mode,
+    allowlistDropped: status.allowlistDropped || 0,
   };
   if (!port || port < 1 || port > 65535) {
     status.error = `Invalid syslog port ${port}`;

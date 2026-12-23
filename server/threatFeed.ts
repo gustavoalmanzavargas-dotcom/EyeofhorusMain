@@ -244,10 +244,10 @@ async function geoEnrich(ips: string[]): Promise<Map<string, Ioc['geo']>> {
   // carries only the IOC IPs themselves (already-public feed data).
   for (let i = 0; i < ips.length; i += 100) {
     try {
-      const res = await fetch('http://ip-api.com/batch', {
+      const res = await safeFetch('http://ip-api.com/batch', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ips.slice(i, i + 100)), signal: AbortSignal.timeout(7000),
-      });
+      }, 2_000_000, { allowHttp: true });
       const data = res.ok ? await res.json().catch(() => null) : null;
       if (Array.isArray(data)) for (const g of data)
         if (g?.status === 'success' && g.query) {
