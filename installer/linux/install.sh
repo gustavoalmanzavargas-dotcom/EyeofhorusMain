@@ -818,7 +818,7 @@ setup_required() { # prints true/false/unknown
     });
     req.on("error", () => console.log("unknown"));
     req.on("timeout", () => { req.destroy(); console.log("unknown"); });
-  ' "$APP_PORT" "$SCHEME" "$CONFIG_DIR/tls/cert.pem" 2>/dev/null || echo unknown
+  ' "$APP_PORT" "$SCHEME" "$([ -f "$CONFIG_DIR/ca/root-ca.pem" ] && echo "$CONFIG_DIR/ca/root-ca.pem" || echo "$CONFIG_DIR/tls/cert.pem")" 2>/dev/null || echo unknown
 }
 
 print_done() {

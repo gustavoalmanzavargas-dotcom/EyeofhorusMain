@@ -87,6 +87,8 @@ app_running() {
 # file is used as the CA when readable.
 console_get() { # path -> body on stdout, exit 0 only on HTTP 200
   [ -x "$NODE_BIN" ] || return 1
+  # Per-probe: CA is generated on first boot, after ctl starts.
+  if [ -z "$TLS_PIN" ] && [ -f "$CONFIG_DIR/ca/root-ca.pem" ]; then TLS_CERT_FILE="$CONFIG_DIR/ca/root-ca.pem"; fi
   "$NODE_BIN" -e '
     const [port, scheme, pin, certFile, path] = process.argv.slice(1);
     const finish = (status, text) => {
