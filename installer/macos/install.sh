@@ -410,36 +410,25 @@ EOF
 fi
 [ -n "$DB_PASSWORD" ] || DB_PASSWORD="$(gen_secret 24 | tr -dc 'A-Za-z0-9' | head -c 32)"
 
-# --- Console TLS (HTTPS by default, self-signed, generated on-host) -------------
-# Pure-Node generator shipped in the bundle (no openssl dependency);
-# cert/key persist in $CONFIG_DIR/tls across upgrade/repair, SANs cover
-# localhost, 127.0.0.1, ::1, hostname and LAN addresses.
+# --- Console TLS + own Certificate Authority (phase 33) ----------------------
+# The console generates its own internal CA on first boot in
+# $CONFIG_DIR/ca and issues the console TLS certificate from it
+# (SANs: localhost, 127.0.0.1, ::1, hostname, LAN addresses). The
+# installer only records the paths; no self-signed cert is minted.
 TLS_PIN=""
 TLS_FINGERPRINT=""
+config_set EYEOFHORUS_CA_DIR "$CONFIG_DIR/ca"
+mkdir -p "$CONFIG_DIR/ca"
+chmod 700 "$CONFIG_DIR/ca" || true
 if [ "$WANT_TLS" = "1" ]; then
   mkdir -p "$CONFIG_DIR/tls"
-  _gen="$INSTALL_DIR/bin/gen-self-signed-cert.cjs"
-  [ -f "$_gen" ] || _gen="$BUNDLE_DIR/gen-self-signed-cert.cjs"
-  if [ "$REGEN_TLS_CERT" = "1" ]; then _force="--force"; else _force=""; fi
-  # shellcheck disable=SC2086
-  _gen_out="$("$NODE_BIN" "$_gen" --cert "$CONFIG_DIR/tls/cert.pem" \
-    --key "$CONFIG_DIR/tls/key.pem" --hostname "$(hostname 2>/dev/null || echo localhost)" $_force)" || {
-    echo "Failed to generate the self-signed TLS certificate." >&2
-    echo "Re-run with --no-tls to install over plain HTTP instead." >&2
-    exit 1
-  }
-  TLS_PIN="$(printf '%s\n' "$_gen_out" | sed -n 's/^PIN_SHA256=//p')"
-  TLS_FINGERPRINT="$(printf '%s\n' "$_gen_out" | sed -n 's/^FINGERPRINT_SHA256=//p')"
-  if printf '%s\n' "$_gen_out" | grep -qx 'KEPT=1'; then
-    echo "Keeping existing TLS certificate in $CONFIG_DIR/tls (fingerprint $TLS_FINGERPRINT)"
-  else
-    echo "Generated self-signed TLS certificate in $CONFIG_DIR/tls"
-    echo "  SHA-256 fingerprint: $TLS_FINGERPRINT"
+  if [ "$REGEN_TLS_CERT" = "1" ]; then
+    rm -f "$CONFIG_DIR/tls/cert.pem" "$CONFIG_DIR/tls/key.pem"
+    echo "Console TLS certificate will be re-issued from the internal CA on start."
   fi
-  chmod 600 "$CONFIG_DIR/tls/key.pem"
-  chmod 644 "$CONFIG_DIR/tls/cert.pem"
   config_set EYEOFHORUS_TLS_CERT "$CONFIG_DIR/tls/cert.pem"
   config_set EYEOFHORUS_TLS_KEY "$CONFIG_DIR/tls/key.pem"
+  echo "Console HTTPS enabled: certificate issued by the Eyeofhorus internal CA ($CONFIG_DIR/ca)"
 else
   if [ -f "$CONFIG_FILE" ] && grep -q '^EYEOFHORUS_TLS_' "$CONFIG_FILE"; then
     grep -v '^EYEOFHORUS_TLS_' "$CONFIG_FILE" > "$CONFIG_FILE.tmp.$$" || true

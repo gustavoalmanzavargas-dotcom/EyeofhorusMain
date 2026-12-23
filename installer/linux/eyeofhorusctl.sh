@@ -512,7 +512,7 @@ cmd_doctor() {
   fi
   if [ "$TLS_ENABLED" = "1" ]; then
     [ -f "$TLS_CERT_FILE" ]; check "TLS certificate present ($TLS_CERT_FILE)" $?
-    [ -n "$TLS_PIN" ]; check "TLS pin recorded for health checks" $?
+    [ -n "$TLS_PIN" ] || [ -f "$CONFIG_DIR/ca/root-ca.pem" ]; check "TLS trust material present (root CA / pin)" $?
   else
     echo "INFO  TLS disabled (plain HTTP; re-run installer with --tls for HTTPS)"
   fi

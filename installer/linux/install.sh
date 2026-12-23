@@ -19,15 +19,18 @@
 #   --no-start          Install files + database but do not start services
 #   --no-systemd        Do not install systemd units (system mode)
 #   --no-backup         Skip the pre-upgrade data backup (not recommended)
-#   --tls               Serve the console over HTTPS with a self-signed
-#                       certificate generated at install time (DEFAULT;
-#                       https://<lan-ip>:<port>, browser warning expected
-#                       for the self-signed cert). The cert persists
-#                       across upgrade/repair in <config>/tls/.
+#   --tls               Serve the console over HTTPS with a certificate
+#                       issued by Eyeofhorus's own internal CA (DEFAULT;
+#                       https://<lan-ip>:<port>). The CA is generated on
+#                       first boot in <config>/ca and persists across
+#                       upgrade/repair; install its root certificate on
+#                       operator workstations for a warning-free browser
+#                       (docs/CA.md). Agents trust it automatically.
 #   --no-tls            Serve plain HTTP instead (e.g. behind your own
 #                       TLS reverse proxy). Remembered on upgrade.
-#   --regen-tls-cert    Generate a fresh self-signed cert (new pin:
-#                       redeploy agents afterwards)
+#   --regen-tls-cert    Re-issue the console TLS certificate from the
+#                       internal CA on next start (root CA unchanged,
+#                       agents keep working)
 #   --upgrade/--repair  Accepted for clarity: re-running the installer is
 #                       always an in-place upgrade/repair that keeps data,
 #                       config and secrets and restores missing/broken
@@ -386,6 +389,7 @@ make_backup() { # output-file label
   } > "$_tmp/manifest.txt"
   [ -f "$CONFIG_FILE" ] && cp "$CONFIG_FILE" "$_tmp/config/eyeofhorus.env"
   [ -d "$CONFIG_DIR/tls" ] && cp -R "$CONFIG_DIR/tls" "$_tmp/config/tls"
+  [ -d "$CONFIG_DIR/ca" ] && cp -R "$CONFIG_DIR/ca" "$_tmp/config/ca"
   ( umask 077; tar -czf "$_out.tmp" -C "$_tmp" manifest.txt config -C "$DATA_DIR" postgres )
   mv "$_out.tmp" "$_out"
   chmod 600 "$_out"
@@ -548,51 +552,43 @@ EOF
 fi
 [ -n "$DB_PW" ] || DB_PW="$(gen_secret 24)"
 
-# --- Console TLS (HTTPS by default, self-signed, generated on-host) -------------
-# Pure-Node generator shipped in the bundle (no openssl dependency). The
-# cert/key persist in $CONFIG_DIR/tls across upgrade/repair; SANs cover
-# localhost, 127.0.0.1, ::1, the hostname and every LAN address, so
-# https://<lan-ip>:$APP_PORT works out of the box (the browser will warn
-# about the self-signed cert -- expected; agents pin the cert instead).
+# --- Console TLS + own Certificate Authority (phase 33) ----------------------
+# The console generates its own internal CA (root + issuing) on first
+# boot in $CONFIG_DIR/ca and issues the console TLS certificate from
+# it; SANs cover localhost, 127.0.0.1, ::1, the hostname, LAN
+# addresses and any configured public hostname, so
+# https://<lan-ip>:$APP_PORT works out of the box. The installer only
+# records the paths -- no self-signed cert is minted here anymore.
+# Agents embed + pin the root automatically; operator browsers trust
+# it after installing the root certificate (docs/CA.md). A legacy
+# self-signed cert from a pre-0.33 install is backed up and replaced
+# by the console at first boot.
 TLS_PIN=""
 TLS_FINGERPRINT=""
+config_set EYEOFHORUS_CA_DIR "$CONFIG_DIR/ca"
+mkdir -p "$CONFIG_DIR/ca"
+chmod 700 "$CONFIG_DIR/ca" || true
 if [ "$WANT_TLS" = "1" ]; then
   mkdir -p "$CONFIG_DIR/tls"
-  _gen_args=(--cert "$CONFIG_DIR/tls/cert.pem" --key "$CONFIG_DIR/tls/key.pem"
-             --hostname "$(hostname 2>/dev/null || echo localhost)")
-  _ips="$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//')"
-  [ -n "$_ips" ] && _gen_args+=(--ip "$_ips")
-  [ "$REGEN_TLS_CERT" = "1" ] && _gen_args+=(--force)
-  _gen_out="$("$SRC_NODE" "$SRC_DIR/gen-self-signed-cert.cjs" "${_gen_args[@]}")" || {
-    echo "Failed to generate the self-signed TLS certificate." >&2
-    echo "Re-run with --no-tls to install over plain HTTP instead." >&2
-    exit 1
-  }
-  TLS_PIN="$(printf '%s\n' "$_gen_out" | sed -n 's/^PIN_SHA256=//p')"
-  TLS_FINGERPRINT="$(printf '%s\n' "$_gen_out" | sed -n 's/^FINGERPRINT_SHA256=//p')"
-  if printf '%s\n' "$_gen_out" | grep -qx 'KEPT=1'; then
-    echo "Keeping existing TLS certificate in $CONFIG_DIR/tls (fingerprint $TLS_FINGERPRINT)"
-  else
-    echo "Generated self-signed TLS certificate in $CONFIG_DIR/tls"
-    echo "  SHA-256 fingerprint: $TLS_FINGERPRINT"
-    if [ "$EXISTING" = "1" ] && [ "$REGEN_TLS_CERT" = "1" ]; then
-      echo "  NOTE: the cert pin changed; redeploy agents from the console."
-    fi
+  if [ "$REGEN_TLS_CERT" = "1" ]; then
+    rm -f "$CONFIG_DIR/tls/cert.pem" "$CONFIG_DIR/tls/key.pem"
+    echo "Console TLS certificate will be re-issued from the internal CA on start."
   fi
-  chmod 600 "$CONFIG_DIR/tls/key.pem"
-  chmod 644 "$CONFIG_DIR/tls/cert.pem"
   config_set EYEOFHORUS_TLS_CERT "$CONFIG_DIR/tls/cert.pem"
   config_set EYEOFHORUS_TLS_KEY "$CONFIG_DIR/tls/key.pem"
+  echo "Console HTTPS enabled: certificate issued by the Eyeofhorus internal CA"
+  echo "  CA directory: $CONFIG_DIR/ca (generated on first boot if absent)"
 else
-  # Plain HTTP by operator choice: drop TLS env (cert files are kept so
-  # a later --tls run reuses the same cert/pin).
+  # Plain HTTP by operator choice: drop TLS env (CA + cert files are
+  # kept so a later --tls run reuses the same CA).
   if [ -f "$CONFIG_FILE" ] && grep -q '^EYEOFHORUS_TLS_' "$CONFIG_FILE"; then
     grep -v '^EYEOFHORUS_TLS_' "$CONFIG_FILE" > "$CONFIG_FILE.tmp.$$" || true
     mv "$CONFIG_FILE.tmp.$$" "$CONFIG_FILE"; chmod 600 "$CONFIG_FILE"
   fi
   echo "TLS disabled (--no-tls): console will serve plain HTTP."
 fi
-# Record the real pin for eyeofhorusctl health checks (public value).
+# eyeofhorusctl health checks verify against the CA-issued cert
+# file / root CA; no leaf pin is recorded anymore (phase 33).
 {
   grep -v '^TLS_PIN=' "$INSTALL_DIR/.install.conf" || true
   printf 'TLS_PIN=%q\n' "$TLS_PIN"
@@ -835,9 +831,18 @@ print_done() {
     echo "  Web UI : $SCHEME://localhost:$APP_PORT"
   fi
   if [ "$WANT_TLS" = "1" ]; then
-    echo "  Note   : the certificate is self-signed, so your browser will"
-    echo "           warn on first open -- that is expected. Verify the"
-    echo "           SHA-256 fingerprint matches: $TLS_FINGERPRINT"
+    _root_fp="$("$NODE_BIN" -e '
+      try {
+        const c = new (require("crypto").X509Certificate)(
+          require("fs").readFileSync(process.argv[1], "utf8"));
+        console.log(c.fingerprint256);
+      } catch { console.log(""); }
+    ' "$CONFIG_DIR/ca/root-ca.pem" 2>/dev/null || true)"
+    echo "  Note   : HTTPS certificate issued by your own Eyeofhorus CA."
+    echo "           Browsers warn until the root CA certificate is"
+    echo "           installed (System Configuration -> Certificate"
+    echo "           Authority -> Download root CA certificate)."
+    [ -n "$_root_fp" ] && echo "           Root CA SHA-256 fingerprint: $_root_fp"
   fi
   case "$(setup_required)" in
     true)

@@ -156,6 +156,10 @@ import {
   clearBlocklistFeedTokens,
 } from './server/blocklistFeed';
 import { loadTlsConfig } from './server/tls';
+import {
+  ensureCaAndServerCert, registerCaRoutes, setServerCertRenewedHook,
+  verifyClientCert, rootCaInfo,
+} from './server/ca';
 import { originAllowed, originGuard, deploymentMode } from './server/proxy';
 import { novaMetrics, novaScheduler, registerHealthCheck } from './server/nova/engine';
 import { NOVA_ADAPTER_VERSION, NOVA_ENGINE_PIN, NOVA_ENGINE_COMMIT, NOVA_ENGINE_SOURCE, sharedPipelineMetrics } from './server/nova/adapter';
@@ -2371,9 +2375,35 @@ async function startServer() {
       if (!agent || !agentKeyMatches(agent, agentKey)) {
         return res.status(401).json({ error: 'Unauthorized: per-agent key for this agent required' });
       }
-      req.auth = { agent: true, agentId: agent.id, instanceId: recordInstance(agent) };
+      // mTLS (phase 33): an agent that was issued a client certificate
+      // must present that exact, unrevoked, CA-issued certificate on
+      // every agent-self request -- the per-agent key alone is no
+      // longer enough. A presented-but-invalid certificate (wrong CA,
+      // revoked, expired, another agent's) is always refused. Legacy
+      // agents enrolled before the CA keep key-only auth until they
+      // re-enroll and receive a certificate.
+      const clientCert = verifyClientCert(req);
+      if (clientCert.present && (!clientCert.ok || clientCert.agentId !== agent.id)) {
+        return res.status(401).json({
+          error: `Unauthorized: mTLS client certificate rejected (${clientCert.error || 'identity mismatch'})`,
+        });
+      }
+      if (agent.certSerial && req.socket?.encrypted && (!clientCert.ok || clientCert.serial !== agent.certSerial)) {
+        return res.status(401).json({
+          error: 'Unauthorized: this agent must present its CA-issued mTLS client certificate; re-enroll from the Deploy Agent flow if it was lost.',
+        });
+      }
+      req.auth = { agent: true, agentId: agent.id, instanceId: recordInstance(agent), mtls: clientCert.ok };
       req.instanceId = recordInstance(agent);
       return next();
+    }
+    if (isEnrollRoute) {
+      const enrollCert = verifyClientCert(req);
+      if (enrollCert.present && !enrollCert.ok) {
+        return res.status(401).json({
+          error: `Unauthorized: mTLS client certificate rejected (${enrollCert.error})`,
+        });
+      }
     }
     if (isEnrollRoute || isInstallerRoute) {
       const presented = agentKey || (isEnrollRoute
@@ -6753,6 +6783,10 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     allowedUserEmails: ALLOWED_USER_EMAILS,
   });
 
+  // Certificate Authority management (phase 33): admin-only status,
+  // root CA (public) download, server-cert renewal, revocation.
+  registerCaRoutes(app, { audit });
+
   // Unknown API routes get a JSON 404, not the SPA shell.
   app.use('/api', apiNotFound);
 
@@ -6804,11 +6838,38 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   // installers so https://<lan-ip>:<port> works out of the box), plain
   // HTTP otherwise. loadTlsConfig throws on a half-configured or
   // unreadable pair -- fail closed, never a silent HTTP downgrade.
+  // Own Certificate Authority (phase 33): generate root + issuing CA
+  // on first boot, issue/renew the console TLS cert from it (legacy
+  // self-signed certs are backed up and replaced; operator public-CA
+  // certs are kept). Fail closed: a CA/TLS error stops startup rather
+  // than silently downgrading to HTTP or an untrusted cert.
+  const caStatus = ensureCaAndServerCert();
   const tlsConfig = loadTlsConfig();
   const scheme = tlsConfig ? 'https' : 'http';
   const server = tlsConfig
-    ? https.createServer({ cert: tlsConfig.cert, key: tlsConfig.key }, app)
+    ? https.createServer({
+        cert: tlsConfig.cert, key: tlsConfig.key,
+        // mTLS: request agent client certificates; browsers present
+        // none and are unaffected. Chain/revocation/identity are
+        // verified per-request in the auth middleware (verifyClientCert)
+        // so a bad agent cert gets a JSON 401, not a TLS abort.
+        requestCert: true, rejectUnauthorized: false,
+      }, app)
     : http.createServer(app);
+  if (tlsConfig) {
+    // Server-cert renewal from the CA API applies live, no restart.
+    setServerCertRenewedHook(() => {
+      const fresh = loadTlsConfig();
+      if (fresh && (server as any).setSecureContext) {
+        (server as any).setSecureContext({ cert: fresh.cert, key: fresh.key });
+      }
+    });
+    try {
+      const root = rootCaInfo();
+      console.log(`[Eyeofhorus] Internal CA ready (${caStatus}); root CA ` +
+        `SHA-256 fingerprint ${root.fingerprint256}, expires ${root.validTo}`);
+    } catch { /* CA disabled in plain-HTTP dev */ }
+  }
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on ${scheme}://0.0.0.0:${PORT}`);
     if (tlsConfig) {

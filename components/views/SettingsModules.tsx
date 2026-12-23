@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { t } from '../../services/i18n';
-import { Save, Key, Plus, Trash2, Copy, Check, FileText, Download, Server, Bell, Shield, Terminal } from 'lucide-react';
+import { Save, Key, Plus, Trash2, Copy, Check, FileText, Download, Server, Bell, Shield, Terminal, Award, RefreshCw, Ban } from 'lucide-react';
 import { PageHeader, Card, Modal } from '../UI';
 import { Table } from '../Table';
-import { api } from '../../services/api';
+import { api, authFetch } from '../../services/api';
 import { ApiKey, SystemConfig } from '../../types';
 
 export const ConfigurationView: React.FC = () => {
@@ -142,6 +142,8 @@ export const ConfigurationView: React.FC = () => {
           </div>
         </Card>
 
+        <CertificateAuthorityCard />
+
         <div className="flex justify-end">
           <button 
             type="submit" 
@@ -154,6 +156,131 @@ export const ConfigurationView: React.FC = () => {
         </div>
       </form>
     </div>
+  );
+};
+
+// Certificate Authority (phase 33): Gustavo's own internal CA.
+// Root/issuing status, issued certificates, revocation, console
+// cert renewal, and root CA (public) download for installing trust
+// on operator workstations. Private keys never leave the server.
+const CertificateAuthorityCard: React.FC = () => {
+  const [ca, setCa] = useState<any>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = () => {
+    authFetch('/api/ca').then(async (res) => {
+      if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.error || `HTTP ${res.status}`);
+      setCa(await res.json()); setError('');
+    }).catch((e) => setError(e.message));
+  };
+  useEffect(load, []);
+
+  const downloadRoot = async () => {
+    const res = await authFetch('/api/ca/root.pem');
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'eyeofhorus-root-ca.pem'; a.click();
+    URL.revokeObjectURL(url);
+  };
+  const renew = async () => {
+    setBusy(true);
+    try { await authFetch('/api/ca/server-cert/renew', { method: 'POST' }); load(); }
+    finally { setBusy(false); }
+  };
+  const revoke = async (serial: string) => {
+    setBusy(true);
+    try {
+      await authFetch(`/api/ca/certificates/${serial}/revoke`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'revoked from console' }),
+      });
+      load();
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <Card className="space-y-6 border border-slate-200 dark:border-gray-700">
+      <div className="flex items-center space-x-2 border-b border-slate-100 dark:border-gray-700 pb-3">
+        <Award className="text-indigo-600 dark:text-indigo-400" size={20} />
+        <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t('Certificate Authority (your own CA)')}</h3>
+      </div>
+      {error && <p className="text-sm text-amber-600 dark:text-amber-400">{error}</p>}
+      {ca && (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
+            <div>
+              <p className="font-bold text-slate-700 dark:text-gray-300">{t('Root CA')}</p>
+              <p className="font-mono text-xs break-all text-slate-600 dark:text-gray-400">
+                SHA-256 {ca.root.fingerprint256}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-gray-400">
+                {t('Expires')} {new Date(ca.root.validTo).toLocaleDateString()} ·{' '}
+                {ca.counts.total} {t('certificates issued')} · {ca.counts.revoked} {t('revoked')} ·{' '}
+                {ca.counts.agents} {t('live agent certificates')}
+              </p>
+            </div>
+            <div>
+              <p className="font-bold text-slate-700 dark:text-gray-300">{t('Issuing CA')}</p>
+              <p className="font-mono text-xs break-all text-slate-600 dark:text-gray-400">
+                SHA-256 {ca.issuing.fingerprint256}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-gray-400">
+                {t('Expires')} {new Date(ca.issuing.validTo).toLocaleDateString()} ·{' '}
+                {t('Code-signing cert expires')} {new Date(ca.codesign.validTo).toLocaleDateString()}
+              </p>
+            </div>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-gray-400">
+            {t('Internal/private CA: browsers and endpoints trust it only after the root certificate is installed (agents get it automatically). It does not satisfy Microsoft SmartScreen or Apple Gatekeeper public trust.')}
+          </p>
+          <div className="flex flex-wrap gap-3">
+            <button type="button" onClick={downloadRoot}
+              className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow">
+              <Download size={16} className="mr-2" />{t('Download root CA certificate')}
+            </button>
+            <button type="button" onClick={renew} disabled={busy}
+              className="bg-slate-200 dark:bg-gray-700 text-slate-800 dark:text-white font-bold py-2 px-5 rounded-full flex items-center">
+              <RefreshCw size={16} className="mr-2" />{t('Renew console TLS certificate')}
+            </button>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="text-slate-500 dark:text-gray-400 border-b border-slate-100 dark:border-gray-700">
+                  <th className="p-2">{t('Type')}</th><th className="p-2">{t('Subject')}</th>
+                  <th className="p-2">{t('Serial')}</th><th className="p-2">{t('Expires')}</th>
+                  <th className="p-2">{t('Status')}</th><th className="p-2">{t('Actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(ca.certificates || []).slice(0, 50).map((c: any) => (
+                  <tr key={c.serial} className="border-b border-slate-100 dark:border-gray-700">
+                    <td className="p-2 font-semibold text-slate-900 dark:text-white">{c.type}</td>
+                    <td className="p-2 text-slate-600 dark:text-gray-300">{c.subject}</td>
+                    <td className="p-2 font-mono text-slate-500 dark:text-gray-400">{String(c.serial).slice(0, 12)}…</td>
+                    <td className="p-2 text-slate-600 dark:text-gray-300">{new Date(c.expiresAt).toLocaleDateString()}</td>
+                    <td className="p-2">{c.revokedAt
+                      ? <span className="text-red-500 font-bold">{t('Revoked')}</span>
+                      : <span className="text-emerald-600 dark:text-emerald-400 font-bold">{t('Active')}</span>}</td>
+                    <td className="p-2">
+                      {!c.revokedAt && c.type !== 'root' && c.type !== 'issuing' && (
+                        <button type="button" disabled={busy} onClick={() => revoke(c.serial)}
+                          className="text-red-500 hover:text-red-700 p-1" title={t('Revoke certificate')}>
+                          <Ban size={14} />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </Card>
   );
 };
 
