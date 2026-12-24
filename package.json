@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.36.0",
+  "version": "0.37.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -78,7 +78,8 @@
     "test:phase33": "node scripts/phase33-ca-e2e.mjs",
     "test:phase34": "node scripts/phase34-threatmap-ui-e2e.mjs",
     "test:phase35": "node scripts/phase35-ssrf-syslog-e2e.mjs",
-    "test:phase36": "node scripts/phase36-server-timeouts-agent-status-e2e.mjs"
+    "test:phase36": "node scripts/phase36-server-timeouts-agent-status-e2e.mjs",
+    "test:phase37": "node scripts/phase37-export-encoding-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

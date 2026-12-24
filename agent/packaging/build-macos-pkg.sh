@@ -30,7 +30,7 @@ cd "$(dirname "$0")/../.."
 . agent/packaging/node-runtime.sh
 # shellcheck disable=SC1091
 . agent/packaging/native-runtime.sh
-VERSION="$(node -p "require('./package.json').version" 2>/dev/null || echo 0.27.0)"
+VERSION="${VERSION:-$(node -p "require('./package.json').version")}"
 OUT="${1:-dist-agent}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 ARCHES="${ARCHES:-arm64 x64}"
 

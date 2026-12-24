@@ -1001,9 +1001,12 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
       });
       return;
     }
+    // mboxo escaping (phase 37): a body line starting "From " would
+    // otherwise split the export into a forged extra message.
     const mbox = found.map((m) =>
       `From archive@eyeofhorus ${new Date(m.date || m.ingestedAt).toUTCString()}\n` +
-      Buffer.from(m.rawBase64, 'base64').toString('utf8')).join('\n');
+      Buffer.from(m.rawBase64, 'base64').toString('utf8')
+        .replace(/^(>*From )/gm, '>$1')).join('\n');
     res.setHeader('Content-Type', 'application/mbox');
     res.setHeader('Content-Disposition', 'attachment; filename="eyeofhorus-archive.mbox"');
     res.setHeader('X-Archive-Export-Id', manifest.exportId);

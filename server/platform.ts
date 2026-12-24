@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import dgram from 'dgram';
+import fs from 'fs';
+import path from 'path';
 import net from 'net';
 import os from 'os';
 import type { Express } from 'express';
@@ -12,6 +14,30 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
+import { singleLine } from './security';
+
+// Real product version (phase 37): federation summaries and CEF export
+// reported a stale hardcoded 0.27.0. Read package.json from the install
+// layout (cwd = repo or bundle app/, or beside dist/server.cjs).
+let cachedVersion = '';
+export function appVersion(): string {
+  if (cachedVersion) return cachedVersion;
+  const candidates = [
+    path.join(process.cwd(), 'package.json'),
+    path.join(process.cwd(), 'app', 'package.json'),
+    path.join(path.dirname(process.argv[1] || ''), '..', 'package.json'),
+  ];
+  for (const c of candidates) {
+    try {
+      const v = JSON.parse(fs.readFileSync(c, 'utf8')).version;
+      if (typeof v === 'string' && /^\d+\.\d+\.\d+/.test(v)) {
+        cachedVersion = v; return v;
+      }
+    } catch { /* try next layout */ }
+  }
+  cachedVersion = process.env.npm_package_version || '0.0.0';
+  return cachedVersion;
+}
 
 // ---------------------------------------------------------------------------
 // Phase 6 platform depth: billing/payment abstraction (Stripe), multi-
@@ -506,7 +532,7 @@ async function localSummary(ctx: PlatformContext): Promise<any> {
     { getAgents: ctx.getAgents, getMdmDeviceCount: mdmDeviceCount } as SuitesContext, null);
   const license = await getLicense();
   return {
-    version: process.env.npm_package_version || '0.27.0',
+    version: appVersion(),
     // Phase 16C: lets the master detect duplicate/stale summaries and a
     // different instance answering behind a registered child's URL.
     summaryId: uid('sum'),
@@ -673,13 +699,13 @@ const auditForwardStore = new KvStore<AuditForwardState>('p6.auditForward', () =
   facility: 13, sent: 0, failed: 0, lastSentAt: null, lastError: '',
 }));
 
-const cefEsc = (s: any) => String(s ?? '').replace(/\\/g, '\\\\')
-  .replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
-const cefExtEsc = (s: any) => String(s ?? '').replace(/\\/g, '\\\\')
-  .replace(/=/g, '\\=').replace(/\r?\n/g, ' ');
+const cefEsc = (s: any) => singleLine(s).replace(/\\/g, '\\\\')
+  .replace(/\|/g, '\\|');
+const cefExtEsc = (s: any) => singleLine(s).replace(/\\/g, '\\\\')
+  .replace(/=/g, '\\=');
 export function auditToCef(entry: any): string {
   const sev = /delete|revoke|reset|void|suspend/i.test(String(entry.action || '')) ? 7 : 3;
-  return `CEF:0|Cyverax|Eyeofhorus|0.27.0|${cefEsc(entry.action || 'audit')}|` +
+  return `CEF:0|Cyverax|Eyeofhorus|${appVersion()}|${cefEsc(entry.action || 'audit')}|` +
     `${cefEsc(entry.action || 'audit')}|${sev}|` +
     `rt=${Date.parse(entry.timestamp || '') || Date.now()} ` +
     `suser=${cefExtEsc(entry.actor || '')} src=${cefExtEsc(entry.ip || '')} ` +
@@ -687,15 +713,26 @@ export function auditToCef(entry: any): string {
     `msg=${cefExtEsc(entry.detail || '')} externalId=${cefExtEsc(entry.id || '')}` +
     (entry.hash ? ` cn1Label=auditSeq cn1=${Number(entry.seq) || 0} cs2Label=auditHash cs2=${cefExtEsc(entry.hash)} cs3Label=auditPrevHash cs3=${cefExtEsc(entry.prevHash || '')}` : '');
 }
+// RFC 5424 PARAM-VALUE escaping: backslash-escape " \ ] (after
+// single-lining, so no field can forge an extra syslog record --
+// phase 37: detail/action/actor/id/timestamp/hostname were raw, so a
+// newline in any audit field injected forged lines into both the
+// export file and the forwarded TCP/UDP stream).
+const sdEsc = (s: any) => singleLine(s, 500).replace(/([\\"\]])/g, '\\$1');
 export function auditToSyslog(entry: any, facility = 13): string {
-  const pri = facility * 8 + 6; // informational
-  const ts = entry.timestamp || nowIso();
-  const sd = `[eyeofhorus@0 instance="${String(entry.instanceId || 'default').replace(/["\\\]]/g, '')}" ` +
-    `actor="${String(entry.actor || '').replace(/["\\\]]/g, '')}" ` +
-    `action="${String(entry.action || '').replace(/["\\\]]/g, '')}"` +
-    (entry.hash ? ` seq="${Number(entry.seq) || 0}" hash="${String(entry.hash).replace(/["\\\]]/g, '')}" prevHash="${String(entry.prevHash || '').replace(/["\\\]]/g, '')}"` : '') + `]`;
-  return `<${pri}>1 ${ts} ${os.hostname()} eyeofhorus - ${entry.id || '-'} ${sd} ` +
-    `${entry.action || 'audit'} ${entry.detail || ''}`.trim();
+  const fac = Number.isInteger(facility) && facility >= 0 && facility <= 23
+    ? facility : 13;
+  const pri = fac * 8 + 6; // informational
+  const parsedTs = Date.parse(entry.timestamp || '');
+  const ts = Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : nowIso();
+  const host = singleLine(os.hostname(), 255).replace(/\s+/g, '-') || '-';
+  const msgId = singleLine(entry.id || '-', 32).replace(/\s+/g, '-') || '-';
+  const sd = `[eyeofhorus@0 instance="${sdEsc(entry.instanceId || 'default')}" ` +
+    `actor="${sdEsc(entry.actor || '')}" ` +
+    `action="${sdEsc(entry.action || '')}"` +
+    (entry.hash ? ` seq="${Number(entry.seq) || 0}" hash="${sdEsc(entry.hash)}" prevHash="${sdEsc(entry.prevHash || '')}"` : '') + `]`;
+  return `<${pri}>1 ${ts} ${host} eyeofhorus - ${msgId} ${sd} ` +
+    singleLine(`${entry.action || 'audit'} ${entry.detail || ''}`).trim();
 }
 async function sendSyslogLine(cfg: AuditForwardState, line: string): Promise<void> {
   if (cfg.protocol === 'udp') {
