@@ -439,6 +439,31 @@ export function createUpdateServer(opts = {}) {
       catch { /* socket gone */ }
     });
   });
+  // Phase 36: same slowloris bounds as the console (env-tunable).
+  server.headersTimeout = 30000;
+  server.requestTimeout = 120000;
+  server.keepAliveTimeout = 5000;
+  server.timeout = 120000;
+  server.maxHeadersCount = 100;
+  server.maxConnections = 256;
+  server.on('connection', (socket) => {
+    const t = setTimeout(() => socket.destroy(), 30000);
+    t.unref?.(); socket.__eohDeadline = t;
+    socket.on('close', () => clearTimeout(t));
+  });
+  server.on('request', (req, res) => {
+    clearTimeout(req.socket.__eohDeadline);
+    const body = setTimeout(() => req.socket.destroy(), 120000);
+    body.unref?.(); req.socket.__eohDeadline = body;
+    req.on('end', () => clearTimeout(body));
+    res.on('finish', () => {
+      clearTimeout(body);
+      if (!req.socket.destroyed) {
+        const t = setTimeout(() => req.socket.destroy(), 30000);
+        t.unref?.(); req.socket.__eohDeadline = t;
+      }
+    });
+  });
   server.updateState = () => state;
   server.publicKeyPem = publicKeyPem;
   return server;

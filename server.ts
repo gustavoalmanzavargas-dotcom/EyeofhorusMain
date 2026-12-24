@@ -107,7 +107,7 @@ import {
   readinessHandler,
   apiNotFound,
   errorHandler,
-  installGracefulShutdown,
+  installGracefulShutdown, applyServerTimeouts,
   setRateLimitAuditHook, rateLimitBucketMetrics,
 } from './server/hardening';
 import { BoundedBucketMap, BoundedCacheMap, maxKeysFromEnv } from './server/boundedBuckets';
@@ -6870,6 +6870,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
         `SHA-256 fingerprint ${root.fingerprint256}, expires ${root.validTo}`);
     } catch { /* CA disabled in plain-HTTP dev */ }
   }
+  applyServerTimeouts(server as any);
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on ${scheme}://0.0.0.0:${PORT}`);
     if (tlsConfig) {

@@ -187,7 +187,7 @@ check('lastHeartbeatAt recorded after real heartbeat',
   !!status?.lastHeartbeatAt && !Number.isNaN(Date.parse(status.lastHeartbeatAt)));
 check('consoleUrl + enrolled for popover buttons',
   status?.consoleUrl === `http://127.0.0.1:${consolePort}` && status?.enrolled === true);
-const scanRes = await fetch(`http://127.0.0.1:${statusPort}/api/scan`, { method: 'POST' });
+const scanRes = await fetch(`http://127.0.0.1:${statusPort}/api/scan`, { method: 'POST', headers: { 'X-Eyeofhorus-Status': '1' } });
 check('POST /api/scan accepted (Scan now)', scanRes.status === 202);
 agent.kill('SIGKILL'); // tamper lock refuses SIGTERM by design
 consoleServer.close();

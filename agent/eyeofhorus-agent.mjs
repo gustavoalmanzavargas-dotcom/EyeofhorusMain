@@ -5670,13 +5670,43 @@ function desktopStatus(cfg) {
 }
 function startStatusServer(cfg) {
   if (!cfg.statusPort) return null;
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const server = http.createServer(async (req, res) => {
+    // Phase 36: loopback bind alone does not stop a web page the user
+    // visits from reaching this UI (CSRF POST /api/scan, DNS-rebinding
+    // read of /api/status). Require a loopback Host (rebinding sends
+    // the attacker's hostname), refuse any cross-origin Origin, and
+    // require a custom header for the scan action -- a cross-origin
+    // simple request cannot set it, and the preflight gets no CORS
+    // grant. Tray/menu-bar clients and the status page send it.
+    const host = String(req.headers.host || '').toLowerCase();
+    const loopbackHost = host === `127.0.0.1:${cfg.statusPort}` ||
+      host === `localhost:${cfg.statusPort}` ||
+      host === `[::1]:${cfg.statusPort}` ||
+      host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
+    const origin = String(req.headers.origin || '');
+    const originOk = !origin ||
+      origin === `http://127.0.0.1:${cfg.statusPort}` ||
+      origin === `http://localhost:${cfg.statusPort}`;
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    if (!loopbackHost || !originOk) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'forbidden: loopback status UI only' }));
+    }
     const url = new URL(req.url || '/', 'http://127.0.0.1');
-    if (url.pathname === '/api/status') {
+    if (url.pathname === '/api/status' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(desktopStatus(cfg), null, 2));
     }
     if (url.pathname === '/api/scan' && req.method === 'POST') {
+      if (req.headers['x-eyeofhorus-status'] !== '1') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'forbidden: missing X-Eyeofhorus-Status header' }));
+      }
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ started: true }));
       scanPaths(cfg, cfg.scanPaths)
@@ -5685,16 +5715,17 @@ function startStatusServer(cfg) {
         .catch((e) => log(`status-ui scan failed: ${e.message}`));
       return;
     }
-    if (url.pathname === '/') {
+    if (url.pathname === '/' && req.method === 'GET') {
       const t = telemetry(cfg);
       const sig = t.signatures;
       const stale = sig.stale ? '<p style="color:#b91c1c"><strong>Signatures are stale or missing.</strong></p>' : '';
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'" });
       return res.end(`<!doctype html><html><head><title>Eyeofhorus Agent</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px">
 <h1>Eyeofhorus Agent ${AGENT_VERSION}</h1>
-<p>Host: <strong>${os.hostname()}</strong> (${t.os})<br>Console: ${cfg.server}<br>Agent ID: ${cfg.agentId || 'not enrolled'}</p>
+<p>Host: <strong>${esc(os.hostname())}</strong> (${esc(t.os)})<br>Console: ${esc(cfg.server)}<br>Agent ID: ${esc(cfg.agentId || 'not enrolled')}</p>
 <h2>Protection</h2><ul>
 <li>ClamAV: ${sig.clamav.installed ? `installed (${sig.clamav.version || 'version unknown'})` : 'not installed'}</li>
 <li>ClamAV database: ${sig.clamav.dbUpdatedAt || 'none'} ${Object.entries(sig.clamav.dbVersions).map(([f, v]) => `${f} v${v.version}`).join(', ')}</li>
@@ -5706,10 +5737,33 @@ function startStatusServer(cfg) {
 <p>Quarantined files: ${t.quarantineCount}</p>
 <p>File integrity: ${t.fim.baselineFiles} file(s) baselined${t.fim.baselineAt ? ` since ${t.fim.baselineAt}` : ' (no baseline yet)'}; last check ${t.fim.lastCheckAt || 'never'}${t.fim.lastEventCount ? ` — ${t.fim.lastEventCount} change event(s)` : ''}.</p>
 <p>Persistence inventory: ${t.persistence ? `${t.persistence.footholds} autostart entr(ies), ${t.persistence.suspicious} suspicious (scanned ${t.persistence.scannedAt})` : 'not scanned yet'}.</p>
-<button onclick="fetch('/api/scan',{method:'POST'}).then(()=>alert('Scan started; results go to the console.'))">Scan now</button>
+<button onclick="fetch('/api/scan',{method:'POST',headers:{'X-Eyeofhorus-Status':'1'}}).then(()=>alert('Scan started; results go to the console.'))">Scan now</button>
 </body></html>`);
     }
     res.writeHead(404); res.end('not found');
+  });
+  server.headersTimeout = 10000;
+  server.requestTimeout = 30000;
+  server.keepAliveTimeout = 5000;
+  server.timeout = 30000;
+  server.maxHeadersCount = 50;
+  server.maxConnections = 32;
+  // Node parser timeouts do not cut a byte-drip (see console
+  // hardening); enforce a real 10 s header deadline per socket.
+  server.on('connection', (socket) => {
+    const t = setTimeout(() => socket.destroy(), 10000);
+    t.unref?.();
+    socket.__eohDeadline = t;
+    socket.on('close', () => clearTimeout(t));
+  });
+  server.on('request', (req, res) => {
+    clearTimeout(req.socket.__eohDeadline);
+    res.on('finish', () => {
+      if (!req.socket.destroyed) {
+        const t = setTimeout(() => req.socket.destroy(), 10000);
+        t.unref?.(); req.socket.__eohDeadline = t;
+      }
+    });
   });
   server.on('error', (e) => log(`status UI not started: ${e.message}`));
   server.listen(cfg.statusPort, '127.0.0.1', () => log(`status UI on http://127.0.0.1:${cfg.statusPort}`));

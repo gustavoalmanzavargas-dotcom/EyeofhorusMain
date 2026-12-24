@@ -604,6 +604,76 @@ export function errorHandler(err: any, req: Request, res: Response, next: NextFu
   res.status(500).json({ error: 'Internal server error', requestId });
 }
 
+// --- HTTP server timeouts / connection caps (phase 36) -----------------------
+//
+// Node's defaults leave a slowloris client 60 s to drip headers and
+// 300 s to drip a request body, with unlimited concurrent connections
+// and up to 2000 headers -- each held socket pins memory/file
+// descriptors on a self-hosted console that may sit on a LAN or behind
+// a tunnel. Bound all of it (env-tunable for large fleets / slow
+// links; 0 disables maxConnections). requestTimeout bounds receiving
+// the request, not sending a large download; the socket timeout is
+// inactivity, so a flowing download/export is unaffected. There is no
+// SSE/long-poll surface to break.
+export function applyServerTimeouts(server: Server): void {
+  const requestMs = intEnv('HTTP_REQUEST_TIMEOUT_MS', 120000);
+  const headersMs = Math.min(intEnv('HTTP_HEADERS_TIMEOUT_MS', 30000), requestMs);
+  server.headersTimeout = headersMs;
+  server.requestTimeout = requestMs;
+  server.keepAliveTimeout = intEnv('HTTP_KEEPALIVE_TIMEOUT_MS', 5000);
+  server.timeout = intEnv('HTTP_SOCKET_TIMEOUT_MS', 120000);
+  server.maxHeadersCount = intEnv('HTTP_MAX_HEADERS', 100);
+  const maxConnRaw = parseInt(process.env.HTTP_MAX_CONNECTIONS || '', 10);
+  server.maxConnections = Number.isFinite(maxConnRaw) && maxConnRaw >= 0
+    ? maxConnRaw : 1000;
+  // Node's headersTimeout/requestTimeout alone do not cut a client
+  // that drips a byte at a time (verified on Node 24: the parser
+  // timers only fire on socket inactivity, which each drip resets).
+  // Enforce real per-socket deadlines: complete headers within
+  // headersMs of connect (TLS handshake included) and of each
+  // keep-alive response, and a complete request body within
+  // requestMs of the headers. Response time is not bounded here --
+  // large downloads are governed by socket inactivity above.
+  server.on('connection', (socket: any) => {
+    let timer: NodeJS.Timeout | null = null;
+    const arm = (ms: number) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        log('warn', 'http slowloris deadline exceeded; closing socket');
+        try { socket.destroy(); } catch { /* gone */ }
+      }, ms);
+      timer.unref?.();
+    };
+    const disarm = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    socket.__eohArmHeaders = () => arm(headersMs);
+    socket.__eohArmBody = () => arm(requestMs);
+    socket.__eohDisarm = disarm;
+    socket.on('close', disarm);
+    arm(headersMs);
+  });
+  server.on('request', (req: any, res: any) => {
+    const socket = req.socket;
+    socket.__eohArmBody?.();
+    req.on('end', () => socket.__eohDisarm?.());
+    res.on('finish', () => {
+      if (!socket.destroyed && res.shouldKeepAlive !== false)
+        socket.__eohArmHeaders?.();
+      else socket.__eohDisarm?.();
+    });
+  });
+  // Malformed/oversized-header requests get a plain 400 and a closed
+  // socket instead of Node's default silent destroy, so probes are
+  // visible in the log without leaking internals.
+  server.on('clientError', (err: any, socket: any) => {
+    log('warn', 'http client error', { code: err?.code || 'unknown' });
+    try {
+      if (socket.writable && !socket.destroyed)
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      else socket.destroy();
+    } catch { try { socket.destroy(); } catch { /* gone */ } }
+  });
+}
+
 // --- Graceful shutdown -----------------------------------------------------------
 
 /**

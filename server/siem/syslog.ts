@@ -168,8 +168,17 @@ async function bindSyslog(
         if (!sourceAllowed(conn.remoteAddress || '')) { conn.destroy(); return; }
         if (++tcpConns > 100) { tcpConns--; conn.destroy(); return; }
         conn.on('close', () => { tcpConns--; });
+        // Phase 36: an idle/dripping TCP sender must not hold one of
+        // the 100 connection slots forever (slowloris). Legit senders
+        // (rsyslog/syslog-ng) reconnect transparently.
+        const idleMs = Number(process.env.SYSLOG_TCP_IDLE_MS);
+        conn.setTimeout(Number.isFinite(idleMs) && idleMs > 0 ? idleMs : 600000,
+          () => conn.destroy());
         let buf = '';
         conn.on('data', (chunk) => {
+          // Phase 36: refuse a single oversize chunk before buffering
+          // it (a newline-free flood must not allocate unboundedly).
+          if (chunk.length > 1048576) { conn.destroy(); return; }
           buf += chunk.toString('utf8');
           const lines = buf.split(/\r?\n/);
           buf = lines.pop() || '';
@@ -178,7 +187,11 @@ async function bindSyslog(
             status.received += 1;
             onMessage(line.slice(0, 8192), conn.remoteAddress || '', 'tcp');
           }
-          if (buf.length > 65536) buf = '';
+          // Phase 36: a newline-free remainder past 64 KiB is not a
+          // syslog line (lines are capped at 8 KiB) -- drop the
+          // connection instead of silently discarding and letting a
+          // flood stream forever.
+          if (buf.length > 65536) { conn.destroy(); return; }
         });
         conn.on('error', () => undefined);
       });
