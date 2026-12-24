@@ -22,13 +22,13 @@
 # Node.js + npm (to build the app), and NSIS (makensis, e.g. apt install nsis).
 #
 # Usage: installer/windows/build.sh [output-dir]
-# Env:   VERSION (default 0.27.0), BUILD_CACHE (download cache dir)
+# Env:   VERSION (default: package.json), BUILD_CACHE (download cache dir)
 set -euo pipefail
 umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VERSION="${VERSION:-0.27.0}"
+VERSION="${VERSION:-$(node -p "require('$REPO_ROOT/package.json').version")}"
 OUT_DIR="${1:-$REPO_ROOT/dist-installer}"
 CACHE="${BUILD_CACHE:-$SCRIPT_DIR/.cache}"
 command -v makensis >/dev/null 2>&1 || {

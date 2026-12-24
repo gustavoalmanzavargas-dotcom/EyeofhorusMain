@@ -191,7 +191,7 @@ function Open-Console {
 function Start-Scan {
     $scanBtn.Enabled = $false
     try {
-        Invoke-RestMethod -Method Post -Uri "$script:base/api/scan" -TimeoutSec 10 | Out-Null
+        Invoke-RestMethod -Method Post -Uri "$script:base/api/scan" -TimeoutSec 10 -Headers @{'X-Eyeofhorus-Status'='1'} | Out-Null
         $notify.ShowBalloonTip(5000, "Eye of Horus", "Scan started; results go to the console.",
             [System.Windows.Forms.ToolTipIcon]::Info)
     } catch {

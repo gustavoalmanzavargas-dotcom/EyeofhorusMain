@@ -141,7 +141,7 @@ ObjC.registerSubclass({
     'scanNow:': {
       types: ['void', ['id']],
       implementation: function (sender) {
-        var ok = sh('/usr/bin/curl -fsS --max-time 10 -X POST ' + BASE + '/api/scan');
+        var ok = sh('/usr/bin/curl -fsS --max-time 10 -X POST -H "X-Eyeofhorus-Status: 1" ' + BASE + '/api/scan');
         app.displayNotification(
           ok !== null ? 'Scan started; results go to the console.'
                       : 'Agent status service unreachable.',

@@ -191,7 +191,8 @@ class Tray:
         def work():
             try:
                 req = urllib.request.Request(
-                    BASE + "/api/scan", data=b"", method="POST")
+                    BASE + "/api/scan", data=b"", method="POST",
+                    headers={"X-Eyeofhorus-Status": "1"})
                 urllib.request.urlopen(req, timeout=10).read()
             except Exception:
                 pass
