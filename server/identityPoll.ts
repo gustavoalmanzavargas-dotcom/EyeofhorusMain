@@ -214,23 +214,53 @@ const berBool = (b: boolean) => ber(0x01, Buffer.from([b ? 0xff : 0x00]));
 const berStr = (s: string) => ber(0x04, Buffer.from(s, 'utf8'));
 
 interface BerNode { tag: number; content: Buffer; children: BerNode[]; }
-function parseBer(buf: Buffer, offset = 0): { node: BerNode; next: number } {
+// Phase 39: same caps as the LDAP login client -- a misbehaving AD
+// server must not OOM/stack-overflow the console with a giant declared
+// length, indefinite lengths, or deeply nested BER.
+const AD_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+function parseBer(buf: Buffer, offset = 0, depth = 0): { node: BerNode; next: number } {
+  if (depth > 32) throw new Error('AD LDAP message nested too deeply');
+  if (offset + 2 > buf.length) throw new Error('Truncated AD LDAP message');
   const tag = buf[offset++];
   let len = buf[offset++];
   if (len & 0x80) {
-    const n = len & 0x7f; len = 0;
+    const n = len & 0x7f;
+    if (n === 0) throw new Error('Indefinite AD LDAP length not allowed');
+    if (n > 4) throw new Error('AD LDAP message too large');
+    if (offset + n > buf.length) throw new Error('Truncated AD LDAP message');
+    len = 0;
     for (let i = 0; i < n; i++) len = (len << 8) | buf[offset++];
   }
+  if (len > AD_MAX_MESSAGE_BYTES) throw new Error('AD LDAP message too large');
+  if (offset + len > buf.length) throw new Error('Truncated AD LDAP message');
   const content = buf.subarray(offset, offset + len);
   const children: BerNode[] = [];
   if (tag & 0x20) { // constructed
     let p = 0;
     while (p < content.length) {
-      const r = parseBer(content, p);
+      const r = parseBer(content, p, depth + 1);
+      if (r.next <= p) throw new Error('Malformed AD LDAP message');
+      if (children.length >= 65536) throw new Error('AD LDAP message has too many elements');
       children.push(r.node); p = r.next;
     }
   }
   return { node: { tag, content, children }, next: offset + len };
+}
+/** Declared total length of the BER message at buf[0], or -1 when the
+ *  header is incomplete; throws on a cap/indefinite violation so the
+ *  caller can fail fast instead of buffering toward a giant length. */
+function berDeclaredTotal(buf: Buffer): number {
+  if (buf.length < 2) return -1;
+  const first = buf[1];
+  if (first < 0x80) return 2 + first;
+  const n = first & 0x7f;
+  if (n === 0) throw new Error('Indefinite AD LDAP length not allowed');
+  if (n > 4) throw new Error('AD LDAP message too large');
+  if (buf.length < 2 + n) return -1;
+  let len = 0;
+  for (let i = 0; i < n; i++) len = (len << 8) | buf[2 + i];
+  if (len > AD_MAX_MESSAGE_BYTES) throw new Error('AD LDAP message too large');
+  return 2 + n + len;
 }
 
 export async function pollAd(config: any, sinceIso?: string): Promise<PollResult> {
@@ -254,26 +284,55 @@ export async function pollAd(config: any, sinceIso?: string): Promise<PollResult
       setTimeout(() => reject(new Error(`AD connect to ${host}:${port} timed out`)), 15000).unref?.();
     });
     let buf = Buffer.alloc(0);
-    const waiters: Array<(n: BerNode) => void> = [];
+    const waiters: Array<{ resolve: (n: BerNode) => void; reject: (e: Error) => void }> = [];
     const queued: BerNode[] = [];
+    let socketError: Error | null = null;
+    const failSocket = (e: Error) => {
+      if (socketError) return;
+      socketError = e;
+      socket.destroy();
+      for (const w of waiters.splice(0)) w.reject(e);
+    };
+    socket.on('error', (e) => failSocket(e));
     socket.on('data', (chunk: Buffer) => {
+      if (socketError) return;
       buf = Buffer.concat([buf, chunk]);
+      if (buf.length > AD_MAX_MESSAGE_BYTES + 1024 * 1024) {
+        failSocket(new Error('AD LDAP response exceeds the size cap'));
+        return;
+      }
       for (;;) {
         if (buf.length < 2) break;
-        try {
-          const { node, next } = parseBer(buf, 0);
-          if (next > buf.length) break;
-          buf = buf.subarray(next);
-          const w = waiters.shift();
-          if (w) w(node); else queued.push(node);
-        } catch { break; } // incomplete packet: wait for more bytes
+        let total: number;
+        try { total = berDeclaredTotal(buf); }
+        catch (e: any) { failSocket(e); return; }
+        if (total < 0 || buf.length < total) break; // incomplete: wait
+        let node: BerNode;
+        try { node = parseBer(buf.subarray(0, total), 0).node; }
+        catch (e: any) { failSocket(e); return; }
+        buf = buf.subarray(total);
+        const w = waiters.shift();
+        if (w) w.resolve(node);
+        else if (queued.length >= 1024) {
+          failSocket(new Error('AD LDAP response exceeds the queued-message cap'));
+          return;
+        } else queued.push(node);
       }
     });
     const nextMessage = () => new Promise<BerNode>((resolve, reject) => {
+      if (socketError) return reject(socketError);
       const q = queued.shift();
       if (q) return resolve(q);
-      const timer = setTimeout(() => reject(new Error('AD LDAP response timed out')), 20000);
-      waiters.push((n) => { clearTimeout(timer); resolve(n); });
+      const waiter = {
+        resolve: (n: BerNode) => { clearTimeout(timer); resolve(n); },
+        reject: (e: Error) => { clearTimeout(timer); reject(e); },
+      };
+      const timer = setTimeout(() => {
+        const i = waiters.indexOf(waiter);
+        if (i >= 0) waiters.splice(i, 1);
+        reject(new Error('AD LDAP response timed out'));
+      }, 20000);
+      waiters.push(waiter);
     });
     // BindRequest: [APPLICATION 0] version, name, [0] simple password
     socket.write(berSeq([berInt(1), ber(0x60, Buffer.concat([
@@ -308,6 +367,10 @@ export async function pollAd(config: any, sinceIso?: string): Promise<PollResult
         break;
       }
       if (op.tag === 0x64) { // SearchResultEntry
+        // Phase 39: sizeLimit 1000 was requested; a server ignoring it
+        // gets an honest refusal, not unbounded entry accumulation.
+        if (entries.length >= 5000)
+          throw new Error('AD LDAP search exceeded the 5000-entry cap (server ignored the size limit)');
         const rec: Record<string, string[]> = { dn: [op.children[0].content.toString('utf8')] };
         for (const attr of op.children[1]?.children || []) {
           const name = attr.children[0].content.toString('utf8');

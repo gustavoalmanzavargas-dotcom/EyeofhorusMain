@@ -338,7 +338,8 @@ function proxyTunnel(proxy: URL, ip: string, port: number, host: string): Promis
       const onData = (d: Buffer) => {
         buf = Buffer.concat([buf, d]);
         const end = buf.indexOf('\r\n\r\n');
-        if (end === -1) { if (buf.length > 16384) { sock.destroy(); reject(new Error('Proxy CONNECT response too large')); } return; }
+        if (end === -1) { if (buf.length > 16384) { clearTimeout(timer); sock.destroy(); reject(new Error('Proxy CONNECT response too large')); } return; }
+        clearTimeout(timer);
         sock.off('data', onData);
         const statusLine = buf.subarray(0, end).toString('latin1').split('\r\n')[0];
         if (!/^HTTP\/1\.[01] 200\b/.test(statusLine)) {
@@ -353,7 +354,7 @@ function proxyTunnel(proxy: URL, ip: string, port: number, host: string): Promis
       };
       sock.on('data', onData);
       sock.once('error', reject);
-      sock.setTimeout(15000, () => { sock.destroy(); reject(new Error('Proxy CONNECT timed out')); });
+      const timer = setTimeout(() => { sock.destroy(); reject(new Error('Proxy CONNECT timed out')); }, 15000);
     };
     if (proxy.protocol === 'https:') {
       const tlsSock = tls.connect({
@@ -368,7 +369,13 @@ function proxyTunnel(proxy: URL, ip: string, port: number, host: string): Promis
         const onData = (d: Buffer) => {
           buf = Buffer.concat([buf, d]);
           const end = buf.indexOf('\r\n\r\n');
-          if (end === -1) return;
+          // Phase 39: the https-proxy path had neither the 16 KB cap
+          // nor the timeout the plain-proxy path has.
+          if (end === -1) {
+            if (buf.length > 16384) { clearTimeout(timer); tlsSock.destroy(); reject(new Error('Proxy CONNECT response too large')); }
+            return;
+          }
+          clearTimeout(timer);
           tlsSock.off('data', onData);
           const statusLine = buf.subarray(0, end).toString('latin1').split('\r\n')[0];
           if (!/^HTTP\/1\.[01] 200\b/.test(statusLine)) {
@@ -380,7 +387,8 @@ function proxyTunnel(proxy: URL, ip: string, port: number, host: string): Promis
         };
         tlsSock.on('data', onData);
       });
-      tlsSock.once('error', reject);
+      const timer = setTimeout(() => { tlsSock.destroy(); reject(new Error('Proxy CONNECT timed out')); }, 15000);
+      tlsSock.once('error', (e) => { clearTimeout(timer); reject(e); });
     } else connect();
   });
 }

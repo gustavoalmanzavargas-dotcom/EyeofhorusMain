@@ -499,6 +499,12 @@ function buildManifest(state: ArchiveState, found: ArchivedMessage[],
 
 // --- Minimal IMAP client ----------------------------------------------------
 
+// Phase 39: a misbehaving/compromised IMAP server (or a mailbox with
+// huge messages) must not OOM the console. Per-message cap matches the
+// 25 MB upload cap; total + line-buffer caps bound the whole sync.
+const IMAP_MAX_MESSAGE_BYTES = 25 * 1024 * 1024;
+const IMAP_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
+const IMAP_MAX_LINE_BYTES = 1024 * 1024;
 async function imapFetchAll(cfg: ArchiveState['imap'], password: string, limit: number): Promise<string[]> {
   return new Promise((resolve, reject) => {
     const socket: net.Socket = cfg.secure
@@ -507,13 +513,24 @@ async function imapFetchAll(cfg: ArchiveState['imap'], password: string, limit: 
     let buffer = '';
     let stage = 0;
     const messages: string[] = [];
-    const timer = setTimeout(() => { socket.destroy(); reject(new Error('IMAP sync timed out.')); }, 60_000);
+    let totalBytes = 0;
+    let settled = false;
+    const fail = (e: Error) => {
+      if (settled) return; settled = true;
+      clearTimeout(timer); socket.destroy(); reject(e);
+    };
+    const timer = setTimeout(() => fail(new Error('IMAP sync timed out.')), 60_000);
     const quote = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
     const send = (line: string) => socket.write(line + '\r\n');
 
-    socket.on('error', (e) => { clearTimeout(timer); reject(e); });
+    socket.on('error', (e) => fail(e));
     socket.on('data', (chunk) => {
+      if (settled) return;
       buffer += chunk.toString('utf8');
+      if (buffer.length > IMAP_MAX_MESSAGE_BYTES + IMAP_MAX_LINE_BYTES) {
+        fail(new Error('IMAP response exceeds the size cap; sync refused.'));
+        return;
+      }
       const lines = buffer.split('\r\n');
       // Keep the partial tail for the next chunk unless a FETCH literal is complete.
       if (stage === 3) {
@@ -525,7 +542,17 @@ async function imapFetchAll(cfg: ArchiveState['imap'], password: string, limit: 
           if (m) {
             const start = m.index + m[0].length;
             const len = parseInt(m[1], 10);
+            if (!Number.isSafeInteger(len) || len > IMAP_MAX_MESSAGE_BYTES) {
+              fail(new Error(
+                `IMAP message of ${m[1]} bytes exceeds the 25 MB per-message cap; sync refused.`));
+              return;
+            }
             if (buffer.length >= start + len) {
+              totalBytes += len;
+              if (totalBytes > IMAP_MAX_TOTAL_BYTES || messages.length >= limit) {
+                fail(new Error('IMAP sync exceeds the total size/count cap; sync refused.'));
+                return;
+              }
               messages.push(buffer.slice(start, start + len));
               buffer = buffer.slice(start + len);
               consumed = true;
@@ -539,14 +566,18 @@ async function imapFetchAll(cfg: ArchiveState['imap'], password: string, limit: 
         return;
       }
       buffer = lines.pop() || '';
+      if (buffer.length > IMAP_MAX_LINE_BYTES) {
+        fail(new Error('IMAP response line exceeds the size cap; sync refused.'));
+        return;
+      }
       for (const line of lines) {
         if (stage === 0 && line.startsWith('* OK')) {
           send(`A001 LOGIN ${quote(cfg.user)} ${quote(password)}`); stage = 1;
         } else if (stage === 1 && line.startsWith('A001 ')) {
-          if (!line.startsWith('A001 OK')) { clearTimeout(timer); socket.destroy(); reject(new Error(`IMAP login failed: ${line}`)); return; }
+          if (!line.startsWith('A001 OK')) { fail(new Error(`IMAP login failed: ${line.slice(0, 200)}`)); return; }
           send(`A002 SELECT ${quote(cfg.mailbox || 'INBOX')}`); stage = 2;
         } else if (stage === 2 && line.startsWith('A002 ')) {
-          if (!line.startsWith('A002 OK')) { clearTimeout(timer); socket.destroy(); reject(new Error(`IMAP SELECT failed: ${line}`)); return; }
+          if (!line.startsWith('A002 OK')) { fail(new Error(`IMAP SELECT failed: ${line.slice(0, 200)}`)); return; }
           send('A003 SEARCH ALL'); stage = 25 as any;
         } else if ((stage as any) === 25 && line.startsWith('* SEARCH')) {
           const ids = line.replace('* SEARCH', '').trim().split(/\s+/).filter(Boolean).slice(-limit);
@@ -556,7 +587,7 @@ async function imapFetchAll(cfg: ArchiveState['imap'], password: string, limit: 
           if (ids.length === 0) { send('A005 LOGOUT'); stage = 4; }
           else { buffer = ''; send(`A004 FETCH ${ids.join(',')} (BODY.PEEK[])`); stage = 3; }
         } else if (stage === 4 && (line.startsWith('A005 ') || line.startsWith('* BYE'))) {
-          clearTimeout(timer); socket.end(); resolve(messages);
+          if (!settled) { settled = true; clearTimeout(timer); socket.end(); resolve(messages); }
         }
       }
     });

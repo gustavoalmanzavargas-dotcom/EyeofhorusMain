@@ -466,6 +466,10 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
     const send = (line: string) => socket.write(line + '\r\n');
     const onData = (data: Buffer) => {
       buffer += data.toString();
+      // Phase 39: SMTP replies are short lines; a server streaming
+      // without a final reply line must not grow memory (the socket
+      // timeout is inactivity-based, so flooding keeps it alive).
+      if (buffer.length > 64 * 1024) return fail('SMTP response exceeds the size cap');
       if (!/\r?\n$/.test(buffer)) return;
       const lines = buffer.trim().split(/\r?\n/); buffer = '';
       const last = lines[lines.length - 1];

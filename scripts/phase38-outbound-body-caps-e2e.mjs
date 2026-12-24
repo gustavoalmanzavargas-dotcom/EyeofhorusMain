@@ -12,8 +12,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p38-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const read = (p) => fs.readFileSync(path.join(repo, p), 'utf8');
 
-check('package.json version 0.38.0',
-  JSON.parse(read('package.json')).version === '0.38.0');
+check('package.json version 0.39.0',
+  JSON.parse(read('package.json')).version === '0.39.0');
 // No unbounded body readers left on outbound paths (comments excluded
 // by requiring a receiver name that is a fetch Response variable).
 for (const f of ['server/oidc.ts', 'server/platform.ts', 'server/threatFeed.ts',
