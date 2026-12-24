@@ -626,6 +626,26 @@ function peerMatchesPin(rawCertDer, pin) {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   } catch { return false; }
 }
+// Phase 38: every outbound response body is capped while streaming.
+// A compromised/misbehaving console, feed, or update server sending a
+// huge chunked body must not OOM the endpoint agent (res.text() /
+// res.json() buffered without limit; Content-Length can lie/be absent).
+const AGENT_API_MAX_BYTES = 16 * 1024 * 1024;
+async function readTextCapped(res, maxBytes) {
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared > maxBytes) {
+    try { await res.body?.cancel(); } catch { /* closed */ }
+    throw new Error(`response declares ${declared} bytes, over the ${maxBytes}-byte cap; refused`);
+  }
+  if (!res.body) return '';
+  const chunks = []; let total = 0;
+  for await (const chunk of res.body) {
+    total += chunk.length;
+    if (total > maxBytes) throw new Error(`response exceeds the ${maxBytes}-byte cap; refused`);
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 function parseHttpResponse(buf) {
   const split = buf.indexOf('\r\n\r\n');
   if (split < 0) throw new Error('malformed HTTP response from console (no header terminator)');
@@ -732,7 +752,15 @@ function pinnedRequest(cfg, method, urlPath, body) {
         socket.destroy();
         done(reject, new Error(`request to ${url.host} timed out`));
       });
-      socket.on('data', (c) => chunks.push(c));
+      let received = 0;
+      socket.on('data', (c) => {
+        received += c.length;
+        if (received > AGENT_API_MAX_BYTES) {
+          fail(new Error(`console response exceeds the ${AGENT_API_MAX_BYTES}-byte cap; refused`));
+          return;
+        }
+        chunks.push(c);
+      });
       socket.once('error', (e) => done(reject, e));
       socket.once('end', () => {
         try { done(resolve, parseHttpResponse(Buffer.concat(chunks))); }
@@ -780,7 +808,7 @@ async function api(cfg, method, urlPath, body) {
       throw e;
     }
     status = res.status;
-    text = await res.text();
+    text = await readTextCapped(res, AGENT_API_MAX_BYTES);
   }
   let json = null;
   try { json = JSON.parse(text); } catch { /* keep text */ }
@@ -964,7 +992,7 @@ async function updateSignatures(cfg) {
       body: 'query=get_recent&selector=time',
       signal: AbortSignal.timeout(60000),
     });
-    const text = await res.text();
+    const text = await readTextCapped(res, 8 * 1024 * 1024);
     let json = null; try { json = JSON.parse(text); } catch { /* 410 text */ }
     if (res.ok && json && Array.isArray(json.data)) {
       const hashes = { ...(prev.hashes || {}) };
@@ -990,7 +1018,7 @@ async function updateSignatures(cfg) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const text = await res.text();
+      const text = await readTextCapped(res, 8 * 1024 * 1024);
       if (!/rule\s+\w+/.test(text)) throw new Error('no rules in response');
       fs.writeFileSync(path.join(dir, 'yara', path.basename(new URL(url).pathname)), text);
       yaraOk++;
@@ -5345,7 +5373,9 @@ async function reportUpdate(cfg, report) {
       headers: { 'Content-Type': 'application/json', ...updateHeaders(cfg) },
       body: JSON.stringify({ agentId: cfg.agentId || '', instanceId: cfg.instanceId || '',
         fromVersion: AGENT_VERSION, channel: cfg.updateChannel, ...report }),
-      signal: AbortSignal.timeout(15000) }).catch(() => {});
+      signal: AbortSignal.timeout(15000) })
+      .then(async (r) => { try { await r.body?.cancel(); } catch { /* closed */ } })
+      .catch(() => {});
   }
   return report;
 }
@@ -5472,7 +5502,7 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
   if (res.status === 204 || res.status === 404)
     return reportUpdate(cfg, { state: 'up-to-date', detail: `No manifest on channel ${cfg.updateChannel}.` });
   if (!res.ok) throw new Error(`update server manifest HTTP ${res.status}`);
-  const manifest = await res.json();
+  const manifest = JSON.parse(await readTextCapped(res, 512 * 1024));
   if (!/^\d+\.\d+\.\d+$/.test(String(manifest.version || '')) ||
       !/^[0-9a-f]{64}$/i.test(String(manifest.sha256 || '')) ||
       !manifest.url || Number.isNaN(Date.parse(manifest.releasedAt || '')))

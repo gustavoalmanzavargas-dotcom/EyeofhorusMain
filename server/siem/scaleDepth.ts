@@ -20,7 +20,7 @@
 //    credentials it reports not-configured and uploads nothing.
 import crypto from 'crypto';
 import zlib from 'zlib';
-import { safeFetch } from '../security';
+import { safeFetch, readBytesCapped, readJsonCapped } from '../security';
 import { parseIp, parseIpCidr, ipOrCidrRange, rangesOverlap as ipRangesOverlap } from '../ipUtil';
 
 // ---------------------------------------------------------------------------
@@ -367,7 +367,7 @@ export async function geoLookupBatch(ips: string[]): Promise<Map<string, GeoResu
         body: JSON.stringify(batch.map((query) => ({ query, fields: 'status,country,countryCode,regionName,city,lat,lon,as,org,query' }))),
         signal: AbortSignal.timeout(8000),
       }, 2_000_000, { allowHttp: true });
-      data = res.ok ? await res.json().catch(() => null) : null;
+      data = res.ok ? await readJsonCapped(res, 2_000_000).catch(() => null) : null;
     } catch { data = null; }
     const byQuery = new Map<string, any>(
       (Array.isArray(data) ? data : []).filter((g: any) => g?.query).map((g: any) => [g.query, g]));
@@ -519,7 +519,9 @@ async function s3ColdRequest(
       authorization: `AWS4-HMAC-SHA256 Credential=${creds.accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}` },
     body: body ? new Uint8Array(body) : undefined,
   }, 512_000_000);
-  return { status: res.status, body: Buffer.from(await res.arrayBuffer()), headers: res.headers };
+  // Phase 38: stream-enforce the cap (chunked S3 read-back bypassed
+  // the Content-Length-only check in safeFetch).
+  return { status: res.status, body: await readBytesCapped(res, 512_000_000), headers: res.headers };
 }
 
 export interface ColdArchiveResult {

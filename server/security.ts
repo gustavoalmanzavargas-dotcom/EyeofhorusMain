@@ -526,9 +526,17 @@ export async function safeFetch(rawUrl: string, init: RequestInit = {}, maxBytes
   }
   throw new Error('Outbound redirect refused (SSRF guard)');
 }
-/** Read a fetch body with a hard cap (streaming). */
-export async function readBodyCapped(res: Response, maxBytes = 2_000_000): Promise<string> {
-  if (!res.body) return (await res.text()).slice(0, maxBytes);
+/** Read a fetch body with a hard cap (streaming, phase 38). The cap is
+ *  enforced on bytes actually received -- a chunked/gzipped upstream
+ *  with no (or a lying) Content-Length cannot balloon memory, which a
+ *  header check alone (safeFetch) or res.json()/res.text() allows. */
+export async function readBytesCapped(res: Response, maxBytes = 2_000_000): Promise<Buffer> {
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared > maxBytes) {
+    try { await res.body?.cancel(); } catch { /* already closed */ }
+    throw new Error('Outbound response too large');
+  }
+  if (!res.body) return Buffer.alloc(0);
   const reader = (res.body as any).getReader();
   const chunks: Buffer[] = []; let total = 0;
   for (;;) {
@@ -538,7 +546,14 @@ export async function readBodyCapped(res: Response, maxBytes = 2_000_000): Promi
     if (total > maxBytes) { try { await reader.cancel(); } catch {} throw new Error('Outbound response too large'); }
     chunks.push(Buffer.from(value));
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
+}
+export async function readBodyCapped(res: Response, maxBytes = 2_000_000): Promise<string> {
+  return (await readBytesCapped(res, maxBytes)).toString('utf8');
+}
+/** Capped JSON body; throws on oversize/non-JSON (callers catch). */
+export async function readJsonCapped(res: Response, maxBytes = 2_000_000): Promise<any> {
+  return JSON.parse(await readBodyCapped(res, maxBytes));
 }
 
 // --- Simple in-process mutex (enrollment / licensing races) -----------------

@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, updateAuthUser } from './auth';
 import { putEphemeral, takeEphemeral } from './ephemeralStore';
+import { readJsonCapped } from './security';
 
 // ---------------------------------------------------------------------------
 // Generic OpenID Connect SSO login (authorization code flow + PKCE).
@@ -116,8 +117,13 @@ let jwksCache: { uri: string; keys: any[]; at: number } | null = null;
 
 async function fetchJson(url: string, init?: any): Promise<any> {
   const res = await fetch(url, { ...init, signal: AbortSignal.timeout(10000), redirect: 'error' });
+  // Phase 38: discovery/JWKS/token bodies are capped while streaming;
+  // a compromised/misbehaving IdP cannot OOM the console with a huge
+  // chunked response (res.json() buffered without limit).
+  const data = await readJsonCapped(res, 1_000_000).catch(() => null);
   if (!res.ok) throw new Error(`IdP request failed (${res.status})`);
-  return res.json();
+  if (data === null) throw new Error('IdP response was not valid JSON within the size cap');
+  return data;
 }
 
 async function discover(cfg: OidcConfig): Promise<Discovery> {
