@@ -13,8 +13,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const read = (p) => fs.readFileSync(path.join(repo, p), 'utf8');
 
 // Static guards.
-check('package.json version 0.38.0',
-  JSON.parse(read('package.json')).version === '0.38.0');
+check('package.json version 0.39.0',
+  JSON.parse(read('package.json')).version === '0.39.0');
 for (const f of ['agent/packaging/build-linux-tarball.sh',
   'agent/packaging/build-linux-deb.sh', 'agent/packaging/build-macos-pkg.sh',
   'agent/packaging/build-windows-exe.sh'])
@@ -75,8 +75,8 @@ check('audit syslog lines all start with PRI',
   syslog.text.trim().split('\n').every((l) => /^<\d+>1 /.test(l)),
   syslog.text.slice(0, 400));
 const cef = await req('GET', '/api/audit-log/export?format=cef&limit=100');
-check('audit CEF carries real version 0.38.0, no forged line',
-  cef.status === 200 && cef.text.includes('CEF:0|Cyverax|Eyeofhorus|0.38.0|') &&
+check('audit CEF carries real version 0.39.0, no forged line',
+  cef.status === 200 && cef.text.includes('CEF:0|Cyverax|Eyeofhorus|0.39.0|') &&
   !cef.text.split('\n').some((l) => l.startsWith('<13>')),
   cef.text.slice(0, 300));
 

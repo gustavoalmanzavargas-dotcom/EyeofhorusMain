@@ -316,7 +316,9 @@ function parseFilter(input: string): Buffer {
 interface BerNode { tag: number; content: Buffer; children: BerNode[] | null; total: number }
 
 /** Parse one TLV at offset. Returns null when more bytes are needed. */
-function parseTlv(buf: Buffer, offset: number): BerNode | null {
+function parseTlv(buf: Buffer, offset: number, depth = 0): BerNode | null {
+  // Phase 39: deeply nested BER must not stack-overflow the console.
+  if (depth > 32) throw new Error('LDAP message nested too deeply');
   if (buf.length - offset < 2) return null;
   const tag = buf[offset];
   if ((tag & 0x1f) === 0x1f) throw new Error('Unsupported multi-byte LDAP tag');
@@ -341,8 +343,9 @@ function parseTlv(buf: Buffer, offset: number): BerNode | null {
     children = [];
     let inner = 0;
     while (inner < content.length) {
-      const child = parseTlv(content, inner);
+      const child = parseTlv(content, inner, depth + 1);
       if (!child) throw new Error('Truncated LDAP message');
+      if (children.length >= 65536) throw new Error('LDAP message has too many elements');
       children.push(child);
       inner += child.total;
     }
@@ -376,6 +379,14 @@ class LdapConnection {
     this.socket = socket;
     socket.on('data', (chunk: Buffer) => {
       this.buffer = Buffer.concat([this.buffer, chunk]);
+      // Phase 39: one PDU is capped at 16 MB in parseTlv; the pending
+      // buffer (incomplete PDU + pipelined PDUs) is capped too, so a
+      // flooding directory cannot grow console memory without limit.
+      if (this.buffer.length > 32 * 1024 * 1024) {
+        this.failAll(new LdapError('LDAP response exceeds the size cap'));
+        this.socket.destroy();
+        return;
+      }
       try {
         for (;;) {
           const msg = parseTlv(this.buffer, 0);
@@ -439,12 +450,23 @@ class LdapConnection {
     const message = tlv(0x30, Buffer.concat([berInteger(id), op]));
     return new Promise((resolve, reject) => {
       const responses: BerNode[] = [];
+      let responseBytes = 0;
       const timer = setTimeout(() => {
         this.waiters.delete(id);
         reject(new LdapError('LDAP operation timeout'));
       }, this.timeoutMs);
       const waiter = {
         resolve: (opNode: BerNode) => {
+          // Phase 39: a directory ignoring size limits cannot stream
+          // unbounded PDUs into memory; refuse past the cap.
+          responseBytes += opNode.total;
+          if (responses.length >= 10000 || responseBytes > 32 * 1024 * 1024) {
+            clearTimeout(timer);
+            this.waiters.delete(id);
+            this.socket.destroy();
+            reject(new LdapError('LDAP response exceeds the size/count cap'));
+            return;
+          }
           responses.push(opNode);
           if (isFinal(opNode)) {
             clearTimeout(timer);

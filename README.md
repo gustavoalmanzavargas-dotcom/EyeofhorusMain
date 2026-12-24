@@ -70,6 +70,18 @@ Cloudflare Tunnel, or any provider: see
 [docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md) (with measured
 before/after benchmarks).
 
+**Phase 39 (v0.39.0):** Raw-protocol socket caps. Phase 38 capped
+outbound HTTP bodies; the non-HTTP socket clients buffered without
+limit — IMAP archive sync (per-message 25 MB, matching the upload cap,
+plus total/line caps), the LDAP login client and AD identity poll
+(16 MB BER message cap, nesting/element caps, bounded pending buffer,
+queued messages, responses and entries), SMTP alert replies (64 KB),
+the pentest banner grab, and the https-proxy CONNECT handshake (16 KB
++ timeout, matching the plain-proxy path). A misbehaving or
+compromised upstream server can no longer OOM or stack-overflow the
+console by streaming; oversize is an honest refusal. Design unchanged.
+See [docs/PHASE39.md](docs/PHASE39.md).
+
 **Phase 38 (v0.38.0):** Outbound response-body caps. Every outbound
 HTTP body read is now capped while streaming — OIDC discovery/JWKS/
 token, Stripe, federation child polls, GeoIP, S3 cold-archive
@@ -191,10 +203,10 @@ storing nothing and moving no counters. See
 
 ## 📦 Getting Started
 
-### One-click installers (v0.38.0)
+### One-click installers (v0.39.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.38.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.38.0).
+[v0.39.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.39.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -219,7 +231,7 @@ publicly before setup is done.
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.38.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.39.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt and finish the wizard,
 then create the first admin in the web UI (above); program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -258,12 +270,12 @@ wget variant (bare Debian/Ubuntu):
 apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 ```
 
-Or manually download `eyeofhorus-0.38.0-linux-x64.tar.gz`, extract it,
+Or manually download `eyeofhorus-0.39.0-linux-x64.tar.gz`, extract it,
 and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.38.0-linux-x64.tar.gz
-cd eyeofhorus-0.38.0-linux-x64
+tar -xzf eyeofhorus-0.39.0-linux-x64.tar.gz
+cd eyeofhorus-0.39.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -290,7 +302,7 @@ installer upgrades in place and keeps existing data and secrets. See
 
 **macOS** (Apple Silicon `arm64`; Intel `x64` bundle builds on an Intel
 Mac — upstream argon2 has no darwin-x64 prebuild) — download
-`eyeofhorus-0.38.0-macos-arm64.tar.gz`, extract it, and run
+`eyeofhorus-0.39.0-macos-arm64.tar.gz`, extract it, and run
 `sudo ./install.sh` for a system install with launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`), or
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
@@ -306,10 +318,10 @@ A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 > test run on a real Mac, and they are unsigned/un-notarized until an Apple
 > Developer ID is available — Gatekeeper will warn on first open.
 
-Agent packages (`eyeofhorus-agent-0.38.0-linux-x64.tar.gz`,
-`eyeofhorus-agent_0.38.0_amd64.deb`,
-`eyeofhorus-agent-0.38.0-windows-x64-setup.exe`,
-`eyeofhorus-agent-0.38.0-macos-arm64.tar.gz` / `-macos-x64`) are
+Agent packages (`eyeofhorus-agent-0.39.0-linux-x64.tar.gz`,
+`eyeofhorus-agent_0.39.0_amd64.deb`,
+`eyeofhorus-agent-0.39.0-windows-x64-setup.exe`,
+`eyeofhorus-agent-0.39.0-macos-arm64.tar.gz` / `-macos-x64`) are
 self-contained with a bundled Node.js runtime; normally you deploy agents
 from the console's Deploy Agent flow, which binds each agent to its
 instance and license. See [`docs/AGENT.md`](docs/AGENT.md).
