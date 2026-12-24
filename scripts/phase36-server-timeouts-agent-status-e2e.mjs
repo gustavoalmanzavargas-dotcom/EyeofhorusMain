@@ -22,8 +22,8 @@ for (const f of ['installer/linux/build.sh', 'installer/windows/build.sh'])
   check(`${f} VERSION defaults from package.json`,
     read(f).includes("require('$REPO_ROOT/package.json').version") &&
     !read(f).includes('VERSION:-0.27.0'));
-check('package.json version 0.36.0',
-  JSON.parse(read('package.json')).version === '0.36.0');
+check('package.json version is semver (phase 37: not hardcoded)',
+  /^\d+\.\d+\.\d+$/.test(JSON.parse(read('package.json')).version));
 {
   const { createUpdateServer } = await import(
     path.join(repo, 'update-server/server.mjs')).catch(() => ({}));

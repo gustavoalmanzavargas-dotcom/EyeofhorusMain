@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { publicBaseUrl } from './proxy';
+import { safeContentType, safeDownloadFilename } from './security';
 import type { Express } from 'express';
 import {
   KvStore, asyncRoute, cleanStr, nowIso, sha256Hex, uid,
@@ -627,7 +628,7 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
     if (!requireOperator(req, res)) return;
     const found = ctx.getCases().find((c) => c.id === req.params.id && canAccessInstance(req, recInstance(c)));
     if (!found) { res.status(404).json({ error: 'Case not found.' }); return; }
-    const filename = cleanStr(req.body?.filename, 300).replace(/[\\/]/g, '_');
+    const filename = safeDownloadFilename(cleanStr(req.body?.filename, 300), '');
     const contentBase64 = String(req.body?.contentBase64 || '');
     if (!filename || !contentBase64) {
       res.status(400).json({ error: 'filename and contentBase64 are required.' }); return;
@@ -647,7 +648,7 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
     }
     const evidence = {
       id: uid('evd'), caseId: found.id, instanceId: recInstance(found), filename,
-      contentType: cleanStr(req.body?.contentType, 100) || 'application/octet-stream',
+      contentType: safeContentType(req.body?.contentType),
       description: cleanStr(req.body?.description, 1000),
       sizeBytes: bytes.length, sha256: sha256Hex(bytes),
       uploadedBy: req.auth?.email || '', uploadedAt: nowIso(),
@@ -676,8 +677,12 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
       res.status(500).json({ error: 'Stored evidence failed its SHA-256 integrity check; download refused.' });
       return;
     }
-    res.setHeader('Content-Type', evidence.contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${evidence.filename.replace(/"/g, '')}"`);
+    // Re-sanitise at download: legacy records may carry CRLF/quote in
+    // filename or a header-breaking contentType (phase 37).
+    res.setHeader('Content-Type', safeContentType(evidence.contentType));
+    res.setHeader('Content-Disposition',
+      `attachment; filename="${safeDownloadFilename(evidence.filename, 'evidence')}"`);
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Evidence-Sha256', evidence.sha256);
     res.send(bytes);
   }));

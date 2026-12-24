@@ -31,6 +31,7 @@ import {
 } from './additionsShared';
 import { listMdmDevicesForAssets } from './mdm';
 import { listExposureAssetProfiles } from './exposure';
+import { csvCell } from './security';
 
 export interface AssetsRegisterContext {
   getAgents: () => any[];
@@ -394,12 +395,8 @@ export function parseCsv(text: string): string[][] {
   if (row.some((v) => v.trim() !== '')) rows.push(row);
   return rows;
 }
-const csvCell = (v: unknown): string => {
-  let s = String(v ?? '');
-  // Spreadsheet formula-injection guard.
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-};
+// Shared csvCell (phase 37): the local guard missed space/tab-led and
+// |/%-led formula cells that the shared helper neutralises.
 const EXPORT_COLUMNS = ['name', 'hostname', 'ip', 'mac', 'serial', 'machineId',
   'os', 'assetType', 'owner', 'criticality', 'tags', 'lifecycleStatus',
   'managed', 'sources', 'firstSeenAt', 'lastSeenAt', 'stale', 'notes',

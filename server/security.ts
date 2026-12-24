@@ -127,6 +127,28 @@ export function csvCell(v: unknown): string {
   if (/^[\t\r ]*[=+\-@|%]/.test(s)) s = `'${s}`;
   return `"${s.replace(/"/g, '""')}"`;
 }
+/** Collapse CR/LF/control chars so a stored field can never forge extra
+ *  lines in a line-oriented export or forwarded log stream (syslog/CEF). */
+export function singleLine(v: unknown, max = 2000): string {
+  return String(v ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, max);
+}
+/** Download filename safe for a Content-Disposition header: no quotes,
+ *  CR/LF or other controls (Node throws on those, permanently breaking
+ *  the download), no path separators. Legacy stored names are cleaned
+ *  at download time too, not only at upload. */
+export function safeDownloadFilename(v: unknown, fallback = 'download'): string {
+  const cleaned = String(v ?? '')
+    .replace(/[\u0000-\u001f\u007f"\\/]/g, '_').trim().slice(0, 300);
+  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : fallback;
+}
+/** Stored Content-Type safe to echo in a response header: a strict
+ *  type/subtype (+ optional charset) or octet-stream. Stops CRLF header
+ *  injection / stored text/html from an uploader-chosen type. */
+export function safeContentType(v: unknown): string {
+  const s = String(v ?? '').trim().toLowerCase();
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(;\s*charset=[a-z0-9._-]+)?$/.test(s)
+    && !s.startsWith('text/html') ? s : 'application/octet-stream';
+}
 
 // --- Decoder / rule regex safety (ReDoS) ------------------------------------
 /** Reject patterns prone to catastrophic backtracking: nested quantifiers

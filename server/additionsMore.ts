@@ -8,6 +8,7 @@ import { sendEmail } from './siem/alerting';
 import { renderReportPdf, normalizeAccentHex, BRANDING_ACCENT_HEX, type ReportBranding } from './reportPdf';
 import { getComplianceState } from './compliance';
 import { publicBaseUrl } from './proxy';
+import { csvCell } from './security';
 import {
   store, getCtx, pushAlert, uid, nowIso, cleanStr, cleanStrArray, esc, requireOperator,
   recInstance, inScopeAdd, scopedAdd, createInstanceAdd,
@@ -846,8 +847,9 @@ function reportCsv(r: any): string {
     ...(r.detections?.byRule || []).map(([rule, n]: any) => [`detections.byRule.${rule}`, n]),
     ...(r.dataCompleteness || []).map((c: any) => [`completeness.${c.section}`, `${c.status}: ${c.detail}`]),
   ];
-  const cell = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  return ['metric,value', ...rows.map(([k, v]) => `${cell(k)},${cell(v)}`)].join('\n') + '\n';
+  // Shared csvCell: spreadsheet formula-injection guard (=,+,-,@ led
+  // client/rule/detail values) as well as quoting (phase 37).
+  return ['metric,value', ...rows.map(([k, v]) => `${csvCell(k)},${csvCell(v)}`)].join('\n') + '\n';
 }
 
 function registerReports(app: any) {

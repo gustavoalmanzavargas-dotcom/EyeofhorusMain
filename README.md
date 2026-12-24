@@ -70,6 +70,20 @@ Cloudflare Tunnel, or any provider: see
 [docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md) (with measured
 before/after benchmarks).
 
+**Phase 37 (v0.37.0):** Export/output encoding audit. The client
+report CSV and asset-register CSV now use the shared spreadsheet
+formula-injection guard (space/tab-led and `|`/`%`-led cells included);
+audit CEF/syslog export and forwarding single-line every field (a
+newline in an audit detail/actor could forge extra syslog records in
+the export and the forwarded stream) with RFC 5424 structured-data
+escaping, and report the real product version instead of a stale
+hardcoded `0.27.0` (federation summary too); SOC evidence download
+re-sanitises stored filename/Content-Type so legacy CRLF/quote values
+cannot break or inject response headers; mbox export escapes `From `
+body lines so a message cannot forge an extra archived message;
+agent packaging scripts fail instead of falling back to a stale
+version. Design unchanged. See [docs/PHASE37.md](docs/PHASE37.md).
+
 **Phase 36 (v0.36.0):** Every listening socket is bounded against
 slowloris/connection-holding: console HTTP(S) headers 30 s, whole
 request 120 s, socket inactivity 120 s, max 100 headers, max 1000
@@ -165,10 +179,10 @@ storing nothing and moving no counters. See
 
 ## 📦 Getting Started
 
-### One-click installers (v0.36.0)
+### One-click installers (v0.37.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.36.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.36.0).
+[v0.37.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.37.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -193,7 +207,7 @@ publicly before setup is done.
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.36.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.37.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt and finish the wizard,
 then create the first admin in the web UI (above); program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -232,12 +246,12 @@ wget variant (bare Debian/Ubuntu):
 apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 ```
 
-Or manually download `eyeofhorus-0.36.0-linux-x64.tar.gz`, extract it,
+Or manually download `eyeofhorus-0.37.0-linux-x64.tar.gz`, extract it,
 and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.36.0-linux-x64.tar.gz
-cd eyeofhorus-0.36.0-linux-x64
+tar -xzf eyeofhorus-0.37.0-linux-x64.tar.gz
+cd eyeofhorus-0.37.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -264,7 +278,7 @@ installer upgrades in place and keeps existing data and secrets. See
 
 **macOS** (Apple Silicon `arm64`; Intel `x64` bundle builds on an Intel
 Mac — upstream argon2 has no darwin-x64 prebuild) — download
-`eyeofhorus-0.36.0-macos-arm64.tar.gz`, extract it, and run
+`eyeofhorus-0.37.0-macos-arm64.tar.gz`, extract it, and run
 `sudo ./install.sh` for a system install with launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`), or
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
@@ -280,10 +294,10 @@ A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 > test run on a real Mac, and they are unsigned/un-notarized until an Apple
 > Developer ID is available — Gatekeeper will warn on first open.
 
-Agent packages (`eyeofhorus-agent-0.36.0-linux-x64.tar.gz`,
-`eyeofhorus-agent_0.36.0_amd64.deb`,
-`eyeofhorus-agent-0.36.0-windows-x64-setup.exe`,
-`eyeofhorus-agent-0.36.0-macos-arm64.tar.gz` / `-macos-x64`) are
+Agent packages (`eyeofhorus-agent-0.37.0-linux-x64.tar.gz`,
+`eyeofhorus-agent_0.37.0_amd64.deb`,
+`eyeofhorus-agent-0.37.0-windows-x64-setup.exe`,
+`eyeofhorus-agent-0.37.0-macos-arm64.tar.gz` / `-macos-x64`) are
 self-contained with a bundled Node.js runtime; normally you deploy agents
 from the console's Deploy Agent flow, which binds each agent to its
 instance and license. See [`docs/AGENT.md`](docs/AGENT.md).
