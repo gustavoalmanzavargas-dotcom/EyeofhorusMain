@@ -23,7 +23,12 @@ export function buildZip(entries: ZipEntry[], when = new Date()): Buffer {
     (((when.getMonth() + 1) & 15) << 5) | (when.getDate() & 31);
   const locals: Buffer[] = []; const centrals: Buffer[] = []; let offset = 0;
   for (const e of entries) {
-    const name = Buffer.from(e.name.replace(/\\/g, '/').replace(/^\/+/, ''), 'utf8');
+    // Phase 38: entry names can never escape the extraction directory
+    // (../, absolute, drive-letter segments are dropped, not kept).
+    const safeName = e.name.replace(/\\/g, '/').split('/')
+      .filter((s) => s && s !== '.' && s !== '..' && !/^[a-zA-Z]:$/.test(s))
+      .join('/') || 'file';
+    const name = Buffer.from(safeName, 'utf8');
     const data = Buffer.isBuffer(e.data) ? e.data : Buffer.from(e.data, 'utf8');
     const crc = crc32(data);
     const local = Buffer.alloc(30);

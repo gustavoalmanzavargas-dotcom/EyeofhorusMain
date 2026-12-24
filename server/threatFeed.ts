@@ -22,7 +22,7 @@
 // persisted set and reports the error; expired IOCs stop matching and are
 // pruned; GeoIP is best-effort enrichment for the map only.
 import { KvStore, uid, nowIso, cleanStr } from './suitesStore';
-import { safeFetch, readBodyCapped } from './security';
+import { safeFetch, readBodyCapped, readJsonCapped } from './security';
 import { geoLookupBatch, withCoarseCentroid, classifyNonPublicIp } from './siem/scaleDepth';
 import { parseIp, parseIpCidr, normalizeIp, normalizeCidr } from './ipUtil';
 import { getEpssScores, EPSS_SOURCE } from './epss';
@@ -248,7 +248,7 @@ async function geoEnrich(ips: string[]): Promise<Map<string, Ioc['geo']>> {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ips.slice(i, i + 100)), signal: AbortSignal.timeout(7000),
       }, 2_000_000, { allowHttp: true });
-      const data = res.ok ? await res.json().catch(() => null) : null;
+      const data = res.ok ? await readJsonCapped(res, 2_000_000).catch(() => null) : null;
       if (Array.isArray(data)) for (const g of data)
         if (g?.status === 'success' && g.query) {
           // Real coordinates only: withCoarseCentroid no longer fills

@@ -14,7 +14,7 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
-import { singleLine } from './security';
+import { singleLine, readJsonCapped } from './security';
 
 // Real product version (phase 37): federation summaries and CEF export
 // reported a stale hardcoded 0.27.0. Read package.json from the install
@@ -177,7 +177,7 @@ async function stripeCall(path: string, form: Record<string, string>,
     body: new URLSearchParams(form).toString(),
     signal: AbortSignal.timeout(15000),
   });
-  const data: any = await res.json().catch(() => ({}));
+  const data: any = await readJsonCapped(res, 1_000_000).catch(() => ({}));
   if (!res.ok) throw Object.assign(
     new Error(`Stripe ${path} failed (${res.status}): ${data?.error?.message || 'unknown error'}`),
     { status: 502 });
@@ -206,6 +206,8 @@ export async function runDunning(actor = 'system'): Promise<any> {
             body: JSON.stringify({ type: 'billing.dunning', stage, invoice: invoiceView(inv) }),
             signal: AbortSignal.timeout(8000),
           });
+          // Phase 38: never buffer the webhook response body.
+          try { await r.body?.cancel(); } catch { /* already closed */ }
           delivered = r.ok ? `webhook delivered (${r.status})` : `webhook failed (${r.status})`;
         } catch (e: any) { delivered = `webhook failed: ${e?.message || e}`; }
       }
@@ -601,7 +603,7 @@ async function pollChild(child: ChildInstance): Promise<any> {
   const latencyMs = Date.now() - startedAt;
   health.lastLatencyMs = latencyMs;
   child.lastReachable = true; child.lastReachableAt = nowIso();
-  const data: any = await res.json().catch(() => null);
+  const data: any = await readJsonCapped(res, 1_000_000).catch(() => null);
   if (!res.ok || !data?.summary) {
     // The peer answered: reachable but not syncing (auth/config/server
     // error). Degraded — never unreachable while it responds.
