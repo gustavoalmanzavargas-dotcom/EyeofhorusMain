@@ -10,7 +10,7 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, uid, type SuitesContext,
 } from './suitesStore';
-import { privateOutboundAllowed, readBytesCapped, safeFetch } from './security';
+import { privateOutboundAllowed, readBytesCapped, readFileCappedSync, safeFetch } from './security';
 
 // ---------------------------------------------------------------------------
 // Tier 3 backup: scheduled, encrypted, retention-tiered, restore-tested.
@@ -133,7 +133,7 @@ function resolveKey(localDir: string): { key: Buffer; source: 'env' | 'key_file'
   if (!fs.existsSync(keyPath)) {
     fs.writeFileSync(keyPath, crypto.randomBytes(32).toString('base64'), { mode: 0o600 });
   }
-  return { key: keyFromMaterial(fs.readFileSync(keyPath, 'utf8')), source: 'key_file' };
+  return { key: keyFromMaterial(readFileCappedSync(keyPath, 64 * 1024).toString('utf8')), source: 'key_file' };
 }
 
 /** Key source for status reporting WITHOUT creating a key file as a
@@ -512,7 +512,7 @@ async function runBackupInner(createdBy: string,
     writeFileAtomic(path.join(cfg.localDir, fileName), encrypted);
     // Read back and verify: a backup that cannot be read back with the
     // recorded hash must not be reported complete.
-    const readBack = fs.readFileSync(path.join(cfg.localDir, fileName));
+    const readBack = readFileCappedSync(path.join(cfg.localDir, fileName), Math.max(1, record.sizeBytes));
     if (sha256Hex(readBack) !== record.sha256)
       throw new Error('Backup read-back hash mismatch after write.');
     record.targets.push('local');
@@ -667,7 +667,7 @@ async function readBackupFile(record: BackupRecord,
     const size = fs.statSync(localPath).size;
     if (record.sizeBytes && size !== record.sizeBytes)
       throw new Error(`Local backup file size ${size} does not match the recorded ${record.sizeBytes} bytes; refusing to read it.`);
-    return fs.readFileSync(localPath);
+    return readFileCappedSync(localPath, record.sizeBytes || 512_000_000);
   }
   if (source === 'local')
     throw new Error('Local backup file not found.');

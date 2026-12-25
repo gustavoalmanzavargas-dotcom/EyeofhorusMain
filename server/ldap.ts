@@ -7,6 +7,7 @@ import {
   getMfaState, issueToken, updateAuthUser,
 } from './auth';
 import { hitPersistedBucket } from './ephemeralStore';
+import { readFileCappedSync } from './security';
 
 // ---------------------------------------------------------------------------
 // LDAPS / Active Directory bind login (real LDAPv3 wire protocol).
@@ -173,7 +174,7 @@ function ldapConfig(): LdapConfig | null {
   let tlsCa: string | null = null;
   const caFile = (process.env.LDAP_TLS_CA_FILE || '').trim();
   if (caFile) {
-    try { tlsCa = fs.readFileSync(caFile, 'utf8'); } catch { return null; }
+    try { tlsCa = readFileCappedSync(caFile, 1024 * 1024).toString('utf8'); } catch { return null; }
     if (!tlsCa.includes('BEGIN CERTIFICATE')) return null;
   }
   const timeoutMs = Math.min(60000, Math.max(1000, Number(process.env.LDAP_TIMEOUT_MS) || 10000));

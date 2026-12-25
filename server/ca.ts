@@ -45,6 +45,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import { readFileCappedSync } from './security';
 
 // ---------------------------------------------------------------------------
 // Minimal DER encoder
@@ -296,7 +297,7 @@ let material: CaMaterial | null = null;
 function registryPath(dir: string) { return path.join(dir, FILES.registry); }
 export function loadRegistry(dir = caDir()): CertRecord[] {
   try {
-    const parsed = JSON.parse(fs.readFileSync(registryPath(dir), 'utf8'));
+    const parsed = JSON.parse(readFileCappedSync(registryPath(dir), 16 * 1024 * 1024).toString('utf8'));
     return Array.isArray(parsed?.certificates) ? parsed.certificates : [];
   } catch { return []; }
 }
@@ -326,8 +327,8 @@ function describeRecord(
 function readKeyPair(dir: string, certFile: string, keyFile: string):
   { certPem: string; key: crypto.KeyObject } | null {
   try {
-    const certPem = fs.readFileSync(path.join(dir, certFile), 'utf8');
-    const keyPem = fs.readFileSync(path.join(dir, keyFile), 'utf8');
+    const certPem = readFileCappedSync(path.join(dir, certFile), 1024 * 1024).toString('utf8');
+    const keyPem = readFileCappedSync(path.join(dir, keyFile), 1024 * 1024).toString('utf8');
     const cert = new crypto.X509Certificate(certPem);
     if (Date.parse(cert.validTo) <= Date.now()) return null;
     const key = crypto.createPrivateKey(keyPem);
@@ -530,10 +531,10 @@ export function ensureCaAndServerCert(): string {
   const issuingX = new crypto.X509Certificate(ca.issuingCertPem);
   let existing: crypto.X509Certificate | null = null;
   try {
-    const pem = fs.readFileSync(certPath, 'utf8');
+    const pem = readFileCappedSync(certPath, 1024 * 1024).toString('utf8');
     existing = new crypto.X509Certificate(splitPemCerts(pem)[0] || pem);
     // Key must match, else the pair is unusable and gets reissued.
-    const keyPem = fs.readFileSync(keyPath, 'utf8');
+    const keyPem = readFileCappedSync(keyPath, 1024 * 1024).toString('utf8');
     const probe = Buffer.from('eyeofhorus-tls-probe');
     const sig = crypto.sign('sha256', probe, keyPem);
     if (!crypto.verify('sha256', probe, existing.publicKey, sig)) existing = null;
@@ -699,7 +700,7 @@ export function registerCaRoutes(app: any, ctx: { audit?: (req: any, action: str
     return res.json({
       root: { ...certView(ca.rootCertPem), pinSha256: rootCaInfo().pinSha256 },
       issuing: certView(ca.issuingCertPem),
-      codesign: certView(fs.readFileSync(path.join(ca.dir, FILES.codesignCert), 'utf8')),
+      codesign: certView(readFileCappedSync(path.join(ca.dir, FILES.codesignCert), 1024 * 1024).toString('utf8')),
       certificates: records,
       counts: {
         total: records.length,

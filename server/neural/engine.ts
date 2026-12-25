@@ -31,6 +31,7 @@ import {
   EICAR_SHA256, EICAR_MD5, type FileFeatures,
 } from './features';
 import { resolveDeliveryConfig } from '../deliveryConfig';
+import { readFileCappedSync } from '../security';
 import { sharedSeverityRouter } from '../nova/adapter';
 import {
   novaCache, buildWhiteNoiseProfiles, whiteNoiseDecision,
@@ -851,7 +852,7 @@ export function evaluationProbes() {
     expected: 'test-file', result: scoreFile(eicar, 'eicar.com') }];
   for (const name of ['package.json', 'README.md']) {
     try {
-      const buf = fs.readFileSync(path.join(process.cwd(), name));
+      const buf = readFileCappedSync(path.join(process.cwd(), name), 4 * 1024 * 1024);
       probes.push({ name: `known-good server file ${name}`, expected: 'benign',
         result: scoreFile(buf, name) });
     } catch { /* file absent in this deployment layout; probe skipped, not faked */ }

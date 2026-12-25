@@ -89,6 +89,60 @@ const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
 const SELF = fileURLToPath(import.meta.url);
 
+// Phase 41: bounded local reads + child processes. Every spawnSync
+// below carries an explicit timeout and maxBuffer (a hung or spewing
+// probe -- ioreg/reg/powershell/which/id -- could wedge the daemon or
+// balloon its memory), and local files are read capped or in chunks
+// instead of whole (config/state/hosts/logs/canary targets).
+function readFileCappedSync(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const want = Math.min(64 * 1024, maxBytes + 1 - total);
+      if (want <= 0) break;
+      const buf = Buffer.alloc(want);
+      const n = fs.readSync(fd, buf, 0, want, null);
+      if (n === 0) break;
+      chunks.push(buf.subarray(0, n));
+      total += n;
+      if (total > maxBytes) break;
+    }
+    if (total > maxBytes)
+      throw new Error(`local file ${file} exceeds the ${maxBytes}-byte read cap; refusing to load it`);
+    return Buffer.concat(chunks, total);
+  } finally { fs.closeSync(fd); }
+}
+/** First maxBytes of a file (entropy/maps/cmdline probes). */
+function readHeadSync(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    let total = 0;
+    while (total < maxBytes) {
+      const n = fs.readSync(fd, buf, total, maxBytes - total, null);
+      if (n === 0) break;
+      total += n;
+    }
+    return buf.subarray(0, total);
+  } finally { fs.closeSync(fd); }
+}
+/** Chunked SHA-256: hashing a large file never buffers it whole. */
+function sha256File(file) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(buf.subarray(0, n));
+    }
+  } finally { fs.closeSync(fd); }
+  return hash.digest('hex');
+}
+
 // --- Update boot shim (phase 11): earliest possible health gate -----
 // A new build can crash before runDaemon() is ever reached (module
 // load, top-level init). This self-contained shim runs before any
@@ -112,11 +166,11 @@ const SELF = fileURLToPath(import.meta.url);
         : '/etc/eyeofhorus-agent/config.json';
     }
     let cfg = {};
-    try { cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch { return; }
+    try { cfg = JSON.parse(readFileCappedSync(configPath, 1024 * 1024).toString('utf8')); } catch { return; }
     const stateDir = cfg.stateDir || path.join(path.dirname(configPath), 'state');
     const pendingPath = path.join(stateDir, 'update-pending.json');
     let pending = null;
-    try { pending = JSON.parse(fs.readFileSync(pendingPath, 'utf8')); } catch { return; }
+    try { pending = JSON.parse(readFileCappedSync(pendingPath, 1024 * 1024).toString('utf8')); } catch { return; }
     if (!pending?.toVersion || pending.kind === 'auto-rollback') return;
     if (pending.toVersion !== AGENT_VERSION) return; // runDaemon clears it
     const maxAttempts = Math.max(1, Number(process.env.EOH_UPDATE_MAX_BOOT_ATTEMPTS) || 3);
@@ -133,14 +187,15 @@ const SELF = fileURLToPath(import.meta.url);
     const backupDir = path.join(stateDir, 'updates', 'backup');
     const backupFile = path.join(backupDir, 'eyeofhorus-agent.mjs');
     let meta = null;
-    try { meta = JSON.parse(fs.readFileSync(path.join(backupDir, 'backup.json'), 'utf8')); } catch {}
+    try { meta = JSON.parse(readFileCappedSync(path.join(backupDir, 'backup.json'), 1024 * 1024).toString('utf8')); } catch {}
     if (!meta?.version || !fs.existsSync(backupFile)) return;
-    const backupBytes = fs.readFileSync(backupFile);
+    let backupBytes;
+    try { backupBytes = readFileCappedSync(backupFile, 16 * 1024 * 1024); } catch { return; }
     const sha = crypto.createHash('sha256').update(backupBytes).digest('hex');
     if (meta.sha256 && meta.sha256 !== sha) return;
     const vm = /AGENT_VERSION\s*=\s*'([^']+)'/.exec(backupBytes.toString('utf8'));
     if (!vm || vm[1] !== meta.version) return;
-    if (spawnSync(process.execPath, ['--check', backupFile], { timeout: 30000 }).status !== 0) return;
+    if (spawnSync(process.execPath, ['--check', backupFile], { timeout: 30000, maxBuffer: 1024 * 1024 }).status !== 0) return;
     // Preserve the failed build, restore the previous one atomically.
     try {
       const failedDir = path.join(stateDir, 'updates', `failed-${pending.toVersion}`);
@@ -199,7 +254,7 @@ function parseArgs(argv) {
 function loadConfig(args) {
   const configPath = args.config || defaultConfigPath();
   let cfg = {};
-  try { cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch { /* not enrolled yet */ }
+  try { cfg = JSON.parse(readFileCappedSync(configPath, 1024 * 1024).toString('utf8')); } catch { /* not enrolled yet */ }
   cfg = {
     server: (args.server || cfg.server || process.env.EOH_SERVER || 'http://localhost:3000').replace(/\/+$/, ''),
     // Console TLS pin for a self-signed console cert (phase 23): base64
@@ -258,14 +313,14 @@ function saveConfig(cfg) {
 function machineId() {
   try {
     if (process.platform === 'linux' && fs.existsSync('/etc/machine-id'))
-      return fs.readFileSync('/etc/machine-id', 'utf8').trim();
+      return readFileCappedSync('/etc/machine-id', 4096).toString('utf8').trim();
     if (IS_MAC) {
-      const r = spawnSync('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { encoding: 'utf8' });
+      const r = spawnSync('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { encoding: 'utf8', timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
       const m = /IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(r.stdout || '');
       if (m) return m[1];
     }
     if (IS_WIN) {
-      const r = spawnSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'], { encoding: 'utf8' });
+      const r = spawnSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, windowsHide: true });
       const m = /MachineGuid\s+REG_SZ\s+(\S+)/.exec(r.stdout || '');
       if (m) return m[1];
     }
@@ -304,7 +359,7 @@ function defaultFimPaths() {
 function stateFile(cfg, name) { return path.join(cfg.stateDir, name); }
 function readJson(file, fallback) {
   let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch { return fallback; }
+  try { text = readFileCappedSync(file, 16 * 1024 * 1024).toString('utf8'); } catch { return fallback; }
   try { return JSON.parse(text); } catch {
     // A torn/corrupt state file (crash mid-write on an older build,
     // disk fault) must not be silently treated as empty and then
@@ -406,17 +461,17 @@ function primaryIp() {
 function osPretty() {
   try {
     if (process.platform === 'linux' && fs.existsSync('/etc/os-release')) {
-      const m = /^PRETTY_NAME="?([^"\n]+)"?/m.exec(fs.readFileSync('/etc/os-release', 'utf8'));
+      const m = /^PRETTY_NAME="?([^"\n]+)"?/m.exec(readFileCappedSync('/etc/os-release', 64 * 1024).toString('utf8'));
       if (m) return `${m[1]} (${os.arch()})`;
     }
     if (IS_MAC) {
-      const r = spawnSync('sw_vers', ['-productVersion'], { encoding: 'utf8' });
+      const r = spawnSync('sw_vers', ['-productVersion'], { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 });
       return `macOS ${(r.stdout || '').trim()} (${os.arch()})`;
     }
     if (IS_WIN) {
       const r = spawnSync('powershell', ['-NoProfile', '-Command',
         '(Get-CimInstance Win32_OperatingSystem).Caption + " (Build " + (Get-CimInstance Win32_OperatingSystem).BuildNumber + ")"'],
-        { encoding: 'utf8', timeout: 15000 });
+        { encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true });
       if ((r.stdout || '').trim()) return r.stdout.trim();
     }
   } catch { /* fall through */ }
@@ -433,7 +488,7 @@ function run(cmd, args, opts = {}) {
   });
 }
 function which(bin) {
-  const r = spawnSync(IS_WIN ? 'where' : 'which', [bin], { encoding: 'utf8' });
+  const r = spawnSync(IS_WIN ? 'where' : 'which', [bin], { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024, windowsHide: true });
   const p = (r.stdout || '').split(/\r?\n/)[0].trim();
   return r.status === 0 && p ? p : '';
 }
@@ -675,7 +730,7 @@ function parseHttpResponse(buf) {
 function rootCaPem(cfg) {
   if (cfg.caCertPem) return cfg.caCertPem;
   if (cfg.caCertFile) {
-    try { return fs.readFileSync(cfg.caCertFile, 'utf8'); } catch { return ''; }
+    try { return readFileCappedSync(cfg.caCertFile, 1024 * 1024).toString('utf8'); } catch { return ''; }
   }
   return '';
 }
@@ -889,7 +944,7 @@ function signatureStatus(cfg) {
   const freshclam = which('freshclam');
   let clamavVersion = '';
   if (clamscan) {
-    const r = spawnSync(clamscan, ['--version'], { encoding: 'utf8', timeout: 10000 });
+    const r = spawnSync(clamscan, ['--version'], { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 });
     clamavVersion = (r.stdout || '').trim().split('\n')[0] || '';
   }
   const db = clamavDbInfo(cfg);
@@ -953,8 +1008,8 @@ async function updateSignatures(cfg) {
     // freshclam drops privileges to the clamav user when run as root; it
     // must be able to read the config and write the database directory.
     try {
-      const idOut = spawnSync('id', ['-u', 'clamav'], { encoding: 'utf8' });
-      const gidOut = spawnSync('id', ['-g', 'clamav'], { encoding: 'utf8' });
+      const idOut = spawnSync('id', ['-u', 'clamav'], { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 });
+      const gidOut = spawnSync('id', ['-g', 'clamav'], { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 });
       const uid = Number((idOut.stdout || '').trim());
       const gid = Number((gidOut.stdout || '').trim());
       if (Number.isInteger(uid) && uid > 0) {
@@ -1081,7 +1136,7 @@ function neuralFileFeatures(file) {
   try {
     const st = fs.statSync(file);
     if (!st.isFile() || st.size > 8 * 1024 * 1024) return null;
-    const buf = fs.readFileSync(file);
+    const buf = readFileCappedSync(file, 8 * 1024 * 1024);
     const filename = path.basename(file);
     const size = buf.length;
     const entropy = neuralEntropy(buf);
@@ -1192,14 +1247,14 @@ function nativeScanBin() {
       const manifest = readJson(path.join(path.dirname(SELF), 'INTEGRITY.json'), null);
       const expected = manifest?.files?.[`native/${binName}`];
       if (expected) {
-        const actual = crypto.createHash('sha256').update(fs.readFileSync(bin)).digest('hex');
+        const actual = sha256File(bin);
         if (actual !== expected) {
           console.error('[eyeofhorus-agent] native sidecar integrity mismatch; using JS scanner');
           return null;
         }
       }
     } catch { /* manifest unreadable: probe below still gates execution */ }
-    const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true });
     if (probe.status !== 0) return null;
     const info = JSON.parse(String(probe.stdout || '').trim());
     if (info?.name !== 'horus-scan' || info?.protocol !== 1) return null;
@@ -1695,7 +1750,7 @@ async function blockIp(cfg, ip) {
   if (IS_MAC) {
     const anchor = '/etc/pf.anchors/eyeofhorus-block';
     let existing = '';
-    try { existing = fs.readFileSync(anchor, 'utf8'); } catch { /* new */ }
+    try { existing = readFileCappedSync(anchor, 1024 * 1024).toString('utf8'); } catch { /* new */ }
     try { fs.writeFileSync(anchor, existing + `block drop from any to ${ip}\nblock drop from ${ip} to any\n`); }
     catch (e) { throw new Error(`pf block failed writing anchor (needs root): ${e.message}`); }
     const r = await run('pfctl', ['-a', 'eyeofhorus-block', '-f', anchor], { timeout: 15000 });
@@ -1737,7 +1792,7 @@ async function unblockIp(cfg, ip) {
   if (IS_MAC) {
     const anchor = '/etc/pf.anchors/eyeofhorus-block';
     let existing = '';
-    try { existing = fs.readFileSync(anchor, 'utf8'); } catch { /* none */ }
+    try { existing = readFileCappedSync(anchor, 1024 * 1024).toString('utf8'); } catch { /* none */ }
     const kept = existing.split('\n').filter((l) => l && !l.includes(` ${ip}`) && !l.endsWith(String(ip)));
     try { fs.writeFileSync(anchor, kept.length ? kept.join('\n') + '\n' : ''); }
     catch (e) { throw new Error(`pf unblock failed writing anchor (needs root): ${e.message}`); }
@@ -2238,7 +2293,7 @@ async function liveQuery(query, cfg) {
     case 'users': {
       rows = [];
       if (!IS_WIN && fs.existsSync('/etc/passwd')) {
-        for (const l of fs.readFileSync('/etc/passwd', 'utf8').split('\n')) {
+        for (const l of readFileCappedSync('/etc/passwd', 4 * 1024 * 1024).toString('utf8').split('\n')) {
           const [name, , uid, gid, , home, shell] = l.split(':');
           if (name) rows.push({ name, uid: Number(uid), gid: Number(gid), home, shell });
         }
@@ -2293,7 +2348,7 @@ async function liveQuery(query, cfg) {
     case 'mounts': {
       rows = [];
       if (!IS_WIN && fs.existsSync('/proc/mounts')) {
-        for (const l of fs.readFileSync('/proc/mounts', 'utf8').split('\n')) {
+        for (const l of readFileCappedSync('/proc/mounts', 4 * 1024 * 1024).toString('utf8').split('\n')) {
           const [device, mountpoint, fstype, options] = l.split(/\s+/);
           if (device) rows.push({ device, mountpoint, fstype, options: (options || '').slice(0, 200) });
         }
@@ -2477,7 +2532,7 @@ async function liveQuery(query, cfg) {
 // service state). A check that cannot run on this host reports
 // NOT_ASSESSED with the reason -- never a fabricated pass.
 // ---------------------------------------------------------------------------
-function readText(file) { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } }
+function readText(file) { try { return readFileCappedSync(file, 4 * 1024 * 1024).toString('utf8'); } catch { return null; } }
 function fileMode(file) {
   try { return fs.statSync(file).mode & 0o7777; } catch { return null; }
 }
@@ -2986,7 +3041,7 @@ async function applyDnsBlocklist(cfg, domains, reason) {
   const hostsPath = dnsHostsPath(cfg);
   const sorted = [...new Set(domains.map(normalizeDnsDomain).filter(Boolean))].sort();
   let original;
-  try { original = fs.readFileSync(hostsPath, 'utf8'); }
+  try { original = readFileCappedSync(hostsPath, 16 * 1024 * 1024).toString('utf8'); }
   catch (e) { throw new Error(`cannot read hosts file ${hostsPath}: ${e.message} — domain NOT blocked on this host`); }
   // One-time backup of the pre-Eyeofhorus hosts file for manual rollback.
   const backupPath = stateFile(cfg, 'hosts.backup');
@@ -3079,7 +3134,21 @@ function queueDnsEvent(cfg, event) {
 function collectResolverDnsLogs(cfg) {
   const logPath = cfg.dnsmasqLogPath || '/var/log/dnsmasq.log';
   let text;
-  try { text = fs.readFileSync(logPath, 'utf8'); } catch { return 0; }
+  try {
+    // Phase 41: a dnsmasq log grows unbounded; parse at most the last
+    // 16 MiB (offsets are relative to this bounded window).
+    const size = fs.statSync(logPath).size;
+    if (size > 16 * 1024 * 1024) {
+      const fd = fs.openSync(logPath, 'r');
+      try {
+        const buf = Buffer.alloc(16 * 1024 * 1024);
+        const n = fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+        text = buf.toString('utf8', 0, n);
+      } finally { fs.closeSync(fd); }
+    } else {
+      text = readFileCappedSync(logPath, 16 * 1024 * 1024).toString('utf8');
+    }
+  } catch { return 0; }
   const statePath = stateFile(cfg, 'dnsmasq-offset.json');
   const prev = readJson(statePath, { offset: 0 });
   const offset = prev.offset <= text.length ? prev.offset : 0;
@@ -3280,7 +3349,7 @@ function spawnUninstallHelper(cfg) {
     const r = spawnSync('systemd-run',
       ['--collect', '--no-block', `--unit=eyeofhorus-agent-uninstall-${process.pid}`,
        process.execPath, SELF, 'uninstall-helper', '--config', helperCfg],
-      { encoding: 'utf8', timeout: 15000 });
+      { encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 });
     if (r.status === 0) return;
     log(`systemd-run helper failed (${(r.stderr || '').trim()}); falling back to detached spawn`);
   }
@@ -3298,9 +3367,6 @@ function defaultCanaryDirs() {
   const home = os.homedir();
   return [path.join(home, 'Documents'), path.join(home, 'Desktop'), home]
     .filter((d, i, a) => a.indexOf(d) === i && fs.existsSync(d));
-}
-function sha256File(file) {
-  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 async function canaryDeploy(cfg, params = {}) {
   const dirs = (Array.isArray(params.dirs) && params.dirs.length ? params.dirs : defaultCanaryDirs())
@@ -3330,7 +3396,7 @@ async function canaryDeploy(cfg, params = {}) {
 }
 function fileEntropy(file) {
   try {
-    const buf = fs.readFileSync(file).subarray(0, 65536);
+    const buf = readHeadSync(file, 65536);
     if (!buf.length) return 0;
     const counts = new Array(256).fill(0);
     for (const b of buf) counts[b]++;
@@ -3658,19 +3724,19 @@ async function snapshotProcesses() {
     for (const d of pids) {
       const pid = Number(d);
       try {
-        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const stat = readHeadSync(`/proc/${pid}/stat`, 64 * 1024).toString('utf8');
         const close = stat.lastIndexOf(')');
         const comm = stat.slice(stat.indexOf('(') + 1, close);
         const rest = stat.slice(close + 2).split(' ');
         const ppid = Number(rest[1]);
         const startTime = rest[19] || '';
         let cmdline = '';
-        try { cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' '); } catch { /* kernel thread */ }
+        try { cmdline = readHeadSync(`/proc/${pid}/cmdline`, 64 * 1024).toString('utf8').split('\0').filter(Boolean).join(' '); } catch { /* kernel thread */ }
         let exe = '';
         try { exe = fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, ''); } catch { /* no perm */ }
         let uid = null;
         try {
-          const m = /^Uid:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+          const m = /^Uid:\s+(\d+)/m.exec(readHeadSync(`/proc/${pid}/status`, 64 * 1024).toString('utf8'));
           if (m) uid = Number(m[1]);
         } catch { /* raced exit */ }
         rows.push({ pid, ppid, name: comm, exe, cmdline: cmdline || comm, uid, user: '', startKey: `${pid}:${startTime}` });
@@ -3894,7 +3960,7 @@ function massRenameCheck(cfg, policy, procs) {
 function elfHardening(file) {
   // Minimal ELF program-header parse: PIE / RELRO / NX stack / canary.
   try {
-    const buf = fs.readFileSync(file);
+    const buf = readFileCappedSync(file, 16 * 1024 * 1024);
     if (buf.length < 64 || buf[0] !== 0x7f || buf.toString('latin1', 1, 4) !== 'ELF') return null;
     const is64 = buf[4] === 2;
     const le = buf[5] !== 2;
@@ -4096,7 +4162,7 @@ async function preventionAction(cfg, params = {}) {
       if (process.platform === 'linux') {
         result.survivors = result.survivors.filter((p) => {
           try {
-            const stat = fs.readFileSync(`/proc/${p}/stat`, 'utf8');
+            const stat = readHeadSync(`/proc/${p}/stat`, 64 * 1024).toString('utf8');
             return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0] !== 'Z';
           } catch { return false; }
         });
@@ -4433,7 +4499,7 @@ function isBrowserStorePath(p) {
 function procMemoryAnomalies(proc) {
   if (process.platform !== 'linux' || !proc?.pid) return [];
   let maps = '';
-  try { maps = fs.readFileSync(`/proc/${proc.pid}/maps`, 'utf8').slice(0, 1024 * 1024); }
+  try { maps = readHeadSync(`/proc/${proc.pid}/maps`, 1024 * 1024).toString('utf8'); }
   catch { return []; }
   const out = [];
   let rwxAnon = false, memfdExec = false, deletedExe = false;
@@ -5027,7 +5093,7 @@ function pidIsAgent(pid, mode) {
   // null (unknown -- implemented, untested on real machines).
   if (process.platform !== 'linux') return null;
   try {
-    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+    const cmd = readHeadSync(`/proc/${pid}/cmdline`, 64 * 1024).toString('utf8').replace(/\0/g, ' ');
     return (cmd.includes(path.basename(SELF)) || cmd.includes('eyeofhorus-agent')) &&
       (!mode || cmd.includes(` ${mode}`));
   } catch { return false; }
@@ -5323,19 +5389,31 @@ function atomicCopySync(src, dest) {
     `.${path.basename(dest)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
   let mode = 0o755;
   try { mode = fs.statSync(dest).mode; } catch { /* new file */ }
-  const data = fs.readFileSync(src);
+  // Phase 41: chunked copy + hash; the source is never buffered whole.
+  // Returns the SHA-256 of the copied bytes.
+  const hash = crypto.createHash('sha256');
+  const inFd = fs.openSync(src, 'r');
   const fd = fs.openSync(tmp, 'w', mode);
-  try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try {
+    const buf = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const n = fs.readSync(inFd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(buf.subarray(0, n));
+      fs.writeSync(fd, buf, 0, n);
+    }
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); fs.closeSync(inFd); }
   fs.renameSync(tmp, dest);
   if (!IS_WIN) {
     try { const dfd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); } }
     catch { /* directory fsync unsupported on some filesystems */ }
   }
-  return data;
+  return hash.digest('hex');
 }
 function agentVersionOfFile(file) {
   try {
-    const m = /AGENT_VERSION\s*=\s*'([^']+)'/.exec(fs.readFileSync(file, 'utf8'));
+    const m = /AGENT_VERSION\s*=\s*'([^']+)'/.exec(readFileCappedSync(file, 16 * 1024 * 1024).toString('utf8'));
     return m ? m[1] : null;
   } catch { return null; }
 }
@@ -5344,8 +5422,7 @@ function backupBuild(cfg) {
   const backupFile = path.join(backupDir, 'eyeofhorus-agent.mjs');
   const meta = readJson(path.join(backupDir, 'backup.json'), null);
   if (!fs.existsSync(backupFile) || !meta?.version) return null;
-  const sha = crypto.createHash('sha256')
-    .update(fs.readFileSync(backupFile)).digest('hex');
+  const sha = sha256File(backupFile);
   return { backupDir, backupFile, meta, sha,
     hashOk: !meta.sha256 || meta.sha256 === sha,
     versionOk: agentVersionOfFile(backupFile) === meta.version };
@@ -5353,10 +5430,10 @@ function backupBuild(cfg) {
 function saveBackupOfSelf(cfg) {
   const backupDir = path.join(cfg.stateDir, 'updates', 'backup');
   fs.mkdirSync(backupDir, { recursive: true });
-  const data = atomicCopySync(SELF, path.join(backupDir, 'eyeofhorus-agent.mjs'));
+  const sha256 = atomicCopySync(SELF, path.join(backupDir, 'eyeofhorus-agent.mjs'));
   writeJson(path.join(backupDir, 'backup.json'), {
     version: AGENT_VERSION, backedUpAt: new Date().toISOString(),
-    sha256: crypto.createHash('sha256').update(data).digest('hex'),
+    sha256,
   });
 }
 async function reportUpdate(cfg, report) {
@@ -5412,7 +5489,7 @@ function updateBootGate(cfg) {
     return false;
   }
   const check = spawnSync(process.execPath, ['--check', backup.backupFile],
-    { encoding: 'utf8', timeout: 30000 });
+    { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024 });
   if (check.status !== 0) {
     log('auto-rollback refused: backed-up build failed syntax check');
     return false;
@@ -5557,7 +5634,7 @@ async function checkForUpdate(cfg, { apply = false, forceVersion = '' } = {}) {
   fs.mkdirSync(stageDir, { recursive: true });
   const staged = path.join(stageDir, 'eyeofhorus-agent.mjs');
   fs.writeFileSync(staged, bytes);
-  const check = spawnSync(process.execPath, ['--check', staged], { encoding: 'utf8', timeout: 30000 });
+  const check = spawnSync(process.execPath, ['--check', staged], { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024 });
   if (check.status !== 0)
     return reportUpdate(cfg, { state: 'refused', signatureValid: true, toVersion: manifest.version,
       detail: `Staged build failed syntax check; update refused. ${(check.stderr || '').slice(0, 200)}` });
@@ -5594,7 +5671,7 @@ async function rollbackUpdate(cfg) {
   if (!backup.versionOk)
     return reportUpdate(cfg, { state: 'refused', toVersion: backup.meta.version,
       detail: `Backed-up build version does not match backup.json (${backup.meta.version}); rollback refused.` });
-  const check = spawnSync(process.execPath, ['--check', backup.backupFile], { encoding: 'utf8', timeout: 30000 });
+  const check = spawnSync(process.execPath, ['--check', backup.backupFile], { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024 });
   if (check.status !== 0)
     return reportUpdate(cfg, { state: 'refused', detail: 'Backed-up build failed syntax check; rollback refused.' });
   writePendingUpdate(cfg, {

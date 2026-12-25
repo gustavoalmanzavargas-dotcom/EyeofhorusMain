@@ -26,6 +26,7 @@ import { getDb, getDbConfig } from './db/index';
 import { crossMapping, evidenceFreshness, evidenceTtlDays, scanRegressions,
   attestationState, currentAttestations, stalePassChecks, ATTESTATION_TTL_DAYS } from './complianceDepth';
 import { buildZip } from './zip';
+import { readFileCappedSync } from './security';
 
 export interface ComplianceContext {
   getSnapshot(): any;
@@ -143,7 +144,7 @@ function run(cmd: string, args: string[], timeoutMs = 4000): Promise<{ ok: boole
     });
   });
 }
-const readFile = (p: string): string | null => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } };
+const readFile = (p: string): string | null => { try { return readFileCappedSync(p, 4 * 1024 * 1024).toString('utf8'); } catch { return null; } };
 const statOf = (p: string): fs.Stats | null => { try { return fs.statSync(p); } catch { return null; } };
 const daysSince = (d: Date) => (Date.now() - d.getTime()) / 86400000;
 const modeStr = (m: number) => '0' + (m & 0o777).toString(8);
@@ -1006,10 +1007,14 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
       return res.status(404).json({ error: 'Document not found. Generate a documentation pack first.' });
     }
     const full = path.join(process.cwd(), 'data', 'compliance-docs', packId, file);
-    if (!statOf(full)) return res.status(404).json({ error: 'Document file missing on disk; regenerate the pack.' });
+    const st = statOf(full);
+    if (!st) return res.status(404).json({ error: 'Document file missing on disk; regenerate the pack.' });
+    if (st.size > 64 * 1024 * 1024)
+      return res.status(413).json({ error: 'Document file exceeds the 64 MiB download cap; regenerate the pack.' });
     res.setHeader('Content-Disposition', `attachment; filename="${file}"`);
     res.type(file.endsWith('.html') ? 'text/html' : file.endsWith('.csv') ? 'text/csv' : 'text/markdown');
-    res.send(fs.readFileSync(full, 'utf8'));
+    // Streamed (phase 41): never buffer the whole document in memory.
+    fs.createReadStream(full).pipe(res);
   });
 
   // Cross-framework mapping analytics + fix-leverage ranking.

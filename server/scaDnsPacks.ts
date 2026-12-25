@@ -21,6 +21,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { queueCommand, waitForCommand, isAgentOnline } from './agentChannel';
+import { readFileCappedSync } from './security';
 
 export interface ScaDnsPacksContext {
   getAgents: () => any[];
@@ -236,12 +237,12 @@ export function loadCatalog(): { packs: CatalogPack[]; catalogVersion: string | 
   const dir = contentPackDir();
   if (!dir) return { packs: [], catalogVersion: null, error: 'content-packs/index.json not found on server' };
   let index: any;
-  try { index = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8')); }
+  try { index = JSON.parse(readFileCappedSync(path.join(dir, 'index.json'), 1024 * 1024).toString('utf8')); }
   catch (e: any) { return { packs: [], catalogVersion: null, error: `catalog index unreadable: ${e.message}` }; }
   const packs: CatalogPack[] = [];
   for (const entry of index.packs || []) {
     try {
-      const bytes = fs.readFileSync(path.join(dir, path.basename(String(entry.file || ''))));
+      const bytes = readFileCappedSync(path.join(dir, path.basename(String(entry.file || ''))), 16 * 1024 * 1024);
       const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
       const pack = JSON.parse(bytes.toString('utf8'));
       const integrityOk = sha256 === entry.sha256 && pack.id === entry.id && pack.version === entry.version;

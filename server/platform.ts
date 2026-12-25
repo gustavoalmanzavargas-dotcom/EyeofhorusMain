@@ -14,7 +14,7 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
-import { singleLine, readJsonCapped } from './security';
+import { singleLine, readJsonCapped, readFileCappedSync } from './security';
 
 // Real product version (phase 37): federation summaries and CEF export
 // reported a stale hardcoded 0.27.0. Read package.json from the install
@@ -29,7 +29,7 @@ export function appVersion(): string {
   ];
   for (const c of candidates) {
     try {
-      const v = JSON.parse(fs.readFileSync(c, 'utf8')).version;
+      const v = JSON.parse(readFileCappedSync(c, 1024 * 1024).toString('utf8')).version;
       if (typeof v === 'string' && /^\d+\.\d+\.\d+/.test(v)) {
         cachedVersion = v; return v;
       }

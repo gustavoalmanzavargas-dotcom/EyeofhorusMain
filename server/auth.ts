@@ -83,6 +83,22 @@ export async function countAdmins(): Promise<number> {
 
 let setupChain: Promise<unknown> = Promise.resolve();
 
+/** Phase 41: hard password length cap. Passwords were unbounded (the
+ *  JSON body limit was the only bound), so an unauthenticated login
+ *  attempt could force argon2 to hash a multi-megabyte "password" --
+ *  CPU/memory amplification on every attempt. 1024 chars matches the
+ *  existing LDAP bind cap and is far above any real passphrase.
+ *  Existing passwords longer than this can no longer sign in and must
+ *  be reset by an admin (stated in docs/PHASE41.md). */
+export const MAX_PASSWORD_LENGTH = 1024;
+export function passwordTooLong(password: string): boolean {
+  return typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH;
+}
+function assertPasswordLength(password: string): void {
+  if (passwordTooLong(password))
+    throw new Error(`Password must be at most ${MAX_PASSWORD_LENGTH} characters long.`);
+}
+
 /** Minimum length for the first admin password: never below 12, and
  *  never below the operator password policy when that is stricter. */
 export function setupPasswordMinLength(policyMinLength: number): number {
@@ -99,6 +115,9 @@ const COMMON_SETUP_PASSWORDS = new Set([
 export function validateSetupPassword(
   email: string, password: string, policyMinLength: number,
 ): string | null {
+  if (passwordTooLong(password)) {
+    return `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.`;
+  }
   const minLength = setupPasswordMinLength(policyMinLength);
   if (password.length < minLength) {
     return `Password must be at least ${minLength} characters long.`;
@@ -150,6 +169,7 @@ export async function createAuthUser(input: {
   role?: string;
   instanceIds?: string[];
 }): Promise<AuthUser> {
+  assertPasswordLength(input.password);
   const email = input.email.trim().toLowerCase();
   const now = new Date().toISOString();
   const row = {
@@ -168,6 +188,7 @@ export async function createAuthUser(input: {
 }
 
 export async function setAuthUserPassword(email: string, password: string): Promise<boolean> {
+  assertPasswordLength(password);
   const updated = await getDb()('auth_users')
     .where({ email: email.trim().toLowerCase() })
     .update({
@@ -205,6 +226,12 @@ export async function resolveLoginAccount(identifier: string): Promise<any | nul
 /** Verify username-or-email + password. Returns the user, or null
  *  (never reveals which part failed). */
 export async function verifyCredentials(identifier: string, password: string): Promise<AuthUser | null> {
+  if (passwordTooLong(password)) {
+    // Refuse before argon2 sees the oversize input; hash a fixed dummy
+    // so timing matches a normal failed attempt (no enumeration).
+    await argon2.hash('eyeofhorus-oversize-password-dummy').catch(() => undefined);
+    return null;
+  }
   const row = await resolveLoginAccount(identifier);
   if (!row || row.disabled) {
     // Spend comparable time hashing so response timing does not reveal
@@ -303,6 +330,10 @@ export async function seedAdminFromEnv(): Promise<AuthUser | null> {
   const email = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const password = process.env.ADMIN_PASSWORD || '';
   if (!email || !password) return null;
+  if (passwordTooLong(password)) {
+    console.error(`[Eyeofhorus] ADMIN_PASSWORD exceeds ${MAX_PASSWORD_LENGTH} characters; refusing to seed the admin account. Shorten it and restart.`);
+    return null;
+  }
   const existing = await findAuthUserByEmail(email);
   if (existing) return toAuthUser(existing);
   const admin = await createAuthUser({
@@ -340,6 +371,7 @@ export async function deleteAuthUser(id: string): Promise<boolean> {
   return (await getDb()('auth_users').where({ id }).delete()) > 0;
 }
 export async function setAuthUserPasswordById(id: string, password: string): Promise<boolean> {
+  assertPasswordLength(password);
   const user = await findAuthUserById(id);
   return (await getDb()('auth_users').where({ id }).update({
     password_hash: await argon2.hash(password), updated_at: new Date().toISOString(),

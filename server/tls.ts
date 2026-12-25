@@ -13,6 +13,7 @@ import { deploymentMode } from './proxy';
 import crypto from 'crypto';
 import tls from 'tls';
 import { rootCaInfo } from './ca';
+import { readFileCappedSync } from './security';
 
 export interface TlsConfig {
   cert: Buffer;
@@ -41,10 +42,10 @@ function loadTlsConfigUncached(): TlsConfig | null {
       'refusing to start rather than silently serving plain HTTP.');
   }
   let cert: Buffer; let key: Buffer;
-  try { cert = fs.readFileSync(certPath); } catch (e: any) {
+  try { cert = readFileCappedSync(certPath, 1024 * 1024); } catch (e: any) {
     throw new Error(`EYEOFHORUS_TLS_CERT is unreadable (${certPath}): ${e.message}`);
   }
-  try { key = fs.readFileSync(keyPath); } catch (e: any) {
+  try { key = readFileCappedSync(keyPath, 1024 * 1024); } catch (e: any) {
     throw new Error(`EYEOFHORUS_TLS_KEY is unreadable (${keyPath}): ${e.message}`);
   }
   // Validate the pair now (parse + key matches cert) so a broken config

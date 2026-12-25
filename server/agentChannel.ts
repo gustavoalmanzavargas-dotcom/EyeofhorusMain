@@ -1426,15 +1426,22 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const dir = agentBundleDir();
     if (!mapped || !dir) return res.status(404).json({ error: 'agent bundle file not found' });
     const file = path.join(dir, mapped);
-    if (!fs.existsSync(file)) return res.status(404).json({ error: 'agent bundle file not found' });
+    let size = -1;
+    try { size = fs.statSync(file).size; } catch { /* missing below */ }
+    if (size < 0) return res.status(404).json({ error: 'agent bundle file not found' });
+    // Phase 41: stream with a hard cap instead of buffering the whole
+    // bundle file (native sidecars included) into memory per request.
+    if (size > 256 * 1024 * 1024)
+      return res.status(413).json({ error: 'agent bundle file exceeds the 256 MiB serve cap' });
     if (rel.startsWith('native/') || rel.startsWith('packaging/icons/')) {
       // Binary sidecar / icon: serve bytes, never utf8-mangled text.
       res.setHeader('Content-Type', rel.endsWith('.png') ? 'image/png'
         : rel.endsWith('.ico') ? 'image/x-icon' : 'application/octet-stream');
-      return res.send(fs.readFileSync(file));
+    } else {
+      res.setHeader('Content-Type', rel.endsWith('.mjs') ? 'text/javascript' : 'text/plain');
     }
-    res.setHeader('Content-Type', rel.endsWith('.mjs') ? 'text/javascript' : 'text/plain');
-    return res.send(fs.readFileSync(file, 'utf8'));
+    res.setHeader('Content-Length', String(size));
+    return fs.createReadStream(file).pipe(res);
   });
 
   app.get('/api/agents/:id/commands', (req: any, res: any) => {
