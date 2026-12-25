@@ -10,7 +10,7 @@ import {
   KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
   sha256Hex, uid, type SuitesContext,
 } from './suitesStore';
-import { privateOutboundAllowed, safeFetch } from './security';
+import { privateOutboundAllowed, readBytesCapped, safeFetch } from './security';
 
 // ---------------------------------------------------------------------------
 // Tier 3 backup: scheduled, encrypted, retention-tiered, restore-tested.
@@ -228,8 +228,16 @@ function s3Credentials(): { accessKey: string; secretKey: string } | null {
   return accessKey && secretKey ? { accessKey, secretKey } : null;
 }
 
+// Phase 40: every S3 response is stream-capped while receiving. Before,
+// s3Request buffered res.arrayBuffer() with only safeFetch's
+// Content-Length check (512 MB) -- a chunked or gzip-expanding endpoint
+// could stream unbounded into memory on the read-back path. Callers now
+// pass the exact expected size for object GETs (the recorded backup
+// size) and a small cap for PUT/DELETE/probe replies.
+const S3_SMALL_RESPONSE_BYTES = 1024 * 1024;
 async function s3Request(
   cfg: BackupConfig['s3'], method: string, key: string, body?: Buffer,
+  maxResponseBytes: number = S3_SMALL_RESPONSE_BYTES,
 ): Promise<{ status: number; body: Buffer }> {
   const creds = s3Credentials();
   if (!creds) throw new Error('BACKUP_S3_ACCESS_KEY / BACKUP_S3_SECRET_KEY are not set.');
@@ -265,8 +273,8 @@ async function s3Request(
     // A hung endpoint must not wedge the scheduler/in-flight guard forever.
     signal: AbortSignal.timeout(
       Math.max(5_000, Number(process.env.BACKUP_S3_TIMEOUT_MS) || 300_000)),
-  }, 512_000_000);
-  return { status: res.status, body: Buffer.from(await res.arrayBuffer()) };
+  }, maxResponseBytes);
+  return { status: res.status, body: await readBytesCapped(res, maxResponseBytes) };
 }
 
 // --- Backup / restore core ----------------------------------------------------
@@ -460,7 +468,13 @@ async function restoreIntoDatabase(payload: any): Promise<Record<string, number>
 
 function parseBackupFile(file: Buffer, key: Buffer): any {
   const plain = decryptBackup(file, key);
-  const json = zlib.gunzipSync(plain, { maxOutputLength: 1024 * 1024 * 1024 }).toString('utf8');
+  // Phase 40: decompression is bounded by ratio as well as absolute
+  // size -- a crafted (or corrupt) payload cannot expand a small
+  // encrypted file into a 1 GiB allocation. Real database JSON gzips
+  // at well under 100:1; the 32 MiB floor keeps small backups working.
+  const maxPlain = Math.min(1024 * 1024 * 1024,
+    Math.max(32 * 1024 * 1024, plain.length * 100));
+  const json = zlib.gunzipSync(plain, { maxOutputLength: maxPlain }).toString('utf8');
   const payload = JSON.parse(json);
   if (payload?.format !== 'eyeofhorus-backup') throw new Error('Backup payload format not recognized.');
   return payload;
@@ -514,7 +528,8 @@ async function runBackupInner(createdBy: string,
         const res = await s3Request(cfg.s3, 'PUT', key, encrypted);
         if (res.status < 200 || res.status >= 300)
           throw new Error(`S3 upload failed with HTTP ${res.status}: ${res.body.toString('utf8').slice(0, 300)}`);
-        const back = await s3Request(cfg.s3, 'GET', key);
+        const back = await s3Request(cfg.s3, 'GET', key, undefined,
+          Math.max(1, record.sizeBytes));
         if (back.status !== 200)
           throw new Error(`S3 read-back verification failed with HTTP ${back.status}.`);
         if (sha256Hex(back.body) !== record.sha256)
@@ -640,16 +655,26 @@ async function readBackupFile(record: BackupRecord,
     if (off.state !== 'ready')
       throw new Error(`Cannot fetch the remote copy: S3 target is ${off.state}. ${off.detail}`);
     const res = await s3Request(state.config.s3, 'GET',
-      `${state.config.s3.prefix}${record.fileName}`);
+      `${state.config.s3.prefix}${record.fileName}`, undefined,
+      Math.max(1, record.sizeBytes || 512_000_000));
     if (res.status !== 200)
       throw new Error(`Remote copy fetch failed: S3 GET returned HTTP ${res.status}.`);
     return res.body;
   }
-  if (fs.existsSync(localPath)) return fs.readFileSync(localPath);
+  if (fs.existsSync(localPath)) {
+    // Phase 40: a local file larger than the recorded backup size is
+    // refused from stat, not read whole and hash-rejected after.
+    const size = fs.statSync(localPath).size;
+    if (record.sizeBytes && size !== record.sizeBytes)
+      throw new Error(`Local backup file size ${size} does not match the recorded ${record.sizeBytes} bytes; refusing to read it.`);
+    return fs.readFileSync(localPath);
+  }
   if (source === 'local')
     throw new Error('Local backup file not found.');
   if (record.targets.includes('s3') && state.config.s3.enabled) {
-    const res = await s3Request(state.config.s3, 'GET', `${state.config.s3.prefix}${record.fileName}`);
+    const res = await s3Request(state.config.s3, 'GET',
+      `${state.config.s3.prefix}${record.fileName}`, undefined,
+      Math.max(1, record.sizeBytes || 512_000_000));
     if (res.status === 200) return res.body;
     throw new Error(`Backup not found locally and S3 GET returned HTTP ${res.status}.`);
   }
@@ -1176,7 +1201,7 @@ export async function testBackupS3Connection(): Promise<{
           put.body.toString('utf8').slice(0, 300),
       };
     }
-    const back = await s3Request(cfg, 'GET', probeKey).catch(() => null);
+    const back = await s3Request(cfg, 'GET', probeKey, undefined, 65_536).catch(() => null);
     if (!back || back.status !== 200 ||
         back.body.toString('utf8') !== 'eyeofhorus lightnas connection test\n') {
       await s3Request(cfg, 'DELETE', probeKey).catch(() => null);

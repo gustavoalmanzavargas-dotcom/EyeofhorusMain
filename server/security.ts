@@ -564,6 +564,24 @@ export async function readJsonCapped(res: Response, maxBytes = 2_000_000): Promi
   return JSON.parse(await readBodyCapped(res, maxBytes));
 }
 
+// --- Base64 pre-decode cap (phase 40) ---------------------------------------
+// Buffer.from(s, 'base64') allocates the full decoded buffer before any
+// length check can run, so an oversize import/evidence/scan payload was
+// decoded first and refused second. Check the encoded length first:
+// decoded bytes <= maxBytes needs at most ceil(maxBytes/3)*4 non-space
+// characters. Returns null (allocating nothing large) when over cap.
+export function decodeBase64Capped(value: string, maxBytes: number): Buffer | null {
+  const maxChars = Math.ceil(maxBytes / 3) * 4;
+  let nonSpace = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) continue;
+    if (++nonSpace > maxChars) return null;
+  }
+  const buf = Buffer.from(value, 'base64');
+  return buf.length <= maxBytes ? buf : null;
+}
+
 // --- Simple in-process mutex (enrollment / licensing races) -----------------
 const locks = new Map<string, Promise<void>>();
 export async function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {

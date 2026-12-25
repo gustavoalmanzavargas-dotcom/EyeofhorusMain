@@ -8,6 +8,7 @@ import {
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
 import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
+import { decodeBase64Capped } from './security';
 
 // ---------------------------------------------------------------------------
 // Email archiving.
@@ -220,10 +221,17 @@ function extractTextBody(headers: Record<string, string>, body: string): string 
   return decodeBody(headers, body).trim();
 }
 
+// Phase 40: a base64 part is refused from its encoded length before
+// decoding (25 MB, matching the upload/IMAP message cap); oversize
+// falls through to the raw body exactly like a decode failure did.
+const MAX_PART_BYTES = 25 * 1024 * 1024;
 function decodeBody(headers: Record<string, string>, body: string): string {
   const encoding = (headers['content-transfer-encoding'] || '').toLowerCase();
   try {
-    if (encoding === 'base64') return Buffer.from(body.replace(/\s/g, ''), 'base64').toString('utf8');
+    if (encoding === 'base64') {
+      const buf = decodeBase64Capped(body, MAX_PART_BYTES);
+      if (buf) return buf.toString('utf8');
+    }
     if (encoding === 'quoted-printable') {
       return Buffer.from(body.replace(/=\r?\n/g, '').replace(/=([0-9A-Fa-f]{2})/g,
         (_m, h) => String.fromCharCode(parseInt(h, 16))), 'binary').toString('utf8');
@@ -235,7 +243,10 @@ function decodeBody(headers: Record<string, string>, body: string): string {
 function decodePartBytes(headers: Record<string, string>, body: string): Buffer {
   const encoding = (headers['content-transfer-encoding'] || '').toLowerCase();
   try {
-    if (encoding === 'base64') return Buffer.from(body.replace(/\s/g, ''), 'base64');
+    if (encoding === 'base64') {
+      const buf = decodeBase64Capped(body, MAX_PART_BYTES);
+      if (buf) return buf;
+    }
     if (encoding === 'quoted-printable') {
       return Buffer.from(body.replace(/=\r?\n/g, '').replace(/=([0-9A-Fa-f]{2})/g,
         (_m, h) => String.fromCharCode(parseInt(h, 16))), 'binary');

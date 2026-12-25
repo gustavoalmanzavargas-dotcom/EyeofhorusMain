@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import knexFactory, { type Knex } from 'knex';
-import { resolveDbConfig, type DbConfig } from './config';
+import { dbTimeouts, resolveDbConfig, type DbConfig } from './config';
 import { migrationSource } from './migrations';
 
 // ---------------------------------------------------------------------------
@@ -33,7 +33,17 @@ export function getDb(): Knex {
     client: cfg.client,
     connection: cfg.connection,
     useNullAsDefault: cfg.client === 'better-sqlite3',
-    pool: cfg.client === 'better-sqlite3' ? { min: 1, max: 1 } : { min: 0, max: 10 },
+    // Phase 40: bounded pool waits -- acquiring a connection from a
+    // wedged pool fails in DB_POOL_ACQUIRE_TIMEOUT_MS instead of
+    // queueing forever; idle connections are reaped.
+    pool: cfg.client === 'better-sqlite3'
+      ? { min: 1, max: 1 }
+      : { min: 0, max: 10,
+          acquireTimeoutMillis: dbTimeouts().poolAcquireMs,
+          createTimeoutMillis: dbTimeouts().connectMs + 5_000,
+          idleTimeoutMillis: dbTimeouts().poolIdleMs,
+          reapIntervalMillis: 1_000,
+          propagateCreateError: false },
   });
   return db;
 }

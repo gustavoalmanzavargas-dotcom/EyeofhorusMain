@@ -54,6 +54,35 @@ function boolEnv(name: string): boolean {
   return /^(1|true|yes)$/i.test(process.env[name] || '');
 }
 
+/** Phase 40: bounded database waits. Before, a hung/unreachable
+ *  PostgreSQL (or a runaway query) could wedge requests and the
+ *  persist queue indefinitely -- no connect, query, statement, idle or
+ *  pool-acquire timeout was set anywhere. Every wait is now bounded by
+ *  default and tunable per deployment; 0 disables the query/statement
+ *  bounds only (an explicit operator choice, e.g. a giant restore). */
+export interface DbTimeouts {
+  connectMs: number; queryMs: number; statementMs: number;
+  idleTxMs: number; poolIdleMs: number; poolAcquireMs: number;
+}
+function timeoutEnv(name: string, def: number, allowZero = false): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return def;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return def;
+  if (n === 0) return allowZero ? 0 : def;
+  return Math.min(Math.max(Math.round(n), 250), 3_600_000);
+}
+export function dbTimeouts(): DbTimeouts {
+  return {
+    connectMs: timeoutEnv('DB_CONNECT_TIMEOUT_MS', 10_000),
+    queryMs: timeoutEnv('DB_QUERY_TIMEOUT_MS', 120_000, true),
+    statementMs: timeoutEnv('DB_STATEMENT_TIMEOUT_MS', 120_000, true),
+    idleTxMs: timeoutEnv('DB_IDLE_TX_TIMEOUT_MS', 300_000, true),
+    poolIdleMs: timeoutEnv('DB_POOL_IDLE_TIMEOUT_MS', 60_000),
+    poolAcquireMs: timeoutEnv('DB_POOL_ACQUIRE_TIMEOUT_MS', 30_000),
+  };
+}
+
 function sslOption(): Record<string, any> | undefined {
   if (!boolEnv('DB_SSL')) return undefined;
   return { rejectUnauthorized: boolEnv('DB_SSL_REJECT_UNAUTHORIZED') };
@@ -73,14 +102,28 @@ function connectionFor(
     user: parts.user || 'eyeofhorus',
     password: parts.password || '',
   };
+  const t = dbTimeouts();
+  if (client === 'pg') {
+    // node-postgres options (passed through Knex): connect + per-query
+    // client timeouts, plus server-side statement / idle-in-transaction
+    // limits so a wedged session is killed by PostgreSQL itself.
+    base.connectionTimeoutMillis = t.connectMs;
+    if (t.queryMs > 0) base.query_timeout = t.queryMs;
+    if (t.statementMs > 0) base.statement_timeout = t.statementMs;
+    if (t.idleTxMs > 0) base.idle_in_transaction_session_timeout = t.idleTxMs;
+    base.keepAlive = true;
+  }
   if (client === 'mssql') {
     base.options = {
       encrypt: boolEnv('DB_SSL'),
       trustServerCertificate: boolEnv('DB_TRUST_SERVER_CERTIFICATE'),
+      connectTimeout: t.connectMs,
+      requestTimeout: t.queryMs > 0 ? t.queryMs : undefined,
     };
   } else {
     const ssl = sslOption();
     if (ssl) base.ssl = ssl;
+    if (client === 'mysql2') base.connectTimeout = t.connectMs;
     // MySQL 8 caching_sha2_password over a non-TLS connection needs the
     // server RSA public key; mysql2 refuses to fetch it unauthenticated
     // unless explicitly allowed. Prefer DB_SSL=true; use this only on
