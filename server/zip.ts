@@ -16,7 +16,23 @@ export function crc32(buf: Buffer): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 export interface ZipEntry { name: string; data: Buffer | string }
+
+// Phase 40: hard caps, checked BEFORE any header is written. This writer
+// emits classic ZIP (no ZIP64): entry count and name length are UInt16
+// fields, sizes/offsets UInt32 -- past those, writeUInt* threw a raw
+// RangeError mid-build (or, worse, a truncated field would corrupt the
+// archive). The caps below sit far under the format limits and far
+// above the evidence bundle's real shape (11 files); oversize is an
+// honest, named refusal the caller can surface as 413.
+export const ZIP_MAX_ENTRIES = 4096;
+export const ZIP_MAX_NAME_BYTES = 1024;
+export const ZIP_MAX_ENTRY_BYTES = 128 * 1024 * 1024;
+export const ZIP_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+
 export function buildZip(entries: ZipEntry[], when = new Date()): Buffer {
+  if (entries.length > ZIP_MAX_ENTRIES)
+    throw new Error(`ZIP entry count ${entries.length} exceeds the ${ZIP_MAX_ENTRIES}-entry limit.`);
+  let totalBytes = 0;
   const dosTime = ((when.getHours() & 31) << 11) | ((when.getMinutes() & 63) << 5) |
     ((Math.floor(when.getSeconds() / 2)) & 31);
   const dosDate = (((Math.max(0, when.getFullYear() - 1980)) & 127) << 9) |
@@ -29,7 +45,17 @@ export function buildZip(entries: ZipEntry[], when = new Date()): Buffer {
       .filter((s) => s && s !== '.' && s !== '..' && !/^[a-zA-Z]:$/.test(s))
       .join('/') || 'file';
     const name = Buffer.from(safeName, 'utf8');
+    if (name.length > ZIP_MAX_NAME_BYTES)
+      throw new Error(`ZIP entry name exceeds the ${ZIP_MAX_NAME_BYTES}-byte limit.`);
     const data = Buffer.isBuffer(e.data) ? e.data : Buffer.from(e.data, 'utf8');
+    if (data.length > ZIP_MAX_ENTRY_BYTES)
+      throw new Error(`ZIP entry "${safeName}" exceeds the ${ZIP_MAX_ENTRY_BYTES}-byte per-entry limit.`);
+    totalBytes += data.length;
+    if (totalBytes > ZIP_MAX_TOTAL_BYTES)
+      throw new Error(`ZIP contents exceed the ${ZIP_MAX_TOTAL_BYTES}-byte total limit.`);
+    // Classic-ZIP UInt32 offsets: refuse before offset can overflow.
+    if (offset + 30 + name.length + data.length > 0xffffffff)
+      throw new Error('ZIP archive exceeds the classic ZIP 4 GiB offset limit (no ZIP64).');
     const crc = crc32(data);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4);
@@ -51,6 +77,8 @@ export function buildZip(entries: ZipEntry[], when = new Date()): Buffer {
     offset += local.length + name.length + data.length;
   }
   const centralSize = centrals.reduce((a, b) => a + b.length, 0);
+  if (centralSize > 0xffffffff || offset > 0xffffffff)
+    throw new Error('ZIP archive exceeds the classic ZIP 4 GiB offset limit (no ZIP64).');
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50, 0);
   end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);

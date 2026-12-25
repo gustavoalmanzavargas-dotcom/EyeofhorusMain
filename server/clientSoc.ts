@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { publicBaseUrl } from './proxy';
-import { safeContentType, safeDownloadFilename } from './security';
+import { decodeBase64Capped, safeContentType, safeDownloadFilename } from './security';
 import type { Express } from 'express';
 import {
   KvStore, asyncRoute, cleanStr, nowIso, sha256Hex, uid,
@@ -633,15 +633,14 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
     if (!filename || !contentBase64) {
       res.status(400).json({ error: 'filename and contentBase64 are required.' }); return;
     }
-    let bytes: Buffer;
-    try { bytes = Buffer.from(contentBase64, 'base64'); } catch {
-      res.status(400).json({ error: 'contentBase64 is not valid base64.' }); return;
-    }
-    if (!bytes.length) { res.status(400).json({ error: 'Evidence content is empty.' }); return; }
-    if (bytes.length > MAX_EVIDENCE_BYTES) {
+    // Phase 40: refuse oversize from the ENCODED length, before decoding
+    // allocates the full buffer.
+    const bytes = decodeBase64Capped(contentBase64, MAX_EVIDENCE_BYTES);
+    if (!bytes) {
       res.status(413).json({ error: `Evidence exceeds the ${MAX_EVIDENCE_BYTES}-byte per-file limit (stored in the database).` });
       return;
     }
+    if (!bytes.length) { res.status(400).json({ error: 'Evidence content is empty.' }); return; }
     // Reject non-canonical base64 that Buffer would silently mangle.
     if (bytes.toString('base64').replace(/=+$/, '') !== contentBase64.replace(/\s/g, '').replace(/=+$/, '')) {
       res.status(400).json({ error: 'contentBase64 is not valid base64.' }); return;
@@ -672,7 +671,12 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
     const evidence = state.evidence.find((e) =>
       e.id === req.params.id && canAccessInstance(req, e.instanceId));
     if (!evidence) { res.status(404).json({ error: 'Evidence not found.' }); return; }
-    const bytes = Buffer.from(evidence.contentBase64, 'base64');
+    const bytes = decodeBase64Capped(String(evidence.contentBase64 || ''),
+      Math.max(1, Number(evidence.sizeBytes) || MAX_EVIDENCE_BYTES));
+    if (!bytes) {
+      res.status(500).json({ error: 'Stored evidence exceeds its recorded size; download refused.' });
+      return;
+    }
     if (sha256Hex(bytes) !== evidence.sha256) {
       res.status(500).json({ error: 'Stored evidence failed its SHA-256 integrity check; download refused.' });
       return;

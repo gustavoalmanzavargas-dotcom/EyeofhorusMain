@@ -15,6 +15,7 @@ import {
 } from './engine';
 import { extractFileFeatures, extractEventFeatures } from './features';
 import { CHECK_BY_ID } from '../complianceCatalog';
+import { decodeBase64Capped } from '../security';
 import { sharedPipeline, SharedPipelineFullError, SharedPipelineTimeoutError } from '../nova/sharedPipeline';
 
 // Phase 30: triage + score batches run on the SHARED Nova Engine
@@ -38,11 +39,14 @@ const scoreQueue = sharedPipeline({
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
 function decodeFile(body: any): Buffer | null {
-  if (typeof body?.contentBase64 === 'string') {
-    const buf = Buffer.from(body.contentBase64, 'base64');
-    return buf.length <= MAX_FILE_BYTES ? buf : null;
+  // Phase 40: cap from the encoded length BEFORE decoding allocates;
+  // the plain-content path gets the same byte cap (it had none).
+  if (typeof body?.contentBase64 === 'string')
+    return decodeBase64Capped(body.contentBase64, MAX_FILE_BYTES);
+  if (typeof body?.content === 'string') {
+    if (Buffer.byteLength(body.content, 'utf8') > MAX_FILE_BYTES) return null;
+    return Buffer.from(body.content, 'utf8');
   }
-  if (typeof body?.content === 'string') return Buffer.from(body.content, 'utf8');
   return null;
 }
 

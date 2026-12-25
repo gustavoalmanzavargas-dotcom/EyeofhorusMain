@@ -27,14 +27,16 @@ import { getDb } from './index';
 // collection whose order cannot be expressed that way falls back to a
 // full rewrite of that one collection.
 //
-// Change detection uses a two-level fingerprint per record (top-level
-// fields plus one level of nested fields; nested objects/arrays are
-// tracked by identity + length). That covers every mutation style in
-// this codebase -- top-level assignment, wholesale nested replacement,
-// nested array push -- without JSON-stringifying tens of thousands of
-// records on every request. A mutation deeper than two levels inside an
-// already-persisted record object would not be detected until some other
-// field of that record changes; do not mutate records that way.
+// Change detection uses a recursive fingerprint per record (phase 40):
+// primitives by value at every level, objects/arrays by identity plus
+// their children's fingerprints, to depth 6 within an 8,192-entry
+// budget per record. Before phase 40 the fingerprint stopped two
+// levels down, so a mutation deeper than that inside an
+// already-persisted record (e.g. record.a.b.c = x, or a field change
+// inside an object inside an array) was silently NOT persisted until
+// some other field changed. A record too deep/large to fingerprint
+// within budget is marked deep and re-serialized + hash-compared on
+// every persist instead -- slower for that record, never wrong.
 //
 // The diff baseline is per-process. Anything that replaces database
 // contents behind this module's back (backup restore) must call
@@ -113,31 +115,66 @@ function identityId(obj: object): number {
 // 50k stored alerts was a measurable slice of single-event ingest cost.
 interface SigEntry {
   k: string; v: any; oid: number; alen: number; nested: SigEntry[] | null;
+  /** True when depth/budget ran out below this entry: the fingerprint
+   *  cannot prove "unchanged", so matching always fails and the caller
+   *  re-serializes + hash-compares (correct, just slower). */
+  deep: boolean;
 }
 type Signature = SigEntry[] | string;
 
-function sigEntry(k: string, v: any, expand: boolean): SigEntry {
+const SIG_MAX_DEPTH = 6;
+const SIG_MAX_ENTRIES = 8192;
+
+function sigEntry(k: string, v: any, depth: number, budget: { n: number }): SigEntry {
   if (v === null || typeof v !== 'object')
-    return { k, v, oid: 0, alen: -1, nested: null };
-  if (Array.isArray(v))
-    return { k, v: undefined, oid: identityId(v), alen: v.length, nested: null };
-  return {
-    k, v: undefined, oid: identityId(v), alen: -1,
-    nested: expand ? Object.keys(v).map((kk) => sigEntry(kk, v[kk], false)) : null,
-  };
+    return { k, v, oid: 0, alen: -1, nested: null, deep: false };
+  if (depth >= SIG_MAX_DEPTH || budget.n <= 0)
+    return { k, v: undefined, oid: identityId(v),
+      alen: Array.isArray(v) ? v.length : -1, nested: null, deep: true };
+  if (Array.isArray(v)) {
+    const nested: SigEntry[] = [];
+    for (let i = 0; i < v.length; i++) {
+      if (--budget.n < 0) break;
+      nested.push(sigEntry('', v[i], depth + 1, budget));
+    }
+    return { k, v: undefined, oid: identityId(v), alen: v.length,
+      nested, deep: nested.length !== v.length };
+  }
+  const keys = Object.keys(v);
+  const nested: SigEntry[] = [];
+  for (const kk of keys) {
+    if (--budget.n < 0) break;
+    nested.push(sigEntry(kk, v[kk], depth + 1, budget));
+  }
+  return { k, v: undefined, oid: identityId(v), alen: -1,
+    nested, deep: nested.length !== keys.length };
 }
-/** Signature of one level: primitives by value, objects by identity,
- *  arrays by identity + length. */
+/** Recursive signature: primitives by value at every level, objects and
+ *  arrays by identity plus their children's signatures. */
 function shallowSig(value: any): Signature {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined';
-  if (Array.isArray(value)) return `a#${identityId(value)}:${value.length}`;
-  return Object.keys(value).map((k) => sigEntry(k, value[k], true));
+  if (Array.isArray(value)) {
+    const e = sigEntry('', value, 0, { n: SIG_MAX_ENTRIES });
+    return e.deep ? `a#${identityId(value)}:${value.length}:deep`
+      : [e] as unknown as Signature;
+  }
+  const budget = { n: SIG_MAX_ENTRIES };
+  return Object.keys(value).map((k) => sigEntry(k, value[k], 1, budget));
 }
 function sigEntryMatches(v: any, e: SigEntry): boolean {
+  if (e.deep) return false; // cannot prove unchanged: re-hash decides
   if (e.oid === 0) return v === e.v;
   if (v === null || typeof v !== 'object') return false;
   if (identityId(v) !== e.oid) return false;
-  if (e.alen >= 0) return Array.isArray(v) && v.length === e.alen;
+  if (e.alen >= 0) {
+    if (!Array.isArray(v) || v.length !== e.alen) return false;
+    if (e.nested) {
+      if (e.nested.length !== v.length) return false;
+      for (let i = 0; i < v.length; i++)
+        if (!sigEntryMatches(v[i], e.nested[i])) return false;
+    }
+    return true;
+  }
   if (Array.isArray(v)) return false;
   if (e.nested) {
     let ncount = 0;
@@ -152,8 +189,11 @@ function sigEntryMatches(v: any, e: SigEntry): boolean {
  *  Walks cached entries and compares live fields; also verifies the key
  *  count so added/removed fields are detected. */
 function sigMatches(record: any, sig: Signature): boolean {
-  if (typeof sig === 'string') return shallowSig(record) === sig;
-  if (record === null || typeof record !== 'object' || Array.isArray(record)) return false;
+  if (typeof sig === 'string')
+    return !sig.endsWith(':deep') && shallowSig(record) === sig;
+  if (Array.isArray(record))
+    return sig.length === 1 && sigEntryMatches(record, sig[0]);
+  if (record === null || typeof record !== 'object') return false;
   let count = 0;
   for (const k in record) count++;
   if (count !== sig.length) return false;
@@ -189,16 +229,15 @@ function recordJson(record: any): { fp: string; json: string } {
  *  re-serialized those blobs on every persist even when nothing changed.
  *
  *  The signature is a cheap structural fingerprint, not a full
- *  serialization: primitives by value, nested objects recursively
- *  (depth-capped), arrays by length + head/tail identity + a rolling
- *  hash over each element's id/status/completedAt/y/at fields (the
- *  fields this codebase mutates in place on stored records: command
- *  completion, sample relabeling, scan status). Enumerating element
- *  identities into a giant string, as before, cost O(n) allocation per
- *  persist for large arrays (samples, IP lists, commands). A mutation
- *  to some other field deep inside a KV record may not move the
- *  fingerprint until a tracked field changes; do not rely on KV for
- *  records mutated that way (collections diff per record instead). */
+ *  serialization: primitives by value, nested objects recursively to
+ *  depth 6, arrays by length + head/tail identity + a rolling hash
+ *  over EVERY primitive field of each element (phase 40 -- before, only
+ *  id/status/completedAt/y/at were hashed, so an in-place mutation of
+ *  any other field inside a KV array element was silently not
+ *  persisted). Nested objects inside array elements contribute
+ *  identity + their own primitive fields one level down. Past depth 6
+ *  the signature is null and the value is re-serialized + hash-compared
+ *  every persist: slower, never wrong. */
 const kvCache = new Map<string, { sig: string; json: string; hash: string }>();
 function fnv(str: string, h: number): number {
   for (let i = 0; i < str.length; i++) {
@@ -207,25 +246,56 @@ function fnv(str: string, h: number): number {
   }
   return h >>> 0;
 }
-function kvSig(value: any, depth = 0): string {
+function kvElementHash(v: any, h: number): number {
+  // Every primitive field of an array element, plus one level into
+  // nested objects/arrays (identity + length + their primitives).
+  if (v === null || typeof v !== 'object') return fnv(`${JSON.stringify(v)};`, h);
+  h = fnv(`#${identityId(v)}`, h);
+  if (Array.isArray(v)) {
+    h = fnv(`[${v.length}]`, h);
+    for (const el of v)
+      h = el !== null && typeof el === 'object'
+        ? fnv(`#${identityId(el)};`, h) : fnv(`${JSON.stringify(el)};`, h);
+    return h;
+  }
+  for (const k of Object.keys(v)) {
+    const val = v[k];
+    h = fnv(k, h);
+    if (val === null || typeof val !== 'object') h = fnv(`=${JSON.stringify(val)};`, h);
+    else if (Array.isArray(val)) h = fnv(`[#${identityId(val)}:${val.length}];`, h);
+    else {
+      h = fnv(`{#${identityId(val)}`, h);
+      for (const kk of Object.keys(val)) {
+        const vv = val[kk];
+        h = fnv(kk, h);
+        h = vv === null || typeof vv !== 'object'
+          ? fnv(`=${JSON.stringify(vv)};`, h)
+          : fnv(`#${identityId(vv)};`, h);
+      }
+      h = fnv('};', h);
+    }
+  }
+  return h;
+}
+function kvSig(value: any, depth = 0): string | null {
   if (value === null || typeof value !== 'object')
     return JSON.stringify(value) ?? 'undefined';
+  if (depth >= 6) return null; // too deep to fingerprint: hash decides
   if (Array.isArray(value)) {
     let h = 0x811c9dc5;
-    for (const v of value) {
-      if (v !== null && typeof v === 'object') {
-        h = fnv(`${v.id ?? ''}|${v.status ?? ''}|${v.completedAt ?? ''}|${v.y ?? ''}|${v.at ?? ''};`, h);
-      } else {
-        h = fnv(`${JSON.stringify(v)};`, h);
-      }
-    }
+    for (const v of value) h = kvElementHash(v, h);
     const head = value[0], tail = value[value.length - 1];
     const idOf = (v: any) => v !== null && typeof v === 'object'
       ? `#${identityId(v)}` : JSON.stringify(v);
     return `a:${value.length}:${idOf(head)}:${idOf(tail)}:${h.toString(36)}`;
   }
-  if (depth >= 3) return `o#${identityId(value)}`;
-  return Object.keys(value).map((k) => `${k}=${kvSig(value[k], depth + 1)}`).join(';');
+  const parts: string[] = [];
+  for (const k of Object.keys(value)) {
+    const s = kvSig(value[k], depth + 1);
+    if (s === null) return null;
+    parts.push(`${k}=${s}`);
+  }
+  return parts.join(';');
 }
 function kvJson(key: string, value: any): { json: string; hash: string } {
   if (value === null || typeof value !== 'object') {
@@ -234,10 +304,11 @@ function kvJson(key: string, value: any): { json: string; hash: string } {
   }
   const sig = kvSig(value);
   const cached = kvCache.get(key);
-  if (cached && cached.sig === sig) return cached;
+  if (sig !== null && cached && cached.sig === sig) return cached;
   const json = JSON.stringify(value);
-  const entry = { sig, json, hash: crypto.createHash('sha256').update(json).digest('hex') };
-  kvCache.set(key, entry);
+  const entry = { sig: sig ?? '', json,
+    hash: crypto.createHash('sha256').update(json).digest('hex') };
+  if (sig !== null) kvCache.set(key, entry); else kvCache.delete(key);
   return entry;
 }
 

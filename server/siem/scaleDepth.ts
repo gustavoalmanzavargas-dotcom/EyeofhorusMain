@@ -492,6 +492,9 @@ const sha256Hex = (v: string | Buffer) => crypto.createHash('sha256').update(v).
 async function s3ColdRequest(
   cfg: ColdArchiveConfig, method: string, key: string, body?: Buffer,
   extraHeaders: Record<string, string> = {},
+  // Phase 40: exact expected response size (object GET = the gzip we
+  // just uploaded; PUT replies are small). Was a flat 512 MB.
+  maxResponseBytes: number = 1024 * 1024,
 ): Promise<{ status: number; body: Buffer; headers: Headers }> {
   const creds = coldArchiveCredentials();
   if (!creds) throw new Error('S3 credentials are not set in the environment.');
@@ -518,10 +521,10 @@ async function s3ColdRequest(
     headers: { ...headers,
       authorization: `AWS4-HMAC-SHA256 Credential=${creds.accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}` },
     body: body ? new Uint8Array(body) : undefined,
-  }, 512_000_000);
-  // Phase 38: stream-enforce the cap (chunked S3 read-back bypassed
+  }, maxResponseBytes);
+  // Phase 38/40: stream-enforce the cap (chunked S3 read-back bypassed
   // the Content-Length-only check in safeFetch).
-  return { status: res.status, body: await readBytesCapped(res, 512_000_000), headers: res.headers };
+  return { status: res.status, body: await readBytesCapped(res, maxResponseBytes), headers: res.headers };
 }
 
 export interface ColdArchiveResult {
@@ -556,11 +559,16 @@ export async function uploadColdArchive(
     throw new Error(`Cold-archive S3 PUT failed with HTTP ${put.status}: ${put.body.toString('utf8').slice(0, 300)}`);
   // Read-back verification: the object we can retrieve must decompress
   // to exactly the bytes we hashed, or the archive is not evidence.
-  const get = await s3ColdRequest(cfg, 'GET', key);
+  const get = await s3ColdRequest(cfg, 'GET', key, undefined, {}, Math.max(1, gz.length));
   if (get.status < 200 || get.status >= 300)
     throw new Error(`Cold-archive read-back failed with HTTP ${get.status}; object may exist at ${key} but is unverified.`);
   let verifiedSha256: string | null = null;
-  try { verifiedSha256 = sha256Hex(zlib.gunzipSync(get.body)); } catch { verifiedSha256 = null; }
+  // Phase 40: decompression bounded to the exact plaintext length we
+  // uploaded -- a substituted object cannot gzip-bomb the console.
+  try {
+    verifiedSha256 = sha256Hex(zlib.gunzipSync(get.body,
+      { maxOutputLength: Math.max(1, plain.length) }));
+  } catch { verifiedSha256 = null; }
   return {
     key, eventsArchived: events.length, plainBytes: plain.length, storedBytes: gz.length,
     sha256, verified: verifiedSha256 === sha256, verifiedSha256,

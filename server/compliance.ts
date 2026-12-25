@@ -1224,9 +1224,14 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
         sha256: crypto.createHash('sha256').update(f.data).digest('hex') })),
     };
     files.push({ name: 'manifest.json', data: JSON.stringify(manifest, null, 2) });
+    let zip: Buffer;
+    try { zip = buildZip(files); } catch (e: any) {
+      // Phase 40 ZIP caps: an oversize bundle is an honest 413, not a 500.
+      return res.status(413).json({ error: e?.message || 'Evidence bundle too large.' });
+    }
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition',
       `attachment; filename="eyeofhorus-evidence-${scan.id}.zip"`);
-    res.send(buildZip(files));
+    res.send(zip);
   });
 }
