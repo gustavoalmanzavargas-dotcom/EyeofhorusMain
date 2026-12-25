@@ -5,6 +5,7 @@
 // safety, and CSV/XML output encoding. No design/UI surface here.
 import crypto from 'crypto';
 import dns from 'dns/promises';
+import fs from 'fs';
 import http from 'http';
 import https from 'https';
 import net from 'net';
@@ -580,6 +581,42 @@ export function decodeBase64Capped(value: string, maxBytes: number): Buffer | nu
   }
   const buf = Buffer.from(value, 'base64');
   return buf.length <= maxBytes ? buf : null;
+}
+
+// --- Local-file read cap + limit clamp (phase 41) ---------------------------
+// fs.readFileSync on a local path buffered the whole file with no bound:
+// a substituted/huge cert, registry, manifest, pack or legacy-state file
+// could OOM the console at boot or on a request. Read at most maxBytes+1
+// through a descriptor (stat size alone lies for /proc and growing
+// files) and refuse honestly past the cap.
+export function readFileCappedSync(file: string, maxBytes: number): Buffer {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const want = Math.min(64 * 1024, maxBytes + 1 - total);
+      if (want <= 0) break;
+      const buf = Buffer.alloc(want);
+      const n = fs.readSync(fd, buf, 0, want, null);
+      if (n === 0) break;
+      chunks.push(buf.subarray(0, n));
+      total += n;
+      if (total > maxBytes) break;
+    }
+    if (total > maxBytes)
+      throw new Error(`local file ${file} exceeds the ${maxBytes}-byte read cap; refusing to load it`);
+    return Buffer.concat(chunks, total);
+  } finally { fs.closeSync(fd); }
+}
+
+/** Clamp a caller-supplied list limit into [1, max]. A negative limit
+ *  used to pass Math.min(max, limit) untouched and slice(0, -1)
+ *  returned all-but-one rows -- a cap bypass. Non-numeric/0 -> def. */
+export function clampLimit(value: unknown, def: number, max: number): number {
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n) || n === 0) return Math.min(Math.max(1, def), max);
+  return Math.min(max, Math.max(1, n));
 }
 
 // --- Simple in-process mutex (enrollment / licensing races) -----------------

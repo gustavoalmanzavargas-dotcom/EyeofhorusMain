@@ -15,7 +15,7 @@ import {
 } from './engine';
 import { extractFileFeatures, extractEventFeatures } from './features';
 import { CHECK_BY_ID } from '../complianceCatalog';
-import { decodeBase64Capped } from '../security';
+import { clampLimit, decodeBase64Capped } from '../security';
 import { sharedPipeline, SharedPipelineFullError, SharedPipelineTimeoutError } from '../nova/sharedPipeline';
 
 // Phase 30: triage + score batches run on the SHARED Nova Engine
@@ -362,7 +362,7 @@ export function registerNeuralRoutes(app: any, ctx: NeuralContext) {
     let list = state().actions.filter((a) => inScope(req, a));
     if (action) list = list.filter((a) => a.action === action || a.action.startsWith(action));
     if (q) list = list.filter((a) => JSON.stringify(a).toLowerCase().includes(q));
-    res.json({ total: list.length, actions: list.slice(0, Math.min(1000, Number(req.query.limit) || 200)) });
+    res.json({ total: list.length, actions: list.slice(0, clampLimit(req.query.limit, 200, 1000)) });
   });
 
   app.get('/api/neural/suppressed', (req: any, res: any) => {

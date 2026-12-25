@@ -83,6 +83,38 @@ export function dbTimeouts(): DbTimeouts {
   };
 }
 
+// Phase 41 timeout parity: PostgreSQL (phase 40) and SQL Server already
+// bound connect + query waits; MySQL/MariaDB had connect only and SQLite
+// had none. MySQL has no per-connection query-timeout option in mysql2,
+// so each pooled connection gets session limits (applied in
+// server/db/index.ts pool.afterCreate): innodb_lock_wait_timeout bounds
+// row-lock waits, max_execution_time (MySQL 8, SELECT) /
+// max_statement_time (MariaDB, seconds) bound statement runtime. The
+// two statement variables are mutually exclusive across flavors; the
+// unknown one errors and is ignored per-connection. Values come from
+// the clamped dbTimeouts() numbers only -- safe to interpolate.
+export function mysqlSessionTimeoutStatements(
+  t: DbTimeouts = dbTimeouts(),
+): string[] {
+  const out: string[] = [];
+  if (t.statementMs > 0)
+    out.push(`SET SESSION innodb_lock_wait_timeout = ${Math.max(1, Math.ceil(t.statementMs / 1000))}`);
+  if (t.queryMs > 0) {
+    out.push(`SET SESSION max_execution_time = ${t.queryMs}`);
+    out.push(`SET SESSION max_statement_time = ${Math.max(0.001, t.queryMs / 1000)}`);
+  }
+  return out;
+}
+
+/** SQLite lock-wait bound (PRAGMA busy_timeout). better-sqlite3 is
+ *  synchronous, so a busy wait blocks the whole console process: cap it
+ *  at 5 s (the driver's own default) even if DB_CONNECT_TIMEOUT_MS is
+ *  larger. SQLite has no statement-timeout/interrupt API in
+ *  better-sqlite3 -- that limit is stated, not faked. */
+export function sqliteBusyTimeoutMs(t: DbTimeouts = dbTimeouts()): number {
+  return Math.min(Math.max(250, t.connectMs), 5_000);
+}
+
 function sslOption(): Record<string, any> | undefined {
   if (!boolEnv('DB_SSL')) return undefined;
   return { rejectUnauthorized: boolEnv('DB_SSL_REJECT_UNAUTHORIZED') };
@@ -123,7 +155,11 @@ function connectionFor(
   } else {
     const ssl = sslOption();
     if (ssl) base.ssl = ssl;
-    if (client === 'mysql2') base.connectTimeout = t.connectMs;
+    if (client === 'mysql2') {
+      base.connectTimeout = t.connectMs;
+      base.enableKeepAlive = true;
+      base.keepAliveInitialDelay = 10_000;
+    }
     // MySQL 8 caching_sha2_password over a non-TLS connection needs the
     // server RSA public key; mysql2 refuses to fetch it unauthenticated
     // unless explicitly allowed. Prefer DB_SSL=true; use this only on

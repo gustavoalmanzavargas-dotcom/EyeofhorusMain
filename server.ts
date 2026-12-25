@@ -55,7 +55,7 @@ import {
   seedAdminFromEnv,
   countAdmins,
   createFirstAdmin,
-  validateSetupPassword,
+  validateSetupPassword, MAX_PASSWORD_LENGTH, passwordTooLong,
   setupPasswordMinLength,
   listAuthUsers,
   updateAuthUser,
@@ -150,6 +150,7 @@ import {
 import {
   agentKeyMatches, hashAgentKeyInPlace, stripProtected, sanitizeValue,
   createInstanceId, xmlEscape, regexSafetyError, MAX_BATCH,
+  clampLimit, readFileCappedSync,
 } from './server/security';
 import {
   registerBlocklistFeedRoutes, getBlocklistFeedState, setBlocklistFeedState,
@@ -316,7 +317,7 @@ const INVENTORIES_PERSISTENCE_FILE = path.join(PERSISTENCE_DIR, 'persisted_inven
 function importLegacyJsonState() {
   try {
     if (fs.existsSync(AGENTS_PERSISTENCE_FILE)) {
-      const loaded = JSON.parse(fs.readFileSync(AGENTS_PERSISTENCE_FILE, 'utf8'));
+      const loaded = JSON.parse(readFileCappedSync(AGENTS_PERSISTENCE_FILE, 64 * 1024 * 1024).toString('utf8'));
       if (Array.isArray(loaded) && loaded.length > 0) {
         agents = loaded;
         // Rotate the well-known placeholder keys that shipped in the repo so
@@ -331,7 +332,7 @@ function importLegacyJsonState() {
       }
     }
     if (fs.existsSync(INVENTORIES_PERSISTENCE_FILE)) {
-      inventories = JSON.parse(fs.readFileSync(INVENTORIES_PERSISTENCE_FILE, 'utf8')) || {};
+      inventories = JSON.parse(readFileCappedSync(INVENTORIES_PERSISTENCE_FILE, 64 * 1024 * 1024).toString('utf8')) || {};
     }
   } catch (e) {
     console.warn('Error importing legacy persisted agents file:', e);
@@ -2976,6 +2977,9 @@ async function startServer() {
     if (password.length < getPasswordMinLength()) {
       return res.status(400).json({ error: `Password must be at least ${getPasswordMinLength()} characters long.` });
     }
+    if (passwordTooLong(password)) {
+      return res.status(400).json({ error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.` });
+    }
     if (await findAuthUserByEmail(email)) {
       return res.status(409).json({ error: 'An operator account with this email address already exists.' });
     }
@@ -3052,6 +3056,8 @@ async function startServer() {
     const { currentPassword, newPassword } = req.body || {};
     if (!newPassword || String(newPassword).length < 8)
       return res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+    if (passwordTooLong(String(newPassword)))
+      return res.status(400).json({ error: `New password must be at most ${MAX_PASSWORD_LENGTH} characters long.` });
     const account = await verifyCredentials(req.auth.email, String(currentPassword || ''));
     if (!account) return res.status(401).json({ error: 'Current password is incorrect.' });
     await setAuthUserPasswordById(req.auth.uid, String(newPassword));
@@ -3810,6 +3816,8 @@ async function startServer() {
       return res.status(400).json({ error: 'A valid email address is required.' });
     if (password.length < 8)
       return res.status(400).json({ error: 'A password of at least 8 characters is required to create a login.' });
+    if (passwordTooLong(password))
+      return res.status(400).json({ error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.` });
     if (await findAuthUserByEmail(email))
       return res.status(409).json({ error: 'An account with this email already exists.' });
     const role = roleIdToRole(req.body?.roleId || 'r2', req.body?.role);
@@ -3843,6 +3851,8 @@ async function startServer() {
     }
     if (req.body?.password && String(req.body.password).length < 8)
       return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    if (req.body?.password && passwordTooLong(String(req.body.password)))
+      return res.status(400).json({ error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.` });
     if (Array.isArray(patch.instanceIds) && !patch.instanceIds.length) patch.instanceIds = ['default'];
     const updated = await updateAuthUser(target.id, patch);
     if (req.body?.password) await setAuthUserPasswordById(target.id, String(req.body.password));
@@ -6623,8 +6633,8 @@ Return strictly a valid JSON object representing the HSC mapping.`;
 
   // --- Operator audit log (admin-only via RBAC) ---
   app.get('/api/audit-log', (req: any, res) => {
-    const limit = Math.min(1000, Number(req.query.limit) || 200);
-    res.json((req.instanceId === 'all' ? auditLog : auditLog.filter((a) => recordInstance(a) === req.instanceId)).slice(0, Math.min(1000, Math.max(1, limit))));
+    const limit = clampLimit(req.query.limit, 200, 1000);
+    res.json((req.instanceId === 'all' ? auditLog : auditLog.filter((a) => recordInstance(a) === req.instanceId)).slice(0, limit));
   });
   // Phase 15: hash-chain verification over the FULL retained log (the chain
   // is deployment-global; per-instance filtering would break linkage).

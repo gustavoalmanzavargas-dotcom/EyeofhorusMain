@@ -151,11 +151,32 @@ export function archiveStatus() {
     let totalArchived = 0;
     const manifestPath = path.join(dir, 'manifest.ndjson');
     if (fs.existsSync(manifestPath)) {
-      for (const line of fs.readFileSync(manifestPath, 'utf8').split('\n')) {
-        if (!line.trim()) continue;
-        manifestEntries++;
-        try { totalArchived += Number(JSON.parse(line).eventsArchived) || 0; } catch { /* skip bad line */ }
-      }
+      // Phase 41: the manifest grows with every archive run; scan it in
+      // bounded chunks (exact counts, never the whole file in memory).
+      // A single line past 1 MiB is skipped as corrupt, not buffered.
+      const fd = fs.openSync(manifestPath, 'r');
+      try {
+        const buf = Buffer.alloc(64 * 1024);
+        let carry = '';
+        let skipping = false;
+        const take = (line: string) => {
+          if (!line.trim()) return;
+          manifestEntries++;
+          try { totalArchived += Number(JSON.parse(line).eventsArchived) || 0; } catch { /* skip bad line */ }
+        };
+        for (;;) {
+          const n = fs.readSync(fd, buf, 0, buf.length, null);
+          if (n === 0) break;
+          const parts = (carry + buf.toString('utf8', 0, n)).split('\n');
+          carry = parts.pop() || '';
+          for (const line of parts) {
+            if (skipping) { skipping = false; continue; }
+            take(line);
+          }
+          if (carry.length > 1024 * 1024) { carry = ''; skipping = true; }
+        }
+        if (!skipping) take(carry);
+      } finally { fs.closeSync(fd); }
     }
     return { dir, configured: true, files, manifestEntries, totalEventsArchived: totalArchived };
   } catch {

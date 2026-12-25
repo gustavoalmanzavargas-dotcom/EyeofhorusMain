@@ -7,6 +7,7 @@ import {
 } from './suitesStore';
 import {
   createAuthUser, findAuthUserByEmail, issueToken, listAuthUsers, updateAuthUser,
+  MAX_PASSWORD_LENGTH, passwordTooLong,
 } from './auth';
 import { getPasswordMinLength } from './compliance';
 import { computeUsage, getLicense } from './suites';
@@ -454,6 +455,9 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
     if (!token) { res.status(400).json({ error: 'Invite token is required.' }); return; }
     if (password.length < minLen) {
       res.status(400).json({ error: `Password must be at least ${minLen} characters long.` }); return;
+    }
+    if (passwordTooLong(password)) {
+      res.status(400).json({ error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.` }); return;
     }
     const state = await store.load();
     const invite = state.invites.find((i) => i.tokenHash === sha256Hex(token));

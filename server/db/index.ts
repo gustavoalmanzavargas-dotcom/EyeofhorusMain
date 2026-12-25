@@ -1,7 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 import knexFactory, { type Knex } from 'knex';
-import { dbTimeouts, resolveDbConfig, type DbConfig } from './config';
+import {
+  dbTimeouts, mysqlSessionTimeoutStatements, resolveDbConfig,
+  sqliteBusyTimeoutMs, type DbConfig,
+} from './config';
 import { migrationSource } from './migrations';
 
 // ---------------------------------------------------------------------------
@@ -37,13 +40,35 @@ export function getDb(): Knex {
     // wedged pool fails in DB_POOL_ACQUIRE_TIMEOUT_MS instead of
     // queueing forever; idle connections are reaped.
     pool: cfg.client === 'better-sqlite3'
-      ? { min: 1, max: 1 }
+      ? { min: 1, max: 1,
+          // Phase 41: bounded SQLite lock wait (see sqliteBusyTimeoutMs).
+          afterCreate: (conn: any, done: (err: any, conn: any) => void) => {
+            try { conn.pragma(`busy_timeout = ${sqliteBusyTimeoutMs()}`); }
+            catch { /* pragma unsupported: driver default still applies */ }
+            done(null, conn);
+          } }
       : { min: 0, max: 10,
           acquireTimeoutMillis: dbTimeouts().poolAcquireMs,
           createTimeoutMillis: dbTimeouts().connectMs + 5_000,
           idleTimeoutMillis: dbTimeouts().poolIdleMs,
           reapIntervalMillis: 1_000,
-          propagateCreateError: false },
+          propagateCreateError: false,
+          // Phase 41: MySQL/MariaDB session timeout parity. Each SET is
+          // best-effort: max_execution_time exists only on MySQL 8,
+          // max_statement_time only on MariaDB, so exactly one of them
+          // errors on any given server and is ignored.
+          ...(cfg.client === 'mysql2' ? {
+            afterCreate: (conn: any, done: (err: any, conn: any) => void) => {
+              const stmts = mysqlSessionTimeoutStatements();
+              const next = (i: number) => {
+                if (i >= stmts.length) return done(null, conn);
+                try {
+                  conn.query(stmts[i], () => next(i + 1));
+                } catch { next(i + 1); }
+              };
+              next(0);
+            },
+          } : {}) },
   });
   return db;
 }

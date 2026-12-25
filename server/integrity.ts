@@ -25,6 +25,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { readFileCappedSync } from './security';
 
 export interface IntegrityStatus {
   status: 'verified' | 'tampered' | 'unverified';
@@ -68,7 +69,7 @@ export function verifyBundleIntegrity(force = false): IntegrityStatus {
     return cached;
   }
   try {
-    const manifestRaw = fs.readFileSync(manifestPath, 'utf8');
+    const manifestRaw = readFileCappedSync(manifestPath, 4 * 1024 * 1024).toString('utf8');
     const manifest = JSON.parse(manifestRaw);
     const base = path.dirname(manifestPath);
     const problems: string[] = [];
@@ -85,7 +86,9 @@ export function verifyBundleIntegrity(force = false): IntegrityStatus {
         problems.push(`${rel}: path escapes bundle`); continue;
       }
       if (!fs.existsSync(abs)) { problems.push(`${rel}: missing`); continue; }
-      let content: Buffer | string = fs.readFileSync(abs);
+      let content: Buffer | string;
+      try { content = readFileCappedSync(abs, 64 * 1024 * 1024); }
+      catch { problems.push(`${rel}: exceeds 64 MiB integrity read cap`); continue; }
       if (rel.endsWith('server.cjs')) {
         const text = content.toString('utf8');
         const m = TRAILER_RE.exec(text);
