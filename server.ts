@@ -56,6 +56,7 @@ import {
   countAdmins,
   createFirstAdmin,
   validateSetupPassword, MAX_PASSWORD_LENGTH, passwordTooLong,
+  MAX_LOGIN_IDENTIFIER_LENGTH,
   setupPasswordMinLength,
   listAuthUsers,
   updateAuthUser,
@@ -2899,7 +2900,10 @@ async function startServer() {
     // email share one budget; unresolved identifiers key on
     // themselves and lock out identically (no enumeration).
     const resolved = await resolveLoginAccount(identifier).catch(() => null);
-    const email = resolved ? String(resolved.email).toLowerCase() : identifier;
+    // Phase 42: oversize identifiers never resolve (auth.ts cap); keep
+    // the lockout/audit key bounded instead of storing the raw input.
+    const email = resolved ? String(resolved.email).toLowerCase()
+      : identifier.slice(0, MAX_LOGIN_IDENTIFIER_LENGTH);
     const lockKey = `${req.ip}:${email}`;
     const retryAfter = await loginLockoutRetryAfter(lockKey);
     if (retryAfter) {

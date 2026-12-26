@@ -774,7 +774,7 @@ ensure_database() {
   fi
   as_service_user "$NODE_BIN" -e '
     const fs = require("fs");
-    const cfg = fs.readFileSync(process.argv[1], "utf8");
+    const cfg = (() => { const fs = require("fs"); const fd = fs.openSync(process.argv[1], "r"); try { const chunks = []; let total = 0; for (;;) { const want = Math.min(65536, 1048577 - total); if (want <= 0) break; const buf = Buffer.alloc(want); const n = fs.readSync(fd, buf, 0, want, null); if (n === 0) break; chunks.push(buf.subarray(0, n)); total += n; if (total > 1048576) break; } if (total > 1048576) throw new Error("file exceeds 1 MiB read cap"); return Buffer.concat(chunks, total); } finally { fs.closeSync(fd); } })().toString("utf8"); /* phase 42: 1 MiB capped config read */
     const url = (cfg.match(/^DATABASE_URL=(.+)$/m) || [])[1];
     if (!url) { console.error("DATABASE_URL missing from config"); process.exit(1); }
     const admin = new URL(url); admin.pathname = "/postgres";
@@ -803,7 +803,7 @@ setup_required() { # prints true/false/unknown
     const [port, scheme, certFile] = process.argv.slice(1);
     const opts = {};
     if (scheme === "https") {
-      try { opts.ca = require("fs").readFileSync(certFile); }
+      try { opts.ca = (() => { const fs = require("fs"); const fd = fs.openSync(certFile, "r"); try { const chunks = []; let total = 0; for (;;) { const want = Math.min(65536, 1048577 - total); if (want <= 0) break; const buf = Buffer.alloc(want); const n = fs.readSync(fd, buf, 0, want, null); if (n === 0) break; chunks.push(buf.subarray(0, n)); total += n; if (total > 1048576) break; } if (total > 1048576) throw new Error("file exceeds 1 MiB read cap"); return Buffer.concat(chunks, total); } finally { fs.closeSync(fd); } })(); } /* phase 42: 1 MiB capped cert read */
       catch { opts.rejectUnauthorized = false; } // loopback probe only
     }
     const lib = scheme === "https" ? require("https") : require("http");
@@ -834,7 +834,7 @@ print_done() {
     _root_fp="$("$NODE_BIN" -e '
       try {
         const c = new (require("crypto").X509Certificate)(
-          require("fs").readFileSync(process.argv[1], "utf8"));
+          (() => { const fs = require("fs"); const fd = fs.openSync(process.argv[1], "r"); try { const chunks = []; let total = 0; for (;;) { const want = Math.min(65536, 1048577 - total); if (want <= 0) break; const buf = Buffer.alloc(want); const n = fs.readSync(fd, buf, 0, want, null); if (n === 0) break; chunks.push(buf.subarray(0, n)); total += n; if (total > 1048576) break; } if (total > 1048576) throw new Error("file exceeds 1 MiB read cap"); return Buffer.concat(chunks, total); } finally { fs.closeSync(fd); } })().toString("utf8"));
         console.log(c.fingerprint256);
       } catch { console.log(""); }
     ' "$CONFIG_DIR/ca/root-ca.pem" 2>/dev/null || true)"

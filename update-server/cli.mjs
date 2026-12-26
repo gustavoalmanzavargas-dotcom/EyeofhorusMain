@@ -20,7 +20,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { canonicalManifest, artifactPath } from './server.mjs';
+import { canonicalManifest, artifactPath, readFileCappedSync,
+  MAX_SIGNING_KEY_BYTES, MAX_ARTIFACT_BYTES } from './server.mjs';
 
 const args = { _: [] };
 for (let i = 2; i < process.argv.length; i++) {
@@ -62,7 +63,7 @@ async function main() {
     fs.writeFileSync(priv, kp.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
     fs.writeFileSync(pub, kp.publicKey.export({ type: 'spki', format: 'pem' }));
     console.log(`private key: ${priv} (0600 — keep offline, never commit)`);
-    console.log(`public key:  ${pub}\n${fs.readFileSync(pub, 'utf8')}` +
+    console.log(`public key:  ${pub}\n${readFileCappedSync(pub, MAX_SIGNING_KEY_BYTES).toString('utf8')}` +
       'Pin the public key: console UPDATE_SIGNING_PUBLIC_KEY_PEM + update server ' +
       'UPDATE_SIGNING_PUBLIC_KEY_PEM.');
     return;
@@ -75,7 +76,7 @@ async function main() {
   if (cmd === 'publish') {
     if (!args.file || !args.version)
       throw new Error('publish requires --file <agent.mjs> --version <x.y.z>');
-    const bytes = fs.readFileSync(args.file);
+    const bytes = readFileCappedSync(args.file, MAX_ARTIFACT_BYTES);
     const channel = args.channel || 'stable';
     const version = String(args.version);
     const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
@@ -92,7 +93,7 @@ async function main() {
       const manifest = { version, channel, url, sha256, releasedAt,
         ...(args.rollback ? { rollback: true } : {}) };
       signature = crypto.sign(null, Buffer.from(canonicalManifest(manifest)),
-        crypto.createPrivateKey(fs.readFileSync(keyPath, 'utf8'))).toString('base64');
+        crypto.createPrivateKey(readFileCappedSync(keyPath, MAX_SIGNING_KEY_BYTES).toString('utf8'))).toString('base64');
       console.log(`signed offline with ${keyPath} (sha256=${sha256.slice(0, 16)}…)`);
     } else {
       console.log('no signing key found — asking the server to sign (it must hold a key)');

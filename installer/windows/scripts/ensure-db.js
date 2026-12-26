@@ -8,7 +8,26 @@ const path = require('path');
 
 const configFile = process.argv[2];
 const appDir = process.argv[3];
-const cfg = fs.readFileSync(configFile, 'utf8');
+// Phase 42: capped descriptor read for the config file (1 MiB).
+function readFileCappedSync(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunks = []; let total = 0;
+    for (;;) {
+      const want = Math.min(64 * 1024, maxBytes + 1 - total);
+      if (want <= 0) break;
+      const buf = Buffer.alloc(want);
+      const n = fs.readSync(fd, buf, 0, want, null);
+      if (n === 0) break;
+      chunks.push(buf.subarray(0, n)); total += n;
+      if (total > maxBytes) break;
+    }
+    if (total > maxBytes)
+      throw new Error(`local file ${file} exceeds the ${maxBytes}-byte read cap`);
+    return Buffer.concat(chunks, total);
+  } finally { fs.closeSync(fd); }
+}
+const cfg = readFileCappedSync(configFile, 1024 * 1024).toString('utf8');
 const url = (cfg.match(/^DATABASE_URL=(.+)$/m) || [])[1];
 if (!url) {
   console.error('DATABASE_URL missing from config');

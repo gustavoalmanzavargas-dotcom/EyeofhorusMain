@@ -223,10 +223,34 @@ function describe(certPem) {
   };
 }
 
+// Phase 42: capped descriptor read (certs/keys are ~2 KiB; 1 MiB is
+// generous). An oversize/substituted file is simply unusable and the
+// pair regenerates, as with any other unusable pair -- without first
+// buffering the whole file into memory.
+function readFileCappedSync(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunks = []; let total = 0;
+    for (;;) {
+      const want = Math.min(64 * 1024, maxBytes + 1 - total);
+      if (want <= 0) break;
+      const buf = Buffer.alloc(want);
+      const n = fs.readSync(fd, buf, 0, want, null);
+      if (n === 0) break;
+      chunks.push(buf.subarray(0, n)); total += n;
+      if (total > maxBytes) break;
+    }
+    if (total > maxBytes)
+      throw new Error(`local file ${file} exceeds the ${maxBytes}-byte read cap`);
+    return Buffer.concat(chunks, total);
+  } finally { fs.closeSync(fd); }
+}
+const MAX_CERT_BYTES = 1024 * 1024;
+
 function existingPairUsable(certPath, keyPath) {
   try {
-    const certPem = fs.readFileSync(certPath, 'utf8');
-    const keyPem = fs.readFileSync(keyPath, 'utf8');
+    const certPem = readFileCappedSync(certPath, MAX_CERT_BYTES).toString('utf8');
+    const keyPem = readFileCappedSync(keyPath, MAX_CERT_BYTES).toString('utf8');
     const cert = new crypto.X509Certificate(certPem);
     if (Date.parse(cert.validTo) <= Date.now()) return null; // expired
     // Key must match the cert: sign+verify a probe.

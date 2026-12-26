@@ -38,9 +38,12 @@ for (const f of [certFile, keyFile]) {
     process.exit(3);
   }
 }
+// Phase 42: every spawnSync carries a timeout + maxBuffer -- a hung or
+// spewing signing tool could wedge the release build or balloon memory.
+const SPAWN_OPTS = { encoding: 'utf8', timeout: 120000, maxBuffer: 1024 * 1024 };
 const which = (cmd) => spawnSync(
   process.platform === 'win32' ? 'where' : 'which', [cmd],
-  { encoding: 'utf8' }).status === 0;
+  { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024 }).status === 0;
 
 let signed = 0;
 for (const file of files) {
@@ -52,8 +55,9 @@ for (const file of files) {
     const args = ['sign', '-certs', certFile, '-key', keyFile,
       ...chain.flatMap((c) => ['-certs', c]),
       '-h', 'sha256', '-n', 'Eyeofhorus', '-in', file, '-out', out];
-    const r = spawnSync('osslsigncode', args, { encoding: 'utf8' });
+    const r = spawnSync('osslsigncode', args, SPAWN_OPTS);
     if (r.status !== 0) {
+      fs.rmSync(out, { force: true });
       console.error(`UNSIGNED: osslsigncode failed for ${file}: ${r.stderr || r.stdout}`);
       process.exit(3);
     }
@@ -66,27 +70,35 @@ for (const file of files) {
     const { randomBytes } = await import('crypto');
     const password = randomBytes(24).toString('base64url');
     const pfx = path.join(os.tmpdir(), `eoh-codesign-${process.pid}.pfx`);
-    const exp = spawnSync('openssl', ['pkcs12', '-export', '-out', pfx,
-      '-inkey', keyFile, '-in', certFile,
-      ...(fs.existsSync(chainFile) ? ['-certfile', chainFile] : []),
-      '-passout', `pass:${password}`], { encoding: 'utf8' });
-    if (exp.status !== 0) {
-      console.error(`UNSIGNED: openssl pkcs12 export failed: ${exp.stderr}`);
-      process.exit(3);
+    // Phase 42: the transient PFX (private key material) is removed in
+    // a finally -- including when openssl/signtool fails or throws.
+    // (process.exit inside the try would skip finally, so failures are
+    // recorded and exited on after cleanup.)
+    let failure = null;
+    try {
+      const exp = spawnSync('openssl', ['pkcs12', '-export', '-out', pfx,
+        '-inkey', keyFile, '-in', certFile,
+        ...(fs.existsSync(chainFile) ? ['-certfile', chainFile] : []),
+        '-passout', `pass:${password}`],
+        { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024 });
+      if (exp.status !== 0) {
+        failure = `UNSIGNED: openssl pkcs12 export failed: ${exp.stderr}`;
+      } else {
+        const r = spawnSync('signtool', ['sign', '/fd', 'SHA256', '/f', pfx,
+          '/p', password, file], SPAWN_OPTS);
+        if (r.status !== 0)
+          failure = `UNSIGNED: signtool failed for ${file}: ${r.stderr || r.stdout}`;
+      }
+    } finally {
+      fs.rmSync(pfx, { force: true });
     }
-    const r = spawnSync('signtool', ['sign', '/fd', 'SHA256', '/f', pfx,
-      '/p', password, file], { encoding: 'utf8' });
-    fs.rmSync(pfx, { force: true });
-    if (r.status !== 0) {
-      console.error(`UNSIGNED: signtool failed for ${file}: ${r.stderr || r.stdout}`);
-      process.exit(3);
-    }
+    if (failure) { console.error(failure); process.exit(3); }
     console.log(`SIGNED (Authenticode, own CA): ${file}`);
     signed++;
   } else if (process.platform === 'darwin' && which('codesign')) {
     const identity = process.env.EYEOFHORUS_CODESIGN_IDENTITY || 'Eyeofhorus Code Signing';
     const r = spawnSync('codesign', ['--force', '--sign', identity,
-      '--timestamp=none', file], { encoding: 'utf8' });
+      '--timestamp=none', file], SPAWN_OPTS);
     if (r.status !== 0) {
       console.error(`UNSIGNED: codesign failed for ${file} (identity "${identity}" ` +
         `must be imported into the keychain first, docs/CA.md): ${r.stderr}`);
