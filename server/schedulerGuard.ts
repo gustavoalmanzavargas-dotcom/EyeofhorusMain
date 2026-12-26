@@ -18,6 +18,19 @@
 //    interval; the next tick re-evaluates from current state.
 // A failed run never wedges the chain: the tail promise swallows the
 // rejection for sequencing purposes while the caller still sees it.
+//
+// Phase 44: manual runs are capped too. The phase-43 chain accepted
+// every manual trigger, so looping a manual endpoint while a run was
+// slow (webhook dispatch, ticket sync) queued closures without bound.
+// At most SCHEDULER_MAX_ACTIVE runs are running + queued per job;
+// excess manual triggers reject with QueueFullError (HTTP 429, see
+// server/boundedQueue.ts) instead of enqueueing -- the queued runs
+// ahead of them re-check the same idempotency markers, so nothing is
+// lost by refusing to queue yet another identical sweep.
+
+import { BoundedSerialQueue } from './boundedQueue';
+
+export const SCHEDULER_MAX_ACTIVE = 8;
 
 export interface SchedulerSkip {
   skipped: true;
@@ -26,25 +39,26 @@ export interface SchedulerSkip {
 
 export interface SchedulerGuard {
   // Without skipIfBusy the result is always T; the union only materializes
-  // for timer ticks that pass skipIfBusy.
+  // for timer ticks that pass skipIfBusy. Rejects with QueueFullError
+  // when SCHEDULER_MAX_ACTIVE runs are already running + queued.
   run<T>(task: () => Promise<T>, opts?: { skipIfBusy?: boolean }): Promise<T | SchedulerSkip>;
   busy(): boolean;
   queued(): number;
+  rejected(): number;
 }
 
-export function createSchedulerGuard(): SchedulerGuard {
-  let tail: Promise<unknown> = Promise.resolve();
-  let active = 0; // running + queued
+export function createSchedulerGuard(
+  maxActive = SCHEDULER_MAX_ACTIVE,
+): SchedulerGuard {
+  const queue = new BoundedSerialQueue(maxActive, 'scheduler');
   return {
     run<T>(task: () => Promise<T>, opts?: { skipIfBusy?: boolean }): Promise<any> {
-      if (opts?.skipIfBusy && active > 0)
+      if (opts?.skipIfBusy && queue.busy)
         return Promise.resolve({ skipped: true, reason: 'already-running' } as SchedulerSkip);
-      active += 1;
-      const result = tail.then(task, task);
-      tail = result.catch(() => undefined);
-      return result.finally(() => { active -= 1; });
+      return queue.run(task);
     },
-    busy: () => active > 0,
-    queued: () => Math.max(0, active - 1),
+    busy: () => queue.busy,
+    queued: () => Math.max(0, queue.pending - 1),
+    rejected: () => queue.rejected,
   };
 }

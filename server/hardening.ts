@@ -594,6 +594,17 @@ export function errorHandler(err: any, req: Request, res: Response, next: NextFu
     res.status(400).json({ error: 'Malformed JSON in request body' });
     return;
   }
+  // Phase 44: bounded-queue refusals (scheduler manual-run cap,
+  // ephemeral-store mutation cap) are honest backpressure, not 500s.
+  if (err?.status === 429 && err?.code === 'QUEUE_FULL') {
+    log('warn', 'queue full', { requestId, method: req.method, path: req.path, ip: req.ip });
+    res.setHeader('Retry-After', '5');
+    res.status(429).json({
+      error: 'Too many queued operations. Please wait a moment and try again.',
+      retryAfterSeconds: 5,
+    });
+    return;
+  }
   log('error', 'unhandled error', {
     requestId,
     method: req.method,
