@@ -36,6 +36,7 @@ import {
 } from './additionsShared';
 import { isPublicIp } from './siem/scaleDepth';
 import { getEpssScores, epssNoCve, normalizeCve, type EpssInfo } from './epss';
+import { createSchedulerGuard } from './schedulerGuard';
 
 export interface ExposureContext {
   getAgents: () => any[];
@@ -601,7 +602,18 @@ const LIMITS = 'Scores use only recorded/fetched evidence: CISA KEV catalog pres
 // ---------------------------------------------------------------------------
 // SLA breach / at-risk alerting (idempotent per finding + stage + due date)
 // ---------------------------------------------------------------------------
+const exposureSlaGuard = createSchedulerGuard();
 export async function runExposureSlaCheck(
+  ctx: ExposureContext, actor: string, onlyInstanceId?: string,
+  opts?: { skipIfBusy?: boolean },
+): Promise<any> {
+  // Phase 43: hourly sweep + manual check serialized; overlapping runs both
+  // saw breachAlerts[key] unset and created duplicate SLA alerts.
+  return exposureSlaGuard.run(
+    () => runExposureSlaCheckOnce(ctx, actor, onlyInstanceId),
+    { skipIfBusy: !!opts?.skipIfBusy });
+}
+async function runExposureSlaCheckOnce(
   ctx: ExposureContext, actor: string, onlyInstanceId?: string,
 ) {
   const { items } = await buildQueue(ctx, { req: null, includeClosed: false });
@@ -688,7 +700,8 @@ export function registerExposureRoutes(app: any, ctx: ExposureContext) {
   const intervalMs = Math.max(60000,
     Number(process.env.EXPOSURE_SLA_INTERVAL_MS || 3600000));
   const timer = setInterval(() => {
-    runExposureSlaCheck(ctx, 'exposure-sla-automation').catch((e) =>
+    runExposureSlaCheck(ctx, 'exposure-sla-automation', undefined,
+      { skipIfBusy: true }).catch((e) =>
       console.warn('[Eyeofhorus] Exposure SLA sweep failed:', e?.message || e));
   }, intervalMs);
   timer.unref?.();

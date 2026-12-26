@@ -37,13 +37,41 @@ const base = (args.server || process.env.UPDATE_SERVER_URL || 'http://127.0.0.1:
   .replace(/\/+$/, '');
 const token = args.token || process.env.UPDATE_ADMIN_TOKEN || '';
 
+// Phase 43: every CLI response body is read capped. Previously api() used
+// unbounded r.json() and public-key had no timeout and no cap at all, so a
+// wrong/hostile UPDATE_SERVER_URL could stream an endless body into memory
+// (or hang the CLI forever on public-key).
+const MAX_API_RESPONSE_BYTES = 32 * 1024 * 1024;
+const MAX_PUBLIC_KEY_RESPONSE_BYTES = 64 * 1024;
+async function readJsonCapped(r, maxBytes, what) {
+  const declared = Number(r.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try { await r.body?.cancel(); } catch { /* already closed */ }
+    throw new Error(`${what} response too large (${declared} bytes > ${maxBytes} cap)`);
+  }
+  if (!r.body) return {};
+  const reader = r.body.getReader();
+  const chunks = []; let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      throw new Error(`${what} response too large (> ${maxBytes} byte cap)`);
+    }
+    chunks.push(Buffer.from(value));
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { return {}; }
+}
 async function api(method, p, body) {
   const r = await fetch(`${base}${p}`, { method,
     headers: { 'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(60000) });
-  const j = await r.json().catch(() => ({}));
+  const j = await readJsonCapped(r, MAX_API_RESPONSE_BYTES, `${method} ${p}`);
   if (!r.ok) throw new Error(`${method} ${p} HTTP ${r.status}: ${j.error || 'failed'}`);
   return j;
 }
@@ -69,8 +97,13 @@ async function main() {
     return;
   }
   if (cmd === 'public-key') {
-    const r = await fetch(`${base}/public-key`);
-    console.log((await r.json()).publicKeyPem);
+    const r = await fetch(`${base}/public-key`,
+      { signal: AbortSignal.timeout(15000) });
+    const j = await readJsonCapped(r, MAX_PUBLIC_KEY_RESPONSE_BYTES, 'public-key');
+    if (!r.ok) throw new Error(`public-key HTTP ${r.status}: ${j.error || 'failed'}`);
+    if (typeof j.publicKeyPem !== 'string' || !j.publicKeyPem.trim())
+      throw new Error('public-key response did not contain a publicKeyPem');
+    console.log(j.publicKeyPem);
     return;
   }
   if (cmd === 'publish') {

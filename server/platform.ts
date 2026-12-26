@@ -15,6 +15,7 @@ import {
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
 import { singleLine, readJsonCapped, readFileCappedSync } from './security';
+import { createSchedulerGuard } from './schedulerGuard';
 
 // Real product version (phase 37): federation summaries and CEF export
 // reported a stale hardcoded 0.27.0. Read package.json from the install
@@ -188,7 +189,17 @@ const DUNNING_STAGES: Array<[number, string]> = [
   [0, 'due'], [3, 'reminder-3d'], [7, 'reminder-7d'],
   [14, 'grace-ended-14d'], [30, 'suspension-recommended-30d'],
 ];
-export async function runDunning(actor = 'system'): Promise<any> {
+const dunningGuard = createSchedulerGuard();
+export async function runDunning(
+  actor = 'system', opts?: { skipIfBusy?: boolean },
+): Promise<any> {
+  // Phase 43: timer + manual runs are serialized; without this both could
+  // pass the stage check before either records it and double-post the
+  // dunning webhook for the same invoice/stage.
+  return dunningGuard.run(() => runDunningOnce(actor),
+    { skipIfBusy: !!opts?.skipIfBusy });
+}
+async function runDunningOnce(actor = 'system'): Promise<any> {
   const state = await billingStore.load();
   const actions: any[] = [];
   for (const inv of state.invoices) {
@@ -1161,7 +1172,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     res.json(await runDunning(actorOf(req)));
   }));
   // Periodic dunning evaluation (records stages only; see runDunning note).
-  const dunningTimer = setInterval(() => { runDunning().catch(() => {}); }, 6 * 3600000);
+  const dunningTimer = setInterval(() => { runDunning('system', { skipIfBusy: true }).catch(() => {}); }, 6 * 3600000);
   dunningTimer.unref?.();
 
   // Federation: child identity + signed summary (own auth, exempted).
