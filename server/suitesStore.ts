@@ -70,6 +70,17 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
   next();
 }
 
+/** Master-admin-only gate (phase 46): global/deployment surfaces.
+ *  A client admin (admin confined to client workspace(s)) is denied;
+ *  only the master admin (Gustavo, main/default workspace) passes. */
+export function requireMasterAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!isMasterAdmin(req)) {
+    res.status(403).json({ error: 'Forbidden: master-admin only. Client admins manage only their own workspace; deployment-global configuration, billing, audit forwarding/export, agent updates, threat-feed and integration controls are master-admin only.' });
+    return;
+  }
+  next();
+}
+
 export function actorOf(req: Request): string {
   return (req as any).auth?.email || (req as any).auth?.uid || 'operator';
 }

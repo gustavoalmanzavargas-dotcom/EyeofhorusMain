@@ -1359,14 +1359,14 @@ export function registerThreatFeedRoutes(app: any, ctx: {
       matchLogCap: MATCH_LOG_CAP, matches: page });
   });
   app.post('/api/threat-feed/refresh', async (req: any, res: any) => {
-    if (!requireOperator(req, res)) return;
+    if (req.auth?.masterAdmin !== true) return res.status(403).json({ error: 'Forbidden: master-admin only. Threat-feed refresh is deployment-global.' });
     const result = await refreshThreatFeeds();
     ctx.audit(req, 'threat-feed.refresh', `${result.total} IOCs (${result.added} added)`);
     res.status(result.ok ? 200 : 502).json({ success: result.ok, ...result,
       error: result.ok ? null : 'All public threat feeds failed; persisted IOCs were kept.' });
   });
   app.post('/api/threat-feed/config', async (req: any, res: any) => {
-    if (req.auth?.role !== 'admin') return res.status(403).json({ error: 'Forbidden: administrator role required' });
+    if (req.auth?.masterAdmin !== true) return res.status(403).json({ error: 'Forbidden: master-admin only. Threat-feed configuration is deployment-global.' });
     for (const [field, min, max] of [['ttlDays', 1, 365],
         ['decayHalfLifeDays', 1, 365], ['minConfidence', 0, 100]] as const) {
       if (req.body?.[field] === undefined) continue;
@@ -1388,7 +1388,7 @@ export function registerThreatFeedRoutes(app: any, ctx: {
   // Manual add / bulk import (JSON array or newline/CSV text). Manual IOCs
   // have no expiry unless ttlDays is supplied.
   app.post('/api/threat-feed/iocs', async (req: any, res: any) => {
-    if (!requireOperator(req, res)) return;
+    if (req.auth?.masterAdmin !== true) return res.status(403).json({ error: 'Forbidden: master-admin only. The IOC store is deployment-global.' });
     if (req.body?.severity !== undefined &&
         !['CRITICAL', 'HIGH', 'MEDIUM'].includes(req.body.severity))
       return res.status(400).json({ error: 'severity must be CRITICAL, HIGH or MEDIUM.' });
@@ -1436,6 +1436,7 @@ export function registerThreatFeedRoutes(app: any, ctx: {
     res.status(201).json({ success: true, ...result, rejected });
   });
   app.delete('/api/threat-feed/iocs/:id', async (req: any, res: any) => {
+    if (req.auth?.masterAdmin !== true) return res.status(403).json({ error: 'Forbidden: master-admin only. The IOC store is deployment-global.' });
     let removed = 0;
     await store.mutate((s) => {
       const before = s.iocs.length;

@@ -1636,7 +1636,7 @@ function registerDarkweb(app: any) {
   app.get('/api/additions/darkweb/status', async (req: any, res: any) => res.json(await masked(req)));
   app.put('/api/additions/darkweb/config', async (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
-    if (!isAdmin(req)) return res.status(403).json({ error: 'Admin required to set the breach-check API key' });
+    if (!isAdmin(req) || req.auth?.masterAdmin !== true) return res.status(403).json({ error: 'Forbidden: master-admin only. The breach-check API key is deployment-global.' });
     if (req.body?.baseUrl) {
       try { await assertOutboundUrl(cleanStr(req.body.baseUrl, 300)); }
       catch (e: any) { return res.status(400).json({ error: e.message }); }

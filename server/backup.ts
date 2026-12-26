@@ -7,7 +7,7 @@ import { getDb } from './db/index';
 import { markRestorePendingRestart } from './db/stateStore';
 import { requireFeature } from './suites';
 import {
-  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
+  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireMasterAdmin,
   sha256Hex, uid, type SuitesContext,
 } from './suitesStore';
 import { privateOutboundAllowed, readBytesCapped, readFileCappedSync, safeFetch } from './security';
@@ -864,7 +864,7 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
     });
   }));
 
-  app.put('/api/backup/config', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/backup/config', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     if (req.body?.s3?.enabled === true) {
       const endpoint = cleanStr(req.body.s3.endpoint, 500);
       const bucket = cleanStr(req.body.s3.bucket, 200);
@@ -927,7 +927,7 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
       warning: offsite.state === 'missing_credentials' ? offsite.detail : null });
   }));
 
-  app.post('/api/backup/run', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/backup/run', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     try {
       const record = await runBackup(actorOf(req));
       res.status(record.status === 'complete' ? 201 : 500).json(record);
@@ -946,7 +946,7 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
   // about it). Raw octet-stream body, admin only. The file is decrypted
   // + validated + drilled before it is registered; a wrong key or a
   // corrupt payload registers nothing.
-  app.post('/api/backup/import', gate, requireAdmin,
+  app.post('/api/backup/import', gate, requireMasterAdmin,
     express.raw({ type: () => true, limit: '512mb' }),
     asyncRoute(async (req, res) => {
       const file: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
@@ -1002,7 +1002,7 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
 
   // Non-destructive restore drill: decrypt + validate + insert into a
   // scratch database and read back (phase 11; formerly decrypt-only).
-  app.post('/api/backup/backups/:id/restore-test', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/backup/backups/:id/restore-test', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = ensureState(await store.load());
     const record = state.backups.find((b) => b.id === req.params.id);
     if (!record) { res.status(404).json({ error: 'Backup not found.' }); return; }
@@ -1018,7 +1018,7 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
   }));
 
   // Real restore: replaces database contents. Admin + explicit confirmation.
-  app.post('/api/backup/backups/:id/restore', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/backup/backups/:id/restore', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     if (req.body?.confirm !== 'RESTORE') {
       res.status(400).json({ error: 'Restore replaces the database: resend with confirm: "RESTORE".' });
       return;
@@ -1087,7 +1087,7 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
   // Download the encrypted backup file itself (admin only). The file is
   // AES-256-GCM ciphertext; it is useless without EYEOFHORUS_BACKUP_KEY,
   // which is exactly why off-host copies are safe to keep.
-  app.get('/api/backup/backups/:id/download', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.get('/api/backup/backups/:id/download', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = await store.load();
     const record = state.backups.find((b) => b.id === req.params.id);
     if (!record) { res.status(404).json({ error: 'Backup not found.' }); return; }
@@ -1101,7 +1101,7 @@ export function registerBackupRoutes(app: Express, _ctx: SuitesContext): void {
     res.send(file);
   }));
 
-  app.delete('/api/backup/backups/:id', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.delete('/api/backup/backups/:id', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = ensureState(await store.load());
     const record = state.backups.find((b) => b.id === req.params.id);
     if (!record) { res.status(404).json({ error: 'Backup not found.' }); return; }

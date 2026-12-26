@@ -11,7 +11,7 @@ import { getComplianceState } from './compliance';
 import { getDbConfig } from './db/index';
 import { getStateValue, setStateValue } from './db/stateStore';
 import {
-  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
+  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireMasterAdmin,
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
 import { singleLine, readJsonCapped, readFileCappedSync } from './security';
@@ -953,7 +953,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     const state = await billingStore.load();
     res.json(state.invoices.map(invoiceView));
   }));
-  app.post('/api/billing/invoices', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/billing/invoices', requireMasterAdmin, asyncRoute(async (req, res) => {
     const license = await getLicense();
     const usage = await computeUsage(suitesCtx, null);
     if (!usage.suite) {
@@ -1007,7 +1007,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
   }));
   const findInvoice = async (id: string) =>
     (await billingStore.load()).invoices.find((i) => i.id === id || i.number === id);
-  app.post('/api/billing/invoices/:id/finalize', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/billing/invoices/:id/finalize', requireMasterAdmin, asyncRoute(async (req, res) => {
     const inv = await findInvoice(String(req.params.id));
     if (!inv) { res.status(404).json({ error: 'Invoice not found.' }); return; }
     if (inv.status !== 'draft') {
@@ -1023,7 +1023,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     await billingStore.save();
     res.json(invoiceView(inv));
   }));
-  app.post('/api/billing/invoices/:id/mark-paid', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/billing/invoices/:id/mark-paid', requireMasterAdmin, asyncRoute(async (req, res) => {
     const inv = await findInvoice(String(req.params.id));
     if (!inv) { res.status(404).json({ error: 'Invoice not found.' }); return; }
     if (['paid', 'void'].includes(inv.status)) {
@@ -1037,7 +1037,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     await billingStore.save();
     res.json(invoiceView(inv));
   }));
-  app.post('/api/billing/invoices/:id/void', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/billing/invoices/:id/void', requireMasterAdmin, asyncRoute(async (req, res) => {
     const inv = await findInvoice(String(req.params.id));
     if (!inv) { res.status(404).json({ error: 'Invoice not found.' }); return; }
     if (inv.status === 'paid') {
@@ -1057,7 +1057,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     res.setHeader('Content-Disposition', `attachment; filename="${inv.number}.pdf"`);
     res.send(invoicePdf(inv));
   }));
-  app.post('/api/billing/invoices/:id/stripe-sync', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/billing/invoices/:id/stripe-sync', requireMasterAdmin, asyncRoute(async (req, res) => {
     if (!stripeKey()) {
       res.status(501).json({ error: 'Stripe is not configured: set STRIPE_SECRET_KEY (and STRIPE_WEBHOOK_SECRET for payment reconciliation) on the server. The local invoice and PDF remain valid for external collection.',
         paymentProcessing: 'not_configured' });
@@ -1168,7 +1168,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     await billingStore.save();
     res.json({ received: true, matched: !!inv });
   }));
-  app.post('/api/billing/dunning/run', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/billing/dunning/run', requireMasterAdmin, asyncRoute(async (req, res) => {
     res.json(await runDunning(actorOf(req)));
   }));
   // Periodic dunning evaluation (records stages only; see runDunning note).
@@ -1176,14 +1176,14 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
   dunningTimer.unref?.();
 
   // Federation: child identity + signed summary (own auth, exempted).
-  app.get('/api/federation/identity', requireAdmin, asyncRoute(async (_req, res) => {
+  app.get('/api/federation/identity', requireMasterAdmin, asyncRoute(async (_req, res) => {
     const state = await federationStore.load();
     res.json({ identity: state.identity
       ? { childId: state.identity.childId, setAt: state.identity.setAt, setBy: state.identity.setBy }
       : null,
       note: 'Set an identity + shared secret here, then register this instance as a child on the master instance with the same childId and secret. Only the secret hash is stored here.' });
   }));
-  app.put('/api/federation/identity', requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/federation/identity', requireMasterAdmin, asyncRoute(async (req, res) => {
     const childId = cleanStr(req.body?.childId, 100);
     const secret = typeof req.body?.secret === 'string' ? req.body.secret : '';
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,99}$/.test(childId)) {
@@ -1232,11 +1232,11 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
   }));
 
   // Federation: master-side child registry + aggregated dashboard.
-  app.get('/api/federation/children', requireAdmin, asyncRoute(async (_req, res) => {
+  app.get('/api/federation/children', requireMasterAdmin, asyncRoute(async (_req, res) => {
     const state = await federationStore.load();
     res.json(state.children.map(childView));
   }));
-  app.post('/api/federation/children', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/federation/children', requireMasterAdmin, asyncRoute(async (req, res) => {
     const name = cleanStr(req.body?.name, 200);
     const childId = cleanStr(req.body?.childId, 100);
     const secret = typeof req.body?.secret === 'string' ? req.body.secret : '';
@@ -1277,7 +1277,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     await federationStore.save();
     res.status(201).json({ child: childView(child), poll });
   }));
-  app.post('/api/federation/children/:id/poll', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/federation/children/:id/poll', requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = await federationStore.load();
     const child = state.children.find((c) => c.id === String(req.params.id));
     if (!child) { res.status(404).json({ error: 'Child instance not found.' }); return; }
@@ -1294,7 +1294,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
   // without deleting the child and losing its health/conflict history.
   // Health state/counters are NOT reset by an edit; the follow-up poll
   // earns the next state honestly.
-  app.patch('/api/federation/children/:id', requireAdmin, asyncRoute(async (req, res) => {
+  app.patch('/api/federation/children/:id', requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = await federationStore.load();
     const child = state.children.find((c) => c.id === String(req.params.id));
     if (!child) { res.status(404).json({ error: 'Child instance not found.' }); return; }
@@ -1360,7 +1360,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
   // Acknowledge sync conflicts (one by id, or all active). Acknowledging
   // records operator awareness only — it never upgrades health; the next
   // clean poll does that.
-  app.post('/api/federation/children/:id/conflicts/ack', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/federation/children/:id/conflicts/ack', requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = await federationStore.load();
     const child = state.children.find((c) => c.id === String(req.params.id));
     if (!child) { res.status(404).json({ error: 'Child instance not found.' }); return; }
@@ -1381,7 +1381,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     res.json({ acknowledged, child: childView(child),
       note: 'Acknowledgement records operator awareness only; health improves only on a clean accepted poll.' });
   }));
-  app.get('/api/federation/conflicts', requireAdmin, asyncRoute(async (req, res) => {
+  app.get('/api/federation/conflicts', requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = await federationStore.load();
     const activeOnly = String(req.query.active || '') !== '0';
     const conflicts = state.children.flatMap((child) => {
@@ -1395,7 +1395,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     res.json({ generatedAt: nowIso(), activeOnly,
       active: conflicts.filter((c) => !c.acknowledgedAt).length, conflicts });
   }));
-  app.get('/api/federation/health', requireAdmin, asyncRoute(async (_req, res) => {
+  app.get('/api/federation/health', requireMasterAdmin, asyncRoute(async (_req, res) => {
     const state = await federationStore.load();
     const children = state.children.map((child) => ({
       id: child.id, name: child.name, childId: child.childId,
@@ -1413,7 +1413,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
         recoveryCleanPollsRequired: 2 },
       note: 'Health is earned from real polls only. A peer that answers with an HTTP error or a conflicting summary is degraded, not unreachable; unreachable requires repeated transport failures.' });
   }));
-  app.delete('/api/federation/children/:id', requireAdmin, asyncRoute(async (req, res) => {
+  app.delete('/api/federation/children/:id', requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = await federationStore.load();
     const before = state.children.length;
     state.children = state.children.filter((c) => c.id !== String(req.params.id));
@@ -1423,7 +1423,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     await federationStore.save();
     res.json({ success: true });
   }));
-  app.get('/api/federation/dashboard', requireAdmin, asyncRoute(async (req, res) => {
+  app.get('/api/federation/dashboard', requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = await federationStore.load();
     const cached = String(req.query.cached || '') === '1';
     const children: any[] = [];
@@ -1486,7 +1486,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
   }));
 
   // Audit-log export + forwarding config (admin-only via RBAC prefix too).
-  app.get('/api/audit-log/export', requireAdmin, asyncRoute(async (req, res) => {
+  app.get('/api/audit-log/export', requireMasterAdmin, asyncRoute(async (req, res) => {
     const format = String(req.query.format || 'jsonl').toLowerCase();
     const limit = Math.min(2000, Math.max(1, Number(req.query.limit) || 500));
     const entries = (ctx.getAuditLog() || []).slice(0, limit);
@@ -1506,10 +1506,10 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
       res.status(400).json({ error: 'format must be cef, syslog, or jsonl.' });
     }
   }));
-  app.get('/api/audit-log/forwarding', requireAdmin, asyncRoute(async (_req, res) => {
+  app.get('/api/audit-log/forwarding', requireMasterAdmin, asyncRoute(async (_req, res) => {
     res.json(await auditForwardStore.load());
   }));
-  app.put('/api/audit-log/forwarding', requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/audit-log/forwarding', requireMasterAdmin, asyncRoute(async (req, res) => {
     const cfg = await auditForwardStore.load();
     if (req.body?.host !== undefined) cfg.host = cleanStr(req.body.host, 255);
     if (req.body?.port !== undefined) {
@@ -1545,7 +1545,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     await auditForwardStore.save();
     res.json(cfg);
   }));
-  app.post('/api/audit-log/forwarding/test', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/audit-log/forwarding/test', requireMasterAdmin, asyncRoute(async (req, res) => {
     const cfg = await auditForwardStore.load();
     if (!cfg.host) {
       res.status(409).json({ error: 'No syslog collector host is configured; set one via PUT /api/audit-log/forwarding first.' }); return;
@@ -1573,7 +1573,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
   // HA / read-replica status: reports configuration truthfully; a live
   // replica probe only runs on explicit ?probe=1 against a configured
   // PostgreSQL replica URL (never guessed).
-  app.get('/api/platform/ha-status', requireAdmin, asyncRoute(async (req, res) => {
+  app.get('/api/platform/ha-status', requireMasterAdmin, asyncRoute(async (req, res) => {
     const cfg = getDbConfig();
     const replicaUrl = (process.env.DATABASE_REPLICA_URL || '').trim();
     const replicaConfigured = !!replicaUrl;

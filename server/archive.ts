@@ -4,7 +4,7 @@ import tls from 'tls';
 import express, { type Express, type Request } from 'express';
 import { requireFeature } from './suites';
 import {
-  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
+  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin, requireMasterAdmin,
   sha256Hex, timingSafeEqualStr, uid, type SuitesContext,
 } from './suitesStore';
 import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
@@ -916,7 +916,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     }));
 
   // IMAP configuration + sync (password never stored)
-  app.put('/api/archive/imap', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/archive/imap', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     const imap = await mutateState((s) => {
       s.imap = {
         host: cleanStr(req.body?.host, 300),
@@ -930,7 +930,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     res.json({ ...imap, passwordStored: false });
   }));
 
-  app.post('/api/archive/imap/sync', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/archive/imap/sync', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     const state = await loadState();
     if (!state.imap.host || !state.imap.user) {
       res.status(400).json({ error: 'IMAP host/user are not configured (PUT /api/archive/imap first).' });
@@ -1073,7 +1073,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
   app.get('/api/archive/retention-job', gate, asyncRoute(async (_req, res) => {
     res.json((await loadState()).retentionJob);
   }));
-  app.put('/api/archive/retention-job', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/archive/retention-job', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     const job = await mutateState((s) => {
       if (req.body?.enabled !== undefined) s.retentionJob!.enabled = req.body.enabled === true;
       if (req.body?.intervalHours !== undefined) {
@@ -1089,7 +1089,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     });
     res.json(job);
   }));
-  app.post('/api/archive/retention-job/run', gate, requireAdmin, asyncRoute(async (req: any, res) => {
+  app.post('/api/archive/retention-job/run', gate, requireMasterAdmin, asyncRoute(async (req: any, res) => {
     const dryRun = req.body?.dryRun === true;
     const result = await mutateState((s) => {
       const r = runRetention(s, actorOf(req), (m) => inScopeAdd(req, m), dryRun,
@@ -1112,7 +1112,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
       runs: state.integrityRuns!.slice(-20).reverse(),
     });
   }));
-  app.put('/api/archive/integrity-job', gate, requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/archive/integrity-job', gate, requireMasterAdmin, asyncRoute(async (req, res) => {
     const job = await mutateState((s) => {
       if (req.body?.enabled !== undefined) s.integrityJob!.enabled = req.body.enabled === true;
       if (req.body?.intervalHours !== undefined) {
@@ -1128,7 +1128,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     });
     res.json(job);
   }));
-  app.post('/api/archive/integrity/run', gate, requireAdmin, asyncRoute(async (req: any, res) => {
+  app.post('/api/archive/integrity/run', gate, requireMasterAdmin, asyncRoute(async (req: any, res) => {
     const run = await mutateState((s) => {
       const r = runIntegrity(s, actorOf(req), (m) => inScopeAdd(req, m),
         Number(req.body?.limit) || 1000, createInstanceAdd(req, req.body?.instanceId));
@@ -1169,7 +1169,7 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
     res.json({ success: true, deleted: m.id });
   }));
 
-  app.post('/api/archive/purge-expired', gate, requireAdmin, asyncRoute(async (req: any, res) => {
+  app.post('/api/archive/purge-expired', gate, requireMasterAdmin, asyncRoute(async (req: any, res) => {
     const result = await mutateState((s) => {
       const r = runRetention(s, actorOf(req), (m) => inScopeAdd(req, m), false,
         createInstanceAdd(req, undefined));
