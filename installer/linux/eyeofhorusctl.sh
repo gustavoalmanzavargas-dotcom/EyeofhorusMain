@@ -143,7 +143,7 @@ console_get() { # path -> body on stdout, exit 0 only on HTTP 200
       });
     } else {
       const opts = {};
-      try { opts.ca = require("fs").readFileSync(certFile); }
+      try { opts.ca = (() => { const fs = require("fs"); const fd = fs.openSync(certFile, "r"); try { const chunks = []; let total = 0; for (;;) { const want = Math.min(65536, 1048577 - total); if (want <= 0) break; const buf = Buffer.alloc(want); const n = fs.readSync(fd, buf, 0, want, null); if (n === 0) break; chunks.push(buf.subarray(0, n)); total += n; if (total > 1048576) break; } if (total > 1048576) throw new Error("file exceeds 1 MiB read cap"); return Buffer.concat(chunks, total); } finally { fs.closeSync(fd); } })(); } /* phase 42: 1 MiB capped cert read */
       catch { opts.rejectUnauthorized = false; } // loopback probe only
       const req = require("https").get(
         { host: "127.0.0.1", port: Number(port), path, ...opts, timeout: 5000 }, (res) => {

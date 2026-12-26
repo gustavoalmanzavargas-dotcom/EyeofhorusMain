@@ -51,6 +51,7 @@ function toAuthUser(row: any): AuthUser {
 }
 
 export async function findAuthUserByEmail(email: string): Promise<any | null> {
+  if (identifierTooLong(email)) return null;
   const row = await getDb()('auth_users')
     .where({ email: email.trim().toLowerCase() })
     .first();
@@ -97,6 +98,21 @@ export function passwordTooLong(password: string): boolean {
 function assertPasswordLength(password: string): void {
   if (passwordTooLong(password))
     throw new Error(`Password must be at most ${MAX_PASSWORD_LENGTH} characters long.`);
+}
+
+/** Phase 42: hard login-identifier length cap. The identifier was
+ *  uncapped, and a non-email identifier forced resolveLoginAccount to
+ *  load and scan EVERY auth_users row on each unauthenticated attempt
+ *  -- a multi-megabyte identifier (JSON body limit only) made that
+ *  scan + string compare arbitrarily expensive. 254 chars is the
+ *  maximum email length and covers usernames/display names (capped
+ *  at 160 on create). Oversize identifiers resolve to no account and
+ *  fail with the same generic message (dummy hash keeps timing
+ *  non-enumerating); no real account can have an identifier this long. */
+export const MAX_LOGIN_IDENTIFIER_LENGTH = 254;
+export function identifierTooLong(identifier: unknown): boolean {
+  return typeof identifier !== 'string' ||
+    identifier.trim().length > MAX_LOGIN_IDENTIFIER_LENGTH;
 }
 
 /** Minimum length for the first admin password: never below 12, and
@@ -210,6 +226,7 @@ export async function setAuthUserPassword(email: string, password: string): Prom
  * and the operator signs in with the full email instead.
  */
 export async function resolveLoginAccount(identifier: string): Promise<any | null> {
+  if (identifierTooLong(identifier)) return null;
   const id = String(identifier || '').trim().toLowerCase();
   if (!id) return null;
   if (id.includes('@')) return findAuthUserByEmail(id);
@@ -226,6 +243,10 @@ export async function resolveLoginAccount(identifier: string): Promise<any | nul
 /** Verify username-or-email + password. Returns the user, or null
  *  (never reveals which part failed). */
 export async function verifyCredentials(identifier: string, password: string): Promise<AuthUser | null> {
+  if (identifierTooLong(identifier)) {
+    await argon2.hash('eyeofhorus-oversize-identifier-dummy').catch(() => undefined);
+    return null;
+  }
   if (passwordTooLong(password)) {
     // Refuse before argon2 sees the oversize input; hash a fixed dummy
     // so timing matches a normal failed attempt (no enumeration).

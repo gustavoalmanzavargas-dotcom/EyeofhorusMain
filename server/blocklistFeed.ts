@@ -44,6 +44,22 @@ import { createInstanceId } from './security';
 import { hitPersistedBucket } from './ephemeralStore';
 import { BoundedBucketMap, BoundedCacheMap, maxKeysFromEnv } from './boundedBuckets';
 
+/** Phase 42: feed-token expiry ceiling. expiresInDays was already
+ *  clamped to 3650 days, but an explicit expiresAt was accepted
+ *  unclamped -- a token could be parked effectively forever
+ *  (e.g. year 9999), defeating the intended maximum lifetime.
+ *  Past dates stay allowed (an already-expired token, as before). */
+export const MAX_BLOCKLIST_TOKEN_DAYS = 3650;
+export function validateBlocklistExpiry(input: unknown, nowMs = Date.now()):
+  { expiresAt: string } | { error: string } {
+  const ms = Date.parse(String(input));
+  if (!Number.isFinite(ms)) return { error: 'expiresAt must be an ISO timestamp.' };
+  if (ms > nowMs + MAX_BLOCKLIST_TOKEN_DAYS * 864e5)
+    return { error: `expiresAt must be at most ${MAX_BLOCKLIST_TOKEN_DAYS} days out; ` +
+      'rotate the feed token instead of parking it forever.' };
+  return { expiresAt: new Date(ms).toISOString() };
+}
+
 export interface BlocklistFeedToken {
   id: string;
   name: string;
@@ -288,11 +304,11 @@ export function registerBlocklistFeedRoutes(app: any, ctx: BlocklistFeedCtx): vo
       return res.status(413).json({ error: 'This instance already has 100 active feed tokens; revoke one first.' });
     let expiresAt: string | null = null;
     if (req.body?.expiresAt) {
-      const ms = Date.parse(String(req.body.expiresAt));
-      if (!Number.isFinite(ms)) return res.status(400).json({ error: 'expiresAt must be an ISO timestamp.' });
-      expiresAt = new Date(ms).toISOString();
+      const v = validateBlocklistExpiry(req.body.expiresAt);
+      if ('error' in v) return res.status(400).json({ error: v.error });
+      expiresAt = v.expiresAt;
     } else if (Number(req.body?.expiresInDays) > 0) {
-      const days = Math.min(3650, Number(req.body.expiresInDays));
+      const days = Math.min(MAX_BLOCKLIST_TOKEN_DAYS, Number(req.body.expiresInDays));
       expiresAt = new Date(Date.now() + days * 864e5).toISOString();
     }
     const token: BlocklistFeedToken = {

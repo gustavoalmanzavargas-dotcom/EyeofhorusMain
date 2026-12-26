@@ -15,6 +15,27 @@ const crypto = require('crypto');
 
 const [port, scheme, pin, certFile, path] = process.argv.slice(2);
 
+// Phase 42: capped descriptor read for the CA cert file (1 MiB; real
+// certs are ~2 KiB) instead of buffering a substituted/huge file whole.
+function readFileCappedSync(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunks = []; let total = 0;
+    for (;;) {
+      const want = Math.min(64 * 1024, maxBytes + 1 - total);
+      if (want <= 0) break;
+      const buf = Buffer.alloc(want);
+      const n = fs.readSync(fd, buf, 0, want, null);
+      if (n === 0) break;
+      chunks.push(buf.subarray(0, n)); total += n;
+      if (total > maxBytes) break;
+    }
+    if (total > maxBytes)
+      throw new Error(`local file ${file} exceeds the ${maxBytes}-byte read cap`);
+    return Buffer.concat(chunks, total);
+  } finally { fs.closeSync(fd); }
+}
+
 function finish(status, text) {
   if (status === 200) { process.stdout.write(text); process.exit(0); }
   process.exit(1);
@@ -74,7 +95,7 @@ if (scheme !== 'https') {
   });
 } else {
   const opts = {};
-  try { opts.ca = fs.readFileSync(certFile); }
+  try { opts.ca = readFileCappedSync(certFile, 1024 * 1024); }
   catch { opts.rejectUnauthorized = false; } // loopback probe only
   plainGet(https, opts);
 }

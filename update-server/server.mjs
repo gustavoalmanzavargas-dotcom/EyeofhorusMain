@@ -42,6 +42,32 @@ const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const CHANNEL_RE = /^[a-z0-9][a-z0-9-]{0,49}$/i;
 const FAILURE_STATES = new Set(['refused', 'failed', 'error', 'rollback-unavailable']);
 const MAX_BODY = 48 * 1024 * 1024; // base64 artifact upload cap
+// Phase 42: local-file read caps. Signing keys / state / artifacts were
+// read with fs.readFileSync and no bound, so a substituted or simply
+// huge file could OOM the update server at boot or on an agent fetch.
+export const MAX_SIGNING_KEY_BYTES = 1024 * 1024;
+export const MAX_STATE_BYTES = 16 * 1024 * 1024;
+export const MAX_ARTIFACT_BYTES = 32 * 1024 * 1024; // publish cap below
+/** Descriptor read of at most maxBytes+1; refuses honestly past the cap
+ *  (stat size alone lies for /proc and growing files). */
+export function readFileCappedSync(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunks = []; let total = 0;
+    for (;;) {
+      const want = Math.min(64 * 1024, maxBytes + 1 - total);
+      if (want <= 0) break;
+      const buf = Buffer.alloc(want);
+      const n = fs.readSync(fd, buf, 0, want, null);
+      if (n === 0) break;
+      chunks.push(buf.subarray(0, n)); total += n;
+      if (total > maxBytes) break;
+    }
+    if (total > maxBytes)
+      throw new Error(`local file ${file} exceeds the ${maxBytes}-byte read cap; refusing to load it`);
+    return Buffer.concat(chunks, total);
+  } finally { fs.closeSync(fd); }
+}
 
 export function canonicalManifest(m) {
   const o = { version: m.version, channel: m.channel, url: m.url,
@@ -89,7 +115,7 @@ export function createUpdateServer(opts = {}) {
   const keyFile = opts.signingKeyFile ?? process.env.UPDATE_SIGNING_KEY_FILE ??
     path.join(dataDir, 'signing-private-key.pem');
   if (!privateKeyPem && fs.existsSync(keyFile)) {
-    privateKeyPem = fs.readFileSync(keyFile, 'utf8');
+    privateKeyPem = readFileCappedSync(keyFile, MAX_SIGNING_KEY_BYTES).toString('utf8');
   }
   let publicKeyPem = opts.publicKeyPem ?? process.env.UPDATE_SIGNING_PUBLIC_KEY_PEM ?? '';
   if (privateKeyPem) {
@@ -127,8 +153,33 @@ export function createUpdateServer(opts = {}) {
   // --- state (JSON file, atomic replace; small by design) -----------------
   const stateFile = path.join(dataDir, 'state.json');
   let state = { releases: [], channels: {}, reports: [], agents: {}, audit: [] };
-  try { state = { ...state, ...JSON.parse(fs.readFileSync(stateFile, 'utf8')) }; }
-  catch { /* first boot */ }
+  if (fs.existsSync(stateFile)) {
+    // Phase 42: a corrupt/oversize state file must NOT silently reset
+    // to empty (that dropped every release/channel/agent record and
+    // the next persist() overwrote the evidence). Refuse to start and
+    // preserve the file for operator recovery. Only a missing file is
+    // a first boot.
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileCappedSync(stateFile, MAX_STATE_BYTES).toString('utf8'));
+    } catch (e) {
+      throw new Error(`update-server state file ${stateFile} is unreadable/corrupt ` +
+        `(${e.message}); refusing to start with empty state. Restore it from backup ` +
+        'or move it aside to start fresh -- it has NOT been modified.');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        (parsed.releases !== undefined && !Array.isArray(parsed.releases)) ||
+        (parsed.channels !== undefined &&
+          (typeof parsed.channels !== 'object' || parsed.channels === null || Array.isArray(parsed.channels))) ||
+        (parsed.reports !== undefined && !Array.isArray(parsed.reports)) ||
+        (parsed.agents !== undefined &&
+          (typeof parsed.agents !== 'object' || parsed.agents === null || Array.isArray(parsed.agents))) ||
+        (parsed.audit !== undefined && !Array.isArray(parsed.audit)))
+      throw new Error(`update-server state file ${stateFile} has an invalid shape; ` +
+        'refusing to start with empty state. Restore it from backup or move it ' +
+        'aside to start fresh -- it has NOT been modified.');
+    state = { ...state, ...parsed };
+  }
   const persist = () => {
     const tmp = `${stateFile}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
@@ -278,7 +329,9 @@ export function createUpdateServer(opts = {}) {
       if (!rel) return send(res, 404, { error: 'no such artifact' });
       const file = path.join(dataDir, 'artifacts', `${rel.id}.mjs`);
       if (!fs.existsSync(file)) return send(res, 404, { error: 'artifact file missing' });
-      const bytes = fs.readFileSync(file);
+      let bytes;
+      try { bytes = readFileCappedSync(file, MAX_ARTIFACT_BYTES); }
+      catch { return send(res, 500, { error: 'artifact integrity check failed on server; refusing to serve' }); }
       if (sha256hex(bytes) !== rel.sha256)
         return send(res, 500, { error: 'artifact integrity check failed on server; refusing to serve' });
       return send(res, 200, bytes, 'text/javascript; charset=utf-8');
@@ -336,7 +389,7 @@ export function createUpdateServer(opts = {}) {
         if (!CHANNEL_RE.test(channel)) return send(res, 400, { error: 'invalid channel' });
         if (!b.artifactBase64) return send(res, 400, { error: 'artifactBase64 required' });
         const bytes = Buffer.from(String(b.artifactBase64), 'base64');
-        if (!bytes.length || bytes.length > 32 * 1024 * 1024)
+        if (!bytes.length || bytes.length > MAX_ARTIFACT_BYTES)
           return send(res, 400, { error: 'artifact empty or >32MB' });
         const sha256 = sha256hex(bytes);
         const releasedAt = clean(b.releasedAt, 40) || nowIso();
