@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { getStateValue, setStateValue } from './db/stateStore';
 import { authSecretForDerivedKeys } from './auth';
+import { BoundedSerialQueue } from './boundedQueue';
 
 // ---------------------------------------------------------------------------
 // Phase 20: restart/replica-persisted ephemeral security state.
@@ -33,7 +34,29 @@ import { authSecretForDerivedKeys } from './auth';
 
 interface StoredEntry { k: string; c: string; exp: number; createdAt: number }
 
-const queues = new Map<string, Promise<unknown>>();
+// Phase 44: the per-store mutation chain was unbounded. Every mutation
+// does a full-list load + save serialized behind all earlier ones, so
+// a flood minting mutations (failed logins / feed-auth failures hit
+// persisted buckets; SSO starts mint flows) faster than the chain
+// drains queued closures -- each retaining its encrypted value --
+// without bound. At most EPHEMERAL_MAX_PENDING mutations per store
+// are running + queued; excess mutations reject with QueueFullError
+// and every caller already handles that honestly: putIfAbsent/take
+// fail closed, persisted-bucket callers keep counting on their
+// in-memory mirror, put (SSO flow start) surfaces the error instead
+// of pretending the flow was stored. Idle store queues are dropped
+// from the map so it cannot retain last results either.
+export const EPHEMERAL_MAX_PENDING = 256;
+const queues = new Map<string, BoundedSerialQueue>();
+let totalRejected = 0;
+
+export function ephemeralQueueStats(): {
+  stores: number; pending: number; rejected: number;
+} {
+  let pending = 0;
+  for (const q of queues.values()) pending += q.pending;
+  return { stores: queues.size, pending, rejected: totalRejected };
+}
 
 function hashKey(rawKey: string): string {
   return crypto.createHash('sha256').update(String(rawKey)).digest('hex');
@@ -90,9 +113,18 @@ function mutate<T>(
     await setStateValue(storeKey, list.slice(-cap));
     return result;
   };
-  const prev = queues.get(storeKey) || Promise.resolve();
-  const p = prev.catch(() => undefined).then(run);
-  queues.set(storeKey, p);
+  let queue = queues.get(storeKey);
+  if (!queue) {
+    queue = new BoundedSerialQueue(EPHEMERAL_MAX_PENDING, 'ephemeral-store');
+    queues.set(storeKey, queue);
+  }
+  const p = queue.run(run);
+  p.catch((e) => { if (e?.code === 'QUEUE_FULL') totalRejected += 1; });
+  const cleanup = () => {
+    if (queue.pending === 0 && queues.get(storeKey) === queue)
+      queues.delete(storeKey);
+  };
+  p.then(cleanup, cleanup);
   return p;
 }
 
