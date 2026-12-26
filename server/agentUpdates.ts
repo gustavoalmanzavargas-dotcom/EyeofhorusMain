@@ -17,7 +17,7 @@
 // Local proof server: scripts/update-test-server.mjs (dev only).
 import crypto from 'crypto';
 import type { Express, Request, Response } from 'express';
-import { KvStore, actorOf, asyncRoute, cleanStr, isAdmin, nowIso, requireAdmin } from './suitesStore';
+import { KvStore, actorOf, asyncRoute, cleanStr, isAdmin, isMasterAdmin, nowIso, requireAdmin } from './suitesStore';
 import { assertOutboundUrl, safeFetch, readBodyCapped } from './security';
 
 export interface UpdateConfig {
@@ -131,7 +131,7 @@ export interface AgentUpdatesContext {
 
 function scopedAgents(req: Request, ctx: AgentUpdatesContext): any[] {
   const agents = ctx.getAgents() || [];
-  if (isAdmin(req)) return agents;
+  if (isMasterAdmin(req)) return agents;
   const allowed: string[] = (req as any).auth?.instanceIds?.length
     ? (req as any).auth.instanceIds : ['default'];
   return agents.filter((a) => allowed.includes(a.instanceId || 'default'));

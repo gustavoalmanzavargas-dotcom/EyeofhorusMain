@@ -144,7 +144,7 @@ function reqInstance(req: any): string {
   const allowed: string[] = req?.allowedInstances?.length ? req.allowedInstances
     : (req?.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']);
   const want = typeof req?.body?.instanceId === 'string' ? req.body.instanceId : '';
-  return want && (req?.auth?.role === 'admin' || allowed.includes(want)) ? want : allowed[0];
+  return want && (req?.auth?.masterAdmin === true || allowed.includes(want)) ? want : allowed[0];
 }
 function findAgentScoped(req: any, id: string): any | undefined {
   const agent = ctx().getAgents().find((a) => a.id === id || a.name === id);

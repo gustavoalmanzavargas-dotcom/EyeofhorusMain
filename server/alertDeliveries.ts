@@ -59,6 +59,15 @@ interface AlertDeliveriesState {
 // Retention is per kind-group so Oracle briefings can never evict the
 // alert dead-letter queue (and vice versa).
 const MAX_RECORDS_PER_GROUP = 200;
+// Phase 45: retained attempts per record. Redrive appended every new
+// attempt forever, so one dead letter re-driven in a loop grew its
+// persisted record (and every list response carrying it) without
+// bound. Keep the most recent attempts; redriveCount still counts all.
+export const MAX_ATTEMPTS_PER_RECORD = 50;
+const capAttempts = (attempts: DeliveryAttempt[]): DeliveryAttempt[] =>
+  attempts.slice(-MAX_ATTEMPTS_PER_RECORD).map((a) => ({
+    ...a, ...(a.error ? { error: String(a.error).slice(0, 2000) } : {}),
+  }));
 const recordGroup = (kind: string) => kind === 'oracle-summary' ? 'oracle' : 'alert';
 
 const store = new KvStore<AlertDeliveriesState>('alerting.deliveries.v1', () => ({
@@ -100,7 +109,9 @@ export function summarySnapshot(summary: any): Record<string, any> {
     lang: r.lang || 'en',
     instanceId: r.instanceId || 'default',
     empty: !!r.empty,
-    facts: r.facts && typeof r.facts === 'object' ? r.facts : {},
+    facts: r.facts && typeof r.facts === 'object' &&
+      JSON.stringify(r.facts).length <= 20000 ? r.facts
+      : { truncated: true }, 
     citations: Array.isArray(r.citations) ? r.citations.slice(0, 200) : [],
   };
 }
@@ -121,7 +132,7 @@ export async function recordDelivery(input: {
   if (!input.configured) return null;
   const now = nowIso();
   const attempts = input.attempts?.length
-    ? input.attempts
+    ? capAttempts(input.attempts)
     : [{
         attempt: 1, at: now, ok: input.ok,
         ...(input.status !== undefined ? { status: input.status } : {}),
@@ -141,7 +152,7 @@ export async function recordDelivery(input: {
     configured: true,
     attempts,
     redriveCount: 0,
-    lastError: input.ok ? '' : input.error || 'Delivery failed',
+    lastError: input.ok ? '' : String(input.error || 'Delivery failed').slice(0, 2000),
     lastStatus: input.status ?? null,
     alert: input.kind === 'oracle-summary' ? {} : alertSnapshot(input.alert),
     summary: input.kind === 'oracle-summary' ? summarySnapshot(input.summary) : null,
@@ -205,18 +216,18 @@ export async function applyRedriveResult(id: string, result: {
     if (!result.configured) {
       // Destination was removed/disabled since the failure: stay a dead
       // letter and say so; no attempt was actually sent.
-      record.lastError = result.error ||
-        `${record.channel} is no longer configured; redrive sent nothing.`;
+      record.lastError = String(result.error ||
+        `${record.channel} is no longer configured; redrive sent nothing.`).slice(0, 2000);
       updated = record;
       return;
     }
-    const base = record.attempts.length;
+    const base = record.attempts[record.attempts.length - 1]?.attempt || 0;
     const extra = (result.attempts?.length ? result.attempts : [{
       attempt: 1, at: now, ok: result.ok,
       ...(result.status !== undefined ? { status: result.status } : {}),
       ...(result.error ? { error: result.error } : {}),
     }]).map((a, i) => ({ ...a, attempt: base + i + 1 }));
-    record.attempts.push(...extra);
+    record.attempts = capAttempts([...record.attempts, ...extra]);
     record.lastStatus = result.status ?? null;
     if (result.ok) {
       record.status = 'delivered';
@@ -224,7 +235,7 @@ export async function applyRedriveResult(id: string, result: {
       record.lastError = '';
     } else {
       record.status = 'dead_letter';
-      record.lastError = result.error || 'Delivery failed';
+      record.lastError = String(result.error || 'Delivery failed').slice(0, 2000);
     }
     updated = record;
   });

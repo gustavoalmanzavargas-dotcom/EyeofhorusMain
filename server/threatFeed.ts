@@ -724,18 +724,32 @@ export function listHashIocs(): Ioc[] {
 // intel matching the ingest bottleneck at 10k+ IOCs.
 let pendingMatches: Array<{ event: any; hits: Ioc[] }> = [];
 let matchFlushTimer: any = null;
+// Phase 45: the coalescing buffer was unbounded inside its 2s window,
+// so a matched-event flood grew memory (event + hits retained per
+// entry) until the timer fired. Cap entries (and hits per entry, the
+// match log itself retains 1000) and flush early at the cap instead
+// of dropping: the bounded store queue behind mutate() is the next
+// backpressure point and its rejection is logged, never silent growth.
+export const PENDING_MATCH_CAP = 1000;
+export const PENDING_MATCH_HITS_CAP = 100;
+export function pendingMatchStats() {
+  return { pending: pendingMatches.length, cap: PENDING_MATCH_CAP };
+}
+function flushPendingMatches() {
+  if (matchFlushTimer) { clearTimeout(matchFlushTimer); matchFlushTimer = null; }
+  if (!pendingMatches.length) return;
+  const batch = pendingMatches;
+  pendingMatches = [];
+  store.mutate((s) => {
+    for (const { event: ev, hits: hs } of batch) recordMatchesInto(s, ev, hs);
+  }).catch((e) => console.warn('[ThreatFeed] match record failed:', e?.message || e));
+}
 export function recordIocMatches(event: any, hits: Ioc[]) {
   if (!hits.length) return;
-  pendingMatches.push({ event, hits });
+  pendingMatches.push({ event, hits: hits.slice(0, PENDING_MATCH_HITS_CAP) });
+  if (pendingMatches.length >= PENDING_MATCH_CAP) { flushPendingMatches(); return; }
   if (matchFlushTimer) return;
-  matchFlushTimer = setTimeout(() => {
-    matchFlushTimer = null;
-    const batch = pendingMatches;
-    pendingMatches = [];
-    store.mutate((s) => {
-      for (const { event: ev, hits: hs } of batch) recordMatchesInto(s, ev, hs);
-    }).catch((e) => console.warn('[ThreatFeed] match record failed:', e?.message || e));
-  }, 2000);
+  matchFlushTimer = setTimeout(flushPendingMatches, 2000);
   matchFlushTimer.unref?.();
 }
 function recordMatchesInto(s: FeedState, event: any, hits: Ioc[]) {

@@ -744,11 +744,17 @@ async function drillBackupRecord(record: BackupRecord, trigger: string,
 // backups are disabled, as long as drills are enabled and a backup
 // exists -- an old backup still needs proving).
 let schedulerStarted = false;
+let schedulerTickRunning = false;
 function startScheduler(): void {
   if (schedulerStarted) return;
   schedulerStarted = true;
   const tickMs = Math.max(250, Number(process.env.BACKUP_SCHEDULER_TICK_MS) || 60_000);
   const timer = setInterval(async () => {
+    // Phase 45: single-flight. A backup/drill outliving the tick
+    // interval let the next tick see the same due state and start a
+    // second concurrent backup/prune/drill over the same records.
+    if (schedulerTickRunning) return;
+    schedulerTickRunning = true;
     try {
       const state = ensureState(await store.load());
       if (state.config.enabled) {
@@ -767,7 +773,7 @@ function startScheduler(): void {
       }
     } catch (e) {
       console.error('[Eyeofhorus] Scheduled backup/drill failed:', e);
-    }
+    } finally { schedulerTickRunning = false; }
   }, tickMs);
   timer.unref?.();
 }

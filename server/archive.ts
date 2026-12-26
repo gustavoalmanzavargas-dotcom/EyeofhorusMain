@@ -608,12 +608,17 @@ async function imapFetchAll(cfg: ArchiveState['imap'], password: string, limit: 
 // --- Routes -----------------------------------------------------------------
 
 let archiveJobsStarted = false;
+let archiveTickRunning = false;
 
 export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
   const gate = requireFeature('emailArchiving');
   if (!archiveJobsStarted) {
     archiveJobsStarted = true;
     const timer = setInterval(() => {
+      // Phase 45: single-flight -- a slow retention/integrity mutate
+      // must not stack overlapping ticks behind it in the store queue.
+      if (archiveTickRunning) return;
+      archiveTickRunning = true;
       mutateState((s) => {
         const now = Date.now();
         for (const [job, run] of [
@@ -628,7 +633,8 @@ export function registerArchiveRoutes(app: Express, _ctx: SuitesContext): void {
               now + Math.max(job.intervalHours, 1) * 3600_000).toISOString();
           }
         }
-      }).catch(() => undefined);
+      }).catch(() => undefined)
+        .finally(() => { archiveTickRunning = false; });
     }, 60_000);
     timer.unref?.();
   }

@@ -22,6 +22,7 @@
 // closed: they match nothing and are reported in status.
 import dgram from 'dgram';
 import net from 'net';
+import { BoundedBucketMap } from '../boundedBuckets';
 
 export interface SyslogStatus {
   /** Port actually bound (the fallback port when `fallback` is true). */
@@ -116,16 +117,29 @@ function sourceAllowed(ip: string): boolean {
 }
 // Abuse caps: syslog is unauthenticated by design (trusted network only),
 // so bound per-source and global ingest rates and line size.
-const perIp = new Map<string, { windowStart: number; count: number }>();
+// Phase 45: the per-IP map was a plain Map whose only size check sat in
+// the existing-IP branch (after the early return for new IPs), so a
+// distinct-IP flood grew it without bound; and when the check did fire
+// it clear()ed every bucket, resetting all per-IP quotas at once. Now
+// a BoundedBucketMap: at most SYSLOG_PER_IP_MAX_KEYS sources, expired
+// buckets only are evicted, a new source while full of live buckets
+// fails closed, and no live quota is ever reset by eviction.
+export const SYSLOG_PER_IP_MAX_KEYS = 10000;
+const perIp = new BoundedBucketMap(SYSLOG_PER_IP_MAX_KEYS);
 let globalWindow = { start: 0, count: 0 };
+export function syslogPerIpStats() { return perIp.metrics(); }
 function allowLine(ip: string): boolean {
   const now = Date.now();
   if (now - globalWindow.start > 60000) globalWindow = { start: now, count: 0 };
   if (++globalWindow.count > 20000) { status.dropped = (status.dropped || 0) + 1; return false; }
   const rec = perIp.get(ip);
-  if (!rec || now - rec.windowStart > 60000) { perIp.set(ip, { windowStart: now, count: 1 }); return true; }
+  if (!rec || rec.resetAt <= now) {
+    if (!perIp.trySet(ip, { count: 1, resetAt: now + 60000 }, now)) {
+      status.dropped = (status.dropped || 0) + 1; return false;
+    }
+    return true;
+  }
   if (++rec.count > 5000) { status.dropped = (status.dropped || 0) + 1; return false; }
-  if (perIp.size > 10000) perIp.clear();
   return true;
 }
 

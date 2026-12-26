@@ -73,11 +73,12 @@ const store = new KvStore<ClientSocState>('client_soc_v1', () => ({
 const recInstance = (r: any): string => String(r?.instanceId || 'default');
 const roleOf = (req: any): string => String(req.auth?.role || 'viewer');
 const isAdmin = (req: any) => roleOf(req) === 'admin';
+const isMasterAdmin = (req: any) => req.auth?.masterAdmin === true;
 const isOperator = (req: any) => isAdmin(req) || roleOf(req) === 'operator';
 
 /** Instance ids the caller may see; null = every instance (admin 'all'). */
 function scopeIds(req: any): string[] | null {
-  if (isAdmin(req)) return req.instanceId === 'all' ? null : [req.instanceId || 'default'];
+  if (isMasterAdmin(req)) return req.instanceId === 'all' ? null : [req.instanceId || 'default'];
   const allowed: string[] = req.auth?.instanceIds?.length ? req.auth.instanceIds : ['default'];
   return req.instanceId && req.instanceId !== 'all' ? [req.instanceId] : allowed;
 }
@@ -96,7 +97,7 @@ function targetInstance(ctx: ClientSocContext, req: any, requested: unknown): st
   const wanted = cleanStr(requested, 100) ||
     (req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default');
   if (!ctx.getInstances().some((i) => i.id === wanted)) return null;
-  if (!isAdmin(req)) {
+  if (!isMasterAdmin(req)) {
     const allowed: string[] = req.auth?.instanceIds?.length ? req.auth.instanceIds : ['default'];
     if (!allowed.includes(wanted)) return null;
   }
@@ -347,8 +348,14 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
     const target = accounts.find((a) => a.id === req.params.id);
     if (!target) { res.status(404).json({ error: 'User not found.' }); return; }
     const targetInstances: string[] = target.instanceIds?.length ? target.instanceIds : ['default'];
-    if (!isAdmin(req)) {
-      if (target.role === 'admin') {
+    if (!isMasterAdmin(req)) {
+      const targetIsMaster = target.role === 'admin' &&
+        (!target.instanceIds?.length || target.instanceIds.includes('default'));
+      if (targetIsMaster) {
+        res.status(403).json({ error: 'Forbidden: master-side accounts are protected; client admins cannot modify them.' });
+        return;
+      }
+      if (!isAdmin(req) && target.role === 'admin') {
         res.status(403).json({ error: 'Forbidden: client admins cannot modify administrator accounts.' });
         return;
       }

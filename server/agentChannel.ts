@@ -1687,7 +1687,12 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     const token = ctx.generateSecret('eoh_unlock_', 18);
     const ttlMinutes = Math.min(Math.max(Number(req.body?.ttlMinutes || 60), 5), 240);
-    unlockTokens = unlockTokens.filter((t) => !(t.agentId === agent.id && !t.used));
+    // Phase 45: prune used/expired tokens on issue (serialize/restore
+    // already capped them, the live list never shrank) and hard-cap.
+    unlockTokens = unlockTokens
+      .filter((t) => !t.used && Date.parse(t.expiresAt) > Date.now() &&
+        t.agentId !== agent.id)
+      .slice(-(UNLOCK_TOKEN_CAP - 1));
     unlockTokens.push({
       agentId: agent.id,
       tokenHash: crypto.createHash('sha256').update(token).digest('hex'),

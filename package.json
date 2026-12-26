@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.44.0",
+  "version": "0.45.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -86,7 +86,8 @@
     "test:phase41": "node scripts/phase41-agent-db-caps-e2e.mjs",
     "test:phase42": "node scripts/phase42-update-sign-caps-e2e.mjs",
     "test:phase43": "node scripts/phase43-scheduler-waiter-caps-e2e.mjs",
-    "test:phase44": "node scripts/phase44-queue-scan-caps-e2e.mjs"
+    "test:phase44": "node scripts/phase44-queue-scan-caps-e2e.mjs",
+    "test:phase45": "node scripts/phase45-caps-mobile-paid-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

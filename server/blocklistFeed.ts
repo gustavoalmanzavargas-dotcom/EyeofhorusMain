@@ -230,7 +230,9 @@ export function registerBlocklistFeedRoutes(app: any, ctx: BlocklistFeedCtx): vo
   // Tokens visible/manageable from this request: the selected instance,
   // or every instance for an admin who selected 'all'.
   const inManageScope = (req: any, t: BlocklistFeedToken) =>
-    req.instanceId === 'all' ? req.auth?.role === 'admin'
+    req.instanceId === 'all'
+      ? req.auth?.masterAdmin === true ||
+        (req.allowedInstances || []).includes(t.instanceId)
       : t.instanceId === createInstanceId(req);
 
   // --- Signing key (public half; operator-readable, viewer-denied in RBAC)

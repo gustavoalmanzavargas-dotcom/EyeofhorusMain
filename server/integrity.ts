@@ -9,8 +9,8 @@
 // without redoing all three consistently is detected at runtime.
 //
 // Licensing tie-in: a tampered bundle is treated as UNLICENSED by the
-// enrollment gate (server/masterLicensing.ts) -- the 15-device hard cap
-// applies no matter what license is presented, existing devices keep
+// enrollment gate (server/masterLicensing.ts) -- no free endpoint tier applies in Horus (phase 45),
+// existing devices keep
 // working, and the state is reported honestly in the usage API/UI.
 //
 // Honest limits: this is tamper-EVIDENCE and deterrence, not proof. The
@@ -108,12 +108,12 @@ export function verifyBundleIntegrity(force = false): IntegrityStatus {
     cached = problems.length
       ? { status: 'tampered', watermark: manifest.watermark || null,
           version: manifest.version || null, checkedAt,
-          detail: `Bundle integrity check FAILED: ${problems.join('; ')}. Treated as unlicensed (15-device cap) until a genuine bundle is installed.` }
+          detail: `Bundle integrity check FAILED: ${problems.join('; ')}. Treated as unlicensed (no paid per-endpoint license; new enrollment refused, existing devices keep working) until a genuine bundle is installed.` }
       : { status: 'verified', watermark: manifest.watermark, version: manifest.version || null,
           checkedAt, detail: 'Bundle files match the per-release integrity manifest and watermark.' };
   } catch (e: any) {
     cached = { status: 'tampered', watermark: null, version: null, checkedAt,
-      detail: `Bundle integrity check FAILED: ${e.message}. Treated as unlicensed (15-device cap) until a genuine bundle is installed.` };
+      detail: `Bundle integrity check FAILED: ${e.message}. Treated as unlicensed (no paid per-endpoint license; new enrollment refused, existing devices keep working) until a genuine bundle is installed.` };
   }
   return cached;
 }

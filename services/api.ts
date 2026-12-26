@@ -5,6 +5,7 @@ import {
 import { getAuthToken, NETWORK_ERROR_MESSAGE } from './auth';
 import { notify } from './toast';
 import { t, getLanguage } from './i18n';
+import { apiUrl } from './serverUrl';
 
 const API_BASE = '/api';
 
@@ -41,7 +42,10 @@ function serverMessage(bodyText: string): string | null {
 // not-implemented explanations), or a plain completed/saved/deleted
 // note. Pass header 'x-eoh-silent: 1' only when the caller reports
 // the outcome itself (e.g. branding, notification-clear fallback).
-export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+export async function authFetch(rawInput: string, init: RequestInit = {}): Promise<Response> {
+  // Phase 45: native shells prefix /api paths with the operator's
+  // console origin; web/PWA input is returned unchanged.
+  const input = apiUrl(rawInput);
   const headers = new Headers(init.headers);
   const silent = headers.get('x-eoh-silent') === '1';
   headers.delete('x-eoh-silent');
