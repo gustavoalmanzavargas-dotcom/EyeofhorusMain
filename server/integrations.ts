@@ -4,6 +4,7 @@ import {
   timingSafeEqualStr, uid,
 } from './suitesStore';
 import { safeFetch, readBodyCapped } from './security';
+import { createSchedulerGuard } from './schedulerGuard';
 import { applyBackupS3Preset, testBackupS3Connection } from './backup';
 
 // ---------------------------------------------------------------------------
@@ -624,7 +625,17 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
 }
 
 /** Process the ticket outbox: due queued tickets + status pull for open ones. */
-async function processTicketQueue(force: boolean) {
+const ticketQueueGuard = createSchedulerGuard();
+async function processTicketQueue(
+  force: boolean, opts?: { skipIfBusy?: boolean },
+): Promise<any> {
+  // Phase 43: the 30s timer and the manual sync endpoint share this queue;
+  // overlapping runs pushed the same pending events twice and the later
+  // store.mutate clobbered the earlier run's ticket updates wholesale.
+  return ticketQueueGuard.run(() => processTicketQueueOnce(force),
+    { skipIfBusy: !!opts?.skipIfBusy });
+}
+async function processTicketQueueOnce(force: boolean) {
   const state = await loadState();
   const r = resolve(state, 'horusSupport');
   const summary = { configured: r.configured, attempted: 0, synced: 0, queued: 0,
@@ -669,7 +680,7 @@ function startTicketQueueTimer(): void {
   const intervalMs = Math.max(
     5000, Number(process.env.INTEGRATIONS_SYNC_INTERVAL_MS) || 30_000);
   const timer = setInterval(() => {
-    processTicketQueue(false).catch((e) =>
+    processTicketQueue(false, { skipIfBusy: true }).catch((e) =>
       console.error('[Eyeofhorus] Horus Support ticket sync failed:', e));
   }, intervalMs);
   timer.unref?.();

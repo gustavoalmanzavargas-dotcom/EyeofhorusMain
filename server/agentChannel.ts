@@ -105,21 +105,55 @@ export const LIVE_QUERY_PACKS = [
 
 let commands: any[] = [];
 let unlockTokens: any[] = [];
-const waiters = new Map<string, Array<(cmd: any) => void>>();
+interface CommandWaiter { resolve: (cmd: any) => void; timer: any }
+const waiters = new Map<string, CommandWaiter[]>();
 
 // Retained command history cap. Fleet-wide pushes (e.g. an IP blacklist
 // entry queued to every agent in an instance) need headroom well above
 // a single-agent action history; oldest records drop first.
 export const COMMAND_HISTORY_CAP = 2000;
+// Phase 43: waiter + restored-state caps. A waiter whose command never
+// completed (cancelled, dropped from history, agent never returned) used
+// to stay registered forever after its timeout fired, so the map grew
+// without bound over the process lifetime.
+export const MAX_WAITERS_PER_COMMAND = 32;
+export const MAX_WAITER_COMMANDS = 4096;
+export const UNLOCK_TOKEN_CAP = 10000;
 
 export function serializeAgentChannel() {
-  return { commands: commands.slice(0, COMMAND_HISTORY_CAP), unlockTokens: unlockTokens.filter((t) => !t.used && Date.parse(t.expiresAt) > Date.now()) };
+  return { commands: commands.slice(0, COMMAND_HISTORY_CAP),
+    unlockTokens: unlockTokens
+      .filter((t) => t && !t.used && Date.parse(t.expiresAt) > Date.now())
+      .slice(0, UNLOCK_TOKEN_CAP) };
 }
 export function restoreAgentChannel(data: any) {
-  if (Array.isArray(data?.commands)) commands = data.commands;
-  if (Array.isArray(data?.unlockTokens)) unlockTokens = data.unlockTokens;
+  // Phase 43: restored state is capped/validated like live state. The DB
+  // row (or a restored backup) is not trusted to be within the caps the
+  // live paths enforce; an oversize/corrupt array must not be adopted
+  // whole into memory or crash later lookups on non-object entries.
+  if (Array.isArray(data?.commands))
+    commands = data.commands
+      .filter((c: any) => c && typeof c === 'object' && typeof c.id === 'string')
+      .slice(0, COMMAND_HISTORY_CAP);
+  if (Array.isArray(data?.unlockTokens))
+    unlockTokens = data.unlockTokens
+      .filter((tok: any) => tok && typeof tok === 'object' &&
+        typeof tok.agentId === 'string' && !tok.used &&
+        Date.parse(tok.expiresAt) > Date.now())
+      .slice(0, UNLOCK_TOKEN_CAP);
 }
-export function resetAgentChannel() { commands = []; unlockTokens = []; }
+export function resetAgentChannel() {
+  commands = []; unlockTokens = [];
+  for (const list of waiters.values())
+    for (const w of list) { clearTimeout(w.timer); w.resolve(undefined); }
+  waiters.clear();
+}
+/** Test/ops visibility into the waiter registry size. */
+export function commandWaiterStats() {
+  let total = 0;
+  for (const list of waiters.values()) total += list.length;
+  return { commands: waiters.size, waiters: total };
+}
 
 function nowIso() { return new Date().toISOString(); }
 function alertStamp() {
@@ -438,22 +472,46 @@ export function cancelQueuedCommands(agentId: string, type: string, ip?: string)
     c.completedAt = nowIso();
     c.error = 'Superseded by a newer fleet IP-list change before delivery.';
     cancelled++;
+    // Phase 43: a cancelled command will never complete, so release its
+    // waiters now instead of leaving them to time out (and leak).
+    resolveWaiters(c);
   }
   return cancelled;
 }
 export function waitForCommand(id: string, timeoutMs: number): Promise<any> {
   const existing = commands.find((c) => c.id === id);
-  if (!existing || ['completed', 'failed'].includes(existing.status)) return Promise.resolve(existing);
+  if (!existing || ['completed', 'failed', 'cancelled'].includes(existing.status))
+    return Promise.resolve(existing);
+  const list = waiters.get(id) || [];
+  // Phase 43: bounded waiters. Past the caps the caller gets the current
+  // (honest, still-queued) command immediately and can poll; registering
+  // unbounded closures/timers per command is never the right answer.
+  if (list.length >= MAX_WAITERS_PER_COMMAND ||
+      (!waiters.has(id) && waiters.size >= MAX_WAITER_COMMANDS))
+    return Promise.resolve(existing);
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(commands.find((c) => c.id === id)), timeoutMs);
-    const list = waiters.get(id) || [];
-    list.push((cmd) => { clearTimeout(timer); resolve(cmd); });
+    const waiter: CommandWaiter = {
+      resolve,
+      timer: setTimeout(() => {
+        // Phase 43: deregister on timeout. Previously the waiter stayed
+        // in the map forever when the command never completed.
+        const cur = waiters.get(id);
+        if (cur) {
+          const i = cur.indexOf(waiter);
+          if (i >= 0) cur.splice(i, 1);
+          if (!cur.length) waiters.delete(id);
+        }
+        resolve(commands.find((c) => c.id === id));
+      }, Math.max(0, timeoutMs)),
+    };
+    list.push(waiter);
     waiters.set(id, list);
   });
 }
 function resolveWaiters(cmd: any) {
-  for (const fn of waiters.get(cmd.id) || []) fn(cmd);
+  const list = waiters.get(cmd.id) || [];
   waiters.delete(cmd.id);
+  for (const w of list) { clearTimeout(w.timer); w.resolve(cmd); }
 }
 
 // Offline sweeper: a host that stops heartbeating must not show Active

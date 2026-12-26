@@ -15,6 +15,7 @@ import { mdmDeviceCount } from './mdm';
 import { LIBRARY_RULES } from './siem/packs';
 import { slaFields } from './siem/engine';
 import { dispatchAlert, sendEmail } from './siem/alerting';
+import { createSchedulerGuard } from './schedulerGuard';
 
 // ---------------------------------------------------------------------------
 // Phase 4E: client self-service portal + SOC operations depth.
@@ -168,7 +169,19 @@ const isClosed = (status: unknown) => /closed|resolved/i.test(String(status || '
  * audit trail, and dispatches through the real alert channels.
  * Deliveries record honest not-configured results.
  */
+const slaEscalationGuard = createSchedulerGuard();
 export async function runSlaEscalations(
+  ctx: ClientSocContext, actor: string, onlyIds?: string[] | null,
+  opts?: { skipIfBusy?: boolean },
+): Promise<{ checked: number; escalated: any[] }> {
+  // Phase 43: 5-minute sweep + manual run serialized; overlapping runs both
+  // saw the stage unrecorded, double-dispatched, double-bumped priority,
+  // and appended duplicate notes/audit entries.
+  return slaEscalationGuard.run(
+    () => runSlaEscalationsOnce(ctx, actor, onlyIds),
+    { skipIfBusy: !!opts?.skipIfBusy }) as Promise<{ checked: number; escalated: any[] }>;
+}
+async function runSlaEscalationsOnce(
   ctx: ClientSocContext, actor: string, onlyIds?: string[] | null,
 ): Promise<{ checked: number; escalated: any[] }> {
   const state = await store.load();
@@ -242,7 +255,8 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
   // Background SLA sweep (manual run endpoint below shares the code).
   const intervalMs = Math.max(60000, Number(process.env.SLA_ESCALATION_INTERVAL_MS || 300000));
   const timer = setInterval(() => {
-    runSlaEscalations(ctx, 'sla-automation').catch((e) =>
+    runSlaEscalations(ctx, 'sla-automation', undefined,
+      { skipIfBusy: true }).catch((e) =>
       console.warn('[Eyeofhorus] SLA escalation sweep failed:', e?.message || e));
   }, intervalMs);
   timer.unref?.();
