@@ -244,6 +244,8 @@ export function registerBlocklistFeedRoutes(app: any, ctx: BlocklistFeedCtx): vo
   });
   app.post('/api/perimeter/blocklist/signing-key/rotate', (req: any, res: any) => {
     if (!requireAdmin(req, res)) return;
+    if (req.auth?.masterAdmin !== true)
+      return res.status(403).json({ error: 'Forbidden: master-admin only. The blocklist signing key is deployment-global.' });
     if (envSigningKeyPem())
       return res.status(409).json({
         error: 'Signing key is supplied via BLOCKLIST_FEED_SIGNING_KEY; rotate it in the environment and restart. The stored key is not in use.',
@@ -298,8 +300,14 @@ export function registerBlocklistFeedRoutes(app: any, ctx: BlocklistFeedCtx): vo
     // Instance binding: the admin's selected instance, or an explicit
     // existing instance when 'all' is selected. Never a free-form id.
     let instanceId = createInstanceId(req);
-    if (req.instanceId === 'all' && typeof req.body?.instanceId === 'string' && req.body.instanceId)
+    if (req.instanceId === 'all' && typeof req.body?.instanceId === 'string' && req.body.instanceId) {
+      // Phase 46: a client admin may bind a feed only to its own workspace(s).
+      const allowed: string[] = req.allowedInstances?.length ? req.allowedInstances
+        : (req.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']);
+      if (req.auth?.masterAdmin !== true && !allowed.includes(req.body.instanceId))
+        return res.status(403).json({ error: 'Forbidden: feed tokens are confined to your own workspace.' });
       instanceId = req.body.instanceId;
+    }
     if (!ctx.instanceExists(instanceId))
       return res.status(400).json({ error: `Unknown instance: ${instanceId}` });
     if (state.tokens.filter((t) => t.instanceId === instanceId && !t.revokedAt).length >= 100)

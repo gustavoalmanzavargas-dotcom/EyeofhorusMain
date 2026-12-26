@@ -2554,13 +2554,41 @@ async function startServer() {
         // Client admin: manages only its own workspace. Creating
         // clients/workspaces, master licensing, roles/policies, and
         // platform/federation controls are master-admin only.
+        // Phase 46: deployment-global surfaces are master-admin only.
+        // Tenant-scoped surfaces (own agents/users/api-keys/delivery
+        // config/alerting test for own workspace, archive/MDM records
+        // in scope) stay available and are confined in their handlers.
         const masterOnly =
           (path.startsWith('/instances') && method !== 'GET') ||
           path.startsWith('/master/licenses') ||
           ((path.startsWith('/roles') || path.startsWith('/policies')) && method !== 'GET') ||
           path === '/reset-data' || path.startsWith('/federation/') ||
           path.startsWith('/platform/') ||
-          (path === '/suites/license' && method !== 'GET');
+          (path === '/suites/license' && method !== 'GET') ||
+          path === '/suites/billing-export' ||
+          (path === '/config' && method !== 'GET') ||
+          (path === '/branding' && method !== 'GET') ||
+          path === '/integrations' ||
+          (path.startsWith('/integrations/') && !path.startsWith('/integrations/test')) ||
+          path === '/support/sync' ||
+          path.startsWith('/billing/') ||
+          path === '/audit-log/export' || path === '/audit-log/verify' ||
+          path.startsWith('/audit-log/forwarding') ||
+          (path.startsWith('/agent-updates/') &&
+            !(method === 'GET' && path === '/agent-updates/status')) ||
+          path === '/threat-feed/config' || path === '/threat-feed/refresh' ||
+          (path === '/threat-feed/iocs' && method !== 'GET') ||
+          (path.startsWith('/threat-feed/iocs/') && method === 'DELETE') ||
+          path.startsWith('/backup/') ||
+          path === '/ca' || path === '/ca/server-cert/renew' ||
+          path.startsWith('/ca/certificates/') ||
+          path === '/perimeter/blocklist/signing-key/rotate' ||
+          path.startsWith('/pentest/') ||
+          path === '/archive/imap' || path.startsWith('/archive/imap/') ||
+          path.startsWith('/archive/retention-job') ||
+          path.startsWith('/archive/integrity') ||
+          path === '/archive/purge-expired' ||
+          path === '/additions/darkweb/config';
         if (masterOnly)
           return res.status(403).json({ error: 'Forbidden: master-admin only. Client admins manage only their own workspace; clients/workspaces and paid licenses are created by the master admin.' });
       }
@@ -4546,7 +4574,18 @@ async function startServer() {
   // Configuration: settings are applied, not just persisted (syslog port
   // rebinds the listener, retention prunes, threshold/auto-ack/webhook are
   // read by the ingestion/alerting pipeline on every event).
-  app.get('/api/config', (req, res) => res.json({ ...sanitizeSystemConfig(systemConfig), syslogStatus: syslogStatus() }));
+  app.get('/api/config', (req: any, res) => {
+    const cfg: any = sanitizeSystemConfig(systemConfig);
+    // Phase 46 confinement: a client admin never sees other clients'
+    // delivery destinations (masked or not) in the global config.
+    if (req.auth?.role === 'admin' && req.auth?.masterAdmin !== true) {
+      const allowed: string[] = req.auth.instanceIds?.length ? req.auth.instanceIds : ['default'];
+      cfg.deliveryByInstance = Object.fromEntries(
+        Object.entries(cfg.deliveryByInstance || {}).filter(([k]) => allowed.includes(k)));
+      cfg.webhookUrl = '';
+    }
+    res.json({ ...cfg, syslogStatus: syslogStatus() });
+  });
   app.put('/api/config', async (req: any, res) => {
     const { webhookUrl } = req.body || {};
     const rest: any = {};
@@ -4613,6 +4652,12 @@ async function startServer() {
       (req.instanceId !== 'all' ? req.instanceId : 'default'));
     if (!instances.some((i) => i.id === instanceId))
       return res.status(400).json({ error: 'instanceId is not a known instance' });
+    // Phase 46: a client admin may test-send only to its own workspace.
+    if (req.auth?.masterAdmin !== true) {
+      const allowed: string[] = req.auth?.instanceIds?.length ? req.auth.instanceIds : ['default'];
+      if (!allowed.includes(instanceId))
+        return res.status(403).json({ error: 'Forbidden: alerting test-send is confined to your own workspace.' });
+    }
     const result = await testChannel(
       channel, systemConfig, integrationsConfig, instanceId);
     audit(req, 'alerting.test',
@@ -4642,15 +4687,18 @@ async function startServer() {
         systemConfig, integrationsConfig, instanceId),
     };
   };
+  const deliveryInScope = (req: any, instanceId: string) =>
+    req.auth?.masterAdmin === true ||
+    (req.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']).includes(instanceId);
   app.get('/api/alerting/delivery-config', (req: any, res) => {
     res.json({
-      instances: instances.map((i) => deliveryConfigView(i.id)),
+      instances: instances.filter((i) => deliveryInScope(req, i.id)).map((i) => deliveryConfigView(i.id)),
       note: 'Fields absent from a tenant override inherit the deployment-global alerting config; a present false/empty value deliberately disables that channel for the tenant.',
     });
   });
   app.get('/api/alerting/delivery-config/:instanceId', (req: any, res) => {
     const instanceId = String(req.params.instanceId);
-    if (!instances.some((i) => i.id === instanceId))
+    if (!instances.some((i) => i.id === instanceId) || !deliveryInScope(req, instanceId))
       return res.status(404).json({ error: 'Unknown instance' });
     res.json(deliveryConfigView(instanceId));
   });
@@ -4658,6 +4706,8 @@ async function startServer() {
     const instanceId = String(req.params.instanceId);
     if (!instances.some((i) => i.id === instanceId))
       return res.status(404).json({ error: 'Unknown instance' });
+    if (!deliveryInScope(req, instanceId))
+      return res.status(403).json({ error: 'Forbidden: delivery config is confined to your own workspace.' });
     const current = tenantDeliveryOverride(systemConfig, instanceId);
     const { override, error } =
       sanitizeDeliveryOverrideUpdate(current, req.body || {});
@@ -4676,6 +4726,8 @@ async function startServer() {
     const instanceId = String(req.params.instanceId);
     if (!instances.some((i) => i.id === instanceId))
       return res.status(404).json({ error: 'Unknown instance' });
+    if (!deliveryInScope(req, instanceId))
+      return res.status(403).json({ error: 'Forbidden: delivery config is confined to your own workspace.' });
     if ((systemConfig as any).deliveryByInstance)
       delete (systemConfig as any).deliveryByInstance[instanceId];
     audit(req, 'alerting.delivery-config.delete',

@@ -1,7 +1,7 @@
 import type { Express, NextFunction, Request, Response } from 'express';
 import { csvCell } from './security';
 import {
-  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin, uid,
+  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin, requireMasterAdmin, uid,
   type SuitesContext,
 } from './suitesStore';
 
@@ -236,7 +236,7 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
   }));
 
   // Assign / change / clear the suite for this instance (admin only).
-  app.put('/api/suites/license', requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/suites/license', requireMasterAdmin, asyncRoute(async (req, res) => {
     const suiteIdRaw = req.body?.suiteId;
     if (suiteIdRaw !== null && suiteIdRaw !== undefined && !suiteById(suiteIdRaw)) {
       res.status(400).json({ error: 'suiteId must be "business", "enterprise", or null.' });
@@ -270,7 +270,7 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
   }));
 
   // Billing export for invoicing (JSON or CSV). No payment processing.
-  app.get('/api/suites/billing-export', asyncRoute(async (req, res) => {
+  app.get('/api/suites/billing-export', requireMasterAdmin, asyncRoute(async (req, res) => {
     const license = await licenseStore.load();
     const usage = await computeUsage(ctx, usageScopeIds(req));
     const period = cleanStr(req.query.period as string, 20) || nowIso().slice(0, 7);

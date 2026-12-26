@@ -1,6 +1,6 @@
 import type { Express, Request, Response } from 'express';
 import {
-  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireAdmin,
+  KvStore, actorOf, asyncRoute, cleanStr, nowIso, requireMasterAdmin,
   timingSafeEqualStr, uid,
 } from './suitesStore';
 import { safeFetch, readBodyCapped } from './security';
@@ -788,7 +788,7 @@ export function registerCyveraxNovaIntegrations(
   }));
 
   // Admin config for non-secret fields. API keys are env-only by design.
-  app.put('/api/integrations/cyverax-nova/config', requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/integrations/cyverax-nova/config', requireMasterAdmin, asyncRoute(async (req, res) => {
     const body = req.body || {};
     for (const key of Object.keys(CONNECTOR_META) as ConnectorKey[]) {
       const incoming = body[key];
@@ -849,7 +849,7 @@ export function registerCyveraxNovaIntegrations(
     app.get(`/api/integrations/${slug}/status`, asyncRoute(async (_req, res) => {
       res.json(connectorStatus(await loadState(), key));
     }));
-    app.post(`/api/integrations/${slug}/health-check`, requireAdmin,
+    app.post(`/api/integrations/${slug}/health-check`, requireMasterAdmin,
       asyncRoute(async (_req, res) => {
         res.json(await healthCheck(await loadState(), key));
       }));
@@ -866,8 +866,9 @@ export function registerCyveraxNovaIntegrations(
     const reqInstance = (req as any).instanceId || 'default';
     const instanceId = reqInstance !== 'all'
       ? reqInstance : cleanStr(req.body?.instanceId, 100) || 'default';
-    if ((req as any).auth?.role !== 'admin' && req.body?.instanceId &&
-        req.body.instanceId !== instanceId) {
+    if ((req as any).auth?.masterAdmin !== true && req.body?.instanceId &&
+        !(((req as any).auth?.instanceIds?.length ? (req as any).auth.instanceIds : ['default'])
+          .includes(req.body.instanceId))) {
       res.status(403).json({ error: 'Forbidden: tickets belong to your own client instance.' });
       return;
     }
@@ -1010,7 +1011,7 @@ export function registerCyveraxNovaIntegrations(
     res.json(ticket);
   }));
 
-  app.post('/api/support/sync', requireAdmin, asyncRoute(async (_req, res) => {
+  app.post('/api/support/sync', requireMasterAdmin, asyncRoute(async (_req, res) => {
     res.json(await processTicketQueue(true));
   }));
 
@@ -1133,7 +1134,7 @@ export function registerCyveraxNovaIntegrations(
     if (!requireConfigured(res, r)) return;
     sendProxy(res, r, await connectorRequest(r, 'GET', r.config.paths.monitoring));
   }));
-  app.post('/api/integrations/nexus-rmm/sync', requireAdmin, asyncRoute(async (_req, res) => {
+  app.post('/api/integrations/nexus-rmm/sync', requireMasterAdmin, asyncRoute(async (_req, res) => {
     const state = await loadState();
     const r = resolve(state, 'nexusRmm');
     if (!requireConfigured(res, r)) return;
@@ -1161,7 +1162,7 @@ export function registerCyveraxNovaIntegrations(
     await store.mutate((s) => { s.lastSync.nexusRmm = summary; });
     res.json(summary);
   }));
-  app.post('/api/integrations/nexus-rmm/actions', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/integrations/nexus-rmm/actions', requireMasterAdmin, asyncRoute(async (req, res) => {
     const deviceId = cleanStr(req.body?.deviceId, 200);
     const action = cleanStr(req.body?.action, 100);
     if (!deviceId || !action) {
@@ -1198,7 +1199,7 @@ export function registerCyveraxNovaIntegrations(
   }));
 
   // --- LightNas: Tier 3 backup preset + inventory hook ---
-  app.post('/api/integrations/lightnas/backup-preset', requireAdmin,
+  app.post('/api/integrations/lightnas/backup-preset', requireMasterAdmin,
     asyncRoute(async (req, res) => {
       const endpoint = cleanStr(req.body?.endpoint, 500);
       const bucket = cleanStr(req.body?.bucket, 200);
@@ -1239,7 +1240,7 @@ export function registerCyveraxNovaIntegrations(
             'are not set in the environment, so uploads will fail until they are.',
       });
     }));
-  app.post('/api/integrations/lightnas/backup-test', requireAdmin,
+  app.post('/api/integrations/lightnas/backup-test', requireMasterAdmin,
     asyncRoute(async (_req, res) => {
       const result = await testBackupS3Connection();
       res.status(result.ok ? 200 : result.status === 'not_configured' ? 501 : 502)
@@ -1276,7 +1277,7 @@ export function registerCyveraxNovaIntegrations(
     if (!requireConfigured(res, r)) return;
     sendProxy(res, r, await connectorRequest(r, 'GET', r.config.paths.instances));
   }));
-  app.post('/api/integrations/novacloud/provision', requireAdmin,
+  app.post('/api/integrations/novacloud/provision', requireMasterAdmin,
     asyncRoute(async (req, res) => {
       const name = cleanStr(req.body?.name, 200);
       if (!name) {

@@ -17,7 +17,7 @@
 // Local proof server: scripts/update-test-server.mjs (dev only).
 import crypto from 'crypto';
 import type { Express, Request, Response } from 'express';
-import { KvStore, actorOf, asyncRoute, cleanStr, isAdmin, isMasterAdmin, nowIso, requireAdmin } from './suitesStore';
+import { KvStore, actorOf, asyncRoute, cleanStr, isAdmin, isMasterAdmin, nowIso, requireMasterAdmin } from './suitesStore';
 import { assertOutboundUrl, safeFetch, readBodyCapped } from './security';
 
 export interface UpdateConfig {
@@ -162,7 +162,7 @@ export function agentUpdateStatus(agent: any, cfg: UpdateConfig) {
 
 export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext): void {
   store.load().catch(() => undefined);
-  app.get('/api/agent-updates/config', asyncRoute(async (_req, res) => {
+  app.get('/api/agent-updates/config', requireMasterAdmin, asyncRoute(async (_req, res) => {
     const state = await store.load();
     res.json({ config: state.config, history: state.history.slice(-50),
       configured: !!state.config.updateServerUrl,
@@ -170,7 +170,7 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
         : 'Update server is a separate system; set its URL + signing public key here when it exists.' });
   }));
 
-  app.put('/api/agent-updates/config', requireAdmin, asyncRoute(async (req, res) => {
+  app.put('/api/agent-updates/config', requireMasterAdmin, asyncRoute(async (req, res) => {
     if (req.body?.updateServerUrl) {
       try { await assertOutboundUrl(cleanStr(req.body.updateServerUrl, 500)); }
       catch (e: any) { res.status(400).json({ error: e.message }); return; }
@@ -196,7 +196,7 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
   }));
 
   // Staged rollout: set target + percent; agents outside the bucket wait.
-  app.post('/api/agent-updates/rollout', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/agent-updates/rollout', requireMasterAdmin, asyncRoute(async (req, res) => {
     const version = cleanStr(req.body?.version, 50);
     if (!version) { res.status(400).json({ error: 'version is required' }); return; }
     const percent = Math.min(100, Math.max(0, Number(req.body?.percent ?? 100)));
@@ -217,7 +217,7 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
 
   // Rollback: agents newer than the rollback version are directed back;
   // each agent restores its own backed-up previous build (agent-side).
-  app.post('/api/agent-updates/rollback', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/agent-updates/rollback', requireMasterAdmin, asyncRoute(async (req, res) => {
     const version = cleanStr(req.body?.version, 50);
     if (!version) { res.status(400).json({ error: 'version (to roll back to) is required' }); return; }
     const state = await store.mutate((s) => {
@@ -241,7 +241,7 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
 
   // Console-side manifest check against the separate update server:
   // fetch + Ed25519-verify, exactly what the agent will do.
-  app.post('/api/agent-updates/check-manifest', requireAdmin, asyncRoute(async (req, res) => {
+  app.post('/api/agent-updates/check-manifest', requireMasterAdmin, asyncRoute(async (req, res) => {
     const cfg = await getUpdateConfig();
     const base = cleanStr(req.body?.updateServerUrl, 500).replace(/\/+$/, '') || cfg.updateServerUrl;
     if (!base) { res.status(400).json({ error: 'No update server URL configured.' }); return; }
@@ -260,7 +260,7 @@ export function registerAgentUpdateRoutes(app: Express, ctx: AgentUpdatesContext
   }));
 
   // Push an update action to agents now (command channel), scoped.
-  app.post('/api/agent-updates/push', requireAdmin, asyncRoute(async (req: Request, res: Response) => {
+  app.post('/api/agent-updates/push', requireMasterAdmin, asyncRoute(async (req: Request, res: Response) => {
     const action = cleanStr(req.body?.action, 30) || 'apply';
     const type = action === 'check' ? 'check_update'
       : action === 'rollback' ? 'rollback_update' : 'apply_update';

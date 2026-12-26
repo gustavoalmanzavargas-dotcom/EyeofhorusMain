@@ -684,6 +684,15 @@ export function registerCaRoutes(app: any, ctx: { audit?: (req: any, action: str
     if (req.auth?.role !== 'admin') { res.status(403).json({ error: 'Forbidden: administrator role required' }); return false; }
     return true;
   };
+  // Phase 46: CA registry/renewal/revocation are deployment-global.
+  const requireMaster = (req: any, res: any): boolean => {
+    if (!requireAdmin(req, res)) return false;
+    if (req.auth?.masterAdmin !== true) {
+      res.status(403).json({ error: 'Forbidden: master-admin only. CA management is deployment-global.' });
+      return false;
+    }
+    return true;
+  };
   const certView = (pem: string) => {
     const x = new crypto.X509Certificate(pem);
     return {
@@ -694,7 +703,7 @@ export function registerCaRoutes(app: any, ctx: { audit?: (req: any, action: str
   };
 
   app.get('/api/ca', (req: any, res: any) => {
-    if (!requireAdmin(req, res)) return;
+    if (!requireMaster(req, res)) return;
     const ca = ensureCa();
     const records = loadRegistry(ca.dir);
     return res.json({
@@ -732,7 +741,7 @@ export function registerCaRoutes(app: any, ctx: { audit?: (req: any, action: str
   });
 
   app.post('/api/ca/server-cert/renew', (req: any, res: any) => {
-    if (!requireAdmin(req, res)) return;
+    if (!requireMaster(req, res)) return;
     try {
       const info = issueServerCert();
       ctx.audit?.(req, 'ca.server-cert.renewed', info.fingerprint256);
@@ -743,7 +752,7 @@ export function registerCaRoutes(app: any, ctx: { audit?: (req: any, action: str
   });
 
   app.post('/api/ca/certificates/:serial/revoke', (req: any, res: any) => {
-    if (!requireAdmin(req, res)) return;
+    if (!requireMaster(req, res)) return;
     const serial = String(req.params.serial || '').toLowerCase();
     const rec = loadRegistry().find((r) => r.serial === serial);
     if (!rec) return res.status(404).json({ error: 'Certificate not found' });
