@@ -93,7 +93,7 @@ export interface NovaEngineLike {
 // common machinery (signed-license verification, update check with
 // signature verification, rate-limit/lockout primitives) behind them.
 export interface NovaLicensingHooks {
-  /** Current entitlement, host-enforced (e.g. Horus 15-device cap). */
+  /** Current entitlement, host-enforced (signed-license limit; Horus has no unlicensed cap). */
   entitlement(): { licensed: boolean; deviceCap: number | null; detail: string };
   /** Called when a cap refusal happens, for audit/observability. */
   onCapRefusal?(detail: string): void;

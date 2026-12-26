@@ -35,6 +35,16 @@ export interface PollResult {
 }
 
 const b64url = (v: string | Buffer) => Buffer.from(v as any).toString('base64url');
+// Phase 45: processed-record caps. Response bodies were byte-capped
+// (4 MB), but nested arrays inside that body (sign-ins, audit records,
+// activity items/events/parameters) were iterated whole, so a hostile
+// or broken upstream could mint far more normalized events than the
+// $top/maxResults=100 the request asked for. Process at most these
+// per poll; the summary counts then honestly reflect what was taken.
+export const POLL_MAX_RECORDS = 500;
+export const POLL_MAX_EVENTS = 1000;
+const cappedList = (v: any): any[] =>
+  Array.isArray(v) ? v.slice(0, POLL_MAX_RECORDS) : [];
 
 async function fetchJson(url: string, init: RequestInit = {}): Promise<any> {
   const res = await safeFetch(url, { ...init, signal: AbortSignal.timeout(30000) });
@@ -64,7 +74,7 @@ export async function pollM365(config: any, sinceIso?: string): Promise<PollResu
   const data = await fetchJson(
     `${graphBase}/auditLogs/signIns?$top=100&$orderby=${encodeURIComponent('createdDateTime desc')}${filter}`,
     { headers: { Authorization: `Bearer ${token.access_token}` } });
-  const events = (data.value || []).map((s: any) => ({
+  const events = cappedList(data.value).map((s: any) => ({
     user: s.userPrincipalName || s.userDisplayName || '',
     type: Number(s.status?.errorCode || 0) === 0 ? 'login' : 'login_failed',
     success: Number(s.status?.errorCode || 0) === 0,
@@ -72,13 +82,13 @@ export async function pollM365(config: any, sinceIso?: string): Promise<PollResu
     lat: typeof s.location?.geoCoordinates?.latitude === 'number' ? s.location.geoCoordinates.latitude : null,
     lon: typeof s.location?.geoCoordinates?.longitude === 'number' ? s.location.geoCoordinates.longitude : null,
     mfa: /multiFactorAuthentication/i.test(String(s.authenticationRequirement || ''))
-      || (s.authenticationDetails || []).some((d: any) => d.succeeded && /mfa|authenticator|sms|phone/i.test(String(d.authenticationMethod || '')))
+      || cappedList(s.authenticationDetails).some((d: any) => d.succeeded && /mfa|authenticator|sms|phone/i.test(String(d.authenticationMethod || '')))
       ? true : null,
     deviceId: s.deviceDetail?.deviceId || '', app: s.appDisplayName || '',
     authMethod: s.clientAppUsed || s.authenticationProtocol || '',
     userAgent: s.deviceDetail?.browser || '',
     anonymizer: /anonymizedIPAddress|maliciousIPAddress/i.test(String(s.riskEventTypesV2 || s.riskDetail || '')),
-    mfaMethod: (s.authenticationDetails || [])
+    mfaMethod: cappedList(s.authenticationDetails)
       .map((d: any) => String(d.authenticationMethod || '')).filter(Boolean).join(',').toLowerCase(),
     conditionalAccessStatus: s.conditionalAccessStatus || '',
     riskLevel: s.riskLevelDuringSignIn || s.riskState || '',
@@ -98,9 +108,9 @@ export async function pollM365(config: any, sinceIso?: string): Promise<PollResu
     const audit = await fetchJson(
       `${graphBase}/auditLogs/directoryAudits?$top=100&$orderby=${encodeURIComponent('activityDateTime desc')}${auditFilter}`,
       { headers: { Authorization: `Bearer ${token.access_token}` } });
-    for (const rec of audit.value || []) {
+    for (const rec of cappedList(audit.value)) {
       const decoded = decodeGraphDirectoryAudit(rec) || [];
-      for (const e of decoded) if (e.user) { events.push(e); directoryAuditEvents++; }
+      for (const e of cappedList(decoded)) if (e.user && events.length < POLL_MAX_EVENTS) { events.push(e); directoryAuditEvents++; }
     }
   } catch (e: any) {
     directoryAuditError = `directoryAudits not ingested: ${e.message} ` +
@@ -145,11 +155,12 @@ export async function pollGoogle(config: any, sinceIso?: string): Promise<PollRe
     `${apiBase}/activity/users/all/applications/login?maxResults=100${start}`,
     { headers: { Authorization: `Bearer ${token.access_token}` } });
   const events: any[] = [];
-  for (const item of data.items || []) {
-    for (const ev of item.events || []) {
+  for (const item of cappedList(data.items)) {
+    for (const ev of cappedList(item.events)) {
       const params: Record<string, any> = {};
-      for (const p of ev.parameters || []) params[p.name] = p.value ?? p.boolValue ?? p.intValue;
+      for (const p of cappedList(ev.parameters)) params[String(p.name).slice(0, 200)] = p.value ?? p.boolValue ?? p.intValue;
       const name = String(ev.name || '');
+      if (events.length >= POLL_MAX_EVENTS) break;
       events.push({
         user: item.actor?.email || '',
         type: /fail/i.test(name) ? 'login_failed'
@@ -176,8 +187,8 @@ export async function pollGoogle(config: any, sinceIso?: string): Promise<PollRe
       const data2 = await fetchJson(
         `${apiBase}/activity/users/all/applications/${app}?maxResults=100${start}`,
         { headers: { Authorization: `Bearer ${token.access_token}` } });
-      for (const e of decodeGoogleActivity(data2) || [])
-        if (e.user) { events.push(e); auditEvents++; }
+      for (const e of cappedList(decodeGoogleActivity(data2)))
+        if (e.user && events.length < POLL_MAX_EVENTS) { events.push(e); auditEvents++; }
     } catch (e: any) {
       appErrors.push(`${app} application not ingested: ${e.message}`);
     }

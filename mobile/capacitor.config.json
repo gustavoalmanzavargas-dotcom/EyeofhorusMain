@@ -1,0 +1,15 @@
+{
+  "appId": "com.cyverax.eyeofhorus",
+  "appName": "Eye of Horus",
+  "webDir": "../dist",
+  "server": {
+    "androidScheme": "https",
+    "iosScheme": "capacitor",
+    "cleartext": false
+  },
+  "plugins": {
+    "PushNotifications": {
+      "presentationOptions": ["badge", "sound", "alert"]
+    }
+  }
+}

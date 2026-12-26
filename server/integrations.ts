@@ -443,6 +443,26 @@ function extractList(data: any, keys: string[]): any[] {
 // --- Horus Support tickets ---------------------------------------------------
 
 const TICKET_STATUSES = ['open', 'in_progress', 'pending_customer', 'resolved', 'closed'];
+// Phase 45: ticket-store bounds. Tickets, per-ticket history/comments
+// and the pending-event outbox all grew by push/unshift with no cap,
+// and a remote comment pull iterated the whole upstream list. History
+// and comments retain the most recent entries; new tickets and new
+// pending events fail closed (429) at the cap instead of silently
+// dropping customer records or queued sync events.
+export const MAX_TICKETS = 5000;
+export const TICKET_HISTORY_CAP = 500;
+export const TICKET_COMMENTS_CAP = 2000;
+export const TICKET_PENDING_EVENTS_CAP = 1000;
+export const REMOTE_COMMENTS_PER_PULL_CAP = 500;
+function trimTicket(t: SupportTicket): void {
+  if (t.history.length > TICKET_HISTORY_CAP)
+    t.history = t.history.slice(-TICKET_HISTORY_CAP);
+  if (t.comments.length > TICKET_COMMENTS_CAP)
+    t.comments = t.comments.slice(-TICKET_COMMENTS_CAP);
+}
+function trimTickets(tickets: SupportTicket[]): void {
+  for (const t of tickets) trimTicket(t);
+}
 function normalizeTicketStatus(raw: unknown): string | null {
   const s = cleanStr(raw, 50).toLowerCase().replace(/[\s-]+/g, '_');
   const map: Record<string, string> = {
@@ -597,7 +617,7 @@ async function syncTicket(state: IntegrationsState, ticket: SupportTicket): Prom
         ticket.status = remoteStatus;
       }
       if (remote.assignee !== undefined) ticket.assignee = remote.assignee || null;
-      for (const c of extractList(remote, ['comments'])) {
+      for (const c of extractList(remote, ['comments']).slice(0, REMOTE_COMMENTS_PER_PULL_CAP)) {
         const cid = String(c?.id || '');
         if (cid && !ticket.comments.some((x) => x.id === cid)) {
           ticket.comments.push({
@@ -667,7 +687,7 @@ async function processTicketQueueOnce(force: boolean) {
     else summary.queued += 1;
   }
   await store.mutate((s) => {
-    s.tickets = state.tickets;
+    trimTickets(state.tickets); s.tickets = state.tickets;
     s.lastSync.horusSupport = { at: nowIso(), ...summary };
   });
   return summary;
@@ -892,9 +912,13 @@ export function registerCyveraxNovaIntegrations(
           `${incidentId ? ` incident=${incidentId}` : ''}` }],
     };
     const state = await loadState();
+    if (state.tickets.length >= MAX_TICKETS) {
+      res.status(429).json({ error: `Ticket store is at its ${MAX_TICKETS}-ticket cap; resolve/close and archive old tickets before creating more.` });
+      return;
+    }
     state.tickets.unshift(ticket);
     await syncTicket(state, ticket); // immediate attempt; queues on failure
-    await store.mutate((s) => { s.tickets = state.tickets; });
+    await store.mutate((s) => { trimTickets(state.tickets); s.tickets = state.tickets; });
     res.status(201).json(ticket);
   }));
 
@@ -917,6 +941,10 @@ export function registerCyveraxNovaIntegrations(
     const state = await loadState();
     const ticket = state.tickets.find((t) => t.id === req.params.id && ticketInScope(req, t));
     if (!ticket) { res.status(404).json({ error: 'Ticket not found.' }); return; }
+    if (ticket.pendingEvents.length >= TICKET_PENDING_EVENTS_CAP) {
+      res.status(429).json({ error: `Ticket has ${TICKET_PENDING_EVENTS_CAP} unsynced events queued; fix Horus Support sync before adding more.` });
+      return;
+    }
     let changed = false;
     if (req.body?.status !== undefined) {
       const next = normalizeTicketStatus(req.body.status);
@@ -959,7 +987,7 @@ export function registerCyveraxNovaIntegrations(
       ticket.syncStatus = 'queued';
     }
     await syncTicket(state, ticket);
-    await store.mutate((s) => { s.tickets = state.tickets; });
+    await store.mutate((s) => { trimTickets(state.tickets); s.tickets = state.tickets; });
     res.json(ticket);
   });
   app.patch('/api/support/tickets/:id', updateTicket);
@@ -978,7 +1006,7 @@ export function registerCyveraxNovaIntegrations(
         action: 'sync-redrive', detail: 'Dead letter manually re-driven.' });
     }
     await syncTicket(state, ticket);
-    await store.mutate((s) => { s.tickets = state.tickets; });
+    await store.mutate((s) => { trimTickets(state.tickets); s.tickets = state.tickets; });
     res.json(ticket);
   }));
 
@@ -1083,7 +1111,7 @@ export function registerCyveraxNovaIntegrations(
     ticket.updatedAt = nowIso();
     if (eventId) state.webhookEventIds = [...state.webhookEventIds.slice(-999), eventId];
     await store.mutate((st) => {
-      st.tickets = state.tickets; st.webhookEventIds = state.webhookEventIds;
+      trimTickets(state.tickets); st.tickets = state.tickets; st.webhookEventIds = state.webhookEventIds;
     });
     res.json({
       ok: true, ticketId: ticket.id, status: ticket.status,

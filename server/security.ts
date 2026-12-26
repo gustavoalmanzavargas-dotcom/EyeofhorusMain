@@ -58,7 +58,7 @@ export const scopedReq = (req: any, list: any[]) => (list || []).filter((r) => i
 export function createInstanceId(req: any, requested?: unknown): string {
   const reqInst = req?.instanceId || 'default';
   const want = typeof requested === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(requested) ? requested : '';
-  if (req?.auth?.role === 'admin') {
+  if (req?.auth?.masterAdmin === true) {
     if (reqInst === 'all') return want || 'default';
     return reqInst;
   }

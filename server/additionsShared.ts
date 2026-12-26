@@ -161,7 +161,7 @@ export const scopedAdd = (req: any, list: any[]) => (list || []).filter((r) => i
  *  super-admin viewing 'all'; tenant operators write to their own tenant. */
 export function createInstanceAdd(req: any, requested?: unknown): string {
   const want = typeof requested === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(requested) ? requested : '';
-  if (req?.auth?.role === 'admin' && req?.instanceId === 'all') return want || 'default';
+  if (req?.auth?.masterAdmin === true && req?.instanceId === 'all') return want || 'default';
   if (req?.instanceId && req.instanceId !== 'all') return req.instanceId;
   const allowed: string[] = req?.allowedInstances?.length ? req.allowedInstances
     : (req?.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']);

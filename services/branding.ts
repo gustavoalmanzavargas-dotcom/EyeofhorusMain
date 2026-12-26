@@ -9,6 +9,7 @@
 // in the UI -- branding is never claimed server-applied when it is not.
 import { useSyncExternalStore } from 'react';
 import { authFetch } from './api';
+import { apiUrl } from './serverUrl';
 
 export interface Branding {
   orgName: string;
@@ -65,7 +66,7 @@ export function isBrandingServerBacked(): boolean {
 export function loadBranding(): void {
   if (loadStarted) return;
   loadStarted = true;
-  fetch('/api/branding')
+  fetch(apiUrl('/api/branding'))
     .then(async (res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();

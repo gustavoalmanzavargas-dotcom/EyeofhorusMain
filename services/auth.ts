@@ -11,6 +11,8 @@
 // token alone never grants access -- App.tsx validates it against
 // GET /api/auth/me on load, and the server verifies it on every request.
 
+import { apiUrl } from './serverUrl';
+
 export interface OperatorUser {
   email: string;
   name: string;
@@ -55,7 +57,7 @@ async function authRequest(path: string, body?: Record<string, any>): Promise<an
   const token = getAuthToken();
   let res: Response;
   try {
-    res = await fetch(path, {
+    res = await fetch(apiUrl(path), {
       method: body ? 'POST' : 'GET',
       headers: {
         ...(body ? { 'Content-Type': 'application/json' } : {}),
@@ -102,7 +104,7 @@ export async function login(
  *  normal sign-in screen -- setup never blocks an existing console. */
 export async function fetchSetupStatus(): Promise<{ setupRequired: boolean; passwordMinLength: number }> {
   try {
-    const res = await fetch('/api/auth/setup-status');
+    const res = await fetch(apiUrl('/api/auth/setup-status'));
     if (!res.ok) return { setupRequired: false, passwordMinLength: 12 };
     const data = await res.json();
     return {
@@ -160,7 +162,7 @@ export async function logout(): Promise<void> {
 /** OIDC SSO: whether the server has an IdP configured, and its label. */
 export async function fetchOidcStatus(): Promise<{ configured: boolean; providerName: string | null }> {
   try {
-    const res = await fetch('/api/auth/oidc/status');
+    const res = await fetch(apiUrl('/api/auth/oidc/status'));
     if (!res.ok) return { configured: false, providerName: null };
     return await res.json();
   } catch {
@@ -178,7 +180,7 @@ export async function exchangeOidcCode(code: string): Promise<OperatorUser> {
 
 export async function fetchSamlStatus(): Promise<{ configured: boolean; providerName: string | null }> {
   try {
-    const res = await fetch('/api/auth/saml/status');
+    const res = await fetch(apiUrl('/api/auth/saml/status'));
     if (!res.ok) return { configured: false, providerName: null };
     return await res.json();
   } catch {
@@ -201,7 +203,7 @@ export async function exchangeSsoCode(code: string): Promise<OperatorUser> {
 /** LDAP/LDAPS directory sign-in: whether configured, and its label. */
 export async function fetchLdapStatus(): Promise<{ configured: boolean; providerName: string | null }> {
   try {
-    const res = await fetch('/api/auth/ldap/status');
+    const res = await fetch(apiUrl('/api/auth/ldap/status'));
     if (!res.ok) return { configured: false, providerName: null };
     return await res.json();
   } catch {

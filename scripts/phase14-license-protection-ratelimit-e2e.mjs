@@ -1,4 +1,5 @@
-// Phase 14 E2E: 15-device unlicensed hard cap, signed-license raising,
+// Phase 14 E2E (updated phase 45): NO free tier / no 15-device lock
+// in Horus (paid per-endpoint license only), signed-license limits,
 // code-protection bundle integrity, and rate limiting / brute-force
 // lockouts. Boots the built server on throwaway SQLite DBs, localhost
 // only. Run: npm run build && node scripts/phase14-license-protection-ratelimit-e2e.mjs
@@ -47,7 +48,7 @@ const enroll = (req, n) => req('POST', '/api/agents/enroll', {
   key: 'phase14-enroll-key',
   body: { name: `cap-host-${n}`, machineId: `cap-machine-${n}`, key: 'phase14-enroll-key' } });
 
-// --- A: unlicensed hard cap 15, 16th refused, existing keep working ---
+// --- A: unlicensed = 0 paid endpoints (phase 45), licensed limit applies ---
 {
   const { srv, req } = await boot();
   const login = await req('POST', '/api/auth/login',
@@ -56,59 +57,35 @@ const enroll = (req, n) => req('POST', '/api/agents/enroll', {
   check('cap: admin login', login.status === 200 && !!admin);
 
   let st = await req('GET', '/api/master/license-status', { token: admin });
-  check('cap: unlicensed status, limit 15, count 0',
+  check('cap: unlicensed status, limit 0 (no free tier), count 0',
     st.json.licenseStatus === 'unconfigured' && st.json.licensed === false &&
-    st.json.devices.limit === 15 && st.json.devices.enrolled === 0,
+    st.json.devices.limit === 0 && st.json.unlicensedLimit === 0 &&
+    st.json.devices.enrolled === 0,
     JSON.stringify(st.json).slice(0, 300));
 
-  const enrolled = [];
-  for (let i = 1; i <= 15; i++) {
-    const r = await enroll(req, i);
-    if (r.status === 201) enrolled.push(r.json);
-  }
-  check('cap: first 15 enrollments succeed', enrolled.length === 15, String(enrolled.length));
-
-  const sixteenth = await enroll(req, 16);
-  check('cap: 16th enrollment refused 403 with clear message',
-    sixteenth.status === 403 && /limited to 15/.test(sixteenth.json.error || '') &&
-    /existing devices keep working/i.test(sixteenth.json.error || ''),
-    `${sixteenth.status} ${JSON.stringify(sixteenth.json).slice(0, 300)}`);
-  check('cap: refusal carries usage 15/15',
-    sixteenth.json.usage?.devices?.enrolled === 15 &&
-    sixteenth.json.usage?.devices?.limit === 15);
-
-  const hb = await req('POST', `/api/agents/${enrolled[0].agentId}/heartbeat`,
-    { key: enrolled[0].agentKey, body: {} });
-  check('cap: existing device heartbeat still works at cap', hb.status === 200, String(hb.status));
-  const reenroll = await req('POST', '/api/agents/enroll', {
-    key: enrolled[0].agentKey,
-    body: { name: 'cap-host-1', machineId: 'cap-machine-1', key: enrolled[0].agentKey } });
-  check('cap: existing device re-enroll still works at cap',
-    reenroll.status === 201, `${reenroll.status} ${reenroll.text.slice(0, 200)}`);
-
-  // Admin pre-registration cannot stockpile past the cap.
+  // No free tier: unlicensed enrollment is refused (paid endpoints only).
+  const firstTry = await enroll(req, 1);
+  check('cap: unlicensed enrollment refused 403 paid-license message',
+    firstTry.status === 403 && /no free endpoint tier/i.test(firstTry.json.error || ''),
+    `${firstTry.status} ${JSON.stringify(firstTry.json).slice(0, 300)}`);
   const pre = await req('POST', '/api/agents', { token: admin, body: { name: 'stockpile-1' } });
-  check('cap: admin pre-register refused at cap', pre.status === 403, String(pre.status));
-
-  // MDM devices count toward the same cap.
+  check('cap: admin pre-register refused unlicensed', pre.status === 403, String(pre.status));
   const tok = await req('POST', '/api/mdm/enrollment-tokens',
     { token: admin, body: { maxUses: 5 } });
   const mdm = await req('POST', '/api/mdm/device/enroll',
     { body: { code: tok.json.enrollmentCode, name: 'phone-1', platform: 'ios' } });
-  check('cap: MDM enrollment refused at cap (same device pool)',
-    mdm.status === 403 && /15/.test(mdm.json.error || ''),
-    `${mdm.status} ${mdm.text.slice(0, 200)}`);
-
-  // Editable suite assignment must NOT raise the cap.
+  check('cap: MDM enrollment refused unlicensed (same paid pool)',
+    mdm.status === 403, `${mdm.status} ${mdm.text.slice(0, 200)}`);
+  // Editable suite assignment is a billing record, not a paid license.
   const suite = await req('PUT', '/api/suites/license',
     { token: admin, body: { suiteId: 'enterprise', tenantName: 'Cap Test' } });
   check('cap: suite assignment accepted as billing record', suite.status === 200, String(suite.status));
   const afterSuite = await enroll(req, 17);
-  check('cap: suite assignment does NOT raise cap (signed license only)',
+  check('cap: suite assignment does NOT grant endpoints (signed license only)',
     afterSuite.status === 403, String(afterSuite.status));
   st = await req('GET', '/api/master/license-status', { token: admin });
-  check('cap: status shows 15/15 atLimit, still unlicensed',
-    st.json.devices.enrolled === 15 && st.json.devices.atLimit === true &&
+  check('cap: status limit 0 atLimit, still unlicensed',
+    st.json.devices.limit === 0 && st.json.devices.atLimit === true &&
     st.json.licensed === false, JSON.stringify(st.json.devices));
 
   // Signed license raises the limit.
@@ -126,23 +103,26 @@ const enroll = (req, n) => req('POST', '/api/agents/enroll', {
   const forged = await req('POST', '/api/master/licenses/validate', { token: admin,
     body: { token: lic.json.license.token.slice(0, -4) + 'AAAA' } });
   check('license: forged token rejected', forged.json.valid === false);
-  const sixteenth2 = await enroll(req, 16);
-  check('license: 16th enrollment succeeds under signed license',
-    sixteenth2.status === 201, `${sixteenth2.status} ${sixteenth2.text.slice(0, 200)}`);
+  const enrolled = [];
+  for (let i = 1; i <= 16; i++) {
+    const r = await enroll(req, i);
+    if (r.status === 201) enrolled.push(r.json);
+  }
+  check('license: 16 enrollments succeed under paid limit 20 (no 15 lock)',
+    enrolled.length === 16, String(enrolled.length));
   st = await req('GET', '/api/master/license-status', { token: admin });
   check('license: status licensed 16/20',
-    st.json.licensed === true && st.json.devices.enrolled === 16 &&
-    st.json.devices.limit === 20, JSON.stringify(st.json.devices));
+    st.json.licensed === true && st.json.devices.limit === 20 &&
+    st.json.devices.enrolled === 16, JSON.stringify(st.json.devices));
 
-  // Revoke -> back to 15 cap; existing (16) keep working, new refused.
+  // Revoke -> no paid license; existing keep working, new refused.
   const rev = await req('POST', `/api/master/licenses/${lic.json.license.id}/revoke`,
     { token: admin, body: { reason: 'phase14 test' } });
-  check('license: revoke ok, note states 15 cap fallback',
-    rev.status === 200 && /15-device/.test(rev.json.note || ''), rev.text.slice(0, 200));
-  const afterRevoke = await enroll(req, 18);
-  check('license: after revoke new enrollment refused at 15 cap',
-    afterRevoke.status === 403 && /15/.test(afterRevoke.json.error || ''),
-    String(afterRevoke.status));
+  check('license: revoke ok, note states no free tier',
+    rev.status === 200 && /no free tier/.test(rev.json.note || ''), rev.text.slice(0, 200));
+  const afterRevoke = await enroll(req, 20);
+  check('license: after revoke new enrollment refused (no paid license)',
+    afterRevoke.status === 403, String(afterRevoke.status));
   const hb2 = await req('POST', `/api/agents/${enrolled[0].agentId}/heartbeat`,
     { key: enrolled[0].agentKey, body: {} });
   check('license: existing devices keep working after revoke', hb2.status === 200);
@@ -264,7 +244,7 @@ const enroll = (req, n) => req('POST', '/api/agents/enroll', {
   await stop(good.srv);
 
   // Tamper with the bundled agent: next boot must report tampered and
-  // treat the instance as unlicensed (cap message names integrity).
+  // treat the instance as unlicensed (no paid endpoints, phase 45).
   fs.appendFileSync(path.join(appDir, 'agent', 'eyeofhorus-agent.mjs'), '\n// tampered\n');
   const bad = await boot({}, { cwd: appDir, serverFile: path.join(appDir, 'dist', 'server.cjs'),
     dbFile: good.dbFile });
@@ -274,9 +254,9 @@ const enroll = (req, n) => req('POST', '/api/agents/enroll', {
   const login2 = await bad.req('POST', '/api/auth/login',
     { body: { email: 'admin@test.local', password: 'AdminPass123!' } });
   const st2 = await bad.req('GET', '/api/master/license-status', { token: login2.json.token });
-  check('protect: tampered = unlicensed state, limit 15',
+  check('protect: tampered = unlicensed state, limit 0',
     st2.json.licenseStatus === 'tampered' && st2.json.licensed === false &&
-    st2.json.devices.limit === 15, JSON.stringify(st2.json).slice(0, 300));
+    st2.json.devices.limit === 0, JSON.stringify(st2.json).slice(0, 300));
   await stop(bad.srv);
 }
 

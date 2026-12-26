@@ -1503,8 +1503,8 @@ export function registerMdmRoutes(app: Express, ctx: SuitesContext): void {
       retired: false,
     };
     applyAttestationReport(device, req.body);
-    // Signed-license device cap (Phase 14): MDM devices count toward
-    // the same limit as agents; unlicensed = 15 total, next refused.
+    // Signed-license device limit: MDM devices count toward the same
+    // per-license limit as agents. Phase 45: unlicensed = 0 (paid only).
     const gate = await checkEnrollmentGate(ctx.getAgents(), device.instanceId);
     if (!gate.allowed) {
       res.status(gate.status).json({ error: gate.error, usage: gate.usage }); return;

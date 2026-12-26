@@ -12,8 +12,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p44-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const read = (p) => fs.readFileSync(path.join(repo, p), 'utf8');
 
-check('package.json version 0.44.0',
-  JSON.parse(read('package.json')).version === '0.44.0');
+check('package.json version 0.45.0',
+  JSON.parse(read('package.json')).version === '0.45.0');
 
 // --- Static guards: caps wired where the unbounded chains were ---
 const guard = read('server/schedulerGuard.ts');

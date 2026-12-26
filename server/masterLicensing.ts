@@ -16,18 +16,18 @@
 // 'allow_overage' (Business $75/extra, Enterprise $55/extra by default;
 // configurable per license).
 //
-// Phase 14 hard cap (Gustavo, 2026-12-20): WITHOUT a valid signed
-// license an instance is capped at UNLICENSED_DEVICE_LIMIT (15)
-// endpoints/devices total (enrolled agents + MDM devices). The 16th
-// enrollment is refused with a clear message; existing devices keep
-// working. Expired/revoked licenses fall back to the same 15 cap
-// instead of bricking enrollment entirely. Only an Ed25519-signed
-// license issued here raises the limit -- the admin-editable suite
-// assignment (server/suites.ts PUT /api/suites/license) and any plain
-// config/env value deliberately do NOT affect the cap, and a bundle
-// that fails its integrity check (server/integrity.ts) is treated as
-// unlicensed. The cap constant lives in the minified, watermarked
-// bundle; there is no editable config file for it.
+// Phase 45 (Gustavo, 2026-12-26): the phase-14 unlicensed 15-device
+// lock is REMOVED from Horus -- that lock belongs to NexusRMM only,
+// and there is NO free tier in Horus either. Clients pay per
+// endpoint: a workspace's endpoint limit is exactly its signed
+// license's deviceLimit (overage policy as before), and without a
+// valid signed license (unconfigured/expired/revoked, or a bundle
+// failing its integrity check) the limit is 0 -- new enrollment is
+// refused with a clear paid-license message, existing devices keep
+// working. The master admin (Gustavo) creates clients and issues
+// licenses; client admins are confined to their own workspace and
+// cannot create clients or touch master accounts (server.ts RBAC +
+// isMasterAdmin). Code protection and rate limits are unchanged.
 //
 // Agent distribution: per-client signed binding tokens. The console
 // mints a download (direct per-OS file or one-line script) with the
@@ -37,7 +37,7 @@
 import crypto from 'crypto';
 import { publicBaseUrl as proxyPublicBaseUrl } from './proxy';
 import type { Express, Request, Response } from 'express';
-import { KvStore, actorOf, asyncRoute, cleanStr, isAdmin, nowIso, uid } from './suitesStore';
+import { KvStore, actorOf, asyncRoute, cleanStr, isAdmin, isMasterAdmin, nowIso, uid } from './suitesStore';
 import { SUITE_CATALOG, suiteById, type SuiteId } from './suites';
 import {
   registerAgentUpdateRoutes, getUpdateConfig, compareVersions, type AgentUpdatesContext,
@@ -45,8 +45,9 @@ import {
 import { verifyBundleIntegrity } from './integrity';
 import { agentTlsPin } from './tls';
 
-/** Hard cap for any instance without a valid signed license. */
-export const UNLICENSED_DEVICE_LIMIT = 15;
+// Phase 45: no free tier in Horus (see header). Without a paid
+// per-endpoint signed license the new-enrollment limit is 0.
+export const UNLICENSED_DEVICE_LIMIT = 0;
 
 // MDM device counter, registered by suitesRegister (avoids a circular
 // import with server/mdm.ts). Counts toward the same device cap.
@@ -212,8 +213,9 @@ export function licenseStatusOf(state: MasterState, instanceId: string):
 
 /**
  * Effective device limit for an instance, from the SIGNED license only.
- * No valid license (unconfigured/expired/revoked) or a tampered bundle
- * => the 15-device hard cap. Suite assignment/config never raises this.
+ * Phase 45: no valid paid license (unconfigured/expired/revoked)
+ * or a tampered bundle => limit 0 (no free tier, no 15-device lock).
+ * A signed license's deviceLimit is the paid endpoint count.
  */
 export function effectiveLimit(state: MasterState | null, instanceId: string):
   { limit: number; licensed: boolean; license: LicenseRecord | null; tampered: boolean } {
@@ -251,8 +253,8 @@ export function usageFor(state: MasterState, agents: any[], instanceId: string, 
     suiteId: license?.suiteId || null,
     suiteName: suite?.name || null,
     devices: { enrolled, enrolledAgents, mdmDevices, preRegistered, limit,
-      remaining: Math.max(0, limit - enrolled), overage,
-      atLimit: enrolled >= limit },
+      remaining: Math.max(0, limit - enrolled),
+      overage, atLimit: enrolled >= limit },
     overagePolicy: license?.overagePolicy || 'refuse',
     monthly: {
       baseUsd: suite ? suite.monthlyPriceUsd : 0,
@@ -282,8 +284,9 @@ export interface EnrollmentGateResult {
 /**
  * Gate a NEW device enrollment into an instance. Existing devices
  * re-enrolling never call this. Licensed: per-license limit + overage
- * policy. Unlicensed/expired/revoked/tampered: hard cap of 15 total
- * devices (agents + MDM), 16th refused, existing devices unaffected.
+ * policy. Unlicensed/expired/revoked/tampered: limit 0, new
+ * enrollment refused (phase 45 -- no free tier, no 15-device lock;
+ * that lock is NexusRMM-only). Existing devices keep working.
  * opts.countPreRegistered also counts never-connected agent records
  * (admin pre-registration cannot be used to stockpile seats past cap).
  */
@@ -311,10 +314,8 @@ export async function checkEnrollmentGate(
     s.audit = s.audit.slice(-500);
   });
   const error = license
-    ? `Device limit reached for this client: license allows ${license.deviceLimit} device(s) and ${counted} are enrolled. Enrollment refused (overage policy: refuse). Raise the limit or switch the license to allow_overage in the master console. Existing devices keep working.`
-    : usage.licenseStatus === 'tampered'
-      ? `Device limit reached: this Eyeofhorus bundle failed its integrity check, so it is treated as unlicensed and capped at ${UNLICENSED_DEVICE_LIMIT} devices (${counted} enrolled). New enrollment refused; existing devices keep working. Install a genuine, unmodified bundle and a valid signed license to raise the limit.`
-      : `Device limit reached: without a valid signed license this instance is limited to ${UNLICENSED_DEVICE_LIMIT} endpoints/devices and ${counted} are already enrolled (license status: ${usage.licenseStatus}). The next enrollment is refused; existing devices keep working. Issue/activate a signed license in the master console to raise the limit.`;
+    ? `Paid endpoint limit reached for this client: license covers ${license.deviceLimit} endpoint(s) and ${counted} are enrolled. Enrollment refused (overage policy: refuse). The master admin can raise the paid limit or switch the license to allow_overage. Existing devices keep working.`
+    : `No paid per-endpoint license for this workspace (license status: ${usage.licenseStatus}): Horus has no free endpoint tier, so new enrollment is refused (${counted} already enrolled keep working). The master admin must issue a signed license covering this endpoint.`;
   return { allowed: false, status: 403, licenseId: license?.id || null, usage, error };
 }
 
@@ -365,7 +366,7 @@ export interface MasterContext extends AgentUpdatesContext {
 }
 
 function allowedInstances(req: Request): string[] | 'all' {
-  if (isAdmin(req)) return 'all';
+  if (isMasterAdmin(req)) return 'all';
   return (req as any).auth?.instanceIds?.length ? (req as any).auth.instanceIds : ['default'];
 }
 function canAccessInstance(req: Request, instanceId: string): boolean {
@@ -373,8 +374,8 @@ function canAccessInstance(req: Request, instanceId: string): boolean {
   return allowed === 'all' || allowed.includes(instanceId);
 }
 function requireSuperAdmin(req: Request, res: Response): boolean {
-  if (!isAdmin(req)) {
-    res.status(403).json({ error: 'Forbidden: master licensing is super-admin only (Gustavo\'s main instance). Client admins can view their own license/usage.' });
+  if (!isMasterAdmin(req)) {
+    res.status(403).json({ error: 'Forbidden: master licensing is master-admin only (Gustavo creates clients and issues paid per-endpoint licenses). Client admins can view their own license/usage.' });
     return false;
   }
   return true;
@@ -434,7 +435,7 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
       .map(async (l) => ({ ...licenseView(l), status: l.revokedAt ? 'revoked'
         : l.expiresAt && Date.parse(l.expiresAt) <= Date.now() ? 'expired' : 'active',
         usage: await usageForAsync(ctx.getAgents(), l.instanceId) })));
-    res.json({ licenses: rows, superAdmin: isAdmin(req) });
+    res.json({ licenses: rows, superAdmin: isMasterAdmin(req) });
   }));
 
   app.post('/api/master/licenses', asyncRoute(async (req, res) => {
@@ -496,7 +497,7 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     });
     if (!record) { res.status(404).json({ error: 'License not found' }); return; }
     res.json({ license: licenseView(record),
-      note: `License revoked: this client falls back to the unlicensed ${UNLICENSED_DEVICE_LIMIT}-device hard cap for new enrollments; already-enrolled agents keep reporting until removed.` });
+      note: 'License revoked: this client has no paid per-endpoint license, so new enrollment is refused (no free tier); already-enrolled agents keep reporting until removed.' });
   }));
 
   // Usage checks/reporting: super-admin sees every client; client admin own.
@@ -504,7 +505,7 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     const instances = ctx.getInstances()
       .filter((i) => canAccessInstance(req, i.id));
     res.json({
-      generatedAt: nowIso(), superAdmin: isAdmin(req),
+      generatedAt: nowIso(), superAdmin: isMasterAdmin(req),
       unlicensedLimit: UNLICENSED_DEVICE_LIMIT,
       clients: await Promise.all(instances.map(async (i) =>
         ({ clientName: i.name, ...await usageForAsync(ctx.getAgents(), i.id) }))),

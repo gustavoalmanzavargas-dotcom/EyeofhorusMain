@@ -44,6 +44,23 @@ export function isAdmin(req: Request): boolean {
   return (req as any).auth?.role === 'admin';
 }
 
+/**
+ * Phase 45 tenancy model (Gustavo, 2026-12-26): the master admin
+ * (Gustavo) creates clients/workspaces and controls licensing and
+ * master accounts. A master admin is an admin assigned to the main
+ * ('default') workspace or unscoped. An admin assigned only to
+ * client workspace(s) is a client admin: confined to those
+ * workspaces, cannot create clients, cannot issue licenses, and
+ * cannot delete/demote/disable master-side accounts.
+ */
+export function isMasterAdmin(req: Request): boolean {
+  const auth = (req as any).auth;
+  if (auth?.role !== 'admin') return false;
+  if (typeof auth.masterAdmin === 'boolean') return auth.masterAdmin;
+  const ids: string[] = auth.instanceIds || [];
+  return ids.length === 0 || ids.includes('default');
+}
+
 /** Admin-only gate for destructive / licensing / credential actions. */
 export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   if (!isAdmin(req)) {

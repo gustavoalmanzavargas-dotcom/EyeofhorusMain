@@ -5,6 +5,7 @@ import {
   ExternalLink, Sliders, Database, AlertCircle, AlertTriangle, FileCode, Cpu, Radio, Zap, Mail, MessageSquare, Check, Sparkles, Lock
 } from 'lucide-react';
 import { api } from '../../services/api';
+import { apiUrl } from '../../services/serverUrl';
 
 export const IntegrationsView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'ldaps' | 'saml' | 'jira' | 'chat' | 'syslog' | 'cloud'>('ldaps');
@@ -112,7 +113,7 @@ export const IntegrationsView: React.FC = () => {
     // cert), not by the stored form below.
     setTestingSaml(true);
     try {
-      const r = await fetch('/api/auth/saml/status');
+      const r = await fetch(apiUrl('/api/auth/saml/status'));
       const d = await r.json();
       setSamlTestResult({
         success: !!d.configured,

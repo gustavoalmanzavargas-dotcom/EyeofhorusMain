@@ -161,7 +161,7 @@ export interface UsageReport {
  * so one client never sees another client's endpoint counts.
  */
 export function usageScopeIds(req: any): string[] | null {
-  if (req?.auth?.role === 'admin')
+  if (req?.auth?.masterAdmin === true)
     return req.instanceId === 'all' ? null : [req.instanceId || 'default'];
   const allowed: string[] = req?.auth?.instanceIds?.length ? req.auth.instanceIds : ['default'];
   return req?.instanceId && req.instanceId !== 'all' ? [req.instanceId] : allowed;

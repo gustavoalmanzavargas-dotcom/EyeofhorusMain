@@ -167,7 +167,7 @@ export const SuitesView: React.FC = () => {
               {' '}({cap.devices.enrolledAgents} agents + {cap.devices.mdmDevices} MDM
               {cap.devices.preRegistered > 0 && <>, {cap.devices.preRegistered} pre-registered</>})
               {' · '}{t('License')}: <b>{cap.licenseStatus}</b>
-              {!cap.licensed && <> — {t('without a valid signed license enrollment is capped at')} {cap.unlicensedLimit} {t('devices; existing devices keep working')}</>}
+              {!cap.licensed && <> — {t('no paid per-endpoint license: new enrollment is refused (no free tier); existing devices keep working')}</>}
               {cap.devices.atLimit && <> · <b>{t('at limit: new enrollment will be refused')}</b></>}
               {' · '}{t('Bundle integrity')}: <b>{cap.integrity?.status}</b>
               {cap.integrity?.watermark && <> ({cap.integrity.watermark})</>}

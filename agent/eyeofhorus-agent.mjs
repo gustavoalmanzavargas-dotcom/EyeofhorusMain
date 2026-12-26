@@ -83,6 +83,7 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import dns from 'node:dns';
+import zlib from 'node:zlib';
 
 export const AGENT_VERSION = '1.0.0';
 const IS_WIN = process.platform === 'win32';
@@ -949,11 +950,12 @@ function signatureStatus(cfg) {
   }
   const db = clamavDbInfo(cfg);
   const hashDb = readJson(path.join(sigDir(cfg), 'hash-iocs.json'), null);
+  const yaraMeta = readJson(path.join(sigDir(cfg), 'yara-sources.json'), null);
   const yaraBin = which('yara');
   let yaraRules = 0;
   try { yaraRules = fs.readdirSync(path.join(sigDir(cfg), 'yara')).filter((f) => f.endsWith('.yar')).length; } catch { /* none */ }
   const bundledYara = fs.existsSync(path.join(path.dirname(SELF), 'yara', 'eyeofhorus.yar')) ? 1 : 0;
-  const updatedCandidates = [db?.updatedAt, hashDb?.updatedAt].filter(Boolean).sort();
+  const updatedCandidates = [db?.updatedAt, hashDb?.updatedAt, yaraMeta?.updatedAt].filter(Boolean).sort();
   const updatedAt = updatedCandidates.length ? updatedCandidates[updatedCandidates.length - 1] : null;
   const staleAfterMs = 48 * 3600 * 1000;
   return {
@@ -969,10 +971,59 @@ function signatureStatus(cfg) {
       source: hashDb?.source || null,
       lastError: hashDb?.lastError || null,
     },
-    yara: { installed: !!yaraBin, binary: yaraBin || null, ruleFiles: yaraRules + bundledYara },
+    yara: { installed: !!yaraBin, binary: yaraBin || null,
+      ruleFiles: yaraRules + bundledYara,
+      // Real counted rule declarations from the last fetched packages
+      // (null until an update actually fetched and counted them).
+      ruleCount: yaraMeta?.ruleCount ?? null,
+      sources: yaraMeta?.sources || [],
+      updatedAt: yaraMeta?.updatedAt || null },
     updatedAt,
     stale: !updatedAt || (Date.now() - Date.parse(updatedAt) > staleAfterMs),
   };
+}
+
+// Minimal capped ZIP reader (stored + deflate entries) for signature
+// packages: entry count/size caps, no path traversal (callers flatten
+// names), CRC not verified -- rule files are additionally required to
+// contain parseable rule declarations before they are written.
+function unzipEntries(buf, maxTotalBytes) {
+  const entries = [];
+  let total = 0;
+  // End-of-central-directory record is in the last 64 KiB.
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('not a zip package');
+  const count = buf.readUInt16LE(eocd + 10);
+  if (count > 2000) throw new Error('zip entry count over cap');
+  let off = buf.readUInt32LE(eocd + 16);
+  for (let n = 0; n < count; n++) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) throw new Error('corrupt zip directory');
+    const method = buf.readUInt16LE(off + 10);
+    const compSize = buf.readUInt32LE(off + 20);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const localOff = buf.readUInt32LE(off + 42);
+    const name = buf.toString('utf8', off + 46, off + 46 + nameLen);
+    off += 46 + nameLen + extraLen + commentLen;
+    if (name.endsWith('/')) continue;
+    if (buf.readUInt32LE(localOff) !== 0x04034b50) throw new Error('corrupt zip entry');
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const comp = buf.subarray(dataStart, dataStart + compSize);
+    let data;
+    if (method === 0) data = Buffer.from(comp);
+    else if (method === 8) data = zlib.inflateRawSync(comp, { maxOutputLength: maxTotalBytes });
+    else throw new Error(`unsupported zip method ${method}`);
+    total += data.length;
+    if (total > maxTotalBytes) throw new Error('zip contents over size cap');
+    entries.push({ name, data });
+  }
+  return entries;
 }
 async function updateSignatures(cfg) {
   const dir = sigDir(cfg);
@@ -1034,52 +1085,137 @@ async function updateSignatures(cfg) {
     results.clamav = { ok: false, error: 'freshclam not installed; install ClamAV (see docs/AGENT.md) for signature updates' };
   }
 
-  // 2) Hash IOCs from abuse.ch MalwareBazaar. Since Oct 2026 abuse.ch
-  // exports require a free Auth-Key (https://auth.abuse.ch/); without one
-  // this records the honest not-configured state instead of pretending.
+  // 2) Hash IOCs from abuse.ch (MalwareBazaar + ThreatFox + URLhaus
+  // payload hashes). Since Oct 2026 abuse.ch exports require a free
+  // Auth-Key (https://auth.abuse.ch/); without one this records the
+  // honest not-configured state instead of pretending. Counts below
+  // are hashes actually fetched and merged, per source.
   const hashPath = path.join(dir, 'hash-iocs.json');
   const prev = readJson(hashPath, { hashes: {} });
-  try {
-    const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
-    if (cfg.abuseChAuthKey) headers['Auth-Key'] = cfg.abuseChAuthKey;
-    const res = await fetch('https://mb-api.abuse.ch/api/v1/', {
-      method: 'POST', headers,
-      body: 'query=get_recent&selector=time',
-      signal: AbortSignal.timeout(60000),
-    });
-    const text = await readTextCapped(res, 8 * 1024 * 1024);
-    let json = null; try { json = JSON.parse(text); } catch { /* 410 text */ }
-    if (res.ok && json && Array.isArray(json.data)) {
-      const hashes = { ...(prev.hashes || {}) };
-      for (const item of json.data) {
-        if (item.sha256_hash) hashes[String(item.sha256_hash).toLowerCase()] = item.signature || item.file_name || 'MalwareBazaar';
+  const hashes = { ...(prev.hashes || {}) };
+  const hashSources = [];
+  const addHash = (sha, label) => {
+    const key = String(sha || '').toLowerCase();
+    if (/^[a-f0-9]{64}$/.test(key) && !hashes[key]) { hashes[key] = label; return 1; }
+    return 0;
+  };
+  if (!cfg.abuseChAuthKey) {
+    const error = 'abuse.ch hash feeds (MalwareBazaar/ThreatFox/URLhaus) require a free Auth-Key (ABUSE_CH_AUTH_KEY); not configured';
+    writeJson(hashPath, { ...prev, lastError: error, lastAttemptAt: new Date().toISOString() });
+    results.hashIoc = { ok: false, configured: false, error, total: Object.keys(hashes).length };
+  } else {
+    const abuseHeaders = { 'Auth-Key': cfg.abuseChAuthKey };
+    const fetchAbuse = async (url, init) => {
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(60000) });
+      const text = await readTextCapped(res, 16 * 1024 * 1024);
+      let json = null; try { json = JSON.parse(text); } catch { /* surfaced */ }
+      if (!res.ok || !json) throw new Error(`HTTP ${res.status}: ${text.slice(0, 160)}`);
+      return json;
+    };
+    try {
+      const json = await fetchAbuse('https://mb-api.abuse.ch/api/v1/', {
+        method: 'POST',
+        headers: { ...abuseHeaders, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'query=get_recent&selector=time',
+      });
+      let added = 0;
+      for (const item of Array.isArray(json.data) ? json.data.slice(0, 5000) : [])
+        added += addHash(item.sha256_hash,
+          `MalwareBazaar: ${item.signature || item.file_name || 'malware'}`);
+      hashSources.push({ source: 'abuse.ch MalwareBazaar', fetched: json.data?.length || 0, added });
+    } catch (e) { hashSources.push({ source: 'abuse.ch MalwareBazaar', error: e.message }); }
+    try {
+      const json = await fetchAbuse('https://threatfox-api.abuse.ch/api/v1/', {
+        method: 'POST', headers: { ...abuseHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'get_iocs', days: 7 }),
+      });
+      let added = 0, fetched = 0;
+      for (const item of Array.isArray(json.data) ? json.data.slice(0, 20000) : []) {
+        if (!/sha256/i.test(String(item.ioc_type || ''))) continue;
+        fetched++;
+        added += addHash(item.ioc, `ThreatFox: ${item.malware_printable || item.malware || 'malware'}`);
       }
-      writeJson(hashPath, { updatedAt: new Date().toISOString(), source: 'abuse.ch MalwareBazaar (get_recent)', hashes });
-      results.hashIoc = { ok: true, added: json.data.length, total: Object.keys(hashes).length };
-    } else {
-      const error = cfg.abuseChAuthKey
-        ? `MalwareBazaar HTTP ${res.status}: ${text.slice(0, 200)}`
-        : 'MalwareBazaar requires a free abuse.ch Auth-Key (ABUSE_CH_AUTH_KEY); hash IOC feed not configured';
-      writeJson(hashPath, { ...prev, lastError: error, lastAttemptAt: new Date().toISOString() });
-      results.hashIoc = { ok: false, error };
-    }
-  } catch (e) {
-    results.hashIoc = { ok: false, error: `MalwareBazaar fetch failed: ${e.message}` };
+      hashSources.push({ source: 'abuse.ch ThreatFox', fetched, added });
+    } catch (e) { hashSources.push({ source: 'abuse.ch ThreatFox', error: e.message }); }
+    try {
+      const json = await fetchAbuse('https://urlhaus-api.abuse.ch/v1/urls/recent/', {
+        headers: abuseHeaders,
+      });
+      let added = 0, fetched = 0;
+      for (const item of Array.isArray(json.urls) ? json.urls.slice(0, 5000) : [])
+        for (const payload of Array.isArray(item.payloads) ? item.payloads.slice(0, 20) : []) {
+          fetched++;
+          added += addHash(payload.sha256_hash, 'URLhaus payload');
+        }
+      hashSources.push({ source: 'abuse.ch URLhaus payloads', fetched, added });
+    } catch (e) { hashSources.push({ source: 'abuse.ch URLhaus payloads', error: e.message }); }
+    const anyOk = hashSources.some((x) => !x.error);
+    writeJson(hashPath, {
+      updatedAt: anyOk ? new Date().toISOString() : prev.updatedAt || null,
+      source: 'abuse.ch MalwareBazaar + ThreatFox + URLhaus',
+      sources: hashSources, hashes,
+      ...(anyOk ? {} : { lastError: hashSources.map((x) => x.error).join('; ') }),
+    });
+    results.hashIoc = { ok: anyOk, configured: true, sources: hashSources,
+      total: Object.keys(hashes).length };
   }
 
-  // 3) YARA rules from Neo23x0/signature-base (real public ruleset).
-  let yaraOk = 0; const yaraErrors = [];
+  // 3) YARA rules: Neo23x0 signature-base (Detection Rule License 1.1,
+  // author/license metadata retained in-file) plus the YARA-Forge
+  // package (YARAHQ; each rule keeps its upstream license, recorded
+  // in the package). Rules are fetched at update time, never bundled
+  // into the Horus release. EOH_YARA_FORGE_PACKAGE=core|extended|full
+  // (default core: high-accuracy/low-FP) or off.
+  let yaraOk = 0; const yaraErrors = []; const yaraSources = [];
+  let ruleCount = 0;
+  const countRules = (text) =>
+    (text.match(/^\s*(?:private\s+|global\s+)*rule\s+[A-Za-z_][\w]*/gm) || []).length;
   for (const url of YARA_RULE_URLS) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await readTextCapped(res, 8 * 1024 * 1024);
-      if (!/rule\s+\w+/.test(text)) throw new Error('no rules in response');
+      const n = countRules(text);
+      if (!n) throw new Error('no rules in response');
       fs.writeFileSync(path.join(dir, 'yara', path.basename(new URL(url).pathname)), text);
-      yaraOk++;
+      yaraOk++; ruleCount += n;
+      yaraSources.push({ source: 'Neo23x0 signature-base (DRL 1.1)', file: path.basename(url), rules: n });
     } catch (e) { yaraErrors.push(`${path.basename(url)}: ${e.message}`); }
   }
-  results.yara = { ok: yaraOk > 0, downloaded: yaraOk, errors: yaraErrors };
+  const forgePkg = String(process.env.EOH_YARA_FORGE_PACKAGE || 'core').toLowerCase();
+  if (forgePkg !== 'off') {
+    try {
+      const pkg = ['core', 'extended', 'full'].includes(forgePkg) ? forgePkg : 'core';
+      const url = `https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-${pkg}.zip`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(120000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 32 * 1024 * 1024) throw new Error('package over 32 MiB cap');
+      const entries = unzipEntries(buf, 64 * 1024 * 1024);
+      let files = 0, rules = 0;
+      for (const entry of entries) {
+        if (!entry.name.endsWith('.yar')) continue;
+        const text = entry.data.toString('utf8');
+        const n = countRules(text);
+        if (!n) continue;
+        // Flatten + prefix: no path traversal, no clobbering other sources.
+        const safe = `yara-forge-${pkg}-${path.basename(entry.name).replace(/[^A-Za-z0-9._-]/g, '_')}`;
+        fs.writeFileSync(path.join(dir, 'yara', safe), text);
+        files++; rules += n;
+      }
+      if (!files) throw new Error('no .yar rules in package');
+      yaraOk += files; ruleCount += rules;
+      yaraSources.push({ source: `YARA-Forge ${pkg} (per-rule upstream licenses)`,
+        packageBytes: buf.length, files, rules });
+    } catch (e) { yaraErrors.push(`yara-forge: ${e.message}`); }
+  }
+  if (yaraSources.length) {
+    writeJson(path.join(dir, 'yara-sources.json'), {
+      updatedAt: new Date().toISOString(), ruleCount, sources: yaraSources,
+    });
+  }
+  results.yara = { ok: yaraOk > 0, downloaded: yaraOk, ruleCount,
+    sources: yaraSources, errors: yaraErrors };
   results.signatures = signatureStatus(cfg);
   return results;
 }

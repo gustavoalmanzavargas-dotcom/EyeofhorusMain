@@ -199,6 +199,13 @@ const ALLOWED_USER_UIDS = (process.env.ALLOWED_USER_UIDS || '')
 const ALLOW_PUBLIC_SIGNUP = /^(1|true|yes)$/i.test(process.env.ALLOW_PUBLIC_SIGNUP || '');
 const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
   .split(',').map((o) => o.trim()).filter(Boolean);
+// Phase 45: the Android/iOS shells (mobile/) bundle the same mobile
+// web build and call this console cross-origin from the fixed
+// Capacitor app origins. Those origins cannot be presented by a
+// website in a browser, and every API call still needs the operator
+// session token, so allow exactly those two by default; any other
+// cross-origin access still needs CORS_ORIGINS.
+CORS_ORIGINS.push('https://localhost', 'capacitor://localhost');
 if (process.env.NODE_ENV !== 'production') {
   CORS_ORIGINS.push('http://localhost:3000', 'http://localhost:5173');
 }
@@ -2495,7 +2502,12 @@ async function startServer() {
         return res.status(403).json({ error: 'Forbidden: account is not an authorized operator' });
       }
       const role = normalizeRole(account.role);
-      req.auth = { uid: account.id, email: account.email, role, instanceIds: account.instanceIds || [], session: { issuedAt: payload.iat, expiresAt: payload.exp } };
+      // Phase 45 tenancy: master admin = admin on the main ('default')
+      // workspace or unscoped (Gustavo). An admin assigned only to
+      // client workspace(s) is a client admin, confined to them.
+      const masterAdmin = role === 'admin' &&
+        (!(account.instanceIds?.length) || account.instanceIds.includes('default'));
+      req.auth = { uid: account.id, email: account.email, role, masterAdmin, instanceIds: account.instanceIds || [], session: { issuedAt: payload.iat, expiresAt: payload.exp } };
       // Access policies: directory role -> permission resources. Admins
       // always pass (admin:system implied) so policy edits cannot lock
       // out the last administrator; policies narrow operator/viewer.
@@ -2504,10 +2516,11 @@ async function startServer() {
       const eff = effectivePermissions(role, dirUser?.roleId, roles, policies);
       req.auth.roleId = eff.roleId;
       req.auth.permissions = eff.permissions;
-      // Multi-instance scoping: admin may select any instance (or 'all');
-      // other roles are confined to their assigned instances.
+      // Multi-instance scoping: the master admin may select any
+      // instance (or 'all'); client admins and other roles are
+      // confined to their assigned client workspace(s).
       const requested = req.get('x-instance-id') || req.query?.instanceId || '';
-      if (role === 'admin') {
+      if (masterAdmin) {
         if (requested && requested !== 'all' && !instances.some((i) => i.id === requested))
           return res.status(403).json({ error: 'Forbidden: unknown instance' });
         req.instanceId = requested || 'default';
@@ -2537,6 +2550,20 @@ async function startServer() {
         path.startsWith('/billing/') || path.startsWith('/federation/') ||
         path.startsWith('/audit-log/')))
         return res.status(403).json({ error: 'Forbidden: viewer role cannot export sensitive records' });
+      if (role === 'admin' && !masterAdmin) {
+        // Client admin: manages only its own workspace. Creating
+        // clients/workspaces, master licensing, roles/policies, and
+        // platform/federation controls are master-admin only.
+        const masterOnly =
+          (path.startsWith('/instances') && method !== 'GET') ||
+          path.startsWith('/master/licenses') ||
+          ((path.startsWith('/roles') || path.startsWith('/policies')) && method !== 'GET') ||
+          path === '/reset-data' || path.startsWith('/federation/') ||
+          path.startsWith('/platform/') ||
+          (path === '/suites/license' && method !== 'GET');
+        if (masterOnly)
+          return res.status(403).json({ error: 'Forbidden: master-admin only. Client admins manage only their own workspace; clients/workspaces and paid licenses are created by the master admin.' });
+      }
       if (role !== 'admin') {
         const bodyType = String(req.body?.type || req.body?.action || '');
         const destructiveCommand = ['uninstall', 'kill_process', 'quarantine_delete',
@@ -2593,7 +2620,6 @@ async function startServer() {
           /^\/neural\/feedback\/[^/]+\/resolve$/.test(path) ||
           /^\/neural\/models\/[^/]+\/rollback$/.test(path) ||
           // Master/update credential + fleet actions.
-          /^\/master\/clients\/[^/]+\/agent-download$/.test(path) ||
           path === '/agent-updates/push' || path === '/agent-updates/check-manifest' ||
           // DNS blocklist + content packs affect every agent in scope.
           (path.startsWith('/webroot/dns-') && method !== 'GET') ||
@@ -3803,8 +3829,20 @@ async function startServer() {
   // User Management: directory rows are backed by real auth accounts.
   // Add User creates a login; disable/delete blocks sign-in. (Admin-only
   // via RBAC middleware.)
+  // Phase 45: master accounts (admin on main/default workspace or
+  // unscoped) are protected from client admins; client admins see
+  // and manage only users assigned inside their own workspace(s).
+  const isMasterAccount = (a: any) => normalizeRole(a.role) === 'admin' &&
+    (!(a.instanceIds?.length) || a.instanceIds.includes('default'));
+  const callerWorkspaces = (req: any): string[] =>
+    req.auth?.instanceIds?.length ? req.auth.instanceIds : ['default'];
+  const userInCallerScope = (req: any, a: any) => req.auth?.masterAdmin === true ||
+    (!isMasterAccount(a) &&
+      (a.instanceIds?.length ? a.instanceIds : ['default'])
+        .every((id: string) => callerWorkspaces(req).includes(id)));
   app.get('/api/users', async (req: any, res) => {
-    const accounts = await listAuthUsers();
+    const accounts = (await listAuthUsers())
+      .filter((a) => userInCallerScope(req, a));
     res.json(accounts.map((a) => {
       const dir = users.find((u) => u.id === a.id || String(u.email || '').toLowerCase() === a.email);
       return { id: a.id, name: a.name, email: a.email, role: a.role,
@@ -3825,8 +3863,17 @@ async function startServer() {
     if (await findAuthUserByEmail(email))
       return res.status(409).json({ error: 'An account with this email already exists.' });
     const role = roleIdToRole(req.body?.roleId || 'r2', req.body?.role);
-    const instanceIds = Array.isArray(req.body?.instanceIds) && req.body.instanceIds.length
+    let instanceIds = Array.isArray(req.body?.instanceIds) && req.body.instanceIds.length
       ? req.body.instanceIds.filter((id: string) => instances.some((i) => i.id === id)) : ['default'];
+    if (req.auth?.masterAdmin !== true) {
+      // Client admin: new users live only in its own workspace(s);
+      // creating a master-side account is master-admin only.
+      instanceIds = instanceIds.filter((id: string) =>
+        callerWorkspaces(req).includes(id));
+      if (!instanceIds.length) instanceIds = [callerWorkspaces(req)[0]];
+      if (role === 'admin' && instanceIds.includes('default'))
+        return res.status(403).json({ error: 'Forbidden: only the master admin can create master-side admin accounts.' });
+    }
     const account = await createAuthUser({ email, password, name: req.body?.name || undefined, role, instanceIds });
     const assignedRoleId = roles.some((r) => r.id === req.body?.roleId)
       ? req.body.roleId : roleToRoleId(role);
@@ -3839,6 +3886,8 @@ async function startServer() {
     const target = await findAuthUserById(req.params.id) ||
       (await listAuthUsers()).find((a) => a.email === String(users.find((u) => u.id === req.params.id)?.email || '').toLowerCase());
     if (!target) return res.status(404).json({ error: 'User not found' });
+    if (!userInCallerScope(req, target))
+      return res.status(403).json({ error: 'Forbidden: master-side and other-client accounts are protected from client admins.' });
     const patch: any = {};
     if (req.body?.name !== undefined) patch.name = req.body.name;
     if (req.body?.role !== undefined || req.body?.roleId !== undefined)
@@ -3857,7 +3906,14 @@ async function startServer() {
       return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
     if (req.body?.password && passwordTooLong(String(req.body.password)))
       return res.status(400).json({ error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.` });
-    if (Array.isArray(patch.instanceIds) && !patch.instanceIds.length) patch.instanceIds = ['default'];
+    if (req.auth?.masterAdmin !== true && Array.isArray(patch.instanceIds)) {
+      patch.instanceIds = patch.instanceIds.filter((id: string) =>
+        callerWorkspaces(req).includes(id));
+      if (patch.role === 'admin' && patch.instanceIds.includes('default'))
+        return res.status(403).json({ error: 'Forbidden: only the master admin can grant master-side admin access.' });
+    }
+    if (Array.isArray(patch.instanceIds) && !patch.instanceIds.length)
+      patch.instanceIds = req.auth?.masterAdmin === true ? ['default'] : [callerWorkspaces(req)[0]];
     const updated = await updateAuthUser(target.id, patch);
     if (req.body?.password) await setAuthUserPasswordById(target.id, String(req.body.password));
     const dir = users.find((u) => u.id === target.id);
@@ -3875,6 +3931,8 @@ async function startServer() {
     const accounts = await listAuthUsers();
     const target = accounts.find((a) => a.id === req.params.id) ||
       accounts.find((a) => a.email === String(users.find((u) => u.id === req.params.id)?.email || '').toLowerCase());
+    if (target && !userInCallerScope(req, target))
+      return res.status(403).json({ error: 'Forbidden: master-side and other-client accounts are protected from client admins.' });
     if (target) {
       if (target.id === req.auth.uid)
         return res.status(400).json({ error: 'You cannot delete your own account.' });
@@ -6570,7 +6628,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
 
   // --- Multi-instance management ---
   app.get('/api/instances', (req: any, res) => {
-    const visible = req.auth?.role === 'admin' ? instances
+    const visible = req.auth?.masterAdmin === true ? instances
       : instances.filter(i => (req.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']).includes(i.id));
     res.json(visible.map(i => ({ ...i,
       agents: agents.filter(a => recordInstance(a) === i.id).length,

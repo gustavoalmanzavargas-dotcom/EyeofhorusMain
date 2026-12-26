@@ -1,0 +1,23 @@
+{
+  "name": "eyeofhorus-mobile",
+  "private": true,
+  "version": "0.45.0",
+  "description": "Android/iOS shells for Eye of Horus: the same mobile web-app build (../dist) with native functionality on top. Desktop is separate (endpoint agent + tray).",
+  "scripts": {
+    "sync": "cap sync",
+    "add:android": "cap add android",
+    "add:ios": "cap add ios",
+    "open:android": "cap open android",
+    "open:ios": "cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/ios": "^7.0.0",
+    "@capacitor/preferences": "^7.0.0",
+    "@capacitor/push-notifications": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  }
+}
