@@ -11,7 +11,7 @@ import { normalizeIp } from './ipUtil';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { checkEnrollmentGate, getAutoIsolatePolicySync, verifyBindingTokenSync } from './masterLicensing';
+import { checkEnrollmentGate, getAutoIsolatePolicySync, verifyBindingTokenSync, trialExpiredSync } from './masterLicensing';
 import { updateDirectiveFor } from './agentUpdates';
 import { addFeedback } from './neural/engine';
 import { EICAR_SHA256 } from './neural/features';
@@ -1117,6 +1117,13 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     }
     // Licensing gate under the enroll lock (see enroll wrapper): concurrent
     // enrollments cannot both pass the seat check.
+    // Phase 48: trial ended -> service stops. New enrollment is
+    // refused by the gate below; an already-enrolled agent
+    // re-enrolling is refused here too (paid expiry is unchanged:
+    // existing devices keep working). Data preserved for conversion.
+    const trialEnded = trialExpiredSync(targetInstance);
+    if (trialEnded && agent?.lastSeen)
+      return res.status(403).json({ error: `${trialEnded.message} Agent re-enrollment is refused.`, trial: trialEnded });
     let gate: any = null;
     if (!agent || !agent.lastSeen) {
       gate = await checkEnrollmentGate(agents, targetInstance);
@@ -1216,6 +1223,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const agent = findAgent(ctx, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not registered' });
     if (!requireAgentSelf(req, res, agent)) return;
+    const trialEnded = trialExpiredSync(agent.instanceId || 'default');
+    if (trialEnded)
+      return res.status(403).json({ error: `${trialEnded.message} Agent reporting is stopped.`, trial: trialEnded });
     applyTelemetry(agent, sanitizeValue(req.body || {}, 0));
     agent.lastSeen = nowIso();
     agent.status = agent.isolated ? 'Isolated' : 'Active';
@@ -1649,6 +1659,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     const agent = findAgent(ctx, req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
     if (!requireAgentSelf(req, res, agent)) return;
+    const trialEnded = trialExpiredSync(agent.instanceId || 'default');
+    if (trialEnded)
+      return res.status(403).json({ error: `${trialEnded.message} Agent reporting is stopped.`, trial: trialEnded });
     let detectionsCreated = 0;
     let fimCreated = 0;
     let persistenceResult: any = null;

@@ -167,8 +167,15 @@ export const SuitesView: React.FC = () => {
               {' '}({cap.devices.enrolledAgents} agents + {cap.devices.mdmDevices} MDM
               {cap.devices.preRegistered > 0 && <>, {cap.devices.preRegistered} pre-registered</>})
               {' · '}{t('License')}: <b>{cap.licenseStatus}</b>
-              {!cap.licensed && <> — {t('no paid per-endpoint license: new enrollment is refused (no free tier); existing devices keep working')}</>}
+              {!cap.licensed && cap.licenseStatus !== 'trial_expired' && <> — {t('no paid per-endpoint license: new enrollment is refused (no free tier); existing devices keep working')}</>}
               {cap.devices.atLimit && <> · <b>{t('at limit: new enrollment will be refused')}</b></>}
+              {cap.trial?.isTrial && cap.trial.status === 'active' && (
+                <> · <b>{t('Free trial')}: {cap.trial.daysRemaining} {t('day(s) remaining')}, {t('ends')} {String(cap.trial.expiresAt || '').slice(0, 10)}</b>
+                {' '}({cap.trial.deviceLimit} {t('trial endpoint(s)')}; {t('then paid per-endpoint or the service stops')})</>)}
+              {cap.trial?.isTrial && cap.trial.status === 'expired' && (
+                <> · <b>{t('Free trial ended')} {String(cap.trial.expiresAt || '').slice(0, 10)}: {t('service stopped, data preserved -- convert to a paid per-endpoint license to resume')}</b></>)}
+              {cap.trial?.isTrial && cap.trial.status === 'converted' && (
+                <> · <b>{t('Trial converted to paid')}</b></>)}
               {' · '}{t('Bundle integrity')}: <b>{cap.integrity?.status}</b>
               {cap.integrity?.watermark && <> ({cap.integrity.watermark})</>}
             </div>

@@ -76,6 +76,29 @@ SSO/LDAP login, command dispatch, live-query, agent unlock verify —
 Eyeofhorus has no SSH terminal), honest `429` + `Retry-After`, and
 audit-log entries for lockouts (`server/hardening.ts`).
 
+## 2-month free trial (phase 48)
+
+Gustavo's pitch: free for 2 months, then paid per-endpoint. A trial
+is a signed license of kind `trial` — exactly 2 calendar months
+(UTC, day clamped to month end), master-set endpoint count, overage
+refused, $0. `POST /api/master/trials {clientName|instanceId,
+deviceLimit?, suiteId?, startsAt?}` (master only) creates the client
+workspace if needed and issues the trial. **One trial per client
+ever** (re-trial 409, also after conversion); the only extension is
+`POST /api/master/trials/:id/extend {months, reason}`, master-only,
+audited, capped at +1 calendar month total. Trial status (expiry
+date, days remaining, endpoint count) shows in usage/license-status,
+`GET /api/master/clients/:id/trial`, and the Suites license view for
+both master and client. At expiry the service stops unless
+converted: enrollment/re-enrollment, agent heartbeat/telemetry,
+agent-download minting, API-key ingest, client login and console
+access are refused with a conversion message; workspace, endpoints
+and data are preserved. `POST /api/master/trials/:id/convert`
+(master only) issues the paid license in place — same workspace and
+endpoints — during or after the trial; issuing a paid license
+directly also converts. Trial create/expire/extend/convert are
+audited. See [PHASE48.md](PHASE48.md).
+
 ## Client-bound agent distribution
 
 `POST /api/master/clients/:instanceId/agent-download` `{ttlDays?, label?}`

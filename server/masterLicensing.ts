@@ -29,6 +29,25 @@
 // cannot create clients or touch master accounts (server.ts RBAC +
 // isMasterAdmin). Code protection and rate limits are unchanged.
 //
+// Phase 48 (Gustavo, 2026-12-26): 2-month free trial offer to pitch
+// clients, then paid per-endpoint. A trial is a signed license of
+// kind 'trial': exactly 2 CALENDAR months from its start (UTC, day
+// clamped to the target month's last day, e.g. Dec 31 -> Feb 28),
+// a master-set endpoint count, overage always refused, $0. One
+// trial per client EVER (no re-trial, no permanent free tier); the
+// only extension is a master-only explicit extension, audited and
+// capped at +1 calendar month total. During the trial enrollment
+// works within the trial endpoint count and trial status (expiry
+// date + days remaining) is visible to master and client. At
+// expiry the service stops unless converted to paid: new AND
+// re-enrollment, agent heartbeat/telemetry, agent-download minting
+// and client console access are refused with a clear conversion
+// message; workspace/endpoints/data are preserved untouched. The
+// master converts a trial to a paid license in place (same
+// workspace, same endpoints) or issues a paid license, which also
+// marks the trial converted. Trial create/expire/extend/convert
+// are audited. The master ('default') workspace never trials.
+//
 // Agent distribution: per-client signed binding tokens. The console
 // mints a download (direct per-OS file or one-line script) with the
 // tenant + license binding embedded; installing auto-enrolls the host
@@ -49,6 +68,21 @@ import { agentTlsPin } from './tls';
 // per-endpoint signed license the new-enrollment limit is 0.
 export const UNLICENSED_DEVICE_LIMIT = 0;
 
+// Phase 48 trial terms (see header).
+export const TRIAL_MONTHS = 2;
+export const TRIAL_MAX_EXTENSION_MONTHS = 1;
+
+/** Add calendar months in UTC, clamping the day to month end. */
+export function addCalendarMonthsUtc(iso: string, months: number): string {
+  const d = new Date(iso);
+  const day = d.getUTCDate();
+  const target = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + months, 1,
+    d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds()));
+  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  target.setUTCDate(Math.min(day, lastDay));
+  return target.toISOString();
+}
+
 // MDM device counter, registered by suitesRegister (avoids a circular
 // import with server/mdm.ts). Counts toward the same device cap.
 let mdmCountProvider: ((instanceId: string) => Promise<number>) | null = null;
@@ -65,6 +99,14 @@ async function mdmCount(instanceId: string): Promise<number> {
 // ---------------------------------------------------------------------------
 interface LicenseRecord {
   id: string;
+  // Phase 48: absent on pre-trial records = 'paid'.
+  kind?: 'paid' | 'trial';
+  trialStartedAt?: string | null;
+  trialExtensionMonths?: number;
+  convertedAt?: string | null;
+  convertedBy?: string | null;
+  convertedToLicenseId?: string | null;
+  expiryAuditedAt?: string | null;
   instanceId: string;
   clientName: string;
   suiteId: SuiteId | null;
@@ -197,18 +239,100 @@ export function enrolledCount(agents: any[], instanceId: string): number {
 export function activeLicenseFor(state: MasterState, instanceId: string): LicenseRecord | null {
   const now = Date.now();
   return state.licenses
-    .filter((l) => l.instanceId === instanceId && !l.revokedAt &&
+    .filter((l) => l.instanceId === instanceId && !l.revokedAt && !l.convertedAt &&
       (!l.expiresAt || Date.parse(l.expiresAt) > now))
     .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt))[0] || null;
 }
 
 export function licenseStatusOf(state: MasterState, instanceId: string):
-  'unconfigured' | 'active' | 'expired' | 'revoked' {
-  if (activeLicenseFor(state, instanceId)) return 'active';
+  'unconfigured' | 'active' | 'trial' | 'trial_expired' | 'expired' | 'revoked' {
+  const active = activeLicenseFor(state, instanceId);
+  if (active) return active.kind === 'trial' ? 'trial' : 'active';
   const mine = state.licenses.filter((l) => l.instanceId === instanceId);
   if (!mine.length) return 'unconfigured';
   const latest = mine.sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt))[0];
-  return latest.revokedAt ? 'revoked' : 'expired';
+  if (latest.revokedAt) return 'revoked';
+  return latest.kind === 'trial' && !latest.convertedAt ? 'trial_expired' : 'expired';
+}
+
+/** The client's one-ever trial record, if any. */
+export function trialFor(state: MasterState, instanceId: string): LicenseRecord | null {
+  return state.licenses
+    .filter((l) => l.instanceId === instanceId && l.kind === 'trial')
+    .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt))[0] || null;
+}
+
+export interface TrialStatus {
+  isTrial: boolean;
+  status: 'none' | 'active' | 'expired' | 'converted' | 'revoked';
+  licenseId: string | null;
+  startedAt: string | null;
+  expiresAt: string | null;
+  daysRemaining: number | null;
+  deviceLimit: number | null;
+  extensionMonthsUsed: number;
+  convertedToLicenseId: string | null;
+  message: string;
+}
+
+export function trialStatusOf(state: MasterState, instanceId: string): TrialStatus {
+  const t = trialFor(state, instanceId);
+  if (!t) return { isTrial: false, status: 'none', licenseId: null, startedAt: null,
+    expiresAt: null, daysRemaining: null, deviceLimit: null, extensionMonthsUsed: 0,
+    convertedToLicenseId: null, message: '' };
+  const expiresAt = t.expiresAt;
+  const msLeft = expiresAt ? Date.parse(expiresAt) - Date.now() : 0;
+  const status = t.convertedAt ? 'converted' : t.revokedAt ? 'revoked'
+    : msLeft > 0 ? 'active' : 'expired';
+  const daysRemaining = status === 'active' ? Math.ceil(msLeft / 86400000) : 0;
+  const date = expiresAt ? expiresAt.slice(0, 10) : '';
+  const message = status === 'active'
+    ? `Free trial: ${daysRemaining} day(s) remaining, ends ${date} (${t.deviceLimit} endpoint(s) included). After ${date} the service stops unless converted to a paid per-endpoint license.`
+    : status === 'expired'
+    ? `Free trial ended ${date}: the service has stopped (enrollment, agent reporting and client console access are blocked) and there is no free tier. Workspace, endpoints and data are preserved -- the master admin can convert this trial to a paid per-endpoint license to resume service.`
+    : status === 'converted'
+    ? `Trial converted to a paid per-endpoint license${t.convertedAt ? ` on ${t.convertedAt.slice(0, 10)}` : ''}; workspace and endpoints were preserved.`
+    : 'Trial revoked by the master admin.';
+  return { isTrial: true, status, licenseId: t.id,
+    startedAt: t.trialStartedAt || t.issuedAt, expiresAt, daysRemaining,
+    deviceLimit: t.deviceLimit, extensionMonthsUsed: t.trialExtensionMonths || 0,
+    convertedToLicenseId: t.convertedToLicenseId || null, message };
+}
+
+/**
+ * Sync trial-expired check (agent channel / auth middleware). True
+ * only when the client's trial has ended and no paid license is
+ * active -- paid expiry keeps the phase-45 behavior (existing
+ * devices keep working), trial expiry stops the service.
+ */
+export function trialExpiredSync(instanceId: string): TrialStatus | null {
+  const state = store.peek();
+  if (!state || instanceId === 'default') return null;
+  if (activeLicenseFor(state, instanceId)) return null;
+  const t = trialStatusOf(state, instanceId);
+  return t.status === 'expired' ? t : null;
+}
+
+/** Audit trial expiry exactly once per trial (lazy + hourly sweep). */
+export async function auditTrialExpiries(): Promise<void> {
+  const state = await store.load();
+  const due = state.licenses.filter((l) => l.kind === 'trial' && !l.convertedAt &&
+    !l.revokedAt && !l.expiryAuditedAt && l.expiresAt &&
+    Date.parse(l.expiresAt) <= Date.now());
+  if (!due.length) return;
+  await store.mutate((s) => {
+    for (const l of s.licenses) {
+      if (l.kind === 'trial' && !l.convertedAt && !l.revokedAt &&
+          !l.expiryAuditedAt && l.expiresAt && Date.parse(l.expiresAt) <= Date.now()) {
+        l.expiryAuditedAt = nowIso();
+        l.history.push({ at: nowIso(), by: 'system', action: 'trial_expired',
+          detail: `trial ended ${l.expiresAt}; service stopped pending paid conversion; data preserved` });
+        s.audit.push({ at: nowIso(), by: 'system', action: 'trial_expired',
+          detail: `${l.id} (${l.instanceId}) ended ${l.expiresAt}` });
+      }
+    }
+    s.audit = s.audit.slice(-500);
+  });
 }
 
 /**
@@ -241,6 +365,8 @@ export function usageFor(state: MasterState, agents: any[], instanceId: string, 
   const limit = eff.limit;
   const overage = license ? Math.max(0, enrolled - limit) : 0;
   const rate = license ? license.overageRateUsd : 0;
+  const trial = trialStatusOf(state, instanceId);
+  const onTrial = license?.kind === 'trial';
   const integrity = verifyBundleIntegrity();
   return {
     instanceId,
@@ -256,11 +382,15 @@ export function usageFor(state: MasterState, agents: any[], instanceId: string, 
       remaining: Math.max(0, limit - enrolled),
       overage, atLimit: enrolled >= limit },
     overagePolicy: license?.overagePolicy || 'refuse',
+    licenseKind: license?.kind || null,
+    licenseExpiresAt: license?.expiresAt || null,
+    trial,
     monthly: {
-      baseUsd: suite ? suite.monthlyPriceUsd : 0,
+      // Trial is free: $0 until converted to paid.
+      baseUsd: onTrial ? 0 : suite ? suite.monthlyPriceUsd : 0,
       overageRateUsd: rate,
       overageUsd: overage * rate,
-      totalUsd: (suite ? suite.monthlyPriceUsd : 0) + overage * rate,
+      totalUsd: (onTrial ? 0 : suite ? suite.monthlyPriceUsd : 0) + overage * rate,
       currency: 'USD' as const,
     },
     generatedAt: nowIso(),
@@ -268,6 +398,7 @@ export function usageFor(state: MasterState, agents: any[], instanceId: string, 
 }
 
 export async function usageForAsync(agents: any[], instanceId: string) {
+  await auditTrialExpiries().catch(() => {});
   const state = await store.load();
   return usageFor(state, agents, instanceId, await mdmCount(instanceId));
 }
@@ -313,8 +444,12 @@ export async function checkEnrollmentGate(
       detail: `${instanceId}: enrollment refused at ${counted}/${usage.devices.limit} devices (licenseStatus=${usage.licenseStatus})` });
     s.audit = s.audit.slice(-500);
   });
-  const error = license
+  const error = license?.kind === 'trial'
+    ? `Free-trial endpoint limit reached: the trial covers ${license.deviceLimit} endpoint(s) and ${counted} are enrolled, and trial overage is not allowed. Enrollment refused. ${usage.trial.message}`
+    : license
     ? `Paid endpoint limit reached for this client: license covers ${license.deviceLimit} endpoint(s) and ${counted} are enrolled. Enrollment refused (overage policy: refuse). The master admin can raise the paid limit or switch the license to allow_overage. Existing devices keep working.`
+    : usage.licenseStatus === 'trial_expired'
+    ? `${usage.trial.message} New enrollment is refused.`
     : `No paid per-endpoint license for this workspace (license status: ${usage.licenseStatus}): Horus has no free endpoint tier, so new enrollment is refused (${counted} already enrolled keep working). The master admin must issue a signed license covering this endpoint.`;
   return { allowed: false, status: 403, licenseId: license?.id || null, usage, error };
 }
@@ -363,6 +498,8 @@ export function computeAgentHealth(agent: any, targetVersion: string | null) {
 // ---------------------------------------------------------------------------
 export interface MasterContext extends AgentUpdatesContext {
   getInstances: () => any[];
+  // Phase 48: create a client workspace (trial creation in one step).
+  createInstance?: (name: string, id: string, createdBy: string) => any | null;
 }
 
 function allowedInstances(req: Request): string[] | 'all' {
@@ -397,8 +534,10 @@ function publicBaseUrl(req: Request): string {
 export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
   // Warm the cache (binding-token sync verify, auto-isolate policy) and
   // persist generated signing keys so issued tokens survive restarts.
-  store.load().then(() => store.save()).catch((e) =>
+  store.load().then(() => store.save()).then(() => auditTrialExpiries()).catch((e) =>
     console.error('[Eyeofhorus] master licensing store init failed:', e));
+  const trialSweep = setInterval(() => { auditTrialExpiries().catch(() => {}); }, 3600_000);
+  if (typeof (trialSweep as any).unref === 'function') (trialSweep as any).unref();
   // --- Keys + offline validation ---
   app.get('/api/master/public-key', asyncRoute(async (_req, res) => {
     const state = await store.load();
@@ -432,8 +571,11 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     const state = await store.load();
     const rows = await Promise.all(state.licenses
       .filter((l) => canAccessInstance(req, l.instanceId))
-      .map(async (l) => ({ ...licenseView(l), status: l.revokedAt ? 'revoked'
-        : l.expiresAt && Date.parse(l.expiresAt) <= Date.now() ? 'expired' : 'active',
+      .map(async (l) => ({ ...licenseView(l), kind: l.kind || 'paid',
+        status: l.convertedAt ? 'converted' : l.revokedAt ? 'revoked'
+        : l.expiresAt && Date.parse(l.expiresAt) <= Date.now()
+          ? (l.kind === 'trial' ? 'trial_expired' : 'expired')
+          : l.kind === 'trial' ? 'trial' : 'active',
         usage: await usageForAsync(ctx.getAgents(), l.instanceId) })));
     res.json({ licenses: rows, superAdmin: isMasterAdmin(req) });
   }));
@@ -462,11 +604,11 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
       : new Date(Date.now() + termMonths * 30.44 * 86400000).toISOString();
     const record = await store.mutate((s) => {
       const id = uid('lic');
-      const payload = { v: 1, typ: 'license', licenseId: id, instanceId,
+      const payload = { v: 1, typ: 'license', kind: 'paid', licenseId: id, instanceId,
         clientName: cleanStr(req.body?.clientName, 200), suiteId, deviceLimit,
         overagePolicy, overageRateUsd, iat: nowIso(), exp: expiresAt };
       const rec: LicenseRecord = {
-        id, instanceId, clientName: payload.clientName, suiteId, deviceLimit,
+        id, kind: 'paid', instanceId, clientName: payload.clientName, suiteId, deviceLimit,
         overagePolicy, overageRateUsd, issuedAt: nowIso(), issuedBy: actorOf(req),
         expiresAt, revokedAt: null, revokedBy: null, revokeReason: '',
         token: signToken('lic', payload, s.privateKeyPem),
@@ -474,6 +616,18 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
           detail: `${suiteId || 'custom'} limit=${deviceLimit} policy=${overagePolicy} rate=$${overageRateUsd}` }],
       };
       s.licenses.unshift(rec);
+      // Phase 48: issuing a paid license converts the client's trial
+      // in place (same workspace/endpoints, trial marked converted).
+      const priorTrial = s.licenses.find((l) => l.instanceId === instanceId &&
+        l.kind === 'trial' && !l.convertedAt && !l.revokedAt);
+      if (priorTrial) {
+        priorTrial.convertedAt = nowIso(); priorTrial.convertedBy = actorOf(req);
+        priorTrial.convertedToLicenseId = id;
+        priorTrial.history.push({ at: nowIso(), by: actorOf(req), action: 'trial_converted',
+          detail: `converted to paid license ${id} limit=${deviceLimit}` });
+        s.audit.push({ at: nowIso(), by: actorOf(req), action: 'trial_converted',
+          detail: `${priorTrial.id} (${instanceId}) -> paid ${id}` });
+      }
       s.audit.push({ at: nowIso(), by: actorOf(req), action: 'license_issued',
         detail: `${id} -> ${instanceId} limit=${deviceLimit} policy=${overagePolicy}` });
       s.audit = s.audit.slice(-500);
@@ -498,6 +652,206 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     if (!record) { res.status(404).json({ error: 'License not found' }); return; }
     res.json({ license: licenseView(record),
       note: 'License revoked: this client has no paid per-endpoint license, so new enrollment is refused (no free tier); already-enrolled agents keep reporting until removed.' });
+  }));
+
+
+  // --- Phase 48: 2-month free trial (master creates, then paid) ---
+  // POST /api/master/trials {instanceId? | clientName, deviceLimit?,
+  // suiteId?, startsAt?} -- creates the client workspace when
+  // clientName is given and the workspace does not exist yet, then
+  // issues the signed trial license: exactly 2 calendar months,
+  // overage refused, $0. One trial per client ever.
+  app.post('/api/master/trials', asyncRoute(async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
+    const clientName = cleanStr(req.body?.clientName, 200);
+    let instanceId = cleanStr(req.body?.instanceId, 100);
+    if (!instanceId && clientName)
+      instanceId = clientName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    if (!instanceId) { res.status(400).json({ error: 'instanceId or clientName (business name) is required' }); return; }
+    if (instanceId === 'default') {
+      res.status(400).json({ error: 'The master workspace cannot be put on a trial; trials are for client workspaces.' }); return;
+    }
+    if (!/^[a-z0-9][a-z0-9._-]{0,99}$/.test(instanceId)) {
+      res.status(400).json({ error: 'instanceId must be lowercase alphanumeric/-/_/.' }); return;
+    }
+    const suiteId = (cleanStr(req.body?.suiteId, 30) || null) as SuiteId | null;
+    if (suiteId && !suiteById(suiteId)) {
+      res.status(400).json({ error: `suiteId must be one of: ${SUITE_CATALOG.map((x) => x.id).join(', ')}` }); return;
+    }
+    const suite = suiteById(suiteId);
+    const deviceLimit = Math.max(1, Math.min(100000,
+      Number(req.body?.deviceLimit) || suite?.includedEndpoints || 10));
+    // startsAt: master-only backdating (e.g. trial agreed earlier);
+    // audited. Future starts are refused -- a trial starts when issued.
+    let startsAt = nowIso();
+    if (req.body?.startsAt) {
+      const parsed = new Date(req.body.startsAt);
+      if (Number.isNaN(parsed.getTime())) { res.status(400).json({ error: 'startsAt must be an ISO date/time' }); return; }
+      if (parsed.getTime() > Date.now() + 60000) { res.status(400).json({ error: 'startsAt cannot be in the future' }); return; }
+      startsAt = parsed.toISOString();
+    }
+    const expiresAt = addCalendarMonthsUtc(startsAt, TRIAL_MONTHS);
+    const state0 = await store.load();
+    if (trialFor(state0, instanceId)) {
+      res.status(409).json({ error: `Client "${instanceId}" already had its one free trial; re-trials are not allowed. Convert to a paid per-endpoint license, or use the master-only audited trial extension (max +${TRIAL_MAX_EXTENSION_MONTHS} calendar month total).`,
+        trial: trialStatusOf(state0, instanceId) }); return;
+    }
+    const active = activeLicenseFor(state0, instanceId);
+    if (active && active.kind !== 'trial') {
+      res.status(409).json({ error: `Client "${instanceId}" already has an active paid license; a trial is not needed.` }); return;
+    }
+    let workspaceCreated = false;
+    if (!ctx.getInstances().some((i) => i.id === instanceId)) {
+      if (!clientName || !ctx.createInstance) {
+        res.status(400).json({ error: `Unknown client/instance "${instanceId}". Pass clientName to create the trial workspace, or create the client first (POST /api/instances).` }); return;
+      }
+      const created = ctx.createInstance(clientName, instanceId, actorOf(req));
+      if (!created) { res.status(409).json({ error: `Workspace "${instanceId}" could not be created (id may already exist).` }); return; }
+      workspaceCreated = true;
+    }
+    const record = await store.mutate((st) => {
+      // Re-check inside the mutation: one trial ever, even raced.
+      if (trialFor(st, instanceId)) return null;
+      const id = uid('lic');
+      const payload = { v: 1, typ: 'license', kind: 'trial', licenseId: id, instanceId,
+        clientName: clientName || instanceId, suiteId, deviceLimit,
+        overagePolicy: 'refuse', overageRateUsd: 0, trialMonths: TRIAL_MONTHS,
+        iat: startsAt, exp: expiresAt };
+      const rec: LicenseRecord = {
+        id, kind: 'trial', instanceId, clientName: payload.clientName, suiteId,
+        deviceLimit, overagePolicy: 'refuse', overageRateUsd: 0,
+        issuedAt: nowIso(), issuedBy: actorOf(req), expiresAt,
+        trialStartedAt: startsAt, trialExtensionMonths: 0,
+        convertedAt: null, convertedBy: null, convertedToLicenseId: null,
+        expiryAuditedAt: null, revokedAt: null, revokedBy: null, revokeReason: '',
+        token: signToken('lic', payload, st.privateKeyPem),
+        history: [{ at: nowIso(), by: actorOf(req), action: 'trial_created',
+          detail: `${TRIAL_MONTHS} calendar months ${startsAt} -> ${expiresAt}, limit=${deviceLimit} endpoints, overage refused, $0${workspaceCreated ? ', workspace created' : ''}` }],
+      };
+      st.licenses.unshift(rec);
+      st.audit.push({ at: nowIso(), by: actorOf(req), action: 'trial_created',
+        detail: `${id} -> ${instanceId} limit=${deviceLimit} ${startsAt} -> ${expiresAt}` });
+      st.audit = st.audit.slice(-500);
+      return rec;
+    });
+    if (!record) { res.status(409).json({ error: 'Client already had its one free trial.' }); return; }
+    await auditTrialExpiries().catch(() => {});
+    res.status(201).json({ license: licenseView(record, true), workspaceCreated,
+      trial: trialStatusOf(await store.load(), instanceId),
+      usage: await usageForAsync(ctx.getAgents(), instanceId),
+      note: `Free trial for ${TRIAL_MONTHS} calendar months: ${startsAt.slice(0, 10)} to ${expiresAt.slice(0, 10)}, ${deviceLimit} endpoint(s), $0. At expiry the service stops unless converted to paid; data is preserved.` });
+  }));
+
+  // Trial status for one client (master or that client).
+  app.get('/api/master/clients/:instanceId/trial', asyncRoute(async (req, res) => {
+    const instanceId = String(req.params.instanceId);
+    if (!canAccessInstance(req, instanceId)) {
+      res.status(403).json({ error: 'Forbidden: no access to that client' }); return;
+    }
+    await auditTrialExpiries().catch(() => {});
+    const state = await store.load();
+    res.json({ instanceId, trial: trialStatusOf(state, instanceId),
+      usage: await usageForAsync(ctx.getAgents(), instanceId) });
+  }));
+
+  // Convert a trial to paid in place: same workspace, same
+  // endpoints/agents, paid per-endpoint license issued, trial
+  // marked converted. Works during the trial or after expiry.
+  app.post('/api/master/trials/:id/convert', asyncRoute(async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
+    const state0 = await store.load();
+    const trial = state0.licenses.find((l) => l.id === String(req.params.id) && l.kind === 'trial');
+    if (!trial) { res.status(404).json({ error: 'Trial not found' }); return; }
+    if (trial.convertedAt) { res.status(409).json({ error: 'Trial already converted to paid.', trial: trialStatusOf(state0, trial.instanceId) }); return; }
+    if (trial.revokedAt) { res.status(409).json({ error: 'Trial was revoked; issue a paid license instead.' }); return; }
+    const suiteId = (cleanStr(req.body?.suiteId, 30) || trial.suiteId || null) as SuiteId | null;
+    if (suiteId && !suiteById(suiteId)) {
+      res.status(400).json({ error: `suiteId must be one of: ${SUITE_CATALOG.map((x) => x.id).join(', ')}` }); return;
+    }
+    const suite = suiteById(suiteId);
+    const deviceLimit = Math.max(1, Math.min(100000,
+      Number(req.body?.deviceLimit) || trial.deviceLimit));
+    const overagePolicy = req.body?.overagePolicy === 'allow_overage' ? 'allow_overage' : 'refuse';
+    const overageRateUsd = Math.max(0, Number(req.body?.overageRateUsd) || suite?.overagePerEndpointUsd || 75);
+    const termMonths = Math.min(60, Math.max(1, Number(req.body?.termMonths) || 12));
+    const expiresAt = req.body?.expiresAt
+      ? new Date(req.body.expiresAt).toISOString()
+      : addCalendarMonthsUtc(nowIso(), termMonths);
+    const paid = await store.mutate((st) => {
+      const t = st.licenses.find((l) => l.id === trial.id);
+      if (!t || t.convertedAt || t.revokedAt) return null;
+      const id = uid('lic');
+      const payload = { v: 1, typ: 'license', kind: 'paid', licenseId: id,
+        instanceId: t.instanceId, clientName: t.clientName, suiteId, deviceLimit,
+        overagePolicy, overageRateUsd, convertedFromTrialId: t.id,
+        iat: nowIso(), exp: expiresAt };
+      const rec: LicenseRecord = {
+        id, kind: 'paid', instanceId: t.instanceId, clientName: t.clientName,
+        suiteId, deviceLimit, overagePolicy, overageRateUsd,
+        issuedAt: nowIso(), issuedBy: actorOf(req), expiresAt,
+        revokedAt: null, revokedBy: null, revokeReason: '',
+        token: signToken('lic', payload, st.privateKeyPem),
+        history: [{ at: nowIso(), by: actorOf(req), action: 'issued',
+          detail: `converted from trial ${t.id}; limit=${deviceLimit} policy=${overagePolicy} rate=$${overageRateUsd}` }],
+      };
+      st.licenses.unshift(rec);
+      t.convertedAt = nowIso(); t.convertedBy = actorOf(req);
+      t.convertedToLicenseId = id;
+      t.history.push({ at: nowIso(), by: actorOf(req), action: 'trial_converted',
+        detail: `converted to paid license ${id} limit=${deviceLimit}; workspace/endpoints preserved` });
+      st.audit.push({ at: nowIso(), by: actorOf(req), action: 'trial_converted',
+        detail: `${t.id} (${t.instanceId}) -> paid ${id} limit=${deviceLimit}` });
+      st.audit = st.audit.slice(-500);
+      return rec;
+    });
+    if (!paid) { res.status(409).json({ error: 'Trial already converted or revoked.' }); return; }
+    // Endpoints stay enrolled; point them at the paid license.
+    for (const a of ctx.getAgents() || [])
+      if ((a.instanceId || 'default') === paid.instanceId) a.licenseId = paid.id;
+    res.status(201).json({ license: licenseView(paid, true),
+      trial: trialStatusOf(await store.load(), paid.instanceId),
+      usage: await usageForAsync(ctx.getAgents(), paid.instanceId),
+      note: 'Trial converted to paid in place: same workspace, endpoints and data; service continues/resumes under the paid per-endpoint license.' });
+  }));
+
+  // Master-only explicit trial extension, audited, capped at
+  // +1 calendar month total so a trial cannot run indefinitely.
+  app.post('/api/master/trials/:id/extend', asyncRoute(async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
+    const reason = cleanStr(req.body?.reason, 500);
+    if (!reason) { res.status(400).json({ error: 'reason is required for a trial extension (audited)' }); return; }
+    const months = Math.max(1, Math.min(TRIAL_MAX_EXTENSION_MONTHS,
+      Math.floor(Number(req.body?.months) || 1)));
+    const result = await store.mutate((st) => {
+      const t = st.licenses.find((l) => l.id === String(req.params.id) && l.kind === 'trial');
+      if (!t) return { error: 'Trial not found', status: 404 } as const;
+      if (t.convertedAt) return { error: 'Trial already converted to paid; no extension needed.', status: 409 } as const;
+      if (t.revokedAt) return { error: 'Trial was revoked; it cannot be extended.', status: 409 } as const;
+      const used = t.trialExtensionMonths || 0;
+      if (used + months > TRIAL_MAX_EXTENSION_MONTHS)
+        return { error: `Trial extension cap reached: max +${TRIAL_MAX_EXTENSION_MONTHS} calendar month total (${used} already used). Convert to paid instead.`, status: 409 } as const;
+      const from = t.expiresAt && Date.parse(t.expiresAt) > Date.now() ? t.expiresAt : nowIso();
+      t.expiresAt = addCalendarMonthsUtc(from, months);
+      t.trialExtensionMonths = used + months;
+      t.expiryAuditedAt = null;
+      // Re-sign so the offline token carries the new expiry.
+      t.token = signToken('lic', { v: 1, typ: 'license', kind: 'trial',
+        licenseId: t.id, instanceId: t.instanceId, clientName: t.clientName,
+        suiteId: t.suiteId, deviceLimit: t.deviceLimit,
+        overagePolicy: 'refuse', overageRateUsd: 0, trialMonths: TRIAL_MONTHS,
+        extensionMonths: t.trialExtensionMonths,
+        iat: t.trialStartedAt || t.issuedAt, exp: t.expiresAt }, st.privateKeyPem);
+      t.history.push({ at: nowIso(), by: actorOf(req), action: 'trial_extended',
+        detail: `+${months} calendar month(s) to ${t.expiresAt}; reason: ${reason}` });
+      st.audit.push({ at: nowIso(), by: actorOf(req), action: 'trial_extended',
+        detail: `${t.id} (${t.instanceId}) +${months}mo to ${t.expiresAt}; reason: ${reason}` });
+      st.audit = st.audit.slice(-500);
+      return { record: t } as const;
+    });
+    if ('error' in result) { res.status(result.status).json({ error: result.error }); return; }
+    res.json({ license: licenseView(result.record, true),
+      trial: trialStatusOf(await store.load(), result.record.instanceId),
+      usage: await usageForAsync(ctx.getAgents(), result.record.instanceId) });
   }));
 
   // Usage checks/reporting: super-admin sees every client; client admin own.
@@ -542,7 +896,14 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     }
     const state0 = await store.load();
     const license = activeLicenseFor(state0, instanceId);
-    const ttlDays = Math.min(90, Math.max(1, Number(req.body?.ttlDays) || 30));
+    const trial = trialStatusOf(state0, instanceId);
+    if (!license && trial.status === 'expired') {
+      res.status(403).json({ error: `${trial.message} Agent downloads are blocked until conversion.`, trial }); return;
+    }
+    let ttlDays = Math.min(90, Math.max(1, Number(req.body?.ttlDays) || 30));
+    if (license?.kind === 'trial' && license.expiresAt)
+      ttlDays = Math.max(1, Math.min(ttlDays,
+        Math.ceil((Date.parse(license.expiresAt) - Date.now()) / 86400000)));
     const binding = await store.mutate((s) => {
       const jti = uid('bind');
       const expiresAt = new Date(Date.now() + ttlDays * 86400000).toISOString();
@@ -562,6 +923,7 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     res.status(201).json({
       instanceId, licenseId: license?.id || null,
       licenseStatus: licenseStatusOf(state0, instanceId),
+      trial,
       bindingToken: binding.token, expiresAt: binding.rec.expiresAt,
       downloads: { linux: dl('linux'), macos: dl('macos'), windows: dl('windows') },
       oneLine: {

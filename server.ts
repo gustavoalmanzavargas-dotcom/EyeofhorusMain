@@ -141,7 +141,7 @@ import {
   shiftHandover, dailyBriefing, summarizeEntity,
 } from './server/oracle';
 import { neuralStatus } from './server/neural/engine';
-import { registerMasterRoutes, verifyBindingTokenSync } from './server/masterLicensing';
+import { registerMasterRoutes, verifyBindingTokenSync, trialExpiredSync, auditTrialExpiries } from './server/masterLicensing';
 import {
   registerScaDnsPackRoutes, persistScaResult, appendDnsLogs,
 } from './server/scaDnsPacks';
@@ -2479,6 +2479,10 @@ async function startServer() {
         return res.status(403).json({ error: 'Forbidden: API key lacks the ingest scope' });
       if (isNeuralRoute && !scopes.includes('neural') && !scopes.includes('ingest') && !scopes.includes('*'))
         return res.status(403).json({ error: 'Forbidden: API key lacks the neural scope' });
+      // Phase 48: trial ended -> service stops, incl. API-key ingest.
+      const keyTrial = trialExpiredSync(record.instanceId || 'default');
+      if (keyTrial)
+        return res.status(403).json({ error: keyTrial.message, trial: keyTrial });
       record.lastUsed = new Date().toISOString();
       record.useCount = (Number(record.useCount) || 0) + 1;
       req.auth = { apiKey: true, apiKeyName: record.name, scopes, role: 'api-key' };
@@ -2536,6 +2540,30 @@ async function startServer() {
         // 'all' for a non-admin still only spans assigned instances:
         if (req.instanceId === 'all') req.allowedInstances = allowed;
       }
+      // Phase 48: an ended trial stops client console access (the
+      // master is never blocked). License/trial status reads and
+      // self-service stay open so the client sees exactly why and
+      // what conversion does; everything else 403s with the trial
+      // message. Data is preserved for conversion.
+      if (!masterAdmin) {
+        const allowedIds = account.instanceIds?.length ? account.instanceIds : ['default'];
+        const statusRead = req.method === 'GET' && (
+          req.path === '/master/license-status' || req.path === '/master/usage' ||
+          /^\/master\/clients\/[^/]+\/(usage|trial)$/.test(req.path) ||
+          req.path === '/auth/profile');
+        const selfSvc = ['/auth/logout', '/auth/change-password'].includes(req.path) ||
+          req.path.startsWith('/auth/mfa/');
+        if (!statusRead && !selfSvc) {
+          const scopedId = req.instanceId && req.instanceId !== 'all' ? req.instanceId : null;
+          const blocked = scopedId ? trialExpiredSync(scopedId)
+            : (allowedIds.every((id: string) => trialExpiredSync(id))
+                ? trialExpiredSync(allowedIds[0]) : null);
+          if (blocked) {
+            auditTrialExpiries().catch(() => {});
+            return res.status(403).json({ error: blocked.message, trial: blocked });
+          }
+        }
+      }
       // RBAC enforcement per route.
       const method = req.method, path = req.path;
       const selfService = ['/auth/logout', '/auth/change-password', '/auth/profile'].includes(path) ||
@@ -2562,7 +2590,7 @@ async function startServer() {
         // in scope) stay available and are confined in their handlers.
         const masterOnly =
           (path.startsWith('/instances') && method !== 'GET') ||
-          path.startsWith('/master/licenses') ||
+          path.startsWith('/master/licenses') || path.startsWith('/master/trials') ||
           ((path.startsWith('/roles') || path.startsWith('/policies')) && method !== 'GET') ||
           path === '/reset-data' || path.startsWith('/federation/') ||
           path.startsWith('/platform/') ||
@@ -3000,6 +3028,21 @@ async function startServer() {
         await recordLoginFailure(lockKey);
         audit(req, 'auth.login.mfa-failed', email);
         return res.status(401).json({ error: 'Invalid or already-used MFA code', mfaRequired: true });
+      }
+    }
+    // Phase 48: client accounts whose workspace(s) are all on an
+    // ended trial cannot sign in until converted to paid. The
+    // master (admin on default/unscoped) is never blocked. The
+    // message says what happened and that data is preserved.
+    {
+      const ids: string[] = account.instanceIds?.length ? account.instanceIds : ['default'];
+      const isMaster = normalizeRole(account.role) === 'admin' &&
+        (!(account.instanceIds?.length) || ids.includes('default'));
+      if (!isMaster && ids.every((id) => trialExpiredSync(id))) {
+        const blocked = trialExpiredSync(ids[0]);
+        audit(req, 'auth.login.trial-expired', email);
+        auditTrialExpiries().catch(() => {});
+        return res.status(403).json({ error: blocked?.message, trial: blocked });
       }
     }
     loginFailures.delete(lockKey);
@@ -6901,6 +6944,14 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   registerMasterRoutes(app, {
     getAgents: () => agents,
     getInstances: () => instances,
+    createInstance: (name: string, id: string, createdBy: string) => {
+      if (instances.some((i: any) => i.id === id)) return null;
+      const instance = { id, name, description: '', status: 'Active',
+        createdAt: new Date().toISOString(), createdBy };
+      instances.push(instance);
+      saveState().catch(() => {});
+      return instance;
+    },
     saveState,
     queueCommand: (agent, type, params, createdBy) =>
       queueCommand(agentChannelCtx, agent, type, params, createdBy),
