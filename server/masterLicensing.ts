@@ -48,6 +48,22 @@
 // marks the trial converted. Trial create/expire/extend/convert
 // are audited. The master ('default') workspace never trials.
 //
+// Phase 49: trial-expiry lifecycle notifications. The hourly sweep
+// (plus lazy checks on trial-status reads) emails the master admin
+// (systemConfig.adminEmail) and the client workspace's admin users
+// at 14, 7 and 1 day(s) remaining and once expired, via the real
+// SMTP client (server/siem/alerting.ts sendEmail). Only the most
+// urgent due threshold fires (a trial created/backdated inside a
+// window gets that window's notice, not a stack of stale ones).
+// Delivery state is persisted per trial+threshold+expiry date:
+// a delivered threshold never re-sends, an extension (new expiry
+// date) re-arms thresholds for the new date, and conversion or
+// revocation cancels pending notices. When SMTP or recipients are
+// not configured the attempt is recorded as not_configured and
+// exposed in the trial status API (never claimed sent), then
+// retried on later sweeps once configured. No pricing or private
+// business detail goes in the email body.
+//
 // Agent distribution: per-client signed binding tokens. The console
 // mints a download (direct per-OS file or one-line script) with the
 // tenant + license binding embedded; installing auto-enrolls the host
@@ -63,6 +79,7 @@ import {
 } from './agentUpdates';
 import { verifyBundleIntegrity } from './integrity';
 import { agentTlsPin } from './tls';
+import { sendEmail } from './siem/alerting';
 
 // Phase 45: no free tier in Horus (see header). Without a paid
 // per-endpoint signed license the new-enrollment limit is 0.
@@ -107,6 +124,8 @@ interface LicenseRecord {
   convertedBy?: string | null;
   convertedToLicenseId?: string | null;
   expiryAuditedAt?: string | null;
+  // Phase 49: persisted trial-expiry notice delivery state.
+  trialNotices?: TrialNoticeRecord[];
   instanceId: string;
   clientName: string;
   suiteId: SuiteId | null;
@@ -121,6 +140,24 @@ interface LicenseRecord {
   revokeReason: string;
   token: string;
   history: Array<{ at: string; by: string; action: string; detail: string }>;
+}
+/** Phase 49: one trial-expiry notice threshold's delivery state.
+ *  Keyed by (thresholdDays, expiresAt): an extension changes
+ *  expiresAt, which re-arms thresholds for the new date. Recipient
+ *  addresses are never stored -- only a count and SHA-256 hashes of
+ *  delivered recipients, so a partial-delivery retry does not
+ *  re-mail people who already got it. */
+export interface TrialNoticeRecord {
+  // 14 | 7 | 1 = days remaining warning; 0 = expired notice.
+  thresholdDays: number;
+  expiresAt: string;
+  status: 'delivered' | 'not_configured' | 'failed' | 'superseded';
+  attempts: number;
+  lastAttemptAt: string | null;
+  deliveredAt: string | null;
+  recipientCount: number;
+  deliveredRecipientHashes: string[];
+  error: string | null;
 }
 interface BindingRecord {
   jti: string;
@@ -273,13 +310,22 @@ export interface TrialStatus {
   extensionMonthsUsed: number;
   convertedToLicenseId: string | null;
   message: string;
+  // Phase 49: expiry-notice delivery state (no addresses). A
+  // not_configured/failed entry means the warning did NOT go out.
+  notifications: Array<{
+    thresholdDays: number; expiresAt: string;
+    status: TrialNoticeRecord['status'] | 'cancelled';
+    attempts: number; lastAttemptAt: string | null;
+    deliveredAt: string | null; recipientCount: number;
+    error: string | null;
+  }>;
 }
 
 export function trialStatusOf(state: MasterState, instanceId: string): TrialStatus {
   const t = trialFor(state, instanceId);
   if (!t) return { isTrial: false, status: 'none', licenseId: null, startedAt: null,
     expiresAt: null, daysRemaining: null, deviceLimit: null, extensionMonthsUsed: 0,
-    convertedToLicenseId: null, message: '' };
+    convertedToLicenseId: null, message: '', notifications: [] };
   const expiresAt = t.expiresAt;
   const msLeft = expiresAt ? Date.parse(expiresAt) - Date.now() : 0;
   const status = t.convertedAt ? 'converted' : t.revokedAt ? 'revoked'
@@ -293,10 +339,21 @@ export function trialStatusOf(state: MasterState, instanceId: string): TrialStat
     : status === 'converted'
     ? `Trial converted to a paid per-endpoint license${t.convertedAt ? ` on ${t.convertedAt.slice(0, 10)}` : ''}; workspace and endpoints were preserved.`
     : 'Trial revoked by the master admin.';
+  const notifications = (t.trialNotices || []).slice(-8).map((n) => ({
+    thresholdDays: n.thresholdDays, expiresAt: n.expiresAt,
+    // Conversion/revocation cancels anything not yet delivered.
+    status: ((t.convertedAt || t.revokedAt) &&
+      (n.status === 'not_configured' || n.status === 'failed'))
+      ? 'cancelled' as const : n.status,
+    attempts: n.attempts, lastAttemptAt: n.lastAttemptAt,
+    deliveredAt: n.deliveredAt, recipientCount: n.recipientCount,
+    error: n.error || null,
+  }));
   return { isTrial: true, status, licenseId: t.id,
     startedAt: t.trialStartedAt || t.issuedAt, expiresAt, daysRemaining,
     deviceLimit: t.deviceLimit, extensionMonthsUsed: t.trialExtensionMonths || 0,
-    convertedToLicenseId: t.convertedToLicenseId || null, message };
+    convertedToLicenseId: t.convertedToLicenseId || null, message,
+    notifications };
 }
 
 /**
@@ -319,8 +376,9 @@ export async function auditTrialExpiries(): Promise<void> {
   const due = state.licenses.filter((l) => l.kind === 'trial' && !l.convertedAt &&
     !l.revokedAt && !l.expiryAuditedAt && l.expiresAt &&
     Date.parse(l.expiresAt) <= Date.now());
-  if (!due.length) return;
-  await store.mutate((s) => {
+  // Phase 49: no early return -- expiry warnings are due before
+  // expiry, so the notice sweep runs even when nothing just expired.
+  if (due.length) await store.mutate((s) => {
     for (const l of s.licenses) {
       if (l.kind === 'trial' && !l.convertedAt && !l.revokedAt &&
           !l.expiryAuditedAt && l.expiresAt && Date.parse(l.expiresAt) <= Date.now()) {
@@ -333,6 +391,168 @@ export async function auditTrialExpiries(): Promise<void> {
     }
     s.audit = s.audit.slice(-500);
   });
+  await sendDueTrialNotices().catch((e) =>
+    console.error('[Eyeofhorus] trial notice sweep failed:', e?.message || e));
+}
+
+// ---------------------------------------------------------------------------
+// Phase 49: trial-expiry lifecycle notifications (see header)
+// ---------------------------------------------------------------------------
+export interface TrialNoticeDeps {
+  /** Current SMTP config + master admin email (server.ts state). */
+  getEmailConfig: () => { email: any; adminEmail: string };
+  /** Enabled admin users assigned to the client workspace. */
+  listClientAdminEmails: (instanceId: string) => Promise<string[]>;
+}
+let trialNoticeDeps: TrialNoticeDeps | null = null;
+let trialNoticeSweepRunning = false;
+export const TRIAL_NOTICE_THRESHOLDS = [14, 7, 1, 0];
+
+function trialNoticeEmail(t: LicenseRecord, thresholdDays: number):
+  { subject: string; body: string } {
+  const date = (t.expiresAt || '').slice(0, 10);
+  const name = t.clientName || t.instanceId;
+  if (thresholdDays === 0) {
+    return {
+      subject: `[Eyeofhorus] Free trial ended ${date} - ${name} / Prueba gratuita finalizada`,
+      body: [
+        `The Eyeofhorus free trial for ${name} ended on ${date}.`,
+        `The service has stopped (enrollment, agent reporting and client console access are blocked) and there is no free tier. Workspace, endpoints (${t.deviceLimit} trial endpoint(s)) and data are preserved.`,
+        'To resume service, contact the master administrator to convert this trial to a paid per-endpoint license in the same workspace.',
+        '',
+        `La prueba gratuita de Eyeofhorus para ${name} finalizó el ${date}.`,
+        'El servicio se detuvo (registro, informes de agentes y acceso del cliente a la consola están bloqueados) y no hay nivel gratuito. El espacio de trabajo, los endpoints y los datos se conservan.',
+        'Para reanudar el servicio, contacte al administrador principal para convertir esta prueba en una licencia paga por endpoint en el mismo espacio de trabajo.',
+      ].join('\r\n'),
+    };
+  }
+  return {
+    subject: `[Eyeofhorus] Free trial ends in ${thresholdDays} day(s) (${date}) - ${name} / La prueba gratuita termina pronto`,
+    body: [
+      `The Eyeofhorus free trial for ${name} ends on ${date} (${thresholdDays} day(s) remaining, ${t.deviceLimit} endpoint(s) included).`,
+      `After ${date} the service stops unless the trial is converted to a paid per-endpoint license. Workspace, endpoints and data are preserved either way.`,
+      'To convert, contact the master administrator before the trial ends so service continues without interruption.',
+      '',
+      `La prueba gratuita de Eyeofhorus para ${name} termina el ${date} (quedan ${thresholdDays} día(s), ${t.deviceLimit} endpoint(s) incluidos).`,
+      `Después del ${date} el servicio se detiene a menos que la prueba se convierta en una licencia paga por endpoint. El espacio de trabajo, los endpoints y los datos se conservan en cualquier caso.`,
+      'Para convertirla, contacte al administrador principal antes de que termine la prueba para que el servicio continúe sin interrupción.',
+    ].join('\r\n'),
+  };
+}
+
+/**
+ * Send every due trial-expiry notice exactly once per
+ * trial+threshold+expiry date. Honest states only: delivered,
+ * not_configured (SMTP host or recipients missing -- recorded and
+ * visible in trial status, retried on later sweeps), or failed
+ * (SMTP refused; delivered recipients are not re-mailed on retry).
+ */
+export async function sendDueTrialNotices(): Promise<void> {
+  if (!trialNoticeDeps || trialNoticeSweepRunning) return;
+  trialNoticeSweepRunning = true;
+  try {
+    const retryMs = Math.max(0,
+      Number(process.env.TRIAL_NOTICE_RETRY_MS ?? 3600000) || 0);
+    const state = await store.load();
+    const now = Date.now();
+    for (const trial of state.licenses) {
+      if (trial.kind !== 'trial' || trial.convertedAt || trial.revokedAt ||
+          !trial.expiresAt) continue;
+      // A paid license already covering the client cancels notices
+      // even if the trial record was not marked converted.
+      const paid = activeLicenseFor(state, trial.instanceId);
+      if (paid && paid.kind !== 'trial') continue;
+      const msLeft = Date.parse(trial.expiresAt) - now;
+      const daysRemaining = Math.ceil(msLeft / 86400000);
+      const thresholdDays = msLeft <= 0 ? 0
+        : daysRemaining <= 1 ? 1
+        : daysRemaining <= 7 ? 7
+        : daysRemaining <= 14 ? 14 : null;
+      if (thresholdDays === null) continue;
+      const existing = (trial.trialNotices || []).find((n) =>
+        n.thresholdDays === thresholdDays && n.expiresAt === trial.expiresAt);
+      if (existing?.status === 'delivered') continue;
+      if (existing?.lastAttemptAt &&
+          now - Date.parse(existing.lastAttemptAt) < retryMs) continue;
+      const cfg = trialNoticeDeps.getEmailConfig();
+      const clientEmails = await trialNoticeDeps
+        .listClientAdminEmails(trial.instanceId).catch(() => [] as string[]);
+      const recipients = [...new Set(
+        [cfg.adminEmail, ...clientEmails]
+          .map((e) => String(e || '').trim().toLowerCase())
+          .filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)),
+      )].slice(0, 50);
+      const hashOf = (e: string) =>
+        crypto.createHash('sha256').update(e).digest('hex');
+      const alreadyDelivered = new Set(existing?.deliveredRecipientHashes || []);
+      const toSend = recipients.filter((e) => !alreadyDelivered.has(hashOf(e)));
+      let status: TrialNoticeRecord['status'];
+      let error: string | null = null;
+      const deliveredHashes = new Set(alreadyDelivered);
+      if (!recipients.length) {
+        status = 'not_configured';
+        error = 'no recipients configured (set the master admin email and/or client admin accounts); warning not sent';
+      } else if (!toSend.length) {
+        status = 'delivered';
+      } else {
+        const { subject, body } = trialNoticeEmail(trial, thresholdDays);
+        const results = await Promise.all(toSend.map(async (to) => ({
+          to, result: await sendEmail(
+            { ...(cfg.email || {}), to, subject, body },
+            { level: 0, rule: 'trial expiry notice' }),
+        })));
+        for (const r of results) if (r.result.ok) deliveredHashes.add(hashOf(r.to));
+        const failedCount = results.filter((r) => !r.result.ok).length;
+        if (!failedCount) status = 'delivered';
+        else if (results.every((r) => !r.result.configured)) {
+          status = 'not_configured';
+          error = 'SMTP host is not configured; warning not sent';
+        } else {
+          status = 'failed';
+          error = `SMTP delivery failed for ${failedCount} of ${results.length} recipient(s); will retry`;
+        }
+      }
+      const action = thresholdDays === 0
+        ? 'trial_expired_notice' : 'trial_expiry_warning';
+      await store.mutate((st) => {
+        const t = st.licenses.find((l) => l.id === trial.id);
+        // Converted/revoked/extended while sending: do not record a
+        // stale notice against the old expiry date.
+        if (!t || t.convertedAt || t.revokedAt ||
+            t.expiresAt !== trial.expiresAt) return;
+        t.trialNotices = (t.trialNotices || []).slice(-16);
+        let rec = t.trialNotices.find((n) =>
+          n.thresholdDays === thresholdDays && n.expiresAt === trial.expiresAt);
+        if (!rec) {
+          rec = { thresholdDays, expiresAt: trial.expiresAt,
+            status, attempts: 0, lastAttemptAt: null, deliveredAt: null,
+            recipientCount: recipients.length,
+            deliveredRecipientHashes: [], error: null };
+          t.trialNotices.push(rec);
+        }
+        rec.status = status;
+        rec.attempts += 1;
+        rec.lastAttemptAt = nowIso();
+        rec.recipientCount = recipients.length;
+        rec.deliveredRecipientHashes = [...deliveredHashes];
+        rec.error = error;
+        if (status === 'delivered') rec.deliveredAt = nowIso();
+        // Less urgent thresholds for the same expiry are superseded
+        // by the most urgent one that fired.
+        for (const n of t.trialNotices)
+          if (n.expiresAt === trial.expiresAt &&
+              n.thresholdDays > thresholdDays && n.status !== 'delivered')
+            n.status = 'superseded';
+        t.history.push({ at: nowIso(), by: 'system', action,
+          detail: `threshold=${thresholdDays === 0 ? 'expired' : `${thresholdDays}d`} expires=${trial.expiresAt} recipients=${recipients.length} result=${status}` });
+        st.audit.push({ at: nowIso(), by: 'system', action,
+          detail: `${t.id} (${t.instanceId}) threshold=${thresholdDays === 0 ? 'expired' : `${thresholdDays}d`} recipients=${recipients.length} result=${status}` });
+        st.audit = st.audit.slice(-500);
+      });
+    }
+  } finally {
+    trialNoticeSweepRunning = false;
+  }
 }
 
 /**
@@ -500,6 +720,8 @@ export interface MasterContext extends AgentUpdatesContext {
   getInstances: () => any[];
   // Phase 48: create a client workspace (trial creation in one step).
   createInstance?: (name: string, id: string, createdBy: string) => any | null;
+  // Phase 49: trial-expiry notice delivery dependencies.
+  trialNotices?: TrialNoticeDeps;
 }
 
 function allowedInstances(req: Request): string[] | 'all' {
@@ -518,8 +740,14 @@ function requireSuperAdmin(req: Request, res: Response): boolean {
   return true;
 }
 function licenseView(l: LicenseRecord, includeToken = false) {
-  const { token, ...rest } = l;
-  return includeToken ? l : { ...rest, tokenPreview: `${token.slice(0, 18)}…` };
+  const { token, trialNotices, ...rest } = l;
+  // Phase 49: notice state is visible, recipient hashes are not.
+  const notices = (trialNotices || []).map(
+    ({ deliveredRecipientHashes, ...n }) => n);
+  return includeToken
+    ? { ...l, trialNotices: notices }
+    : { ...rest, trialNotices: notices,
+        tokenPreview: `${token.slice(0, 18)}…` };
 }
 function publicBaseUrl(req: Request): string {
   // PUBLIC_URL (legacy) / PUBLIC_BASE_URL win; otherwise the
@@ -532,6 +760,7 @@ function publicBaseUrl(req: Request): string {
 }
 
 export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
+  trialNoticeDeps = ctx.trialNotices || null;
   // Warm the cache (binding-token sync verify, auto-isolate policy) and
   // persist generated signing keys so issued tokens survive restarts.
   store.load().then(() => store.save()).then(() => auditTrialExpiries()).catch((e) =>
@@ -849,6 +1078,8 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
       return { record: t } as const;
     });
     if ('error' in result) { res.status(result.status).json({ error: result.error }); return; }
+    // Phase 49: new expiry date re-arms notice thresholds.
+    await auditTrialExpiries().catch(() => {});
     res.json({ license: licenseView(result.record, true),
       trial: trialStatusOf(await store.load(), result.record.instanceId),
       usage: await usageForAsync(ctx.getAgents(), result.record.instanceId) });

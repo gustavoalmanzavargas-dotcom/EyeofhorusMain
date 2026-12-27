@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor, Check } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
-import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, fetchLdapStatus, loginLdap, exchangeSsoCode, fetchSetupStatus, setupFirstAdmin } from '../services/auth';
+import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, fetchLdapStatus, loginLdap, exchangeSsoCode, fetchSetupStatus, setupFirstAdmin, requestPasswordReset, confirmPasswordReset } from '../services/auth';
 import { useBranding, BRANDING_ACCENTS } from '../services/branding';
 import { t, useLanguage, setLanguage, Language } from '../services/i18n';
 
@@ -38,6 +38,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   // MFA second step: shown when the server answers mfaRequired.
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState('');
+  // Phase 49 forgot-password: 'request' emails a single-use link,
+  // 'confirm' sets a new password from the link (?reset_token=) or a
+  // pasted token. Same card/design as sign-in.
+  const [resetMode, setResetMode] = useState<'none' | 'request' | 'confirm'>(() =>
+    new URLSearchParams(window.location.search).get('reset_token') ? 'confirm' : 'none');
+  const [resetToken, setResetToken] = useState(() =>
+    new URLSearchParams(window.location.search).get('reset_token') || '');
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     fetchSetupStatus().then((st) => {
@@ -57,6 +65,12 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         .then((user) => onLoginSuccess({ email: user.email, name: user.name || user.email.split('@')[0], uid: user.uid }))
         .catch((err: any) => setError(err?.message || t('SSO sign-in failed. Please try again.')))
         .finally(() => setLoading(false));
+    }
+    if (params.get('reset_token')) {
+      // Keep the token out of the address bar/history after reading it.
+      params.delete('reset_token');
+      const qs = params.toString();
+      window.history.replaceState({}, '', window.location.pathname + (qs ? `?${qs}` : ''));
     }
     if (ssoError || ssoCode) {
       params.delete('sso_error'); params.delete('sso_code');
@@ -81,6 +95,38 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setNotice(null);
+
+    if (resetMode === 'request') {
+      if (!email.trim()) {
+        setError(t('Please enter your username or email address.'));
+        return;
+      }
+      setLoading(true);
+      try {
+        await requestPasswordReset(email.trim());
+        // Generic by design: never reveals whether the account exists.
+        setNotice(t('If an account matches that username or email and email delivery is configured, a password reset link has been sent. It expires in 1 hour.'));
+      } catch (err: any) {
+        setError(err?.message || t('Authentication failed. Please check your credentials and try again.'));
+      } finally { setLoading(false); }
+      return;
+    }
+    if (resetMode === 'confirm') {
+      if (!resetToken.trim()) { setError(t('Paste your reset token.')); return; }
+      if (!password) { setError(t('Please enter your password.')); return; }
+      if (password !== confirmPassword) { setError(t('Passwords do not match.')); return; }
+      setLoading(true);
+      try {
+        await confirmPasswordReset(resetToken.trim(), password);
+        setResetMode('none');
+        setResetToken(''); setPassword(''); setConfirmPassword('');
+        setNotice(t('Password updated. Sign in with your new password.'));
+      } catch (err: any) {
+        setError(err?.message || t('Authentication failed. Please check your credentials and try again.'));
+      } finally { setLoading(false); }
+      return;
+    }
 
     const operatorEmail = email.trim();
     if (isInvite && !inviteToken.trim()) {
@@ -238,7 +284,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         )}
 
         {/* Tab Selector */}
-        {!setupRequired && setupRequired !== null && (
+        {!setupRequired && setupRequired !== null && resetMode === 'none' && (
         <div className="flex bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
           <button
             type="button"
@@ -272,9 +318,75 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </div>
         )}
 
+        {notice && (
+          <div role="status" className="p-3 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-500/30 rounded-xl flex items-start space-x-2 text-emerald-700 dark:text-emerald-300 text-xs">
+            <Check size={16} className="shrink-0 mt-0.5 text-emerald-500 dark:text-emerald-400" />
+            <span>{notice}</span>
+          </div>
+        )}
+
         {/* Auth Form */}
         <form onSubmit={handleSubmit} className="space-y-4">
-          {(setupRequired || isSignUp || isInvite) && (
+          {resetMode !== 'none' && (
+            <div className="text-center space-y-1">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">{t('Reset your password')}</h2>
+              {resetMode === 'request' && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {t('Enter your username or email and we will email a single-use reset link if email delivery is configured.')}
+                </p>
+              )}
+            </div>
+          )}
+          {resetMode === 'request' && (
+            <div>
+              <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Username or Email')}</label>
+              <div className="relative">
+                <Mail size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
+                <input
+                  id="login-email" type="text" autoComplete="username" required
+                  value={email} onChange={(e) => setEmail(e.target.value)}
+                  placeholder={t('operator or operator@company.com')}
+                  className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                />
+              </div>
+            </div>
+          )}
+          {resetMode === 'confirm' && (
+            <>
+              <div>
+                <label htmlFor="login-reset-token" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Reset Token')}</label>
+                <input
+                  id="login-reset-token" type="text" required
+                  value={resetToken} onChange={(e) => setResetToken(e.target.value)}
+                  placeholder={t('Paste the token from your reset email.')}
+                  className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl px-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label htmlFor="login-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('New Password')}</label>
+                <div className="relative">
+                  <Lock size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
+                  <input
+                    id="login-password" type="password" autoComplete="new-password" required
+                    value={password} onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••••••" className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="login-confirm-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Confirm Password')}</label>
+                <div className="relative">
+                  <Lock size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
+                  <input
+                    id="login-confirm-password" type="password" autoComplete="new-password" required
+                    value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="••••••••••••" className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+          {resetMode === 'none' && (setupRequired || isSignUp || isInvite) && (
             <div>
               <label htmlFor="login-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Full Name / Operator ID')}</label>
               <div className="relative">
@@ -293,7 +405,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           )}
 
-          {isInvite ? (
+          {resetMode === 'none' && (isInvite ? (
             <div>
               <label htmlFor="login-invite-token" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Invite Token')}</label>
               <input
@@ -324,7 +436,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           </div>
 
-          )}
+          ))}
+          {resetMode === 'none' && (
           <div>
             <label htmlFor="login-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Password')}</label>
             <div className="relative">
@@ -342,7 +455,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           </div>
 
-          {mfaRequired && !setupRequired && !isInvite && !isSignUp && (
+          )}
+          {resetMode === 'none' && mfaRequired && !setupRequired && !isInvite && !isSignUp && (
             <div>
               <label htmlFor="login-mfa-code" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Authenticator Code')}</label>
               <div className="relative">
@@ -362,7 +476,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           )}
 
-          {setupRequired && (
+          {resetMode === 'none' && setupRequired && (
             <>
               <div>
                 <label htmlFor="login-confirm-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Confirm Password')}</label>
@@ -401,14 +515,42 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <Loader2 size={18} className="animate-spin" />
             ) : (
               <>
-                <span>{setupRequired ? t('Create Administrator & Sign In') : isInvite ? t('Accept Invite & Sign In') : isSignUp ? t('Create Operator Account') : ldapMode ? `${t('Sign in with')} ${ldap.providerName || 'LDAP'}` : t('Authenticate & Access Horus Console')}</span>
+                <span>{resetMode === 'request' ? t('Send reset link') : resetMode === 'confirm' ? t('Set new password') : setupRequired ? t('Create Administrator & Sign In') : isInvite ? t('Accept Invite & Sign In') : isSignUp ? t('Create Operator Account') : ldapMode ? `${t('Sign in with')} ${ldap.providerName || 'LDAP'}` : t('Authenticate & Access Horus Console')}</span>
                 <ArrowRight size={16} className="ml-2" />
               </>
             )}
           </button>
         </form>
 
-        {saml.configured && !isInvite && !setupRequired && (
+        {resetMode === 'none' && !setupRequired && !isSignUp && !isInvite && !ldapMode && (
+          <button
+            type="button"
+            onClick={() => { setResetMode('request'); setError(null); setNotice(null); }}
+            className="w-full text-center text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+          >
+            {t('Forgot password?')}
+          </button>
+        )}
+        {resetMode === 'request' && (
+          <button
+            type="button"
+            onClick={() => { setResetMode('confirm'); setError(null); setNotice(null); }}
+            className="w-full text-center text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+          >
+            {t('I have a reset token')}
+          </button>
+        )}
+        {resetMode !== 'none' && (
+          <button
+            type="button"
+            onClick={() => { setResetMode('none'); setError(null); setNotice(null); }}
+            className="w-full text-center text-xs font-semibold text-slate-500 dark:text-slate-400 hover:underline"
+          >
+            {t('Back to sign in')}
+          </button>
+        )}
+
+        {saml.configured && !isInvite && !setupRequired && resetMode === 'none' && (
           <button
             type="button"
             disabled={loading}
@@ -420,7 +562,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </button>
         )}
 
-        {oidc.configured && !isInvite && !setupRequired && (
+        {oidc.configured && !isInvite && !setupRequired && resetMode === 'none' && (
           <button
             type="button"
             disabled={loading}
@@ -432,7 +574,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </button>
         )}
 
-        {ldap.configured && !isInvite && !isSignUp && !setupRequired && (
+        {ldap.configured && !isInvite && !isSignUp && !setupRequired && resetMode === 'none' && (
           <button
             type="button"
             disabled={loading}

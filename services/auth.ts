@@ -124,6 +124,15 @@ export async function setupFirstAdmin(email: string, password: string, name?: st
   return data.user;
 }
 
+/** Phase 49 forgot-password: enumeration-safe request (the server
+ *  always answers the same generic message) and single-use confirm. */
+export async function requestPasswordReset(identifier: string): Promise<{ message: string }> {
+  return authRequest('/api/auth/password-reset/request', { identifier });
+}
+export async function confirmPasswordReset(token: string, newPassword: string): Promise<{ message: string }> {
+  return authRequest('/api/auth/password-reset/confirm', { token, newPassword });
+}
+
 export async function register(email: string, password: string, name?: string): Promise<OperatorUser> {
   const data = await authRequest('/api/auth/register', { email, password, name });
   storeSession(data.token, data.user);
