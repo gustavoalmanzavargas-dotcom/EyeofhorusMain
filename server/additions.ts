@@ -10,7 +10,7 @@ import {
   store, getCtx, setAdditionsContext, pushAlert, pushCase, uid, nowIso,
   cleanStr, cleanStrArray, haversineKm, sha256Hex, timingSafeEqualStr,
   compareVersions, isAdmin, requireOperator, type AdditionsContext,
-  recInstance, inScopeAdd, scopedAdd, createInstanceAdd, findAgentScopedAdd,
+  recInstance, inScopeAdd, scopedAdd, createInstanceAdd, findAgentScopedAdd, capPerInstance,
 } from './additionsShared';
 import { registerAdditionsMore } from './additionsMore';
 import { safeFetch, readBodyCapped, assertOutboundUrl, safeMapKey, sanitizeValue } from './security';
@@ -151,7 +151,7 @@ function registerCanary(app: any) {
       st.canaryEvents.unshift(suppressed
         ? { ...event, suppressedByExceptionId: canaryAlert.suppressedByExceptionId || null }
         : event);
-      st.canaryEvents = st.canaryEvents.slice(0, 500);
+      st.canaryEvents = capPerInstance(st.canaryEvents, 500);
       for (const c of st.canaries.filter((x) => x.agentId === agent.id)) c.status = 'Triggered';
     });
     if (!suppressed) {
@@ -787,7 +787,7 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
       s.identity.memberships.unshift({ principal,
         principalType: ev.principalType === 'group' ? 'group' : 'user',
         groups: ev.groups, instanceId, source, updatedAt: ev.at });
-      s.identity.memberships = s.identity.memberships.slice(0, 5000);
+      s.identity.memberships = capPerInstance(s.identity.memberships, 5000);
       const after = buildAttackPaths(s.identity.memberships
         .filter((m: any) => recInstance(m) === instanceId));
       const newPath = after.paths.find((p) =>
@@ -863,7 +863,7 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
     prev.user = ev.user; prev.instanceId = instanceId;
     s.identity.users[userKey] = prev;
     s.identity.events.unshift({ ...ev, detections, riskScore: score });
-    s.identity.events = s.identity.events.slice(0, 1000);
+    s.identity.events = capPerInstance(s.identity.events, 1000);
   });
   if (detections.length) getCtx().saveState();
   return { event: ev, detections, risk: riskOut };
@@ -1072,7 +1072,7 @@ function registerIdentity(app: any) {
       directoryGrant: 'not_performed (needs directory write credentials; approval is recorded and matched against privilege events)' };
     await store.mutate((s) => { s.identity.privilegedRequests ||= [];
       s.identity.privilegedRequests.unshift(request);
-      s.identity.privilegedRequests = s.identity.privilegedRequests.slice(0, 500); });
+      s.identity.privilegedRequests = capPerInstance(s.identity.privilegedRequests, 500); });
     if (breakGlass) {
       const bgStored = pushAlert({ instanceId: request.instanceId, tactic: 'Identity',
         technique: 'T1078.002 Domain Accounts', level: 13, ruleId: '90520',
@@ -1164,7 +1164,7 @@ function registerIdentity(app: any) {
         !(recInstance(m) === instanceId &&
           names.has(String(m.principal).toLowerCase())));
       st.identity.memberships.unshift(...cleaned);
-      st.identity.memberships = st.identity.memberships.slice(0, 5000);
+      st.identity.memberships = capPerInstance(st.identity.memberships, 5000);
       const graph = buildAttackPaths(st.identity.memberships
         .filter((m: any) => recInstance(m) === instanceId));
       const newPaths = graph.paths.filter((p) => !beforePaths.has(p.user.toLowerCase()));
@@ -1232,7 +1232,7 @@ function registerIdentity(app: any) {
     await store.mutate((st) => {
       st.identity.revocations ||= [];
       st.identity.revocations.unshift(record);
-      st.identity.revocations = st.identity.revocations.slice(0, 500);
+      st.identity.revocations = capPerInstance(st.identity.revocations, 500);
       const key = safeMapKey(instanceId, user);
       const tracked = st.identity.users[key] ||
         Object.values(st.identity.users).find((u: any) =>
@@ -1303,7 +1303,7 @@ function registerIdentity(app: any) {
               principalType: 'user',
               groups: (m.groups || []).map((g: any) => cleanStr(g, 160)).filter(Boolean),
               instanceId: recInstance(c), source: `poll:${c.id}`, updatedAt: nowIso() });
-          st.identity.memberships = st.identity.memberships.slice(0, 5000);
+          st.identity.memberships = capPerInstance(st.identity.memberships, 5000);
         });
       }
       await store.mutate((st) => {

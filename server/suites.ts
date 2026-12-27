@@ -228,7 +228,7 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
   app.get('/api/suites/license', asyncRoute(async (req, res) => {
     const license = await licenseStore.load();
     res.json(licenseView(license, await computeUsage(ctx, usageScopeIds(req)),
-      (req as any).auth?.role === 'admin'));
+      (req as any).auth?.masterAdmin === true));
   }));
 
   app.get('/api/suites/usage', asyncRoute(async (req, res) => {
@@ -264,6 +264,7 @@ export function registerSuitesRoutes(app: Express, ctx: SuitesContext): void {
         at: nowIso(), by: actorOf(req), action: 'license_updated',
         detail: `suite ${previous || 'none'} -> ${state.suiteId || 'none'}; tenant "${state.tenantName}"`,
       });
+      state.history = state.history.slice(-500);
       return state;
     });
     res.json(licenseView(license, await computeUsage(ctx, usageScopeIds(req))));

@@ -267,9 +267,19 @@ function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+function scopedInstance(req: any): string {
+  // Phase 47: 'all' scope for a client admin resolves inside its own
+  // workspaces, never to the master ('default') workspace.
+  if (req?.instanceId && req.instanceId !== 'all') return req.instanceId;
+  const allowed: string[] = req?.allowedInstances?.length ? req.allowedInstances
+    : (req?.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']);
+  const want = typeof req?.body?.instanceId === 'string' ? req.body.instanceId : '';
+  return want && (req?.auth?.masterAdmin === true || allowed.includes(want))
+    ? want : allowed[0];
+}
 function packView(ctx: ScaDnsPacksContext, req: any, entry: CatalogPack) {
   const p = entry.pack;
-  const instanceId = req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default';
+  const instanceId = scopedInstance(req);
   const install = ctx.getContentPackInstalls().find(
     (i) => i.id === p.id && ctx.recordInstance(i) === instanceId && i.installed);
   return {
@@ -370,7 +380,7 @@ export function registerScaDnsPackRoutes(app: any, ctx: ScaDnsPacksContext) {
     }
     return true;
   };
-  const instanceOf = (req: any) => (req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default');
+  const instanceOf = (req: any) => scopedInstance(req);
   const targetAgents = (req: any, agentId?: string) => {
     const agents = ctx.getAgents().filter((a) => ctx.inScope(req, a));
     if (agentId) return agents.filter((a) => a.id === agentId || a.name === agentId);
@@ -387,6 +397,9 @@ export function registerScaDnsPackRoutes(app: any, ctx: ScaDnsPacksContext) {
   }));
   app.put('/api/wazuh/sca/schedule', (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
+    // Phase 47: SCA interval is deployment-global system config.
+    if (req.auth?.masterAdmin !== true)
+      return res.status(403).json({ error: 'Forbidden: master-admin only. The SCA schedule is deployment-global.' });
     const hours = Number(req.body?.intervalHours);
     if (!Number.isFinite(hours) || hours < 0 || hours > 720)
       return res.status(400).json({ error: 'intervalHours must be between 0 and 720 (0 disables scheduled SCA scans).' });

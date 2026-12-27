@@ -666,10 +666,13 @@ async function runExposureSlaCheckOnce(
         // the queue as evidence and a later stage/due date re-evaluates.
         ...(wasSuppressed ? { suppressedByExceptionId: exceptionId || null } : {}),
       };
-      const keys = Object.keys(s.breachAlerts);
-      if (keys.length > 5000) {
-        keys.sort((a, b) => s.breachAlerts[a].alertedAt.localeCompare(s.breachAlerts[b].alertedAt));
-        for (const k of keys.slice(0, keys.length - 5000)) delete s.breachAlerts[k];
+      // Phase 47: per-instance retention (5000/instance); one tenant's
+      // breach volume must not evict another tenant's alert markers.
+      const instKeys = Object.keys(s.breachAlerts)
+        .filter((k) => (s.breachAlerts[k].instanceId || 'default') === item.instanceId);
+      if (instKeys.length > 5000) {
+        instKeys.sort((a, b) => s.breachAlerts[a].alertedAt.localeCompare(s.breachAlerts[b].alertedAt));
+        for (const k of instKeys.slice(0, instKeys.length - 5000)) delete s.breachAlerts[k];
       }
     });
     if (wasSuppressed) suppressed.push({ findingId: item.id, kind: item.kind, stage,
@@ -684,6 +687,14 @@ async function runExposureSlaCheckOnce(
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
+function scopedInstanceId(req: any): string {
+  if (req?.instanceId && req.instanceId !== 'all') return req.instanceId;
+  const allowed: string[] = req?.allowedInstances?.length ? req.allowedInstances
+    : (req?.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']);
+  const want = typeof req?.body?.instanceId === 'string' ? req.body.instanceId : '';
+  return want && (req?.auth?.masterAdmin === true || allowed.includes(want))
+    ? want : allowed[0];
+}
 export function registerExposureRoutes(app: any, ctx: ExposureContext) {
   const requireOperator = (req: any, res: any): boolean => {
     if (req.auth?.agent && !req.auth?.uid) {
@@ -842,8 +853,7 @@ export function registerExposureRoutes(app: any, ctx: ExposureContext) {
 
   app.put('/api/exposure/sla-policy', wrap(async (req, res) => {
     if (!requireOperator(req, res)) return;
-    const instanceId = req.instanceId && req.instanceId !== 'all'
-      ? req.instanceId : 'default';
+    const instanceId = scopedInstanceId(req);
     const fields: Array<keyof SlaPolicy> = ['kevDays', 'criticalDays', 'highDays',
       'mediumDays', 'lowDays', 'unknownDays', 'atRiskHours'];
     const patch: Partial<SlaPolicy> = {};
@@ -870,8 +880,11 @@ export function registerExposureRoutes(app: any, ctx: ExposureContext) {
 
   app.post('/api/exposure/sla/check', wrap(async (req, res) => {
     if (!requireOperator(req, res)) return;
+    // Phase 47: a multi-workspace client admin in 'all' scope checks
+    // only its own workspaces, never every tenant (undefined = all).
     const onlyInstanceId = req.instanceId && req.instanceId !== 'all'
-      ? req.instanceId : undefined;
+      ? req.instanceId
+      : (req.auth?.masterAdmin === true ? undefined : scopedInstanceId(req));
     const result = await runExposureSlaCheck(
       ctx, req.auth?.email || 'operator', onlyInstanceId);
     ctx.audit(req, 'exposure.sla-check',

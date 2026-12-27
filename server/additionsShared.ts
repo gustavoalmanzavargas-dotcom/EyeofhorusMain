@@ -149,7 +149,28 @@ export function requireOperator(req: any, res: any): boolean {
 // to 'default' only; they are never visible to other tenants.
 export const recInstance = (r: any): string => String(r?.instanceId || 'default');
 export function reqInstance(req: any): string {
-  return req?.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default';
+  // Phase 47: 'all' for a multi-workspace client admin must never fall
+  // back to the master ('default') workspace; use its first allowed
+  // workspace (body instanceId honoured only inside the allowed set).
+  if (req?.instanceId && req.instanceId !== 'all') return req.instanceId;
+  const allowed: string[] = req?.allowedInstances?.length ? req.allowedInstances
+    : (req?.auth?.instanceIds?.length ? req.auth.instanceIds : ['default']);
+  const want = typeof req?.body?.instanceId === 'string' ? req.body.instanceId : '';
+  return want && (req?.auth?.masterAdmin === true || allowed.includes(want))
+    ? want : allowed[0];
+}
+/** Phase 47: retain at most `cap` newest records per instance (list is
+ *  newest-first). A global slice let one tenant's volume evict another
+ *  tenant's evidence; per-instance retention never does. */
+export function capPerInstance<T extends { instanceId?: string }>(
+  list: T[], cap: number): T[] {
+  const kept = new Map<string, number>();
+  return (list || []).filter((r) => {
+    const inst = recInstance(r);
+    const n = (kept.get(inst) || 0) + 1;
+    kept.set(inst, n);
+    return n <= cap;
+  });
 }
 export function inScopeAdd(req: any, r: any): boolean {
   if (req?.instanceId === 'all')

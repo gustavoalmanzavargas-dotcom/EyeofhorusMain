@@ -1225,6 +1225,7 @@ function mirrorOracleRedrive(deliveryRecord: any, result: any,
     requestedBy, redriveOf: deliveryRecord.id };
   rec.delivery = attempt;
   (rec.deliveryAttempts ||= []).push(attempt);
+  rec.deliveryAttempts = rec.deliveryAttempts.slice(-50);
 }
 /** Delivery-history view without the full summary text (list-safe). */
 const oracleDeliveryMeta = (d: any) => ({
@@ -1309,6 +1310,7 @@ async function generateScheduledOracleSummary(sch: any, trigger: string, created
       systemConfig, integrationsConfig);
     record.delivery = { attemptedAt, channels: [...sch.channels], results };
     (record.deliveryAttempts ||= []).push(record.delivery);
+    record.deliveryAttempts = record.deliveryAttempts.slice(-50);
   } else {
     record.delivery = { attemptedAt, channels: [], results: [],
       note: 'No delivery channels selected on this schedule; summary persisted to Oracle history only. Nothing was sent.' };
@@ -2588,7 +2590,18 @@ async function startServer() {
           path.startsWith('/archive/retention-job') ||
           path.startsWith('/archive/integrity') ||
           path === '/archive/purge-expired' ||
-          path === '/additions/darkweb/config';
+          path === '/additions/darkweb/config' ||
+          // Phase 47: remaining deployment-global surfaces.
+          path.startsWith('/devtools/') ||
+          path === '/data-health/retention/run' ||
+          path === '/data-health/cold-archive/run' ||
+          path === '/threats/refresh' ||
+          (path === '/wazuh/sca/schedule' && method !== 'GET') ||
+          (path.startsWith('/neural/') && method !== 'GET') ||
+          path === '/master/auto-isolate-policy' ||
+          path === '/master/audit' ||
+          path.startsWith('/master/bindings/') ||
+          path === '/exposure/epss/refresh';
         if (masterOnly)
           return res.status(403).json({ error: 'Forbidden: master-admin only. Client admins manage only their own workspace; clients/workspaces and paid licenses are created by the master admin.' });
       }
@@ -4105,7 +4118,7 @@ async function startServer() {
   // test runs samples through normalize -> library decoders -> library rules
   // (with threshold correlation across the sample set) without persisting.
   app.get('/api/siem/library', (req: any, res) => {
-    const instanceId = req.instanceId === 'all' ? 'default' : (req.instanceId || 'default');
+    const instanceId = createInstanceId(req);
     res.json({ ...libraryCatalog(),
       installed: {
         decoders: decoders.filter(d => d.libraryId && recordInstance(d) === instanceId).length,
@@ -4146,7 +4159,7 @@ async function startServer() {
   app.post('/api/siem/library/test', (req: any, res) => {
     const samples = Array.isArray(req.body?.samples) ? req.body.samples.slice(0, 200) : [];
     if (!samples.length) return res.status(400).json({ error: 'samples[] is required (strings or {message,...} objects)' });
-    const instanceId = req.instanceId === 'all' ? 'default' : (req.instanceId || 'default');
+    const instanceId = createInstanceId(req);
     const libDecoders = LIBRARY_DECODERS.map(d => ({ ...d, status: 'Active' }));
     const events = samples.map((s: any) => {
       const input = typeof s === 'string' ? { message: s } : (s || {});
@@ -4281,7 +4294,7 @@ async function startServer() {
     const message = str(body.message, 8192);
     if (!logLine.trim() && !message.trim())
       return res.status(400).json({ error: 'Provide a logLine or a message to simulate.' });
-    const instanceId = req.instanceId === 'all' ? 'default' : (req.instanceId || 'default');
+    const instanceId = createInstanceId(req);
     let rawInput: any;
     if (logLine.trim()) {
       const parsed = parseSyslog(logLine);
@@ -5008,7 +5021,7 @@ async function startServer() {
       source: 'local-extractive', grounded: true, empty: true,
       gemini: oracleGemini() });
     const { record, deduplicated } = persistOracleSummary(summary, {
-      instanceId: oracleScopeId(req), trigger: 'on-demand',
+      instanceId: createInstanceId(req), trigger: 'on-demand',
       createdBy: req.auth?.email || '',
     });
     audit(req, 'oracle.summary', `${summary.kind} ${record.id} ${summary.title.slice(0, 120)}`);
@@ -5148,6 +5161,8 @@ async function startServer() {
       requestedBy: req.auth?.email || '' };
     rec.delivery = attempt;
     (rec.deliveryAttempts ||= []).push(attempt);
+    rec.deliveryAttempts = rec.deliveryAttempts.slice(-50);
+  rec.deliveryAttempts = rec.deliveryAttempts.slice(-50);
     audit(req, 'oracle.summary.deliver',
       `${rec.id} -> ${results.map((r) =>
         `${r.channel}=${r.ok ? 'delivered' : r.configured ? 'failed' : 'not-configured'}`).join(', ')}`);
@@ -5244,6 +5259,9 @@ async function startServer() {
     if (req.body?.instanceId &&
         !instances.some((i) => i.id === req.body.instanceId))
       return res.status(400).json({ error: 'instanceId is not a known instance' });
+    const schInstance = createInstanceId(req, req.body?.instanceId);
+    if (oracleSchedules.filter((r) => recordInstance(r) === schInstance).length >= 100)
+      return res.status(409).json({ error: 'Oracle schedule cap reached for this workspace (100). Delete a schedule first.' });
     const sch: any = {
       id: `oracle-schedule-${crypto.randomUUID()}`,
       ...validated.fields,
@@ -5301,7 +5319,7 @@ async function startServer() {
     const local = localOracleAnswer(query, oracleData(req), lang);
     if (local.summary) {
       const { record, deduplicated } = persistOracleSummary(local.summary, {
-        instanceId: oracleScopeId(req), trigger: 'chat',
+        instanceId: createInstanceId(req), trigger: 'chat',
         createdBy: req.auth?.email || '',
       });
       (local.summary as any).id = record.id;

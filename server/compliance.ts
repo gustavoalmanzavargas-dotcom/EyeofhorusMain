@@ -784,7 +784,8 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     const latest = scans[0] || null;
     const now = new Date();
     const myAttestations = scopedAdd(req, state.attestations);
-    const inst = req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default';
+    const inst = req.instanceId && req.instanceId !== 'all' ? req.instanceId
+      : (req.allowedInstances?.[0] || req.auth?.instanceIds?.[0] || 'default');
     res.json({
       assessed: !!latest,
       latestScan: latest ? { id: latest.id, instanceId: recInstance(latest),

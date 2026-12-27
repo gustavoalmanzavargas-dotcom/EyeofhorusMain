@@ -515,7 +515,10 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
   // limit + honest license/integrity state, scoped to the caller).
   app.get('/api/master/license-status', asyncRoute(async (req, res) => {
     const requested = String((req as any).instanceId || 'default');
-    const instanceId = requested === 'all' ? 'default' : requested;
+    const instanceId = requested === 'all'
+      ? ((req as any).allowedInstances?.[0] ||
+         (req as any).auth?.instanceIds?.[0] || 'default')
+      : requested;
     if (!canAccessInstance(req, instanceId)) {
       res.status(403).json({ error: 'Forbidden: no access to that client' }); return;
     }
@@ -640,7 +643,8 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
   }));
 
   // --- Auto-isolate policy ---
-  app.get('/api/master/auto-isolate-policy', asyncRoute(async (_req, res) => {
+  app.get('/api/master/auto-isolate-policy', asyncRoute(async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
     const state = await store.load();
     res.json({ policy: state.autoIsolate,
       note: 'On a qualifying critical detection the agent is sent the isolate command automatically; the trigger is audited as an alert + case, and release is from the console (Agents > release isolation).' });

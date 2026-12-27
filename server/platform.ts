@@ -112,6 +112,9 @@ function refreshInvoiceStatus(inv: Invoice): void {
     inv.status = 'past_due';
 }
 function invoiceView(inv: Invoice) {
+  // Phase 47: bounded retained billing history per invoice.
+  inv.history = (inv.history || []).slice(-200);
+  inv.dunning = (inv.dunning || []).slice(-200);
   refreshInvoiceStatus(inv);
   const overdueDays = inv.dueAt && ['open', 'past_due'].includes(inv.status)
     ? Math.max(0, Math.floor((Date.now() - Date.parse(inv.dueAt)) / 86400000)) : 0;
@@ -228,7 +231,7 @@ async function runDunningOnce(actor = 'system'): Promise<any> {
             ? 'suspension is recommended but NOT automatic - an operator must decide.'
             : 'payment reminder stage reached.'),
         delivered };
-      inv.dunning.push(entry);
+      inv.dunning.push(entry); inv.dunning = inv.dunning.slice(-200);
       inv.history.push({ at: nowIso(), by: actor, action: 'dunning', detail: `${stage}: ${delivered}` });
       actions.push({ invoiceId: inv.id, number: inv.number, ...entry });
     }
@@ -1045,7 +1048,7 @@ export function registerPlatformRoutes(app: Express, ctx: PlatformContext): void
     }
     inv.status = 'void';
     inv.history.push({ at: nowIso(), by: actorOf(req), action: 'voided',
-      detail: cleanStr(req.body?.reason, 300) });
+      detail: cleanStr(req.body?.reason, 300) }); inv.history = inv.history.slice(-200);
     await billingStore.save();
     res.json(invoiceView(inv));
   }));

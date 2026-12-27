@@ -220,7 +220,14 @@ function audit(state: MdmState, actor: string, action: string,
     instanceId: instanceId || 'default', deviceId: deviceId || '',
     detail: String(detail || '').slice(0, 1000),
   });
-  if (state.audit!.length > 1000) state.audit = state.audit!.slice(-1000);
+  // Phase 47: per-instance audit retention; one tenant's volume must
+  // not evict another tenant's MDM audit trail.
+  const inst = instanceId || 'default';
+  let keptAudit = 0;
+  state.audit = [...state.audit!].reverse().filter((e) => {
+    if (recInstance(e) !== inst) return true;
+    keptAudit += 1; return keptAudit <= 1000;
+  }).reverse();
 }
 
 /** Device policy wins; otherwise first group (in groupIds order) with one. */
@@ -379,6 +386,18 @@ function sweepCommands(state: MdmState): { expired: number; requeued: number; fa
       }
     }
   }
+  // Phase 47: bounded terminal-command retention per instance
+  // (pending/delivered are never pruned).
+  const terminal = new Set(['acknowledged', 'failed', 'cancelled', 'expired']);
+  const keptTerminal = new Map<string, number>();
+  state.commands = [...state.commands].reverse().filter((c) => {
+    c.history = (c.history || []).slice(-50);
+    if (!terminal.has(c.status)) return true;
+    const inst = recInstance(c);
+    const n = (keptTerminal.get(inst) || 0) + 1;
+    keptTerminal.set(inst, n);
+    return n <= 2000;
+  }).reverse();
   return { expired, requeued, failed };
 }
 
@@ -680,8 +699,13 @@ export function registerMdmRoutes(app: Express, ctx: SuitesContext): void {
   const gate = requireFeature('mdm');
   if (!mdmSweeperStarted) {
     mdmSweeperStarted = true;
+    let sweeping = false;
     const timer = setInterval(() => {
-      mutateState((s) => sweepCommands(s)).catch(() => undefined);
+      // Phase 47: single-flight; a slow sweep must not stack ticks.
+      if (sweeping) return;
+      sweeping = true;
+      mutateState((s) => sweepCommands(s)).catch(() => undefined)
+        .finally(() => { sweeping = false; });
     }, 60_000);
     timer.unref?.();
   }
@@ -762,6 +786,11 @@ export function registerMdmRoutes(app: Express, ctx: SuitesContext): void {
       res.status(400).json({ error: 'groupId does not match an existing group.' });
       return;
     }
+    if (state.tokens.filter((x) => recInstance(x) ===
+        createInstanceAdd(req, req.body?.instanceId) && !x.revoked).length >= 1000) {
+      res.status(409).json({ error: 'MDM enrollment-token cap reached for this workspace (1000 active). Revoke a token first.' });
+      return;
+    }
     // Human-typeable code + full token; only the hash is stored.
     const code = crypto.randomBytes(6).toString('hex').toUpperCase().replace(/(.{4})(?=.)/g, '$1-');
     const ttlHours = Math.min(Math.max(Number(req.body?.ttlHours) || 72, 1), 24 * 30);
@@ -816,6 +845,11 @@ export function registerMdmRoutes(app: Express, ctx: SuitesContext): void {
   app.post('/api/mdm/policies', gate, requireAdmin, asyncRoute(async (req, res) => {
     if (!cleanStr(req.body?.name, 200)) {
       res.status(400).json({ error: 'name is required.' }); return;
+    }
+    if ((await loadState()).policies.filter((x) => recInstance(x) ===
+        createInstanceAdd(req, req.body?.instanceId)).length >= 500) {
+      res.status(409).json({ error: 'MDM policy cap reached for this workspace (500). Delete a policy first.' });
+      return;
     }
     const policy: MdmPolicy = {
       id: uid('mdmpol'), instanceId: createInstanceAdd(req, req.body?.instanceId), name: cleanStr(req.body.name, 200),
@@ -1117,6 +1151,11 @@ export function registerMdmRoutes(app: Express, ctx: SuitesContext): void {
     if (policyId && !state.policies.some((p) => p.id === policyId && inScopeAdd(req, p))) {
       res.status(400).json({ error: 'policyId does not match an existing policy.' }); return;
     }
+    if (state.groups!.filter((x) => recInstance(x) ===
+        createInstanceAdd(req, req.body?.instanceId)).length >= 500) {
+      res.status(409).json({ error: 'MDM group cap reached for this workspace (500). Delete a group first.' });
+      return;
+    }
     const group: MdmGroup = {
       id: uid('mdmgrp'), instanceId: createInstanceAdd(req, req.body?.instanceId),
       name: cleanStr(req.body.name, 200),
@@ -1230,6 +1269,11 @@ export function registerMdmRoutes(app: Express, ctx: SuitesContext): void {
     }
     const assignment = ['required', 'available', 'blocked'].includes(req.body?.assignment)
       ? req.body.assignment : 'available';
+    if ((await loadState()).apps!.filter((x) => recInstance(x) ===
+        createInstanceAdd(req, req.body?.instanceId)).length >= 1000) {
+      res.status(409).json({ error: 'MDM managed-app cap reached for this workspace (1000). Delete an app first.' });
+      return;
+    }
     const app: ManagedApp = {
       id: uid('mdmapp'), instanceId: createInstanceAdd(req, req.body?.instanceId),
       name, packageId, platform: cleanStr(req.body?.platform, 50) || 'any',
