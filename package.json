@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.48.0",
+  "version": "0.49.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
