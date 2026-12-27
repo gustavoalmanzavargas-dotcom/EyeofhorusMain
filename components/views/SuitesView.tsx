@@ -176,6 +176,15 @@ export const SuitesView: React.FC = () => {
                 <> · <b>{t('Free trial ended')} {String(cap.trial.expiresAt || '').slice(0, 10)}: {t('service stopped, data preserved -- convert to a paid per-endpoint license to resume')}</b></>)}
               {cap.trial?.isTrial && cap.trial.status === 'converted' && (
                 <> · <b>{t('Trial converted to paid')}</b></>)}
+              {cap.trial?.isTrial && (cap.trial.notifications || [])
+                .filter((n: any) => n.expiresAt === cap.trial.expiresAt)
+                .slice(-1).map((n: any) => (
+                  <span key={`${n.thresholdDays}-${n.expiresAt}`}> · <b>{
+                    n.status === 'delivered' ? t('trial expiry warning sent')
+                    : n.status === 'not_configured'
+                      ? t('trial expiry warning not sent (email not configured)')
+                    : n.status === 'failed' ? t('trial expiry warning email failed')
+                    : n.status}</b></span>))}
               {' · '}{t('Bundle integrity')}: <b>{cap.integrity?.status}</b>
               {cap.integrity?.watermark && <> ({cap.integrity.watermark})</>}
             </div>

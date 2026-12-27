@@ -70,6 +70,16 @@ Cloudflare Tunnel, or any provider: see
 [docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md) (with measured
 before/after benchmarks).
 
+**Phase 49 (v0.49.0):** Trial-expiry lifecycle notifications
+(14/7/1-day + expired warnings by real SMTP to the master admin and
+client workspace admins, persisted dedup, honest not-configured
+state visible in trial status until SMTP is configured, extension
+re-arms, conversion cancels) and self-service forgot-password
+(enumeration-safe request, hashed single-use 1-hour token, session
+revocation, lockout cleared, MFA and expired-trial gates not
+bypassed), EN/ES. Design unchanged. See
+[docs/PHASE49.md](docs/PHASE49.md).
+
 **Phase 45 (v0.45.0):** Bounded-work caps (syslog per-IP map, alert
 redrive attempts, threat-feed pending matches, backup/archive timer
 single-flight, ticket/identity-poll/agent-token caps), Android + iOS

@@ -56,7 +56,7 @@ import {
   countAdmins,
   createFirstAdmin,
   validateSetupPassword, MAX_PASSWORD_LENGTH, passwordTooLong,
-  MAX_LOGIN_IDENTIFIER_LENGTH,
+  MAX_LOGIN_IDENTIFIER_LENGTH, identifierTooLong,
   setupPasswordMinLength,
   listAuthUsers,
   updateAuthUser,
@@ -74,7 +74,7 @@ import {
   incidentGraph, attackStories, statisticalAnomalies, entityAnalytics,
   slaFields, parseDurationMs, getField,
 } from './server/siem/engine';
-import { dispatchAlert, testChannel, sendWebhook, sendToChannel, recordResults, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS, registerAlertDeliveryRoutes, redriveDelivery } from './server/siem/alerting';
+import { dispatchAlert, testChannel, sendWebhook, sendToChannel, sendEmail, recordResults, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS, registerAlertDeliveryRoutes, redriveDelivery } from './server/siem/alerting';
 import { listDeliveries, getDelivery } from './server/alertDeliveries';
 import {
   validateExceptionInput, expireSecurityExceptions, matchSecurityException,
@@ -84,6 +84,7 @@ import {
 import { registerOidc } from './server/oidc';
 import {
   clearPersistedBucket, getPersistedBucket, hitPersistedBucket,
+  putEphemeral, getEphemeral, takeEphemeral, removeEphemeral,
 } from './server/ephemeralStore';
 import { registerSaml } from './server/saml';
 import {
@@ -2320,6 +2321,11 @@ async function startServer() {
   app.use('/api', async (req: any, res: any, next: any) => {
     if (req.method === 'GET' && (req.path === '/health' || req.path === '/ready' || req.path === '/branding')) return next();
     if (req.method === 'POST' && (req.path === '/auth/login' || req.path === '/auth/register')) return next();
+    // Phase 49 forgot-password: request is enumeration-safe and
+    // rate-limited; confirm authenticates by the single-use,
+    // hash-stored reset token itself (see routes below).
+    if (req.method === 'POST' && (req.path === '/auth/password-reset/request' ||
+        req.path === '/auth/password-reset/confirm')) return next();
     // First-run setup: status + create-first-admin authenticate by the
     // zero-admins gate itself (server/auth.ts createFirstAdmin); both
     // close permanently once any admin exists.
@@ -2869,8 +2875,21 @@ async function startServer() {
   // an earned lockout; the Map is the in-memory mirror/fallback if the
   // database is briefly unavailable (login itself needs the database).
   const LOGIN_PAIR_STORE = 'p21.lockout.login-pair';
+  // Phase 49: a completed password reset clears the account's login
+  // lockout on every address. Buckets are keyed by IP+email and
+  // stored hashed, so they cannot be enumerated/deleted per account;
+  // instead a per-account "cleared at" marker (15 min) makes
+  // lockout checks ignore buckets whose window started before the
+  // reset, and the next failure starts a fresh window.
+  const LOCKOUT_CLEARED_STORE = 'p49.lockout.cleared';
+  async function lockoutClearedAt(email?: string): Promise<number> {
+    if (!email) return 0;
+    const v = await getEphemeral(LOCKOUT_CLEARED_STORE,
+      email.toLowerCase(), 5000).catch(() => null);
+    return Number(v?.at) || 0;
+  }
   const loginFailures = new BoundedBucketMap(maxKeysFromEnv('RATE_LIMIT_MAX_KEYS', 100000)); // phase 31 bounded mirror
-  async function loginLockoutRetryAfter(key: string): Promise<number> {
+  async function loginLockoutRetryAfter(key: string, email?: string): Promise<number> {
     let entry = loginFailures.get(key);
     if (entry && entry.resetAt < Date.now()) { loginFailures.delete(key); entry = undefined; }
     const persisted = await getPersistedBucket(LOGIN_PAIR_STORE, key).catch(() => null);
@@ -2879,15 +2898,24 @@ async function startServer() {
       loginFailures.trySet(key, entry); // persisted stays authoritative if mirror full
     }
     if (!entry || entry.resetAt < Date.now()) return 0;
-    return entry.count >= LOGIN_FAIL_MAX
-      ? Math.max(1, Math.ceil((entry.resetAt - Date.now()) / 1000)) : 0;
+    if (entry.count < LOGIN_FAIL_MAX) return 0;
+    // Phase 49: reset completed after this bucket's window started.
+    if (await lockoutClearedAt(email) > entry.resetAt - 15 * 60 * 1000)
+      return 0;
+    return Math.max(1, Math.ceil((entry.resetAt - Date.now()) / 1000));
   }
-  async function recordLoginFailure(key: string): Promise<void> {
+  async function recordLoginFailure(key: string, email?: string): Promise<void> {
     const now = Date.now();
     let entry = loginFailures.get(key);
     if (!entry || entry.resetAt < now) {
       entry = { count: 0, resetAt: now + 15 * 60 * 1000 };
       loginFailures.trySet(key, entry, now);
+    } else if (await lockoutClearedAt(email) > entry.resetAt - 15 * 60 * 1000) {
+      // First failure after a password reset: pre-reset failures no
+      // longer count; start a fresh window (mirror + persisted).
+      entry = { count: 0, resetAt: now + 15 * 60 * 1000 };
+      loginFailures.trySet(key, entry, now);
+      await clearPersistedBucket(LOGIN_PAIR_STORE, key).catch(() => {});
     }
     entry.count += 1;
     const persisted = await hitPersistedBucket(
@@ -3000,7 +3028,7 @@ async function startServer() {
     const email = resolved ? String(resolved.email).toLowerCase()
       : identifier.slice(0, MAX_LOGIN_IDENTIFIER_LENGTH);
     const lockKey = `${req.ip}:${email}`;
-    const retryAfter = await loginLockoutRetryAfter(lockKey);
+    const retryAfter = await loginLockoutRetryAfter(lockKey, email);
     if (retryAfter) {
       audit(req, 'auth.login.locked-out', email);
       res.setHeader('Retry-After', String(retryAfter));
@@ -3011,7 +3039,7 @@ async function startServer() {
     }
     const account = await verifyCredentials(identifier, password);
     if (!account) {
-      await recordLoginFailure(lockKey);
+      await recordLoginFailure(lockKey, email);
       audit(req, 'auth.login.failed', email);
       return res.status(401).json({ error: 'Invalid security credentials. Please check your username/email and password.' });
     }
@@ -3025,7 +3053,7 @@ async function startServer() {
       const code = String(req.body?.totpCode || req.body?.mfaCode || '');
       if (!code) return res.status(401).json({ error: 'MFA code required', mfaRequired: true });
       if (!mfa.secret || !(await consumeTotp(account.id, mfa.secret, code))) {
-        await recordLoginFailure(lockKey);
+        await recordLoginFailure(lockKey, email);
         audit(req, 'auth.login.mfa-failed', email);
         return res.status(401).json({ error: 'Invalid or already-used MFA code', mfaRequired: true });
       }
@@ -3055,6 +3083,168 @@ async function startServer() {
     audit(req, 'auth.login', email);
     const token = await issueToken(account);
     res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: mfa.enabled } });
+  });
+
+  // --- Phase 49: self-service forgot-password ---
+  // Request is enumeration-safe: the same generic 202 body whether
+  // the account exists, is disabled, SMTP is unconfigured, the
+  // workspace trial has expired, or the request is rate-limited;
+  // minting/sending happens after the response so timing does not
+  // enumerate either. Tokens are 32 random bytes, stored only as a
+  // SHA-256 hash (ephemeralStore hashes the key and encrypts the
+  // value), single-use, 1-hour expiry, bounded store; a newer
+  // request invalidates earlier links for the same account. The
+  // email link uses only a configured public console URL
+  // (PUBLIC_URL / PUBLIC_BASE_URL) -- never the Host header
+  // (host-header poisoning); without one the email carries the
+  // token plus plain instructions. Confirm bumps tokenVersion via
+  // setAuthUserPasswordById (all sessions revoked), clears the
+  // account login lockout, and leaves MFA enrollment untouched
+  // (reset never bypasses MFA or an expired-trial login block).
+  const RESET_TOKEN_STORE = 'p49.password-reset.tokens';
+  const RESET_LATEST_STORE = 'p49.password-reset.latest';
+  const RESET_TTL_MS = Math.min(24 * 3600000, Math.max(1000,
+    Number(process.env.PASSWORD_RESET_TTL_MS) || 3600000));
+  const RESET_GENERIC = {
+    success: true,
+    message: 'If an account matches that username or email and email delivery is configured, a password reset link has been sent. It expires in 1 hour.',
+  };
+  function configuredPublicBaseUrl(): string {
+    const raw = (process.env.PUBLIC_URL || process.env.PUBLIC_BASE_URL || '')
+      .trim().replace(/\/+$/, '');
+    if (!raw) return '';
+    try {
+      const u = new URL(raw);
+      return (u.protocol === 'https:' || u.protocol === 'http:') ? raw : '';
+    } catch { return ''; }
+  }
+  async function resetBucketLimited(
+    storeKey: string, key: string, max: number,
+  ): Promise<boolean> {
+    try {
+      const bucket = await hitPersistedBucket(storeKey, key, 15 * 60 * 1000);
+      return bucket.count > max;
+    } catch { return true; } // fail closed: do not mint/send
+  }
+
+  app.post('/api/auth/password-reset/request', async (req: any, res: any) => {
+    const identifier = String(
+      req.body?.identifier || req.body?.email || req.body?.username || '',
+    ).trim().toLowerCase();
+    audit(req, 'password_reset_requested',
+      identifier.slice(0, MAX_LOGIN_IDENTIFIER_LENGTH) || '(none)');
+    res.status(202).json(RESET_GENERIC);
+    void (async () => {
+      try {
+        if (!identifier || identifierTooLong(identifier)) return;
+        const ip = String(req.ip || 'unknown');
+        if (await resetBucketLimited('p49.password-reset.pair',
+              `${ip}:${identifier}`, 5) ||
+            await resetBucketLimited('p49.password-reset.ip', ip, 20)) {
+          audit(req, 'password_reset_rate_limited',
+            identifier.slice(0, MAX_LOGIN_IDENTIFIER_LENGTH));
+          return;
+        }
+        const row = await resolveLoginAccount(identifier).catch(() => null);
+        if (!row || row.disabled) return;
+        const emailCfg: any = integrationsConfig.email || {};
+        if (!(emailCfg.host || process.env.SMTP_HOST)) {
+          audit(req, 'password_reset_not_configured',
+            `${row.email} (SMTP host is not configured; no reset email sent)`);
+          return;
+        }
+        const token = crypto.randomBytes(32).toString('base64url');
+        const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+        await putEphemeral(RESET_TOKEN_STORE, token,
+          { userId: row.id, email: row.email }, RESET_TTL_MS, 1000);
+        await putEphemeral(RESET_LATEST_STORE, row.id,
+          { tokenHash }, RESET_TTL_MS, 1000);
+        const base = configuredPublicBaseUrl();
+        const link = base
+          ? `${base}/?reset_token=${encodeURIComponent(token)}` : '';
+        const body = [
+          'A password reset was requested for your Eyeofhorus account.',
+          link
+            ? `Open this link within 1 hour to choose a new password:\r\n${link}`
+            : `Open the Eyeofhorus console sign-in page, choose "Forgot password?", then "I have a reset token", and paste this token within 1 hour:\r\n${token}`,
+          'The link/token can be used once. If you did not request this, ignore this email; your password is unchanged.',
+          'Resetting your password signs out all existing sessions. If MFA is enabled on your account, you will still need your authenticator code to sign in.',
+          '',
+          'Se solicitó restablecer la contraseña de su cuenta de Eyeofhorus.',
+          link
+            ? `Abra este enlace dentro de 1 hora para elegir una nueva contraseña:\r\n${link}`
+            : `Abra la página de inicio de sesión de la consola Eyeofhorus, elija "¿Olvidó su contraseña?", luego "Tengo un token de restablecimiento", y pegue este token dentro de 1 hora:\r\n${token}`,
+          'El enlace/token se puede usar una sola vez. Si usted no lo solicitó, ignore este correo; su contraseña no cambia.',
+        ].join('\r\n');
+        const result = await sendEmail(
+          { ...emailCfg, to: row.email,
+            subject: '[Eyeofhorus] Password reset / Restablecer contraseña',
+            body },
+          { level: 0, rule: 'password reset' });
+        if (!result.ok) {
+          // An undelivered token must not stay usable.
+          await removeEphemeral(RESET_TOKEN_STORE, token, 1000).catch(() => {});
+          await removeEphemeral(RESET_LATEST_STORE, row.id, 1000).catch(() => {});
+          audit(req, 'password_reset_delivery_failed',
+            `${row.email} configured=${result.configured}`);
+        } else {
+          audit(req, 'password_reset_sent', row.email);
+        }
+      } catch (e: any) {
+        audit(req, 'password_reset_failed',
+          identifier.slice(0, MAX_LOGIN_IDENTIFIER_LENGTH));
+        console.error('[Eyeofhorus] password reset request failed:',
+          e?.message || e);
+      } finally {
+        saveState().catch(() => {});
+      }
+    })();
+  });
+
+  app.post('/api/auth/password-reset/confirm', async (req: any, res: any) => {
+    const token = String(req.body?.token || '').trim();
+    const newPassword = String(req.body?.newPassword || req.body?.password || '');
+    const invalid = () => res.status(400).json({
+      error: 'This reset link is invalid or has expired. Request a new one from the sign-in page.',
+    });
+    if (token.length < 20 || token.length > 128) return invalid();
+    const minLength = Math.max(8, getPasswordMinLength());
+    if (newPassword.length < minLength)
+      return res.status(400).json({
+        error: `Password must be at least ${minLength} characters long.` });
+    if (passwordTooLong(newPassword))
+      return res.status(400).json({
+        error: `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.` });
+    if (await resetBucketLimited('p49.password-reset.confirm-ip',
+          String(req.ip || 'unknown'), 10)) {
+      res.setHeader('Retry-After', '900');
+      return res.status(429).json({
+        error: 'Too many password reset attempts. Please wait and try again.' });
+    }
+    // Peek first (password policy above must not burn the token),
+    // verify it is still the account's latest link, then consume.
+    const entry = await getEphemeral(RESET_TOKEN_STORE, token, 1000)
+      .catch(() => null);
+    if (!entry?.userId) return invalid();
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const latest = await getEphemeral(RESET_LATEST_STORE, entry.userId, 1000)
+      .catch(() => null);
+    if (latest?.tokenHash !== tokenHash) return invalid();
+    const taken = await takeEphemeral(RESET_TOKEN_STORE, token, 1000)
+      .catch(() => null);
+    if (!taken || taken.userId !== entry.userId) return invalid();
+    await removeEphemeral(RESET_LATEST_STORE, entry.userId, 1000).catch(() => {});
+    const account = await findAuthUserById(entry.userId);
+    if (!account || account.disabled) return invalid();
+    const updated = await setAuthUserPasswordById(account.id, newPassword);
+    if (!updated) return invalid();
+    await putEphemeral(LOCKOUT_CLEARED_STORE, account.email.toLowerCase(),
+      { at: Date.now() }, 15 * 60 * 1000, 5000).catch(() => {});
+    audit(req, 'password_reset_completed', account.email);
+    return res.json({ success: true,
+      message: 'Password updated. All existing sessions were revoked; sign in with your new password.' +
+        (account.mfaEnabled
+          ? ' MFA is still enabled on your account; you will need your authenticator code.' : '') });
   });
 
   registerOidc(app, {
@@ -6955,6 +7145,21 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     saveState,
     queueCommand: (agent, type, params, createdBy) =>
       queueCommand(agentChannelCtx, agent, type, params, createdBy),
+    // Phase 49: trial-expiry notices go to the master admin email
+    // (falling back to the configured alert recipient) plus the
+    // client workspace's enabled admin users.
+    trialNotices: {
+      getEmailConfig: () => ({
+        email: integrationsConfig.email || {},
+        adminEmail: systemConfig.adminEmail ||
+          (integrationsConfig.email as any)?.to || '',
+      }),
+      listClientAdminEmails: async (instanceId: string) =>
+        (await listAuthUsers())
+          .filter((u) => !u.disabled && u.role === 'admin' &&
+            (u.instanceIds || []).includes(instanceId))
+          .map((u) => u.email),
+    },
   });
 
   // Client self-service portal + SOC operations depth (server/clientSoc.ts):

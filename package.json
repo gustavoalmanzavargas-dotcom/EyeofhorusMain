@@ -90,7 +90,8 @@
     "test:phase45": "node scripts/phase45-caps-mobile-paid-e2e.mjs",
     "test:phase46": "node scripts/phase46-client-admin-confinement-e2e.mjs",
     "test:phase47": "node scripts/phase47-global-caps-e2e.mjs",
-    "test:phase48": "node scripts/phase48-trial-e2e.mjs"
+    "test:phase48": "node scripts/phase48-trial-e2e.mjs",
+    "test:phase49": "node scripts/phase49-trial-notices-reset-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",
