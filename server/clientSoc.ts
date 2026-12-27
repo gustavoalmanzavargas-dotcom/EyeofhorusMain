@@ -729,7 +729,8 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
   // --- SLA policy + escalation automation ----------------------------------
   app.get('/api/soc/sla-policy', asyncRoute(async (req: any, res) => {
     const state = await store.load();
-    const instanceId = req.instanceId && req.instanceId !== 'all' ? req.instanceId : 'default';
+    const instanceId = req.instanceId && req.instanceId !== 'all' ? req.instanceId
+      : (req.allowedInstances?.[0] || req.auth?.instanceIds?.[0] || 'default');
     res.json({ instanceId, policy: slaPolicyFor(state, instanceId),
       escalations: scopedTo(req, state.slaEscalations).slice(0, 50) });
   }));

@@ -545,14 +545,15 @@ export async function generateReport(opts: {
   const record = { id: uid('report'), ...data, markdown: md, html };
   await store.mutate((st) => {
     st.reports.generated.unshift(record);
-    // Retention is per client instance (50 each, 500 total): one busy
-    // tenant can no longer evict every other client's report history.
+    // Retention is per client instance (50 each): one busy tenant can
+    // no longer evict every other client's report history (phase 47
+    // removed the global 500 slice that reintroduced that eviction).
     const perInstance = new Map<string, number>();
     st.reports.generated = st.reports.generated.filter((r) => {
       const n = (perInstance.get(recInstance(r)) || 0) + 1;
       perInstance.set(recInstance(r), n);
       return n <= 50;
-    }).slice(0, 500);
+    });
   });
   return record;
 }
@@ -944,6 +945,10 @@ function registerReports(app: any) {
       deliveryHistory: [] as any[], pendingDelivery: null as any,
       deadLetterDelivery: null as any,
     };
+    const schedCount = (await store.load()).reports.schedules
+      .filter((x: any) => recInstance(x) === sched.instanceId).length;
+    if (schedCount >= 100)
+      return res.status(409).json({ error: 'Report schedule cap reached for this workspace (100). Delete a schedule first.' });
     await store.mutate((s) => { s.reports.schedules.unshift(sched); });
     getCtx().audit(req, 'reports.schedule-create', `${sched.client || sched.instanceId} ${sched.cadence} -> ${sched.emailTo || '(no email)'}`);
     res.status(201).json({ ...sched, nextRunAt: nextRunAt(sched) });
@@ -994,7 +999,12 @@ function registerReports(app: any) {
     await store.mutate((s) => { s.reports.schedules = s.reports.schedules.filter((x) => !(x.id === req.params.id && inScopeAdd(req, x))); });
     res.json({ success: true });
   });
+  let tickRunning = false;
   const tick = async () => {
+    // Phase 47: single-flight tick (per-schedule guard already prevents
+    // double generation; this stops overlapping sweep iterations).
+    if (tickRunning) return;
+    tickRunning = true;
     try {
       const s = await store.load();
       const now = new Date();
@@ -1007,6 +1017,7 @@ function registerReports(app: any) {
         if (scheduleDue(fresh, now)) await runSchedule(fresh, 'scheduler');
       }
     } catch (e) { console.error('[Eyeofhorus] report scheduler:', e); }
+    finally { tickRunning = false; }
   };
   const timer = setInterval(tick, 3600000); timer.unref?.();
   setTimeout(tick, 15000).unref?.();
