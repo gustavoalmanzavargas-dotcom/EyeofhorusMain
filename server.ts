@@ -2634,7 +2634,9 @@ async function startServer() {
           (path.startsWith('/neural/') && method !== 'GET') ||
           path === '/master/auto-isolate-policy' ||
           path === '/master/audit' ||
-          path.startsWith('/master/bindings/') ||
+          // Phase 50: binding list/revoke is workspace-scoped in its
+          // handler (own-workspace client admin or master; other
+          // tenants get a non-leaking 404), so it is not master-only.
           path === '/exposure/epss/refresh';
         if (masterOnly)
           return res.status(403).json({ error: 'Forbidden: master-admin only. Client admins manage only their own workspace; clients/workspaces and paid licenses are created by the master admin.' });

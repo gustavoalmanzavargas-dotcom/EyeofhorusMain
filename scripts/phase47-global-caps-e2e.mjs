@@ -70,13 +70,19 @@ try {
     ['GET', '/api/master/auto-isolate-policy', undefined],
     ['PUT', '/api/master/auto-isolate-policy', { enabled: true }],
     ['GET', '/api/master/audit', undefined],
-    ['POST', '/api/master/bindings/x/revoke', {}],
     ['POST', '/api/exposure/epss/refresh', { cves: ['CVE-2024-0001'] }],
   ];
   for (const [m, p, body] of denied) {
     const r = await req(m, p, { token: client, body, instance: 'all' });
     check(`denied client: ${m} ${p}`, r.status === 403, `${r.status} ${r.text.slice(0, 120)}`);
   }
+
+  // Phase 50: binding revoke is workspace-scoped, not master-only;
+  // an unknown/other-tenant token answers a non-leaking 404.
+  const bindRevoke = await req('POST', '/api/master/bindings/x/revoke',
+    { token: client, body: {}, instance: 'all' });
+  check('scoped client: binding revoke unknown token 404 (no leak)',
+    bindRevoke.status === 404, String(bindRevoke.status));
 
   // 'all' scope writes land in own workspace, never default.
   const sla = await req('PUT', '/api/exposure/sla-policy',

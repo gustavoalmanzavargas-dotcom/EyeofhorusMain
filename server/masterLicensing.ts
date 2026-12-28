@@ -64,6 +64,21 @@
 // retried on later sweeps once configured. No pricing or private
 // business detail goes in the email body.
 //
+// Phase 50: client self-install binding lifecycle. Client admins can
+// list (metadata only, never the token) and revoke binding tokens for
+// their OWN workspace -- a leaked token no longer waits on the master
+// -- while cross-tenant list/revoke stays confined (revoke answers
+// the same 404 as an unknown token, leaking nothing). Bindings are
+// bounded: at most BINDING_MAX_ACTIVE_PER_INSTANCE (default 20) active
+// per workspace (mint refused 429, active tokens never silently
+// evicted), expired/revoked records pruned after 30 days, and total
+// retained capped (default 500, expired/revoked pruned first, fail
+// closed if all active). Minting pre-license stays intentional
+// staging, so the 201 now carries seat/license readiness + an honest
+// warning instead of refusing. Revokes are audited. The trial-expiry
+// audit sweep is single-flight coalesced (hourly + boot + lazy reads
+// share one run; failure never wedges it).
+//
 // Agent distribution: per-client signed binding tokens. The console
 // mints a download (direct per-OS file or one-line script) with the
 // tenant + license binding embedded; installing auto-enrolls the host
@@ -88,6 +103,20 @@ export const UNLICENSED_DEVICE_LIMIT = 0;
 // Phase 48 trial terms (see header).
 export const TRIAL_MONTHS = 2;
 export const TRIAL_MAX_EXTENSION_MONTHS = 1;
+
+// Phase 50 binding bounds (see header). Env overrides exist so tests
+// can exercise the caps without minting hundreds of tokens; invalid
+// or non-positive values fall back to the defaults.
+export function bindingMaxActivePerInstance(): number {
+  const n = Math.floor(Number(process.env.BINDING_MAX_ACTIVE_PER_INSTANCE));
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 1000) : 20;
+}
+export function bindingMaxRetained(): number {
+  const n = Math.floor(Number(process.env.BINDING_MAX_RETAINED));
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 100000) : 500;
+}
+export const BINDING_LIST_LIMIT = 100;
+export const BINDING_PRUNE_AFTER_MS = 30 * 86400000;
 
 /** Add calendar months in UTC, clamping the day to month end. */
 export function addCalendarMonthsUtc(iso: string, months: number): string {
@@ -167,6 +196,8 @@ interface BindingRecord {
   createdBy: string;
   expiresAt: string;
   revokedAt: string | null;
+  // Phase 50: who revoked it (master or own-workspace client admin).
+  revokedBy?: string | null;
   label: string;
 }
 export interface AutoIsolatePolicy {
@@ -370,8 +401,27 @@ export function trialExpiredSync(instanceId: string): TrialStatus | null {
   return t.status === 'expired' ? t : null;
 }
 
-/** Audit trial expiry exactly once per trial (lazy + hourly sweep). */
-export async function auditTrialExpiries(): Promise<void> {
+let auditTrialExpiriesInFlight: Promise<void> | null = null;
+
+/**
+ * Audit trial expiry exactly once per trial (lazy + hourly sweep).
+ * Phase 50: single-flight -- concurrent callers (hourly timer, boot,
+ * usage/license-status reads) coalesce onto one run instead of
+ * stacking store load/mutate work; the in-flight slot clears in
+ * finally so a failure never wedges later sweeps.
+ */
+export function auditTrialExpiries(): Promise<void> {
+  if (auditTrialExpiriesInFlight) return auditTrialExpiriesInFlight;
+  const run = (async () => { await auditTrialExpiriesOnce(); })();
+  auditTrialExpiriesInFlight = run;
+  const clear = () => {
+    if (auditTrialExpiriesInFlight === run) auditTrialExpiriesInFlight = null;
+  };
+  run.then(clear, clear);
+  return run;
+}
+
+async function auditTrialExpiriesOnce(): Promise<void> {
   const state = await store.load();
   const due = state.licenses.filter((l) => l.kind === 'trial' && !l.convertedAt &&
     !l.revokedAt && !l.expiryAuditedAt && l.expiresAt &&
@@ -385,6 +435,7 @@ export async function auditTrialExpiries(): Promise<void> {
         l.expiryAuditedAt = nowIso();
         l.history.push({ at: nowIso(), by: 'system', action: 'trial_expired',
           detail: `trial ended ${l.expiresAt}; service stopped pending paid conversion; data preserved` });
+        l.history = l.history.slice(-100);
         s.audit.push({ at: nowIso(), by: 'system', action: 'trial_expired',
           detail: `${l.id} (${l.instanceId}) ended ${l.expiresAt}` });
       }
@@ -711,6 +762,50 @@ export function computeAgentHealth(agent: any, targetVersion: string | null) {
     band: score >= 80 ? 'healthy' : score >= 50 ? 'degraded' : 'critical',
     components: parts,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 50: binding lifecycle helpers (see header)
+// ---------------------------------------------------------------------------
+export function bindingStatusOf(b: BindingRecord, now = Date.now()):
+  'active' | 'expired' | 'revoked' {
+  if (b.revokedAt) return 'revoked';
+  return Date.parse(b.expiresAt) <= now ? 'expired' : 'active';
+}
+
+/** Metadata-only view: the signed token itself is never stored or listed. */
+function bindingView(b: BindingRecord) {
+  return { jti: b.jti, instanceId: b.instanceId, licenseId: b.licenseId,
+    label: b.label, status: bindingStatusOf(b),
+    createdAt: b.createdAt, createdBy: b.createdBy,
+    expiresAt: b.expiresAt, revokedAt: b.revokedAt,
+    revokedBy: b.revokedBy || null };
+}
+
+/**
+ * Bound retained bindings before a mint. Expired/revoked records
+ * older than 30 days are pruned; if the total retained cap is still
+ * reached, the oldest expired/revoked go next. Active tokens are
+ * NEVER evicted -- returns false (fail closed) when every retained
+ * record is active and the cap leaves no room for a new one.
+ */
+function pruneBindingsForMint(state: MasterState, now = Date.now()): boolean {
+  const cutoff = now - BINDING_PRUNE_AFTER_MS;
+  state.bindings = state.bindings.filter((b) => {
+    if (bindingStatusOf(b, now) === 'active') return true;
+    const endedAt = Date.parse(b.revokedAt || b.expiresAt);
+    return !(Number.isFinite(endedAt) && endedAt <= cutoff);
+  });
+  const cap = bindingMaxRetained();
+  while (state.bindings.length >= cap) {
+    // Bindings are newest-first; drop the oldest inactive record.
+    let idx = -1;
+    for (let i = state.bindings.length - 1; i >= 0; i--)
+      if (bindingStatusOf(state.bindings[i], now) !== 'active') { idx = i; break; }
+    if (idx < 0) return false;
+    state.bindings.splice(idx, 1);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,26 +1230,58 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     if (license?.kind === 'trial' && license.expiresAt)
       ttlDays = Math.max(1, Math.min(ttlDays,
         Math.ceil((Date.parse(license.expiresAt) - Date.now()) / 86400000)));
+    // Phase 50 readiness: minting pre-license is intentional staging
+    // (installer prepared before the master issues trial/paid), so
+    // minting is not refused -- the response says plainly whether
+    // enrollment will actually be admitted right now.
+    const usage = await usageForAsync(ctx.getAgents(), instanceId);
+    const readiness = {
+      licenseStatus: usage.licenseStatus,
+      licensed: usage.licensed,
+      devices: { enrolled: usage.devices.enrolled, limit: usage.devices.limit,
+        remaining: usage.devices.remaining, atLimit: usage.devices.atLimit },
+      overagePolicy: usage.overagePolicy,
+      warning: !license
+        ? 'No active trial or paid per-endpoint license for this workspace yet: the installer will enroll only after the master admin issues a trial/paid license; there is no free tier.'
+        : usage.devices.atLimit && usage.overagePolicy === 'refuse'
+        ? `Endpoint limit reached (${usage.devices.enrolled}/${usage.devices.limit} enrolled, overage policy: refuse): this installer cannot enroll a new device until the master admin raises the paid/trial endpoint count or a device is removed.`
+        : null,
+    };
     const binding = await store.mutate((s) => {
+      // Phase 50 bounds, checked inside the mutation so concurrent
+      // mints cannot race past them. Active tokens are never evicted.
+      if (!pruneBindingsForMint(s))
+        return { error: `Binding token storage is full (${bindingMaxRetained()} retained, all active). Revoke a binding token or wait for one to expire, then mint again.`, status: 429 } as const;
+      const activeCount = s.bindings.filter((b) =>
+        b.instanceId === instanceId && bindingStatusOf(b) === 'active').length;
+      if (activeCount >= bindingMaxActivePerInstance())
+        return { error: `This workspace already has ${activeCount} active agent binding token(s) (limit ${bindingMaxActivePerInstance()}). Revoke one (GET /api/master/clients/${instanceId}/bindings, then POST /api/master/bindings/:jti/revoke) or wait for one to expire before minting another. Existing tokens keep working.`, status: 429 } as const;
       const jti = uid('bind');
       const expiresAt = new Date(Date.now() + ttlDays * 86400000).toISOString();
       const payload = { v: 1, typ: 'agent-bind', jti, instanceId,
         licenseId: license?.id || null, iat: nowIso(), exp: expiresAt };
       const rec: BindingRecord = { jti, instanceId, licenseId: license?.id || null,
         createdAt: nowIso(), createdBy: actorOf(req), expiresAt, revokedAt: null,
-        label: cleanStr(req.body?.label, 200) };
+        revokedBy: null, label: cleanStr(req.body?.label, 200) };
       s.bindings.unshift(rec);
       s.audit.push({ at: nowIso(), by: actorOf(req), action: 'binding_issued',
         detail: `${jti} -> ${instanceId} ttl=${ttlDays}d` });
       s.audit = s.audit.slice(-500);
-      return { rec, token: signToken('bind', payload, s.privateKeyPem) };
+      return { rec, token: signToken('bind', payload, s.privateKeyPem) } as const;
     });
+    if ('error' in binding) {
+      res.status(binding.status).json({ error: binding.error, readiness }); return;
+    }
     const base = publicBaseUrl(req);
-    const dl = (osName: string) => `${base}/api/master/agent-download/${osName}?token=${binding.token}`;
+    const dl = (osName: string) =>
+      `${base}/api/master/agent-download/${osName}?token=${encodeURIComponent(binding.token)}`;
     res.status(201).json({
       instanceId, licenseId: license?.id || null,
       licenseStatus: licenseStatusOf(state0, instanceId),
       trial,
+      readiness,
+      warning: readiness.warning,
+      binding: bindingView(binding.rec),
       bindingToken: binding.token, expiresAt: binding.rec.expiresAt,
       downloads: { linux: dl('linux'), macos: dl('macos'), windows: dl('windows') },
       oneLine: {
@@ -1162,19 +1289,59 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
         macos: `curl -fsSL "${dl('macos')}" | sudo bash`,
         windows: `irm "${dl('windows')}" | iex`,
       },
-      note: 'Installer is pre-bound to this client + license; the host auto-enrolls into the right tenant. Treat the token like a credential until it expires.',
+      note: 'Installer is pre-bound to this client + license; the host auto-enrolls into the right tenant. Treat the token like a credential until it expires; list/revoke it via GET /api/master/clients/:instanceId/bindings and POST /api/master/bindings/:jti/revoke.',
     });
   }));
 
+  // Phase 50: list a workspace's binding tokens (metadata only --
+  // the signed token is never stored, so it cannot leak here).
+  // Master sees any workspace; a client admin only their own.
+  app.get('/api/master/clients/:instanceId/bindings', asyncRoute(async (req, res) => {
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Forbidden: binding tokens are managed by workspace admins' }); return;
+    }
+    const instanceId = String(req.params.instanceId);
+    if (!canAccessInstance(req, instanceId)) {
+      res.status(403).json({ error: 'Forbidden: no access to that client' }); return;
+    }
+    if (!ctx.getInstances().some((i) => i.id === instanceId)) {
+      res.status(404).json({ error: 'Unknown client/instance' }); return;
+    }
+    const state = await store.load();
+    const mine = state.bindings.filter((b) => b.instanceId === instanceId);
+    const counts = { active: 0, expired: 0, revoked: 0 };
+    for (const b of mine) counts[bindingStatusOf(b)]++;
+    res.json({ instanceId, bindings: mine.slice(0, BINDING_LIST_LIMIT).map(bindingView),
+      total: mine.length, counts,
+      limits: { maxActivePerInstance: bindingMaxActivePerInstance(),
+        maxRetained: bindingMaxRetained(), listLimit: BINDING_LIST_LIMIT },
+      note: 'Metadata only: binding tokens are shown once at mint time and never stored. Revoke with POST /api/master/bindings/:jti/revoke.' });
+  }));
+
+  // Phase 50: revoke is scoped, not master-only -- a client admin
+  // can kill a leaked token in their own workspace immediately.
+  // Unknown and other-tenant tokens answer the identical 404, so
+  // existence across tenants is never leaked. Audited once.
   app.post('/api/master/bindings/:jti/revoke', asyncRoute(async (req, res) => {
-    if (!requireSuperAdmin(req, res)) return;
-    const rec = await store.mutate((s) => {
-      const b = s.bindings.find((x) => x.jti === String(req.params.jti));
-      if (b) b.revokedAt = nowIso();
-      return b || null;
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Forbidden: binding tokens are managed by workspace admins' }); return;
+    }
+    const jti = String(req.params.jti);
+    const result = await store.mutate((s) => {
+      const b = s.bindings.find((x) => x.jti === jti);
+      if (!b || !canAccessInstance(req, b.instanceId)) return null;
+      if (b.revokedAt) return { rec: b, alreadyRevoked: true };
+      b.revokedAt = nowIso();
+      b.revokedBy = actorOf(req);
+      s.audit.push({ at: nowIso(), by: actorOf(req), action: 'binding_revoked',
+        detail: `${b.jti} (${b.instanceId})` });
+      s.audit = s.audit.slice(-500);
+      return { rec: b, alreadyRevoked: false };
     });
-    if (!rec) { res.status(404).json({ error: 'Binding not found' }); return; }
-    res.json({ revoked: rec.jti });
+    if (!result) { res.status(404).json({ error: 'Binding not found' }); return; }
+    res.json({ revoked: result.rec.jti, instanceId: result.rec.instanceId,
+      alreadyRevoked: result.alreadyRevoked, binding: bindingView(result.rec),
+      note: 'Binding token revoked: its download links and enrollment credential no longer work. Already-enrolled devices keep working.' });
   }));
 
   // Direct download: token-authenticated (exempted in server.ts middleware;
