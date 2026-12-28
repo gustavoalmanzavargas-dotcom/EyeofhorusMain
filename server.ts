@@ -126,6 +126,10 @@ import {
   registerAdditionsRoutes, canaryListHandler, canaryTriggerTestHandler,
 } from './server/additions';
 import { registerExposureRoutes } from './server/exposure';
+import {
+  registerSocParityRoutes, getSocParityState, setSocParityState,
+  clearSocParityState,
+} from './server/socParity';
 import { registerAssetsRegisterRoutes } from './server/assetsRegister';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
@@ -265,6 +269,14 @@ const INTEGRATION_SECRET_FIELDS: Record<string, string[]> = {
   jira: ['apiToken'],
   chat: ['slackWebhook', 'teamsWebhook', 'pagerdutyKey'],
   email: ['password'],
+  // Phase 52 SOC providers: API keys masked on read, preserved on
+  // masked round-trip like every other integration secret.
+  virustotal: ['apiKey'],
+  abuseipdb: ['apiKey'],
+  urlscan: ['apiKey'],
+  anyrun: ['apiKey'],
+  misp: ['apiKey'],
+  opencti: ['apiKey'],
 };
 
 function sanitizeIntegrations(config: any): any {
@@ -530,7 +542,16 @@ let integrationsConfig = {
     password: process.env.SMTP_PASSWORD || '',
     from: '',
     to: ''
-  }
+  },
+  // Phase 52 key-gated SOC providers (server/socParity.ts). Empty key =
+  // honest not-configured state; baseUrl override is for self-hosted
+  // MISP/OpenCTI instances (required there) or provider mirrors.
+  virustotal: { apiKey: process.env.VIRUSTOTAL_API_KEY || '', baseUrl: '' },
+  abuseipdb: { apiKey: process.env.ABUSEIPDB_API_KEY || '', baseUrl: '' },
+  urlscan: { apiKey: process.env.URLSCAN_API_KEY || '', baseUrl: '' },
+  anyrun: { apiKey: process.env.ANYRUN_API_KEY || '', baseUrl: '' },
+  misp: { apiKey: process.env.MISP_API_KEY || '', baseUrl: process.env.MISP_BASE_URL || '' },
+  opencti: { apiKey: process.env.OPENCTI_API_KEY || '', baseUrl: process.env.OPENCTI_BASE_URL || '' }
 };
 
 let inventories: Record<string, any> = {};
@@ -613,6 +634,7 @@ function snapshotState(): StateSnapshot {
       neuralRuntime: neural.runtime,
       blocklistFeed: getBlocklistFeedState(),
       auditChain: { anchor: auditChainAnchor, seq: auditSeq },
+      socParity: getSocParityState(),
     },
   };
 }
@@ -710,7 +732,15 @@ function applyState(snapshot: StateSnapshot) {
   }
   if (kv.ipLists) ipLists = { blacklist: [], whitelist: [], byInstance: {}, ...kv.ipLists };
   if (kv.systemConfig) systemConfig = { ...systemConfig, ...kv.systemConfig };
-  if (kv.integrationsConfig) integrationsConfig = { ...integrationsConfig, ...kv.integrationsConfig };
+  if (kv.integrationsConfig) {
+    // Deep-merge per section so sections added by newer builds (phase 52
+    // SOC providers) keep their defaults on upgraded databases.
+    const merged: any = { ...integrationsConfig };
+    for (const [section, values] of Object.entries(kv.integrationsConfig as any))
+      merged[section] = { ...(merged[section] || {}), ...(values as any) };
+    integrationsConfig = merged;
+  }
+  if (kv.socParity) setSocParityState(kv.socParity);
   // Scrub the exact invented defaults older builds persisted, so an
   // existing database does not keep presenting them as configuration.
   const inventedDefaults = new Set([
@@ -2288,6 +2318,7 @@ async function startServer() {
   const READ_ONLY_POSTS = new Set([
     '/horus-search/hql', '/devtools/test-log', '/devtools/simulate-threat', '/webroot/threat-intel/lookup',
     '/schema/parse-log', '/oracle/chat', '/auth/login', '/auth/ldap/login', '/geoip/lookup',
+    '/soc/sigma/evaluate', '/soc/analyze/file',
   ]);
   app.use('/api', (req: any, res: any, next: any) => {
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
@@ -2822,6 +2853,18 @@ async function startServer() {
   };
   const agentChannel = registerAgentRoutes(app, agentChannelCtx);
 
+  // Phase 52 SOC/network parity (server/socParity.ts): key-gated
+  // enrichment/CTI sync, Sigma, observables, flow, service checks,
+  // IPAM, static analysis, agent DFIR jobs. Tenant-scoped handlers.
+  registerSocParityRoutes(app, {
+    getIntegrations: () => integrationsConfig,
+    getCases: () => cases,
+    getAgents: () => agents,
+    queueCommand: (agent, type, params, createdBy) =>
+      queueCommand(agentChannelCtx, agent, type, params, createdBy),
+    audit, inScope, createInstanceId,
+  });
+
   // REST API Routes
 
   // Reset / Clear Data
@@ -2855,6 +2898,7 @@ async function startServer() {
     ransomwareCanaries = [];
     dnsQueryLogs = [];
     threatIntelHashes = [];
+    clearSocParityState();
     inventories = {};
     clearComplianceState();
     resetAgentChannel();

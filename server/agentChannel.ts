@@ -64,6 +64,7 @@ export const COMMAND_TYPES = [
   'foothold_quarantine', 'unblock_ip',
   'prevention_scan', 'prevention_action', 'prevention_policy',
   'deep_scan', 'script_log_scan', 'removable_scan', 'realtime_status',
+  'artifact_collect', 'packet_capture',
 ] as const;
 
 // Built-in live-query packs: a catalog of real queries the agent can run
