@@ -910,6 +910,18 @@ const YARA_RULE_URLS = [
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_anomalies_keyword_combos.yar',
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_mal_grandcrab.yar',
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/apt_agent_btz.yar',
+  // Phase 52 signature expansion: more verified generic/exploit rule
+  // files from the same DRL-1.1 source (filenames checked against the
+  // upstream yara/ directory listing 2026-12-28). Fetched at update
+  // time and counted; never bundled into the release.
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_cobaltstrike.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_cmd_script_obfuscated.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_bad_pdf.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_cn_webshells.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_ace_with_exe.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_dde_in_office_docs.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_doc_follina.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/expl_log4j_cve_2021_44228.yar',
 ];
 function sigDir(cfg) { return path.join(cfg.stateDir, 'signatures'); }
 function clamavDbDirs(cfg) {
@@ -5347,6 +5359,121 @@ async function runWatchdog(cfg, args) {
   }
 }
 
+// Phase 52 DFIR jobs (Velociraptor-lite artifact collection +
+// Wireshark-lite packet capture). Bounded, admin-queued via the
+// authenticated command channel only. Credential stores are refused
+// for content collection; metadata+hash still reported honestly.
+const ARTIFACT_DENY_CONTENT = [
+  /\/etc\/(shadow|gshadow)$/, /\.ssh\/(id_|.*\.pem$|.*\.key$)/,
+  /Login Data$/, /Cookies$/, /wallet\.dat$/, /\.aws\/credentials$/,
+];
+async function artifactCollect(cfg, p) {
+  const requested = Array.isArray(p.paths) && p.paths.length
+    ? p.paths.slice(0, 50)
+    : ['/etc/passwd', '/etc/hosts', '/etc/resolv.conf'];
+  const maxBytes = Math.min(262144, Math.max(0,
+    Number(p.maxBytesPerFile) || 65536));
+  const artifacts = [];
+  let totalContent = 0;
+  for (const target of requested) {
+    const file = String(target || '');
+    try {
+      const st = fs.statSync(file);
+      if (!st.isFile()) {
+        artifacts.push({ path: file, error: 'not a regular file' });
+        continue;
+      }
+      const rec = { path: file, size: st.size,
+        modifiedAt: st.mtime.toISOString(),
+        sha256: st.size <= 64 * 1024 * 1024 ? await hashFile(file) : null,
+        ...(st.size > 64 * 1024 * 1024
+          ? { hashNote: 'over 64MiB hash cap; not hashed' } : {}) };
+      if (p.includeContent && maxBytes > 0) {
+        if (ARTIFACT_DENY_CONTENT.some((re) => re.test(file)))
+          rec.contentNote = 'content refused: credential-store path';
+        else if (totalContent >= 1024 * 1024)
+          rec.contentNote = 'content cap reached (1MiB per job)';
+        else {
+          const fd = fs.openSync(file, 'r');
+          const len = Math.min(st.size, maxBytes,
+            1024 * 1024 - totalContent);
+          const buf = Buffer.alloc(len);
+          fs.readSync(fd, buf, 0, len, 0);
+          fs.closeSync(fd);
+          rec.contentBase64 = buf.toString('base64');
+          rec.contentBytes = len;
+          rec.truncated = len < st.size;
+          totalContent += len;
+        }
+      }
+      artifacts.push(rec);
+    } catch (e) {
+      artifacts.push({ path: file, error: e.code || e.message });
+    }
+  }
+  return { kind: 'artifact_collect', collectedAt: new Date().toISOString(),
+    hostname: os.hostname(), artifacts,
+    note: 'Bounded artifact collection (Velociraptor-lite): metadata + SHA-256, content only when requested and capped.' };
+}
+
+async function packetCapture(cfg, p) {
+  const tcpdump = which('tcpdump');
+  if (!tcpdump)
+    return { kind: 'packet_capture', available: false,
+      error: 'tcpdump is not installed on this endpoint; packet capture unavailable (install tcpdump to enable). No capture was invented.' };
+  const seconds = Math.min(60, Math.max(1, Number(p.seconds) || 10));
+  const maxPackets = Math.min(10000, Math.max(1, Number(p.maxPackets) || 1000));
+  const iface = String(p.iface || '').replace(/[^A-Za-z0-9._-]/g, '');
+  const filter = String(p.filter || '').slice(0, 200);
+  // Reject shell metacharacters; tcpdump runs via execFile (no shell)
+  // and the filter is a single argv entry, but keep it conservative.
+  if (/[;|&$`\\]/.test(filter))
+    return { kind: 'packet_capture', available: true,
+      error: 'capture filter rejected: shell metacharacters not allowed' };
+  const outFile = path.join(cfg.stateDir,
+    `capture-${Date.now()}.pcap`);
+  const args = ['-c', String(maxPackets), '-w', outFile,
+    ...(iface ? ['-i', iface] : []),
+    ...(filter ? [filter] : [])];
+  const run = await new Promise((resolve) => {
+    execFile(tcpdump, args,
+      { timeout: seconds * 1000, maxBuffer: 1024 * 1024 },
+      (err, stdout, stderr) => resolve({
+        err: err && err.killed ? null : err,
+        stderr: String(stderr || '').slice(0, 1000) }));
+  });
+  let summary = null, pcapBase64 = null, size = 0;
+  try {
+    size = fs.statSync(outFile).size;
+    if (size > 0 && size <= 1024 * 1024)
+      pcapBase64 = fs.readFileSync(outFile).toString('base64');
+    // Protocol summary from tcpdump -r (bounded lines).
+    const read = await new Promise((resolve) => {
+      execFile(tcpdump, ['-r', outFile, '-n', '-q'],
+        { timeout: 15000, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout) => resolve(String(stdout || '')));
+    });
+    const lines = read.split('\n').filter(Boolean).slice(0, 5000);
+    const protocols = {};
+    for (const line of lines) {
+      const m = /\b(TCP|UDP|ICMP6?|ARP|IP6?)\b/.exec(line);
+      const key = m ? m[1] : 'other';
+      protocols[key] = (protocols[key] || 0) + 1;
+    }
+    summary = { packets: lines.length, protocols,
+      sample: lines.slice(0, 20) };
+  } catch { /* no capture file */ }
+  try { fs.unlinkSync(outFile); } catch { /* already gone */ }
+  return { kind: 'packet_capture', available: true,
+    iface: iface || 'default', filter: filter || null, seconds,
+    maxPackets, pcapBytes: size, pcapBase64,
+    ...(size > 1024 * 1024
+      ? { pcapNote: 'pcap over 1MiB return cap; summary only' } : {}),
+    summary, stderr: run.stderr || null,
+    error: run.err ? String(run.err.message || run.err).slice(0, 300) : null,
+    note: 'Bounded tcpdump capture (Wireshark-lite); not a full Wireshark GUI.' };
+}
+
 // ---------------------------------------------------------------------------
 // Command channel
 // ---------------------------------------------------------------------------
@@ -5437,6 +5564,8 @@ async function executeCommand(cfg, cmd) {
       return { collectedAt: inventory.collectedAt, packages: inventory.packages.length, processes: inventory.processes.length };
     }
     case 'update_signatures': return updateSignatures(cfg);
+    case 'artifact_collect': return artifactCollect(cfg, p);
+    case 'packet_capture': return packetCapture(cfg, p);
     case 'canary_deploy': return canaryDeploy(cfg, p);
     case 'canary_check': return canaryCheck(cfg, true);
     case 'snapshot_create': return snapshotCreate(cfg, p);
