@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { PageHeader, Card, Modal } from '../UI';
 import { t } from '../../services/i18n';
 import { authFetch } from '../../services/api';
+import { TermsBlock } from '../TermsBlock';
 
 // Cyverax suites console: licensing/usage, MDM, email archiving, Tier 3
 // backup, and penetration testing. Uses the existing PageHeader/Card
@@ -190,6 +191,7 @@ export const SuitesView: React.FC = () => {
             </div>
           )}
           <div className="text-xs text-slate-500">{license.billing.note}</div>
+          <TermsBlock />
         </Card>
       )}
 

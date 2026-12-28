@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor, Check } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
+import { TermsBlock } from './TermsBlock';
 import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, fetchLdapStatus, loginLdap, exchangeSsoCode, fetchSetupStatus, setupFirstAdmin, requestPasswordReset, confirmPasswordReset } from '../services/auth';
 import { useBranding, BRANDING_ACCENTS } from '../services/branding';
 import { t, useLanguage, setLanguage, Language } from '../services/i18n';
@@ -35,6 +36,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
   const [setupMinLength, setSetupMinLength] = useState(12);
   const [confirmPassword, setConfirmPassword] = useState('');
+  // Phase 51: Terms & Conditions acceptance at first-run setup.
+  const [termsAccepted, setTermsAccepted] = useState(false);
   // MFA second step: shown when the server answers mfaRequired.
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState('');
@@ -152,13 +155,17 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       setError(t('Passwords do not match.'));
       return;
     }
+    if (setupRequired && !termsAccepted) {
+      setError(t('Please read and accept the Eyeofhorus Terms & Conditions and license to finish setup.'));
+      return;
+    }
 
     setLoading(true);
     try {
       // Sign-up only happens in Register mode; sign-in never creates an
       // account. Registration is gated server-side (off by default).
       const user = setupRequired
-        ? await setupFirstAdmin(operatorEmail, password, displayName.trim() || undefined)
+        ? await setupFirstAdmin(operatorEmail, password, displayName.trim() || undefined, termsAccepted)
         : isInvite
         ? await acceptInvite(inviteToken.trim(), password, displayName.trim() || undefined)
         : isSignUp
@@ -502,6 +509,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
                   </li>
                 ))}
               </ul>
+              <TermsBlock />
+              <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                <input type="checkbox" checked={termsAccepted}
+                  onChange={(e) => setTermsAccepted(e.target.checked)}
+                  className="mt-0.5" />
+                <span>{t('I have read and accept the Eyeofhorus Terms & Conditions and proprietary license (paid per endpoint; 2-month free trial where issued).')}</span>
+              </label>
             </>
           )}
 
@@ -585,6 +599,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             <span>{ldapMode ? t('Use local account') : `${t('Sign in with')} ${ldap.providerName || 'LDAP'}`}</span>
           </button>
         )}
+
+        {!setupRequired && resetMode === 'none' && <TermsBlock />}
 
         {/* Footer info */}
         {!branding.hidePoweredBy && (

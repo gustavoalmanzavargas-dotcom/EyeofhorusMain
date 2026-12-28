@@ -56,21 +56,24 @@ const stop = async (srv) => { srv.kill('SIGTERM');
   const reg = await req('POST', '/api/auth/register', { body: { email: 'sneak@test.local', password: 'SneakyPass123!' } });
   check('fresh: public register still disabled', reg.status === 403, String(reg.status));
 
-  const badEmail = await req('POST', '/api/auth/setup', { body: { email: 'not-an-email', password: 'StrongPass123!' } });
+  check('setup-status: terms version reported', st.json.termsVersion === '2026-12-28', JSON.stringify(st.json));
+  const noTerms = await req('POST', '/api/auth/setup', { body: { email: 'boss@test.local', password: 'StrongPass123!' } });
+  check('setup: refused 400 without Terms acceptance', noTerms.status === 400 && /Terms & Conditions/.test(noTerms.json.error || ''), JSON.stringify(noTerms.json));
+  const badEmail = await req('POST', '/api/auth/setup', { body: { email: 'not-an-email', password: 'StrongPass123!', termsAccepted: true } });
   check('setup: invalid email 400', badEmail.status === 400, String(badEmail.status));
-  const short = await req('POST', '/api/auth/setup', { body: { email: 'boss@test.local', password: 'Ab1!xyz' } });
+  const short = await req('POST', '/api/auth/setup', { body: { email: 'boss@test.local', password: 'Ab1!xyz', termsAccepted: true } });
   check('setup: short password 400', short.status === 400 && /at least 12/.test(short.json.error || ''), JSON.stringify(short.json));
-  const twoClass = await req('POST', '/api/auth/setup', { body: { email: 'boss@test.local', password: 'alllowercase12' } });
+  const twoClass = await req('POST', '/api/auth/setup', { body: { email: 'boss@test.local', password: 'alllowercase12', termsAccepted: true } });
   check('setup: two-class password 400', twoClass.status === 400 && /three of/.test(twoClass.json.error || ''), JSON.stringify(twoClass.json));
-  const containsName = await req('POST', '/api/auth/setup', { body: { email: 'boss@test.local', password: 'BossPass123!x' } });
+  const containsName = await req('POST', '/api/auth/setup', { body: { email: 'boss@test.local', password: 'BossPass123!x', termsAccepted: true } });
   check('setup: password containing email name 400', containsName.status === 400 && /email name/.test(containsName.json.error || ''), JSON.stringify(containsName.json));
   const st2 = await req('GET', '/api/auth/setup-status');
   check('setup: still open after refused attempts', st2.json.setupRequired === true);
 
   // Concurrent race: exactly one admin may be created.
   const [r1, r2] = await Promise.all([
-    req('POST', '/api/auth/setup', { body: { email: 'alpha@test.local', password: 'ZebraAdmin123!', name: 'Alpha Admin' } }),
-    req('POST', '/api/auth/setup', { body: { email: 'beta@test.local', password: 'YetiAdmin123!' } }),
+    req('POST', '/api/auth/setup', { body: { email: 'alpha@test.local', password: 'ZebraAdmin123!', name: 'Alpha Admin', termsAccepted: true } }),
+    req('POST', '/api/auth/setup', { body: { email: 'beta@test.local', password: 'YetiAdmin123!', termsAccepted: true } }),
   ]);
   const winners = [r1, r2].filter(r => r.status === 201);
   const losers = [r1, r2].filter(r => r.status === 409);
@@ -85,7 +88,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
 
   const st3 = await req('GET', '/api/auth/setup-status');
   check('after: setup no longer required', st3.json.setupRequired === false);
-  const again = await req('POST', '/api/auth/setup', { body: { email: 'third@test.local', password: 'XrayAdmin123!' } });
+  const again = await req('POST', '/api/auth/setup', { body: { email: 'third@test.local', password: 'XrayAdmin123!', termsAccepted: true } });
   check('after: setup refused 409', again.status === 409 && again.json.setupRequired === false, String(again.status));
   const loserLogin = await req('POST', '/api/auth/login', { body: {
     email: winnerEmail === 'alpha@test.local' ? 'beta@test.local' : 'alpha@test.local',
@@ -121,7 +124,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
   const { srv, req } = await boot({ ADMIN_EMAIL: 'seeded@test.local', ADMIN_PASSWORD: 'SeededAdmin123!' });
   const st = await req('GET', '/api/auth/setup-status');
   check('seeded: setup not required', st.json.setupRequired === false, JSON.stringify(st.json));
-  const setup = await req('POST', '/api/auth/setup', { body: { email: 'other@test.local', password: 'VioletAdmin123!' } });
+  const setup = await req('POST', '/api/auth/setup', { body: { email: 'other@test.local', password: 'VioletAdmin123!', termsAccepted: true } });
   check('seeded: setup refused 409', setup.status === 409, String(setup.status));
   const login = await req('POST', '/api/auth/login', { body: { email: 'seeded@test.local', password: 'SeededAdmin123!' } });
   check('seeded: seeded admin sign-in works', login.status === 200 && login.json.user.role === 'admin', String(login.status));
@@ -133,9 +136,9 @@ const stop = async (srv) => { srv.kill('SIGTERM');
   const { srv, req } = await boot({ ALLOWED_USER_EMAILS: 'allowed@test.local' });
   const st = await req('GET', '/api/auth/setup-status');
   check('allowlist: setup required on fresh DB', st.json.setupRequired === true);
-  const refused = await req('POST', '/api/auth/setup', { body: { email: 'outsider@test.local', password: 'UmbraAdmin123!' } });
+  const refused = await req('POST', '/api/auth/setup', { body: { email: 'outsider@test.local', password: 'UmbraAdmin123!', termsAccepted: true } });
   check('allowlist: non-allowlisted setup 403', refused.status === 403, String(refused.status));
-  const ok = await req('POST', '/api/auth/setup', { body: { email: 'allowed@test.local', password: 'TangoAdmin123!' } });
+  const ok = await req('POST', '/api/auth/setup', { body: { email: 'allowed@test.local', password: 'TangoAdmin123!', termsAccepted: true } });
   check('allowlist: allowlisted setup 201', ok.status === 201, String(ok.status));
   const login = await req('POST', '/api/auth/login', { body: { email: 'allowed@test.local', password: 'TangoAdmin123!' } });
   check('allowlist: created admin can sign in', login.status === 200, String(login.status));
@@ -147,7 +150,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
   const { srv, req } = await boot();
   let last = null;
   for (let i = 0; i < 11; i++) {
-    last = await req('POST', '/api/auth/setup', { body: { email: 'hammer@test.local', password: 'weak' } });
+    last = await req('POST', '/api/auth/setup', { body: { email: 'hammer@test.local', password: 'weak', termsAccepted: true } });
   }
   check('rate limit: 11th attempt in window 429', last.status === 429, String(last.status));
   const st = await req('GET', '/api/auth/setup-status');

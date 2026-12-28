@@ -237,10 +237,26 @@ function sanitizeAgent(agent: any): any {
 
 // API keys: only a SHA-256 hash is stored; list responses are masked. The
 // plaintext token is returned exactly once, at creation time.
+// Phase 51: metadata-only allowlist -- never spread the stored record, so
+// tokenHash (or any future/internal field on the record) cannot leak
+// through list/create/update/rotate responses.
 function sanitizeApiKey(record: any): any {
   if (!record || typeof record !== 'object') return record;
-  const { token, tokenHash, ...rest } = record;
-  return { ...rest, token: maskSecret(token || tokenHash) };
+  return {
+    id: record.id,
+    name: record.name,
+    prefix: record.prefix || '',
+    created: record.created,
+    lastUsed: record.lastUsed || 'Never',
+    useCount: Number(record.useCount) || 0,
+    status: record.status || 'Active',
+    scopes: Array.isArray(record.scopes) ? [...record.scopes] : [],
+    instanceId: record.instanceId || 'default',
+    expiresAt: record.expiresAt ?? null,
+    ipAllowlist: Array.isArray(record.ipAllowlist) ? [...record.ipAllowlist] : [],
+    ...(record.rotatedAt ? { rotatedAt: record.rotatedAt } : {}),
+    token: maskSecret(record.token || record.tokenHash),
+  };
 }
 
 const INTEGRATION_SECRET_FIELDS: Record<string, string[]> = {
@@ -2956,6 +2972,9 @@ async function startServer() {
     res.json({
       setupRequired: (await countAdmins()) === 0,
       passwordMinLength: setupPasswordMinLength(getPasswordMinLength()),
+      // Phase 51 Terms & Conditions version shown at first-run setup;
+      // keep in sync with services/terms.ts TERMS_VERSION.
+      termsVersion: '2026-12-28',
     });
   });
 
@@ -2971,6 +2990,17 @@ async function startServer() {
       return res.status(409).json({
         error: 'Setup is already complete. Sign in with your administrator account.',
         setupRequired: false,
+      });
+    }
+    // Phase 51: first-run acceptance of the Terms & Conditions /
+    // proprietary license (paid per-endpoint, 2-month trial, abuse or
+    // misuse may bring legal repercussions; Cyverax will pursue all
+    // available legal remedies). Refused without explicit acceptance.
+    if (req.body?.termsAccepted !== true) {
+      audit(req, 'auth.setup.refused', `${email || '(no email)'} (terms not accepted)`);
+      return res.status(400).json({
+        error: 'Please read and accept the Eyeofhorus Terms & Conditions and license to finish setup.',
+        termsVersion: '2026-12-28',
       });
     }
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
@@ -3000,7 +3030,7 @@ async function startServer() {
     }
     ensureDirectoryUser(account, 'r1');
     req.auth = { email: account.email, role: 'admin' };
-    audit(req, 'auth.setup.create-admin', account.email);
+    audit(req, 'auth.setup.create-admin', `${account.email} (terms 2026-12-28 accepted)`);
     const token = await issueToken(account);
     res.status(201).json({
       token,
@@ -5003,8 +5033,28 @@ async function startServer() {
     return out;
   };
   const keyInScope = (req: any, k: any) => inScope(req, k);
+  // Phase 51: bounded API keys. Creation was unbounded per workspace, so
+  // one client admin could accumulate keys (and audit/state volume)
+  // without limit. Cap retained keys per workspace, fail closed with
+  // 409 (phase-47 pattern): existing keys keep working, none is
+  // silently evicted, deleting an unused key frees a slot. Revoked/
+  // disabled keys still count until deleted, so create/revoke churn
+  // cannot grow the store either. List is bounded too (master 'all'
+  // view); the per-workspace cap keeps a single workspace under it.
+  const apiKeyMaxPerInstance = (): number => {
+    const n = Number(process.env.API_KEY_MAX_PER_INSTANCE);
+    return Number.isFinite(n) && n >= 1 ? Math.min(1000, Math.floor(n)) : 50;
+  };
+  const API_KEY_LIST_LIMIT = 500;
+  const parseKeyScopes = (v: any): string[] | undefined => {
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v)) return undefined;
+    const out = [...new Set(v.filter((x: any) => ['ingest', 'neural'].includes(x)))];
+    return out.length ? out : undefined;
+  };
   app.get('/api/api-keys', (req: any, res) =>
-    res.json(apiKeys.filter((k) => keyInScope(req, k)).map(sanitizeApiKey)));
+    res.json(apiKeys.filter((k) => keyInScope(req, k))
+      .slice(0, API_KEY_LIST_LIMIT).map(sanitizeApiKey)));
   app.post('/api/api-keys', (req: any, res) => {
     const expiresAt = parseKeyExpiry(req.body?.expiresAt);
     if (req.body?.expiresAt !== undefined && expiresAt === undefined)
@@ -5012,6 +5062,13 @@ async function startServer() {
     const ipAllowlist = parseKeyAllowlist(req.body?.ipAllowlist);
     if (req.body?.ipAllowlist !== undefined && ipAllowlist === undefined)
       return res.status(400).json({ error: 'ipAllowlist must be an array of up to 32 valid IPs/CIDRs (IPv4 or IPv6)' });
+    const scopes = parseKeyScopes(req.body?.scopes);
+    if (req.body?.scopes !== undefined && scopes === undefined)
+      return res.status(400).json({ error: "scopes must be a non-empty array containing 'ingest' and/or 'neural'" });
+    const instanceId = createInstanceId(req, instances.some((i) => i.id === req.body?.instanceId) ? req.body.instanceId : undefined);
+    const cap = apiKeyMaxPerInstance();
+    if (apiKeys.filter((k) => (k.instanceId || 'default') === instanceId).length >= cap)
+      return res.status(409).json({ error: `API key limit reached for this workspace (${cap}). Delete an unused API key before creating another; existing keys keep working and none was evicted.` });
     const rawToken = generateSecret('eoh_live_', 32);
     const newKey: any = {
       id: `key-${crypto.randomUUID()}`,
@@ -5021,8 +5078,8 @@ async function startServer() {
       lastUsed: 'Never',
       useCount: 0,
       status: 'Active',
-      scopes: Array.isArray(req.body?.scopes) ? req.body.scopes.filter((x: string) => ['ingest', 'neural'].includes(x)) : ['ingest'],
-      instanceId: createInstanceId(req, instances.some((i) => i.id === req.body?.instanceId) ? req.body.instanceId : undefined),
+      scopes: scopes ?? ['ingest'],
+      instanceId,
       expiresAt: expiresAt ?? null,
       ipAllowlist: ipAllowlist ?? [],
       // Only the hash is stored; the plaintext below is shown once.
@@ -5036,21 +5093,24 @@ async function startServer() {
   app.put('/api/api-keys/:id', (req: any, res) => {
     const key = apiKeys.find(k => k.id === req.params.id && keyInScope(req, k));
     if (!key) return res.status(404).json({ error: 'API key not found' });
-    if (req.body?.expiresAt !== undefined) {
-      const expiresAt = parseKeyExpiry(req.body.expiresAt);
-      if (expiresAt === undefined)
-        return res.status(400).json({ error: 'expiresAt must be a future ISO date/time, or null for no expiry' });
-      key.expiresAt = expiresAt;
-    }
-    if (req.body?.ipAllowlist !== undefined) {
-      const ipAllowlist = parseKeyAllowlist(req.body.ipAllowlist);
-      if (ipAllowlist === undefined)
-        return res.status(400).json({ error: 'ipAllowlist must be an array of up to 32 valid IPs/CIDRs (IPv4 or IPv6)' });
-      key.ipAllowlist = ipAllowlist;
-    }
+    // Phase 51: validate everything before mutating anything, so a
+    // rejected update leaves the key exactly as it was (previously a
+    // valid expiresAt stuck even when ipAllowlist then failed), and an
+    // empty/invalid scopes list cannot silently widen to the ingest
+    // default at use time.
+    const expiresAt = parseKeyExpiry(req.body?.expiresAt);
+    if (req.body?.expiresAt !== undefined && expiresAt === undefined)
+      return res.status(400).json({ error: 'expiresAt must be a future ISO date/time, or null for no expiry' });
+    const ipAllowlist = parseKeyAllowlist(req.body?.ipAllowlist);
+    if (req.body?.ipAllowlist !== undefined && ipAllowlist === undefined)
+      return res.status(400).json({ error: 'ipAllowlist must be an array of up to 32 valid IPs/CIDRs (IPv4 or IPv6)' });
+    const scopes = parseKeyScopes(req.body?.scopes);
+    if (req.body?.scopes !== undefined && scopes === undefined)
+      return res.status(400).json({ error: "scopes must be a non-empty array containing 'ingest' and/or 'neural'" });
+    if (req.body?.expiresAt !== undefined) key.expiresAt = expiresAt;
+    if (req.body?.ipAllowlist !== undefined) key.ipAllowlist = ipAllowlist;
     if (['Active', 'Revoked', 'Disabled'].includes(req.body?.status)) key.status = req.body.status;
-    if (Array.isArray(req.body?.scopes))
-      key.scopes = req.body.scopes.filter((x: string) => ['ingest', 'neural'].includes(x));
+    if (scopes !== undefined) key.scopes = scopes;
     if (req.body?.name) key.name = String(req.body.name).slice(0, 200);
     audit(req, 'api-key.update', `${key.name} status=${key.status} scopes=${(key.scopes || []).join(',')}${key.expiresAt ? ` expires=${key.expiresAt}` : ''}`);
     res.json(sanitizeApiKey(key));

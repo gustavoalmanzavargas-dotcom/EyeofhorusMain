@@ -118,8 +118,8 @@ export async function fetchSetupStatus(): Promise<{ setupRequired: boolean; pass
 
 /** Create the first administrator and sign straight in. The server
  *  refuses once any admin exists. */
-export async function setupFirstAdmin(email: string, password: string, name?: string): Promise<OperatorUser> {
-  const data = await authRequest('/api/auth/setup', { email, password, name });
+export async function setupFirstAdmin(email: string, password: string, name?: string, termsAccepted = false): Promise<OperatorUser> {
+  const data = await authRequest('/api/auth/setup', { email, password, name, termsAccepted });
   storeSession(data.token, data.user);
   return data.user;
 }

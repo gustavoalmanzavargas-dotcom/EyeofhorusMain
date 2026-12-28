@@ -134,7 +134,7 @@ check('verification without root fails', /SELF_SIGNED|UNABLE_TO_VERIFY|DEPTH_ZER
 
 // First admin + login over CA-issued HTTPS.
 const created = await req('POST', '/api/auth/setup',
-  { ca: rootPem, body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss' } });
+  { ca: rootPem, body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss', termsAccepted: true } });
 check('create first admin 201', created.status === 201 && !!created.json.token,
   `${created.status} ${created.text.slice(0, 200)}`);
 const login = await req('POST', '/api/auth/login',

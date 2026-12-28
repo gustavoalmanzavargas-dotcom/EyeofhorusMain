@@ -81,16 +81,16 @@ try {
   check('setup app boots (no admin)', await waitReady(), app.log().slice(-400));
   let codes = [];
   for (let i = 0; i < 10; i++) {
-    codes.push(await post('/api/auth/setup', { email: 'a@b.co', password: 'weak' }));
+    codes.push(await post('/api/auth/setup', { email: 'a@b.co', password: 'weak', termsAccepted: true }));
   }
   check('10 setup attempts refused 400 (weak)', codes.every((c) => c === 400), codes.join(','));
   check('11th setup attempt 429',
-    await post('/api/auth/setup', { email: 'a@b.co', password: 'weak' }) === 429);
+    await post('/api/auth/setup', { email: 'a@b.co', password: 'weak', termsAccepted: true }) === 429);
   await stop(app);
   app = bootApp(db2, {});
   check('setup app reboots', await waitReady(), app.log().slice(-400));
   check('setup limit survives restart 429',
-    await post('/api/auth/setup', { email: 'a@b.co', password: 'Str0ng!Passw0rd' }) === 429);
+    await post('/api/auth/setup', { email: 'a@b.co', password: 'Str0ng!Passw0rd', termsAccepted: true }) === 429);
 } finally { await stop(app).catch(() => {}); }
 
 console.log(`\n${pass} passed, ${fail} failed`);

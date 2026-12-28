@@ -40,6 +40,15 @@ PORT="${EYEOFHORUS_PORT:-3000}"
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+say "Eyeofhorus is proprietary Cyverax software, licensed paid per endpoint"
+say "(2-month free trial where issued; no permanent free tier). Installing"
+say "or using it means you accept the Terms & Conditions and LICENSE"
+say "(TERMS.md / LICENSE; also shown at first-run setup in the console)."
+say "Abuse or misuse of licenses or products may bring legal repercussions;"
+say "Cyverax will pursue all available legal remedies. If you do not agree,"
+say "stop now (Ctrl-C) and do not install or use the software."
+
+
 # --- architecture: the console bundle is x86_64 only -----------------------
 ARCH="$(uname -m)"
 case "$ARCH" in

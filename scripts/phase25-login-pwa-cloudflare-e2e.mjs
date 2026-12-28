@@ -77,7 +77,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
   const { srv } = await boot(PORT);
   try {
     const setup = await req(PORT, 'POST', '/api/auth/setup',
-      { body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss' } });
+      { body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss', termsAccepted: true } });
     check('setup first admin 201', setup.status === 201 && !!setup.json.token,
       `${setup.status} ${setup.text.slice(0, 160)}`);
     const admin = setup.json.token;
@@ -240,7 +240,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
     };
     const setup = await req(PORT, 'POST', '/api/auth/setup', {
       headers: tunnelHeaders,
-      body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss' } });
+      body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss', termsAccepted: true } });
     check('tunnel setup via public hostname (origin Host is localhost)',
       setup.status === 201 &&
       setup.headers['access-control-allow-origin'] === 'https://horus.example.com',

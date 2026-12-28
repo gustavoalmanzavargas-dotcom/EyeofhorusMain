@@ -300,8 +300,24 @@ function base64UrlJson(segment: string): any {
   return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
 }
 
+/** Phase 51: session TTL is clamped, fail-safe. AUTH_TOKEN_TTL_HOURS
+ *  was only floored at 1h: a huge value minted effectively
+ *  never-expiring sessions, and NaN/Infinity produced a null exp.
+ *  Now: unset/invalid/non-finite -> 12h default; finite values clamp
+ *  to 1..168h (7 days). verifyToken enforces the same bound, so a
+ *  token minted under a looser past config cannot outlive it. */
+export const AUTH_TOKEN_TTL_DEFAULT_HOURS = 12;
+export const AUTH_TOKEN_TTL_MAX_HOURS = 168;
+export function authTokenTtlHours(): number {
+  const raw = process.env.AUTH_TOKEN_TTL_HOURS;
+  if (raw === undefined || raw.trim() === '') return AUTH_TOKEN_TTL_DEFAULT_HOURS;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return AUTH_TOKEN_TTL_DEFAULT_HOURS;
+  return Math.min(AUTH_TOKEN_TTL_MAX_HOURS, Math.max(1, n));
+}
+
 export async function issueToken(user: AuthUser): Promise<string> {
-  const ttlHours = Number(process.env.AUTH_TOKEN_TTL_HOURS || 12);
+  const ttlHours = authTokenTtlHours();
   const now = Math.floor(Date.now() / 1000);
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const payload = Buffer.from(
@@ -312,7 +328,7 @@ export async function issueToken(user: AuthUser): Promise<string> {
       role: user.role,
       tv: Number(user.tokenVersion || 0),
       iat: now,
-      exp: now + Math.max(1, ttlHours) * 3600,
+      exp: now + Math.round(ttlHours * 3600),
     })
   ).toString('base64url');
   const signature = crypto
@@ -338,8 +354,14 @@ export async function verifyToken(token: string): Promise<any> {
   const payload = base64UrlJson(parts[1]);
   const now = Math.floor(Date.now() / 1000);
   if (!payload.sub || typeof payload.sub !== 'string') throw new Error('Missing subject');
-  if (typeof payload.exp !== 'number' || payload.exp < now - 30) throw new Error('Token expired');
-  if (typeof payload.iat !== 'number' || payload.iat > now + 30) throw new Error('Token issued in the future');
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) ||
+      payload.exp < now - 30) throw new Error('Token expired');
+  if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat) ||
+      payload.iat > now + 30) throw new Error('Token issued in the future');
+  // Phase 51: lifetime bound matching issueToken's clamp (plus the
+  // 30s clock skew already allowed above).
+  if (payload.exp - payload.iat > AUTH_TOKEN_TTL_MAX_HOURS * 3600 + 30)
+    throw new Error('Token lifetime exceeds maximum');
   return payload;
 }
 
