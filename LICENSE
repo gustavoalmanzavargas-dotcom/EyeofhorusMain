@@ -65,6 +65,34 @@ unauthorized copies must no longer be used or distributed.
 Commercial, production, enterprise, redistribution, OEM, hosting, and other
 license rights require a separate written agreement from the Software owner.
 
+11. Paid Per-Endpoint Licensing and Trial Terms
+Production, commercial, or continued use requires a valid paid
+per-endpoint license for the endpoint count, workspace, scope, and term
+issued by Cyverax. There is no permanent free tier. Where Cyverax issues
+a free trial, it lasts exactly two calendar months from issue, one trial
+per client, for the endpoint count set by Cyverax; a master administrator
+may extend it by one month. At trial expiry without conversion to a paid
+per-endpoint license, enrollment, heartbeat, login, and console service
+stop while data is preserved; conversion continues in the same workspace.
+
+12. Abuse or Misuse; Legal Remedies
+Abuse or misuse of the Software, licenses, trials, keys, workspaces,
+endpoints, or services -- including circumventing license enforcement,
+sharing or reselling a license or trial beyond its authorized scope, or
+exceeding licensed endpoints -- may result in suspension, revocation, or
+termination of licenses, trials, workspaces, or access, and may bring
+legal repercussions. Cyverax reserves and will pursue all available
+legal remedies to protect its software, licenses, and rights. Nothing in
+this license limits any right or remedy available under applicable law.
+
+13. Terms & Conditions; Acceptance
+The Eyeofhorus Terms & Conditions (TERMS.md; also shown in the console
+and at first-run setup) supplement this license. Installing, accessing,
+or using the Software, creating the first administrator account,
+accepting a trial, or using a license means you accept these terms. If
+you do not agree, do not install or use the Software. These are general
+product terms, not legal advice.
+
 NO RIGHTS ARE GRANTED EXCEPT THOSE EXPRESSLY PROVIDED IN A SEPARATE WRITTEN
 LICENSE OR AUTHORIZATION.
 

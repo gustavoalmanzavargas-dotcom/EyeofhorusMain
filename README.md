@@ -1,6 +1,6 @@
 # Eye of Horus
 
-Proprietary software — active development. Eyeofhorus is not open source. Development/evaluation access does not grant production-use rights. A valid Eyeofhorus license is required for authorized production, commercial, or continued licensed use. See LICENSE.
+Proprietary software — active development. Eyeofhorus is not open source. Development/evaluation access does not grant production-use rights. A valid Eyeofhorus license is required for authorized production, commercial, or continued licensed use. See LICENSE and TERMS.md (Terms & Conditions, also shown in the console and accepted at first-run setup).
 
 Eyeofhorus is a self-hosted cloud-console application. A fresh installation starts with an empty inventory backed by **PostgreSQL** (Microsoft SQL Server, MySQL/MariaDB, and SQLite are also supported); it does not load demonstration infrastructure. There is no Firebase or other cloud dependency — authentication and all data live in your own database.
 
@@ -69,6 +69,20 @@ Cloudflare Tunnel, or any provider: see
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) and
 [docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md) (with measured
 before/after benchmarks).
+
+**Phase 51 (v0.51.0):** API-key lifecycle bounds — at most 50
+retained API keys per workspace (`API_KEY_MAX_PER_INSTANCE`
+override; create past the cap refused 409, existing keys keep
+working, none silently evicted, revoked keys count until deleted),
+metadata-only list via explicit allowlist (hash/internal fields
+cannot leak, plaintext shown once at create/rotate, list bounded at
+500), client-admin own-workspace / master any-workspace scoping
+parity with cross-tenant update/rotate/delete answering the same
+404 as an unknown key, non-empty valid `scopes` required when
+present, atomic update validation, and the session TTL clamped
+fail-safe (`AUTH_TOKEN_TTL_HOURS` invalid → 12h, finite → 1–168h,
+enforced on verify too). Design unchanged. See
+[docs/PHASE51.md](docs/PHASE51.md).
 
 **Phase 50 (v0.50.0):** Client self-install binding lifecycle —
 client admins list (metadata only, tokens never stored) and revoke
@@ -311,10 +325,10 @@ storing nothing and moving no counters. See
 
 ## 📦 Getting Started
 
-### One-click installers (v0.50.0)
+### One-click installers (v0.51.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.50.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.50.0).
+[v0.51.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.51.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -339,7 +353,7 @@ publicly before setup is done.
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.50.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.51.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt and finish the wizard,
 then create the first admin in the web UI (above); program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -378,12 +392,12 @@ wget variant (bare Debian/Ubuntu):
 apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 ```
 
-Or manually download `eyeofhorus-0.50.0-linux-x64.tar.gz`, extract it,
+Or manually download `eyeofhorus-0.51.0-linux-x64.tar.gz`, extract it,
 and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.50.0-linux-x64.tar.gz
-cd eyeofhorus-0.50.0-linux-x64
+tar -xzf eyeofhorus-0.51.0-linux-x64.tar.gz
+cd eyeofhorus-0.51.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -410,7 +424,7 @@ installer upgrades in place and keeps existing data and secrets. See
 
 **macOS** (Apple Silicon `arm64`; Intel `x64` bundle builds on an Intel
 Mac — upstream argon2 has no darwin-x64 prebuild) — download
-`eyeofhorus-0.50.0-macos-arm64.tar.gz`, extract it, and run
+`eyeofhorus-0.51.0-macos-arm64.tar.gz`, extract it, and run
 `sudo ./install.sh` for a system install with launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`), or
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
@@ -426,10 +440,10 @@ A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 > test run on a real Mac, and they are unsigned/un-notarized until an Apple
 > Developer ID is available — Gatekeeper will warn on first open.
 
-Agent packages (`eyeofhorus-agent-0.50.0-linux-x64.tar.gz`,
-`eyeofhorus-agent_0.50.0_amd64.deb`,
-`eyeofhorus-agent-0.50.0-windows-x64-setup.exe`,
-`eyeofhorus-agent-0.50.0-macos-arm64.tar.gz` / `-macos-x64`) are
+Agent packages (`eyeofhorus-agent-0.51.0-linux-x64.tar.gz`,
+`eyeofhorus-agent_0.51.0_amd64.deb`,
+`eyeofhorus-agent-0.51.0-windows-x64-setup.exe`,
+`eyeofhorus-agent-0.51.0-macos-arm64.tar.gz` / `-macos-x64`) are
 self-contained with a bundled Node.js runtime; normally you deploy agents
 from the console's Deploy Agent flow, which binds each agent to its
 instance and license. See [`docs/AGENT.md`](docs/AGENT.md).
@@ -725,7 +739,8 @@ Scale/load numbers, the load harness, scheduled reporting
 | `DB_SSL`, `DB_SSL_REJECT_UNAUTHORIZED`, `DB_TRUST_SERVER_CERTIFICATE`, `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` | no | Database TLS options |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | first boot (or `create-admin` CLI, or the web first-run setup screen) | Seed the first admin |
 | `ALLOW_PUBLIC_SIGNUP`, `ALLOWED_USER_EMAILS`, `ALLOWED_USER_UIDS` | no | Registration gate / operator allowlist |
-| `AUTH_TOKEN_TTL_HOURS` | no (12) | Session lifetime |
+| `AUTH_TOKEN_TTL_HOURS` | no (12) | Session lifetime, clamped 1–168h (invalid → 12) |
+| `API_KEY_MAX_PER_INSTANCE` | no (50) | Retained API keys per workspace cap (409 past it) |
 | `AGENT_ENROLLMENT_KEY` | no | Shared agent enrollment key |
 | `CORS_ORIGINS` | no | Cross-origin browser allowlist |
 | `TRUST_PROXY` | behind a proxy | Trust `X-Forwarded-*` from your proxy (see above) |

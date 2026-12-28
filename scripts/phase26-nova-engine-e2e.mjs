@@ -213,7 +213,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
   const { srv } = await boot(PORT);
   try {
     const setup = await req(PORT, 'POST', '/api/auth/setup',
-      { body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss' } });
+      { body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss', termsAccepted: true } });
     check('setup admin', setup.status === 201, String(setup.status));
     const token = setup.json.token;
 
@@ -298,7 +298,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
       'X-Forwarded-Proto': 'https', 'X-Forwarded-For': '203.0.113.9',
       Origin: 'https://horus.example.com' };
     const setup = await req(PORT, 'POST', '/api/auth/setup', { headers: fwd,
-      body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss' } });
+      body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss', termsAccepted: true } });
     check('tunnel hostname setup (same-origin via forwarded host)',
       setup.status === 201, `${setup.status} ${setup.text.slice(0, 200)}`);
     const token = setup.json?.token;
@@ -326,7 +326,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
     const fwd = { Host: '127.0.0.1:3000', 'X-Forwarded-Host': 'horus.example.org',
       'X-Forwarded-Proto': 'https', Origin: 'https://horus.example.org' };
     const setup = await req(PORT, 'POST', '/api/auth/setup', { headers: fwd,
-      body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss' } });
+      body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss', termsAccepted: true } });
     check('reverse-proxy hostname setup', setup.status === 201,
       `${setup.status} ${setup.text.slice(0, 200)}`);
     const metrics = await req(PORT, 'GET', '/api/metrics',

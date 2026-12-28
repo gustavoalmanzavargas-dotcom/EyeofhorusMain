@@ -145,11 +145,11 @@ const stop = async (srv) => { srv.kill('SIGTERM');
 
   const weak = await req('POST', '/api/auth/setup',
     { host: lanHost, headers: { Origin: `https://${lanHost}` },
-      body: { email: 'boss@test.local', password: 'weak' } });
+      body: { email: 'boss@test.local', password: 'weak', termsAccepted: true } });
   check('weak password refused 400', weak.status === 400, String(weak.status));
   const created = await req('POST', '/api/auth/setup',
     { host: lanHost, headers: { Origin: `https://${lanHost}` },
-      body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss' } });
+      body: { email: 'boss@test.local', password: 'ZebraAdmin123!', name: 'Boss', termsAccepted: true } });
   check('create first admin 201 over https', created.status === 201 && !!created.json.token,
     `${created.status} ${created.text.slice(0, 200)}`);
   const again = await req('POST', '/api/auth/setup',

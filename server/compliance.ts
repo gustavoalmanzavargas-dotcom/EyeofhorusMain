@@ -23,6 +23,7 @@ import {
 import { allDocs, gapsCsv, markdownToHtml } from './complianceDocs';
 import { recInstance, inScopeAdd, scopedAdd, createInstanceAdd } from './additionsShared';
 import { getDb, getDbConfig } from './db/index';
+import { authTokenTtlHours } from './auth';
 import { crossMapping, evidenceFreshness, evidenceTtlDays, scanRegressions,
   attestationState, currentAttestations, stalePassChecks, ATTESTATION_TTL_DAYS } from './complianceDepth';
 import { buildZip } from './zip';
@@ -305,7 +306,7 @@ async function runChecks(ctx: ComplianceContext, instanceId = 'default'): Promis
     ? fail('ALLOW_PUBLIC_SIGNUP is enabled: anyone can self-register an operator account.')
     : pass(`Public sign-up disabled${process.env.ALLOWED_USER_EMAILS ? ' (allowlist configured)' : ''}; accounts are admin-provisioned.`));
 
-  const ttl = Number(process.env.AUTH_TOKEN_TTL_HOURS || 12);
+  const ttl = authTokenTtlHours(); // phase 51: clamped effective TTL
   r.set('session-security', process.env.JWT_SECRET || process.env.AUTH_SECRET
     ? (ttl <= 24 ? pass(`JWT_SECRET explicitly configured; token TTL ${ttl}h.`) : fail(`JWT_SECRET set but token TTL ${ttl}h > 24h.`))
     : fail(`JWT_SECRET not set (DB-generated fallback secret in use); token TTL ${ttl}h.`));
