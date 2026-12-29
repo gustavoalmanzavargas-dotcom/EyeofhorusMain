@@ -101,3 +101,19 @@ now return the same clean 409 as a sequential duplicate.
 - Not claimed: production readiness beyond this Linux build;
   Windows/macOS, real SMTP provider, and Google/OIDC keys remain
   Gustavo-side verification.
+
+## Integrations banner/tab UI fix (2026-12-29 screenshot)
+
+Enterprise Integrations banner: gradient is now opaque
+(indigo-950/purple-950/gray-900; the old 40%/30% translucent stops
+let the light page wash out the white ENTERPRISE SUITE / Identity &
+Connectors / description text), badge/label/description raised to
+indigo-100/gray-200/gray-100, and the banner is boxed
+(`w-full min-w-0 box-border`, text column `min-w-0 flex-1`) inside
+the page margin so its left/bottom edge is not clipped against the
+sidebar. The integration tab row now wraps (`flex-wrap`, gap)
+instead of `overflow-x-auto`, so AWS / GCP Cloud Connectors is fully
+visible with no horizontal scrollbar. Design otherwise unchanged;
+Cyverax Nova Suite Horus Support / Nexus RMM Not configured and
+environment-only API key wording unchanged. Regression:
+`scripts/integrations-banner-ui-check.mjs`.
