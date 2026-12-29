@@ -49,6 +49,7 @@ interface SocDepthState { graphs: GraphRecord[] }
 const emptyState = (): SocDepthState => ({ graphs: [] });
 let state: SocDepthState = emptyState();
 export const getSocDepthState = () => state;
+export const getSocGraphs = () => state.graphs;
 export function setSocDepthState(next: any) {
   state = { ...emptyState(), ...(next && typeof next === 'object' ? next : {}) };
   if (!Array.isArray(state.graphs)) state.graphs = [];

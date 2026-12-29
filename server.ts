@@ -134,6 +134,10 @@ import {
   registerSocDepthRoutes, getSocDepthState, setSocDepthState,
   clearSocDepthState,
 } from './server/socDepth';
+import {
+  registerSocNetworkRoutes, getSocNetworkState, setSocNetworkState,
+  clearSocNetworkState,
+} from './server/socNetwork';
 import { registerAssetsRegisterRoutes } from './server/assetsRegister';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
@@ -640,6 +644,7 @@ function snapshotState(): StateSnapshot {
       auditChain: { anchor: auditChainAnchor, seq: auditSeq },
       socParity: getSocParityState(),
       socDepth: getSocDepthState(),
+      socNetwork: getSocNetworkState(),
     },
   };
 }
@@ -747,6 +752,7 @@ function applyState(snapshot: StateSnapshot) {
   }
   if (kv.socParity) setSocParityState(kv.socParity);
   if (kv.socDepth) setSocDepthState(kv.socDepth);
+  if (kv.socNetwork) setSocNetworkState(kv.socNetwork);
   // Scrub the exact invented defaults older builds persisted, so an
   // existing database does not keep presenting them as configuration.
   const inventedDefaults = new Set([
@@ -2876,6 +2882,15 @@ async function startServer() {
     getIntegrations: () => integrationsConfig,
     audit, inScope, createInstanceId,
   });
+  // Phase 54 network depth II (server/socNetwork.ts): Suricata EVE +
+  // Zeek dns/http/ssl/notice ingest, PCAP summary, Sigma correlation,
+  // MITRE coverage, BloodHound owned paths, fleet artifact hunt.
+  registerSocNetworkRoutes(app, {
+    getAgents: () => agents,
+    queueCommand: (agent, type, params, createdBy) =>
+      queueCommand(agentChannelCtx, agent, type, params, createdBy),
+    audit, inScope, createInstanceId,
+  });
 
   // REST API Routes
 
@@ -2912,6 +2927,7 @@ async function startServer() {
     threatIntelHashes = [];
     clearSocParityState();
     clearSocDepthState();
+    clearSocNetworkState();
     inventories = {};
     clearComplianceState();
     resetAgentChannel();

@@ -942,6 +942,25 @@ const YARA_RULE_URLS = [
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_mirai.yar',
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_susp_lnk_files.yar',
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/expl_proxyshell.yar',
+  // Phase 54 signature expansion: twelve more verified files from
+  // the same DRL-1.1 source, filenames checked against the upstream
+  // yara/ directory listing (759 files) on 2026-12-28 -- Emotet,
+  // IcedID, Conti, REvil, Ryuk, DarkSide, EternalBlue, Spring4Shell,
+  // Citrix NetScaler exploitation, Brute Ratel C4, fake AMSI DLL,
+  // ESXi ransomware attacks. Fetched at update time and counted per
+  // source; never bundled into the release.
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_emotet.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_icedid.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_ransom_conti.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_ransom_revil.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_ryuk_ransomware.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_ransom_darkside.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/apt_eternalblue_non_wannacry.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/expl_spring4shell.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/expl_citrix_netscaler_adc_exploitation_cve_2023_3519.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/hktl_bruteratel_c4.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_fake_amsi_dll.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/mal_ransom_esxi_attacks_feb23.yar',
 ];
 function sigDir(cfg) { return path.join(cfg.stateDir, 'signatures'); }
 function clamavDbDirs(cfg) {
