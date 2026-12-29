@@ -341,29 +341,87 @@ export function parseSigma(yamlText: string) {
   return { root, unsupported };
 }
 
+// Phase 53 Sigma depth: modifiers equals/contains/startswith/endswith
+// plus re, cidr, lt/lte/gt/gte, exists, and a trailing |all (every
+// value must match instead of any). A selection that is a plain list
+// is a Sigma keywords selection (substring search over the event).
+const SIGMA_MODIFIERS = ['equals', 'contains', 'startswith', 'endswith',
+  're', 'cidr', 'lt', 'lte', 'gt', 'gte', 'exists'];
 function sigmaSelections(detection: any, unsupported: string[]) {
-  const selections: Record<string, Array<{ field: string; modifier: string; values: any[] }>> = {};
+  const selections: Record<string, any> = {};
   for (const [name, sel] of Object.entries(detection || {})) {
-    if (name === 'condition') continue;
-    if (!sel || typeof sel !== 'object' || Array.isArray(sel)) {
-      unsupported.push(`selection ${name}: only field maps supported`);
+    if (name === 'condition' || name === 'timeframe') {
+      if (name === 'timeframe')
+        unsupported.push('timeframe/correlation: evaluate per event; ' +
+          'aggregation is not claimed');
+      continue;
+    }
+    if (Array.isArray(sel)) {
+      // keywords selection
+      selections[name] = [{ field: '__keywords__', modifier: 'keywords',
+        values: sel.map((v: any) => String(v).slice(0, 500)) }];
+      continue;
+    }
+    if (!sel || typeof sel !== 'object') {
+      unsupported.push(`selection ${name}: only field maps / keyword lists supported`);
       continue;
     }
     const fields: any[] = [];
     for (const [rawField, rawVal] of Object.entries(sel as any)) {
-      const [field, ...mods] = rawField.split('|').map((s) => s.trim());
-      const modifier = mods[0] || 'equals';
-      if (!['equals', 'contains', 'startswith', 'endswith'].includes(modifier) ||
-          mods.length > 1) {
+      const [field, ...modsRaw] = rawField.split('|').map((s) => s.trim());
+      const mods = modsRaw.map((m) => m.toLowerCase());
+      const all = mods.includes('all');
+      const core = mods.filter((m) => m !== 'all');
+      const modifier = core[0] || 'equals';
+      if (!SIGMA_MODIFIERS.includes(modifier) || core.length > 1) {
         unsupported.push(`field ${rawField}: modifier not in supported subset`);
         continue;
       }
       const values = Array.isArray(rawVal) ? rawVal : [rawVal];
-      fields.push({ field, modifier, values });
+      fields.push({ field, modifier, values, all });
     }
     selections[name] = fields;
   }
   return selections;
+}
+
+function sigmaValueMatch(modifier: string, actual: any, want: any): boolean {
+  if (modifier === 'exists')
+    return (actual !== undefined && actual !== null) ===
+      (want === true || String(want).toLowerCase() === 'true');
+  if (actual === undefined || actual === null) return false;
+  if (['lt', 'lte', 'gt', 'gte'].includes(modifier)) {
+    const a = Number(actual), w = Number(want);
+    if (!Number.isFinite(a) || !Number.isFinite(w)) return false;
+    return modifier === 'lt' ? a < w : modifier === 'lte' ? a <= w
+      : modifier === 'gt' ? a > w : a >= w;
+  }
+  if (modifier === 'cidr') {
+    const cidr = parseCidr(String(want));
+    const ipInt = ipv4ToInt(String(actual).trim());
+    return !!cidr && ipInt !== null &&
+      ipInt >= cidr.network && ipInt <= cidr.broadcast;
+  }
+  if (modifier === 're') {
+    const pattern = String(want);
+    if (pattern.length > 500) return false;
+    try { return new RegExp(pattern, 'i').test(String(actual).slice(0, 10000)); }
+    catch { return false; }
+  }
+  const a = String(actual).toLowerCase();
+  const w = String(want).toLowerCase();
+  // Sigma wildcards in equals/contains values: * = any run, ? = one char.
+  if ((modifier === 'equals' || modifier === 'contains') &&
+      /[*?]/.test(w)) {
+    const re = new RegExp('^' + w.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+    return modifier === 'equals' ? re.test(a)
+      : a.split(/\s+/).some((tok) => re.test(tok)) || re.test(a);
+  }
+  return modifier === 'contains' ? a.includes(w)
+    : modifier === 'startswith' ? a.startsWith(w)
+    : modifier === 'endswith' ? a.endsWith(w)
+    : a === w;
 }
 
 function eventField(event: any, field: string) {
@@ -375,27 +433,36 @@ function eventField(event: any, field: string) {
 
 export function evaluateSigma(rule: any, event: any) {
   const selResults: Record<string, boolean> = {};
+  const eventText = JSON.stringify(event || {}).toLowerCase();
   for (const [name, fields] of Object.entries(rule.selections || {})) {
-    selResults[name] = (fields as any[]).every((f) => {
+    selResults[name.toLowerCase()] = (fields as any[]).every((f) => {
+      if (f.modifier === 'keywords')
+        return f.values.some((v: any) =>
+          eventText.includes(String(v).toLowerCase()));
       const actual = eventField(event, f.field);
-      if (actual === undefined || actual === null) return false;
-      const a = String(actual).toLowerCase();
-      return f.values.some((v: any) => {
-        const want = String(v).toLowerCase();
-        return f.modifier === 'contains' ? a.includes(want)
-          : f.modifier === 'startswith' ? a.startsWith(want)
-          : f.modifier === 'endswith' ? a.endsWith(want)
-          : a === want;
-      });
+      const test = (v: any) => sigmaValueMatch(f.modifier, actual, v);
+      return f.all ? f.values.every(test) : f.values.some(test);
     });
   }
-  const cond = String(rule.condition || '').trim().toLowerCase();
+  let cond = String(rule.condition || '').trim().toLowerCase();
   const names = Object.keys(selResults);
   let matched = false;
-  if (!cond || cond === 'all of them')
+  // Sigma pattern terms anywhere in the condition, e.g.
+  // "1 of selection* and not filter": resolve each to a synthetic
+  // selection, then boolean-evaluate the rewritten condition.
+  let patIdx = 0;
+  cond = cond.replace(/\b(all|1|any) of ([\w]+\*?|them)(?=\s|\)|$)/g,
+    (_m, quant: string, pat: string) => {
+      const picked = pat === 'them' ? names
+        : names.filter((n) => n.startsWith(pat.replace(/\*$/, '')));
+      const key = `__pat${patIdx++}`;
+      selResults[key] = picked.length > 0 && (quant === 'all'
+        ? picked.every((n) => selResults[n])
+        : picked.some((n) => selResults[n]));
+      return key;
+    });
+  if (!cond)
     matched = names.length > 0 && names.every((n) => selResults[n]);
-  else if (cond === '1 of them' || cond === 'any of them')
-    matched = names.some((n) => selResults[n]);
   else if (/^[\w\s()]+$/.test(cond)) {
     // Safe boolean evaluation over selection names only (no eval()).
     const tokens = cond.replace(/\(/g, ' ( ').replace(/\)/g, ' ) ')
@@ -462,6 +529,8 @@ function normalizeFlow(raw: any, instanceId: string, source: string) {
     packets: Number(raw.packets) || 0,
     firstSeen: str(raw.firstSeen || raw.start, 40) || now(),
     lastSeen: str(raw.lastSeen || raw.end, 40) || now(),
+    service: str(raw.service, 40) || null,
+    connState: str(raw.connState, 20) || null,
     receivedAt: now(),
   };
   if (!rec.srcIp || !rec.dstIp) return null;
@@ -790,6 +859,42 @@ export function analyzeFile(name: string, buf: Buffer) {
   return result;
 }
 
+// --- phase 53 depth helpers (shared with server/socDepth.ts) -----------------
+export const getSocFlows = () => state.flows;
+export const getSocIocs = () => state.iocs;
+export const getSocEnrichments = () => state.enrichments;
+
+export function ingestFlows(records: any[], instanceId: string,
+  source: string): number {
+  let added = 0;
+  for (const raw of records.slice(0, 5000)) {
+    const rec = normalizeFlow(raw, instanceId, source);
+    if (rec) { state.flows.unshift(rec); added++; }
+  }
+  const mine = state.flows.filter((f) => f.instanceId === instanceId);
+  if (mine.length > CAPS.flowsPerInstance)
+    state.flows = state.flows.filter((f) => f.instanceId !== instanceId ||
+      mine.indexOf(f) < CAPS.flowsPerInstance);
+  return added;
+}
+
+/** Enrich + record bounded history (same record the /enrich route writes). */
+export async function enrichIndicator(ctx: SocParityContext,
+  provider: string, kind: string, value: string, action: string,
+  instanceId: string): Promise<any> {
+  const result = await enrich(ctx, provider, kind || 'ip', value, action);
+  state.enrichments.unshift({ id: id('enrich'), instanceId, provider,
+    kind, value: value.slice(0, 500), action, at: now(),
+    configured: result.configured, ok: !!result.ok,
+    summary: result.summary || null, error: result.error || null });
+  const mine = state.enrichments.filter((e) => e.instanceId === instanceId);
+  if (mine.length > CAPS.enrichmentsPerInstance)
+    state.enrichments = state.enrichments.filter((e) =>
+      e.instanceId !== instanceId ||
+      mine.indexOf(e) < CAPS.enrichmentsPerInstance);
+  return result;
+}
+
 // --- routes -------------------------------------------------------------------
 export function registerSocParityRoutes(app: any, ctx: SocParityContext) {
   const scopedList = (req: any, list: any[]) =>
@@ -816,7 +921,10 @@ export function registerSocParityRoutes(app: any, ctx: SocParityContext) {
       capabilities: {
         enrichment: 'key-gated (VirusTotal/AbuseIPDB/urlscan/ANY.RUN)',
         ctiSync: 'key/instance-gated (MISP/OpenCTI)',
-        sigmaImport: 'subset (equals/contains/startswith/endswith, and/or/not, all/1 of them); unsupported parts reported',
+        sigmaImport: 'subset (equals/contains/startswith/endswith/re/cidr/lt/lte/gt/gte/exists/all, keywords, and/or/not, all/1 of them/<pattern>); unsupported parts reported',
+        bloodhoundLite: 'AD graph import (SharpHound/BloodHound export) + attack-path/findings queries over the imported graph only',
+        enrichmentMulti: 'fan-out to configured providers; verdict only from returned fields',
+        flowAnalytics: 'Zeek conn.log ingest + conversations/talkers/beaconing over ingested flows',
         flow: 'NetFlow v5 binary + normalized JSON (v9/IPFIX/sFlow) ingest + search, bounded',
         serviceChecks: 'tcp/http/dns/icmp/snmpv2c-get with bounded samples',
         ipam: 'subnets + allocations with conflict validation',
@@ -979,14 +1087,26 @@ export function registerSocParityRoutes(app: any, ctx: SocParityContext) {
       total: list.length });
   });
   app.post('/api/soc/sigma/evaluate', (req: any, res: any) => {
-    const event = req.body?.event;
-    if (!event || typeof event !== 'object')
-      return res.status(400).json({ error: 'event object is required' });
-    const results = scopedList(req, state.sigmaRules).map((rule) => ({
-      ruleId: rule.id, title: rule.title, level: rule.level,
-      ...evaluateSigma(rule, event),
-    }));
-    res.json({ matched: results.filter((r) => r.matched), results });
+    // Phase 53: single event {event} or batch {events:[...]} (<=500).
+    const events = Array.isArray(req.body?.events)
+      ? req.body.events.slice(0, 500)
+      : req.body?.event ? [req.body.event] : null;
+    if (!events || !events.length ||
+        events.some((e: any) => !e || typeof e !== 'object'))
+      return res.status(400).json({ error: 'event object or events[] is required' });
+    const rules = scopedList(req, state.sigmaRules);
+    const perEvent = events.map((event: any, index: number) => {
+      const results = rules.map((rule) => ({
+        ruleId: rule.id, title: rule.title, level: rule.level,
+        ...evaluateSigma(rule, event),
+      }));
+      return { index, matched: results.filter((r) => r.matched), results };
+    });
+    if (Array.isArray(req.body?.events))
+      return res.json({ events: perEvent,
+        matchedEvents: perEvent.filter((e) => e.matched.length).length,
+        totalEvents: perEvent.length, rulesEvaluated: rules.length });
+    res.json({ matched: perEvent[0].matched, results: perEvent[0].results });
   });
 
   // Flow ingest + search.
