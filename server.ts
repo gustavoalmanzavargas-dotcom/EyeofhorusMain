@@ -142,6 +142,7 @@ import { registerAssetsRegisterRoutes } from './server/assetsRegister';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
   resetAgentChannel, enrichAgent, queueCommand, hasPendingCommand,
+  tombstoneForAgentId, tombstoneForKey,
   cancelQueuedCommands, isAgentOnline,
 } from './server/agentChannel';
 import {
@@ -2434,6 +2435,7 @@ async function startServer() {
     const isEnrollRoute = req.method === 'POST' && req.path === '/agents/enroll';
     const isInstallerRoute = req.method === 'GET' &&
       (req.path === '/agent-installer.sh' || req.path === '/agent-installer.ps1' ||
+       req.path === '/agent-installer.cmd' ||
        req.path.startsWith('/agent-bundle/'));
     const selfMatch = /^\/agents\/([^/]+)\/(heartbeat|inventory|commands|telemetry|tamper-event|canary-event|prevention-event|prevention-policy|unlock\/verify|update-report|dns-blocklist)(?:\/(.+))?$/.exec(req.path);
     const isAgentSelfRoute = !!selfMatch && (
@@ -2449,6 +2451,15 @@ async function startServer() {
       const agent = candidates.length === 1 ? candidates[0]
         : candidates.find((a) => a.id === idOrName);
       if (!agent || !agentKeyMatches(agent, agentKey)) {
+        // Phase 55 tombstone: a deleted agent gets 410 Gone (daemon
+        // self-uninstalls, never re-enrolls), not a 401 that used to
+        // trigger its re-enroll/resurrection path. Only the exact
+        // tombstoned id or its old key earns the 410.
+        const tomb = tombstoneForAgentId(idOrName) ||
+          (agentKey ? tombstoneForKey(agentKey) : null);
+        if (tomb && (tomb.agentId === idOrName || tombstoneForKey(agentKey)))
+          return res.status(410).json({ removed: true,
+            error: 'This device was removed from the console by an administrator.' });
         return res.status(401).json({ error: 'Unauthorized: per-agent key for this agent required' });
       }
       // mTLS (phase 33): an agent that was issued a client certificate
@@ -2498,6 +2509,12 @@ async function startServer() {
         };
         if (req.auth.instanceId) req.instanceId = req.auth.instanceId;
         return next();
+      }
+      // Phase 55: a deleted device's old key gets 410 Gone (daemon
+      // self-uninstall signal), not a generic 401 it would retry.
+      if (presented && tombstoneForKey(String(presented))) {
+        return res.status(410).json({ removed: true,
+          error: 'This device was removed from the console by an administrator.' });
       }
       if (!req.get('authorization')) {
         return res.status(401).json({ error: 'Unauthorized: enrollment, installer, binding, or per-agent key required' });
@@ -3530,13 +3547,19 @@ async function startServer() {
   // caller's instance scope; there are no seeded or extrapolated counters.
   app.get('/api/dashboard', (req: any, res) => {
     const alerts = scoped(req, securityAlerts);
+    // Phase 55: deleted agents vanish from topAgents/evolution too
+    // (historical alerts stay in Security Events as evidence).
+    const visibleAgentNames = new Set(scoped(req, agents)
+      .flatMap((a: any) => [a.name, a.hostname].filter(Boolean)));
     const byTactic = new Map<string, number>();
     const byAgent = new Map<string, number>();
     const byDay = new Map<string, number>();
     const evolution = new Map<string, Record<string, any>>();
     for (const alert of alerts) {
       if (alert.tactic) byTactic.set(alert.tactic, (byTactic.get(alert.tactic) || 0) + 1);
-      const agentName = alert.agentName || alert.agent;
+      const rawAgentName = alert.agentName || alert.agent;
+      const agentName = rawAgentName && visibleAgentNames.has(rawAgentName)
+        ? rawAgentName : null;
       if (agentName) byAgent.set(agentName, (byAgent.get(agentName) || 0) + 1);
       const when = alert.timestamp ? new Date(String(alert.timestamp).replace(' ', 'T')) : null;
       if (when && !isNaN(when.getTime())) {
@@ -4202,6 +4225,7 @@ async function startServer() {
   app.delete('/api/agents/:id', agentChannel.removeDevice);
   app.get('/api/agent-installer.sh', agentChannel.installerShHandler);
   app.get('/api/agent-installer.ps1', agentChannel.installerPs1Handler);
+  app.get('/api/agent-installer.cmd', agentChannel.installerCmdHandler);
   app.get('/api/agents/:id/inventory', agentChannel.inventoryGet);
   app.post('/api/agents/:id/inventory', agentChannel.inventoryPost);
 
@@ -7034,7 +7058,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     getSnapshot: () => ({
       agents, users, roles, policies, apiKeys, systemConfig, integrationsConfig,
       securityAlerts, vulnerabilities, fimEvents, cases, rules, detectionRules,
-      ipLists, inventories,
+      ipLists, inventories, dnsBlocklist,
     }),
     updateSystemConfig: (patch) => { systemConfig = { ...systemConfig, ...patch }; },
     revokeApiKeys: (ids) => {
@@ -7382,6 +7406,8 @@ Return strictly a valid JSON object representing the HSC mapping.`;
   const server = tlsConfig
     ? https.createServer({
         cert: tlsConfig.cert, key: tlsConfig.key,
+        // Phase 55: explicit TLS floor (agent bootstrap sets 1.2|1.3).
+        minVersion: 'TLSv1.2',
         // mTLS: request agent client certificates; browsers present
         // none and are unaffected. Chain/revocation/identity are
         // verified per-request in the auth middleware (verifyClientCert)
@@ -7394,7 +7420,7 @@ Return strictly a valid JSON object representing the HSC mapping.`;
     setServerCertRenewedHook(() => {
       const fresh = loadTlsConfig();
       if (fresh && (server as any).setSecureContext) {
-        (server as any).setSecureContext({ cert: fresh.cert, key: fresh.key });
+        (server as any).setSecureContext({ cert: fresh.cert, key: fresh.key, minVersion: 'TLSv1.2' });
       }
     });
     try {

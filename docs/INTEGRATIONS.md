@@ -1,9 +1,11 @@
-# Cyverax Nova integrations — Horus Support, Nexus RMM, LightNas, NovaCloud
+# Cyverax Nova integrations — the full suite (8 apps)
 
 **Cyverax Solutions** builds the **Cyverax Nova** stack. **Eyeofhorus
 (Horus)** is its SOC/XDR/SIEM backbone; this document covers how Horus
 connects to the other Cyverax Nova products. Implementation:
-`server/integrations.ts` (backend/API only — no console design changes).
+`server/integrations.ts` plus the console **Integrations → Cyverax
+Nova Suite** tab (same design; status/config/test per app and the
+HorusSupport ticket surface).
 
 Honest status: every connector here is **connection-ready**. Horus ships
 the API clients, queue/retry, webhook receiver, config surface, health
@@ -24,8 +26,10 @@ be connected, and no data is invented.
   can also come from the environment (below); admin config wins.
 - Auth style per connector: `Authorization: Bearer <key>` (default) or
   `x-api-key: <key>` (`authHeader: "x-api-key"`).
-- Status: `GET /api/integrations/cyverax-nova/status` (all four) or
-  `GET /api/integrations/{horus-support,nexus-rmm,lightnas,novacloud}/status`.
+- Status: `GET /api/integrations/cyverax-nova/status` (all eight) or
+  `GET /api/integrations/<slug>/status` (horus-support, nexus-rmm,
+  lightnas, novacloud, nova-mdm, nexus-crm, nexus-workspace,
+  nova-engine).
   Health: `POST /api/integrations/<slug>/health-check` (admin) — returns
   `healthy`, `auth_failed`, `unreachable`, or `not_configured` honestly.
 
@@ -35,6 +39,19 @@ be connected, and no data is invented.
 | Nexus RMM | `NEXUS_RMM_URL` | `NEXUS_RMM_API_KEY` | `/api/devices`, `/api/monitoring`, `/api/actions`, `/api/health` |
 | LightNas | `LIGHTNAS_URL` | `LIGHTNAS_API_KEY` (+ `BACKUP_S3_ACCESS_KEY`/`BACKUP_S3_SECRET_KEY` for backup) | `/api/inventory`, `/api/health` |
 | NovaCloud | `NOVACLOUD_URL` | `NOVACLOUD_API_KEY` | `/api/instances`, `/api/health` |
+| NovaMDM | `NOVAMDM_URL` | `NOVAMDM_API_KEY` | `/api/devices`, `/api/state`, `/api/health` |
+| Nexus CRM | `NEXUS_CRM_URL` | `NEXUS_CRM_API_KEY` | `/api/contacts`, `/api/companies`, `/api/deals`, `/api/health` |
+| Nexus Workspace | `NEXUS_WORKSPACE_URL` | `NEXUS_WORKSPACE_API_KEY` | `/api/health` (health/status only; Workspace keeps its own engine) |
+| Nova Engine | — (in-process library) | — | Reports the real pin/adapter (`in_tree`); no URL/key exists and none is faked |
+
+NovaMDM devices and Nexus CRM contacts/companies/deals are read-only
+proxies (`GET /api/integrations/nova-mdm/devices`,
+`GET /api/integrations/nexus-crm/{contacts,companies,deals}`): 501
+`not_configured` until URL + key are set, 502 on upstream failure. No
+write actions are guessed for MDM/CRM/Workspace. **Gustavo must
+provide** each deployed app's base URL + API key (env) to go live;
+HorusSupport additionally needs confirmation it implements the ticket
+contract below.
 
 ## Horus Support — customer tickets inside Horus
 

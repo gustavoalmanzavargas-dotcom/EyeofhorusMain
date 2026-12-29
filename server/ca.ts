@@ -463,6 +463,13 @@ export function collectServerSans(): { dnsNames: string[]; ipAddrs: string[] } {
     if (ipBytes(publicHost)) ips.add(publicHost);
     else if (/^[A-Za-z0-9._-]+$/.test(publicHost)) dns.add(publicHost);
   }
+  // Phase 55: operator-declared extra SANs (NAT / host-IP access where
+  // the container interface address is not the address agents dial).
+  for (const extra of String(process.env.EYEOFHORUS_TLS_EXTRA_SANS || '')
+    .split(',').map((s) => s.trim()).filter(Boolean).slice(0, 32)) {
+    if (ipBytes(extra)) ips.add(extra);
+    else if (/^[A-Za-z0-9._-]+$/.test(extra)) dns.add(extra);
+  }
   for (const list of Object.values(os.networkInterfaces())) {
     for (const iface of (list || []) as os.NetworkInterfaceInfo[]) {
       if (iface.internal) continue;

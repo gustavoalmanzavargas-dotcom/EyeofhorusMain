@@ -97,6 +97,14 @@ export function loadTlsConfig(): TlsConfig | null {
  *  (normal public verification applies). */
 export function agentTlsPin(): {
   pinSha256: string; fingerprint256: string; certPem: string; caIssued: boolean;
+  /** Phase 55: the LEAF (console server cert) pin/fingerprint. Bootstrap
+   *  downloaders that hash the presented leaf (PowerShell callback,
+   *  curl --pinnedpubkey) must use these, never the root values above:
+   *  leaf != root on CA-issued consoles, which is exactly the TLS
+   *  "underlying connection closed" enrollment failure. pinSha256 /
+   *  fingerprint256 / certPem remain the ROOT material when caIssued
+   *  (chain verification + agent config), leaf material otherwise. */
+  leafPinSha256: string; leafFingerprint256: string;
 } | null {
   // Public-hostname deployments (phase 26): behind a Cloudflare
   // Tunnel / reverse proxy with PUBLIC_BASE_URL=https://<public>,
@@ -117,17 +125,22 @@ export function agentTlsPin(): {
       fingerprint256: config.fingerprint256,
       certPem: firstCert ? `${firstCert[0]}\n` : config.certPem,
       caIssued: false,
+      leafPinSha256: config.pinSha256,
+      leafFingerprint256: config.fingerprint256,
     };
   }
   try {
     const leaf = new crypto.X509Certificate(config.certPem);
     if (!/CN=Eyeofhorus Issuing CA/.test(leaf.issuer)) return null;
     const root = rootCaInfo();
+    const leafSpki = leaf.publicKey.export({ type: 'spki', format: 'der' });
     return {
       pinSha256: root.pinSha256,
       fingerprint256: root.fingerprint256,
       certPem: root.certPem,
       caIssued: true,
+      leafPinSha256: crypto.createHash('sha256').update(leafSpki).digest('base64'),
+      leafFingerprint256: leaf.fingerprint256,
     };
   } catch { return null; }
 }

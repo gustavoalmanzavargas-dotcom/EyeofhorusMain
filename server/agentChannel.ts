@@ -17,6 +17,7 @@ import { addFeedback } from './neural/engine';
 import { EICAR_SHA256 } from './neural/features';
 import { agentKeyMatches, sha256Hex, withLock, sanitizeValue } from './security';
 import { agentTlsPin } from './tls';
+import { installerPs1, installerCmd } from './agentInstaller';
 import { issueAgentCert, revokeAgentCerts } from './ca';
 
 export interface AgentChannelContext {
@@ -106,6 +107,65 @@ export const LIVE_QUERY_PACKS = [
 
 let commands: any[] = [];
 let unlockTokens: any[] = [];
+// Phase 55 delete-means-deleted: persisted tombstones. Deleting an
+// agent removes the record from agents[] immediately (every list,
+// count, register, search, dashboard and licensing view derives from
+// agents[], so it disappears everywhere at once) and records a
+// tombstone so the still-running daemon cannot resurrect itself:
+// agent-self routes answer 410 Gone {removed:true} (the daemon
+// self-uninstalls on 410), and enrollment with the old per-agent key
+// or the same machineId via a binding/global credential is refused
+// 410 until an admin creates a FRESH pre-registration for that host
+// (intentional re-deploy works, silent resurrection does not).
+export interface AgentTombstone {
+  agentId: string; instanceId: string; keyHash: string;
+  certSerial: string; machineIdHash: string; hostname: string;
+  deletedAt: string; deletedBy: string; mode: string;
+}
+let tombstones: AgentTombstone[] = [];
+export const TOMBSTONE_CAP = 10000;
+export const TOMBSTONE_MAX_AGE_MS = 180 * 24 * 3600 * 1000;
+function pruneTombstones() {
+  const cutoff = Date.now() - TOMBSTONE_MAX_AGE_MS;
+  tombstones = tombstones
+    .filter((t) => Date.parse(t.deletedAt) > cutoff)
+    .slice(-TOMBSTONE_CAP);
+}
+export function recordTombstone(agent: any, deletedBy: string, mode: string) {
+  pruneTombstones();
+  tombstones = tombstones.filter((t) => t.agentId !== agent.id);
+  tombstones.push({
+    agentId: String(agent.id),
+    instanceId: agent.instanceId || 'default',
+    keyHash: agent.keyHash || (agent.key ? sha256Hex(agent.key) : ''),
+    certSerial: agent.certSerial || '',
+    machineIdHash: agent.machineId ? sha256Hex(String(agent.machineId)) : '',
+    hostname: agent.hostname || agent.name || '',
+    deletedAt: nowIso(), deletedBy: deletedBy || '', mode,
+  });
+  pruneTombstones();
+}
+export function tombstoneForAgentId(id: string): AgentTombstone | null {
+  pruneTombstones();
+  return tombstones.find((t) => t.agentId === id) || null;
+}
+export function tombstoneForKey(key: string): AgentTombstone | null {
+  if (!key) return null;
+  pruneTombstones();
+  const hash = sha256Hex(key);
+  return tombstones.find((t) => t.keyHash && t.keyHash === hash) || null;
+}
+export function tombstoneForMachine(machineId: string): AgentTombstone | null {
+  if (!machineId) return null;
+  pruneTombstones();
+  const hash = sha256Hex(String(machineId).slice(0, 200));
+  return tombstones.find((t) => t.machineIdHash && t.machineIdHash === hash) || null;
+}
+export function clearMachineTombstones(machineId: string) {
+  if (!machineId) return;
+  const hash = sha256Hex(String(machineId).slice(0, 200));
+  tombstones = tombstones.filter((t) => t.machineIdHash !== hash);
+}
 interface CommandWaiter { resolve: (cmd: any) => void; timer: any }
 const waiters = new Map<string, CommandWaiter[]>();
 
@@ -122,7 +182,9 @@ export const MAX_WAITER_COMMANDS = 4096;
 export const UNLOCK_TOKEN_CAP = 10000;
 
 export function serializeAgentChannel() {
-  return { commands: commands.slice(0, COMMAND_HISTORY_CAP),
+  pruneTombstones();
+  return { tombstones: tombstones.slice(-TOMBSTONE_CAP),
+    commands: commands.slice(0, COMMAND_HISTORY_CAP),
     unlockTokens: unlockTokens
       .filter((t) => t && !t.used && Date.parse(t.expiresAt) > Date.now())
       .slice(0, UNLOCK_TOKEN_CAP) };
@@ -136,6 +198,13 @@ export function restoreAgentChannel(data: any) {
     commands = data.commands
       .filter((c: any) => c && typeof c === 'object' && typeof c.id === 'string')
       .slice(0, COMMAND_HISTORY_CAP);
+  if (Array.isArray(data?.tombstones)) {
+    tombstones = data.tombstones
+      .filter((t: any) => t && typeof t === 'object' &&
+        typeof t.agentId === 'string' && typeof t.deletedAt === 'string')
+      .slice(-TOMBSTONE_CAP);
+    pruneTombstones();
+  }
   if (Array.isArray(data?.unlockTokens))
     unlockTokens = data.unlockTokens
       .filter((tok: any) => tok && typeof tok === 'object' &&
@@ -144,7 +213,7 @@ export function restoreAgentChannel(data: any) {
       .slice(0, UNLOCK_TOKEN_CAP);
 }
 export function resetAgentChannel() {
-  commands = []; unlockTokens = [];
+  commands = []; unlockTokens = []; tombstones = [];
   for (const list of waiters.values())
     for (const w of list) { clearTimeout(w.timer); w.resolve(undefined); }
   waiters.clear();
@@ -169,11 +238,41 @@ export function isAgentOnline(agent: any): boolean {
 export function enrichAgent(ctx: AgentChannelContext, agent: any): any {
   const clean = ctx.sanitizeAgent(agent);
   const sigUpdated = agent?.signatures?.updatedAt || null;
+  const neverConnected = !agent?.lastSeen;
+  // Phase 55: a never-connected pre-registration is NOT "signatures
+  // stale/missing" -- it is waiting for its installer. Stale is only
+  // for agents that have reported; per-engine state (agent-reported
+  // signatures.stale) wins over the single updatedAt age.
+  const signatureStale = neverConnected ? false
+    : typeof agent?.signatures?.stale === 'boolean' ? agent.signatures.stale
+    : !sigUpdated || Date.now() - Date.parse(sigUpdated) > SIGNATURE_STALE_MS;
   return {
     ...clean,
     online: isAgentOnline(agent),
-    signatureStale: !sigUpdated || Date.now() - Date.parse(sigUpdated) > SIGNATURE_STALE_MS,
+    neverConnected,
+    signatureStale,
   };
+}
+/** One shared finalize for every removal path (console delete,
+ *  uninstall ack, unlock-token redeem): tombstone + record removal +
+ *  inventory drop + queued-command/unlock-token purge + cert revoke +
+ *  audit alert naming the actor. Caller persists (saveState). */
+export function finalizeRemoval(ctx: AgentChannelContext, agent: any,
+  actor: string, mode: string) {
+  recordTombstone(agent, actor, mode);
+  revokeAgentCerts(agent.id, `device removed (${mode})`);
+  ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
+  delete ctx.getInventories()[agent.id];
+  commands = commands.filter((c) => c.agentId !== agent.id);
+  unlockTokens = unlockTokens.filter((t) => t.agentId !== agent.id);
+  pushAlert(ctx, {
+    agentId: agent.id, agentName: agent.name,
+    instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
+    description: `Device "${agent.name}" removed from the console by ` +
+      `${actor || 'operator'} (${mode}); record deleted everywhere and ` +
+      'tombstoned so the daemon cannot re-enroll itself.',
+    level: 7, ruleId: '80121', rule: 'Console Device Removed',
+  });
 }
 // Returns true when the alert was stored, false when an approved
 // security exception suppressed it (Phase 8A: agent-channel alerts are
@@ -583,6 +682,7 @@ export function agentBundleDir(): string | null {
   }
   return null;
 }
+const bundleHashCache = new Map<string, string>();
 const BUNDLE_FILES: Record<string, string> = {
   'eyeofhorus-agent.mjs': 'eyeofhorus-agent.mjs',
   'yara/eyeofhorus.yar': path.join('yara', 'eyeofhorus.yar'),
@@ -813,6 +913,11 @@ if [ "\${EOH_SKIP_AV_INSTALL:-}" != "1" ] && ! command -v clamscan >/dev/null 2>
     echo "[!] No supported package manager/root; install ClamAV manually (docs/AGENT.md). Agent reports it missing until then."
   fi
 fi
+# Phase 55: verify the AV binaries actually landed (package manager
+# success is not proof); report plainly, never claim protected.
+if command -v clamscan >/dev/null 2>&1; then echo "[+] ClamAV: $(clamscan --version 2>/dev/null | head -1)"; else echo "[!] ClamAV NOT installed; agent will report it missing (host not AV-protected yet)"; fi
+if command -v freshclam >/dev/null 2>&1; then echo "[+] freshclam present"; else echo "[!] freshclam NOT installed; ClamAV signatures cannot update"; fi
+if command -v yara >/dev/null 2>&1; then echo "[+] YARA: $(yara --version 2>/dev/null | head -1)"; else echo "[!] YARA NOT installed; agent will report it missing"; fi
 
 cat > "$CONFIG_DIR/config.json" <<EOF
 {
@@ -830,6 +935,8 @@ EOF
 chmod 600 "$CONFIG_DIR/config.json" || true
 echo "[+] Enrolling with console (auto-promotes this host into Agents)"
 "$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" enroll --config "$CONFIG_DIR/config.json"
+echo "[+] Updating AV signatures (freshclam + YARA rules; can take a few minutes)"
+"$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" update-signatures --config "$CONFIG_DIR/config.json" || echo "[!] Signature update did not complete; agent retries on schedule and reports the real per-engine state"
 
 if [ "$(id -u)" = "0" ] && [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   PROXY_ENV_LINES=""
@@ -888,148 +995,6 @@ echo "[✓] Eyeofhorus agent installed. Status UI: http://127.0.0.1:8917"
 echo "    Uninstall only from the web console (tamper lock)."
 `;
 }
-function installerPs1(): string {
-  const pin = agentTlsPin();
-  const embeddedPin = pin?.pinSha256 || '';
-  const embeddedFingerprint = (pin?.fingerprint256 || '').replace(/:/g, '');
-  const embeddedRootPem = pin?.caIssued ? pin.certPem : '';
-  return `# Eye of Horus agent installer for Windows PowerShell.
-# Installs the real endpoint daemon as the EyeOfHorusAgent Windows service.
-# NOTE: built/inspected on Linux; not yet live-tested on real Windows.
-# Tamper lock: local uninstall/stop refused without console unlock token.
-Param(
-    [string]$Server = "http://localhost:3000",
-    [string]$RegistrationKey = "",
-    [string]$TlsPin = ""
-)
-$ErrorActionPreference = "Stop"
-$Server = $Server.TrimEnd('/')
-if (-not $RegistrationKey) { throw "RegistrationKey is required" }
-# Console TLS trust (embedded by the console; -TlsPin / EOH_TLS_PIN
-# override). CA-issued console: the embedded certificate is the root
-# CA -- downloads verify the chain to that root and the agent pins
-# the root. Legacy self-signed: leaf fingerprint/pin.
-$EmbeddedTlsPin = "${embeddedPin}"
-$EmbeddedTlsFingerprint = "${embeddedFingerprint}"
-$EmbeddedRootCaPem = @'
-${embeddedRootPem}'@
-$TlsPinValue = if ($TlsPin) { $TlsPin } elseif ($env:EOH_TLS_PIN) { $env:EOH_TLS_PIN } else { $EmbeddedTlsPin }
-$TlsFingerprint = if ($TlsPinValue -match '^[0-9a-fA-F]{64}$') { $TlsPinValue.ToUpper() } elseif ($TlsPinValue -eq $EmbeddedTlsPin) { $EmbeddedTlsFingerprint } else { "" }
-if ($TlsPinValue -and $Server -notmatch '^https://') { throw "A TLS pin is set but -Server is not https; refusing plaintext downgrade" }
-if ($TlsPinValue -and -not $TlsFingerprint) { throw "TlsPin must be the console cert SHA-256 fingerprint (64 hex) or the pin embedded by the console" }
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Write-Warning "Not elevated: service install will fail. Re-run PowerShell as Administrator." }
-$installDir = "$env:ProgramFiles\\EyeOfHorusAgent"
-$configDir = "$env:ProgramData\\EyeOfHorusAgent"
-New-Item -ItemType Directory -Force -Path "$installDir\\yara", "$configDir\\state" | Out-Null
-# Self-contained runtime: prefer a previously bundled runtime, then a
-# system Node >= 18; otherwise download the pinned Node.js runtime from
-# nodejs.org, verify its SHA-256 (official SHASUMS256.txt value pinned
-# here), and install it under $installDir\\runtime.
-$node = "$installDir\\runtime\\node\\node.exe"
-if (-not (Test-Path $node)) {
-    $sysNode = (Get-Command node -ErrorAction SilentlyContinue).Source
-    if ($sysNode -and [int](& $sysNode -p "process.versions.node.split('.')[0]") -ge 18) {
-        $node = $sysNode
-    } else {
-        $nodeVersion = "24.22.1"
-        $nodeSha = "d2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5"
-        Write-Host "[+] No Node.js >= 18 found; downloading pinned Node $nodeVersion (win-x64) runtime"
-        $nodeZip = Join-Path $env:TEMP "node-v$nodeVersion-win-x64.zip"
-        Invoke-WebRequest -Uri "https://nodejs.org/dist/v$nodeVersion/node-v$nodeVersion-win-x64.zip" -OutFile $nodeZip
-        $actual = (Get-FileHash -Algorithm SHA256 $nodeZip).Hash.ToLower()
-        if ($actual -ne $nodeSha) { throw "Node runtime checksum mismatch (expected $nodeSha, got $actual); refusing to install" }
-        $nodeExtract = Join-Path $env:TEMP "eyeofhorus-node-extract"
-        Expand-Archive -Force -Path $nodeZip -DestinationPath $nodeExtract
-        New-Item -ItemType Directory -Force -Path "$installDir\\runtime\\node" | Out-Null
-        Copy-Item "$nodeExtract\\node-v$nodeVersion-win-x64\\node.exe" "$installDir\\runtime\\node\\node.exe" -Force
-        Copy-Item "$nodeExtract\\node-v$nodeVersion-win-x64\\LICENSE" "$installDir\\runtime\\node\\LICENSE" -Force
-        $node = "$installDir\\runtime\\node\\node.exe"
-        Write-Host "[+] Bundled Node runtime installed: $(& $node --version) at $node"
-    }
-}
-if (-not (Test-Path $node)) { throw "Node.js runtime unavailable; install Node.js >= 18 from https://nodejs.org and re-run" }
-Write-Host "[+] Downloading agent daemon from $Server"
-$caCertFile = ""
-if ($EmbeddedRootCaPem -match 'BEGIN CERTIFICATE') {
-    $caCertFile = "$configDir\\root-ca.pem"
-    Set-Content -Path $caCertFile -Value $EmbeddedRootCaPem -Encoding ASCII
-    # Verify the console chain terminates at the embedded root CA
-    # (signature chain built with the root as the only extra store;
-    # the final element must be that exact root). No global bypass.
-    $script:EohRootCaPem = $EmbeddedRootCaPem
-    $script:EohRootFingerprint = $EmbeddedTlsFingerprint
-    [Net.ServicePointManager]::ServerCertificateValidationCallback = {
-        param($sender, $cert, $chain, $errors)
-        try {
-            $rootBytes = [Convert]::FromBase64String(($script:EohRootCaPem -replace '-----[^-]+-----','' -replace '\s',''))
-            $rootCert = New-Object Security.Cryptography.X509Certificates.X509Certificate2(,$rootBytes)
-            $leaf = New-Object Security.Cryptography.X509Certificates.X509Certificate2(,$cert.RawData)
-            $policy = New-Object Security.Cryptography.X509Certificates.X509Chain
-            $policy.ChainPolicy.RevocationMode = 'NoCheck'
-            $policy.ChainPolicy.VerificationFlags = 'AllowUnknownCertificateAuthority'
-            [void]$policy.ChainPolicy.ExtraStore.Add($rootCert)
-            if (-not $policy.Build($leaf)) { return $false }
-            $top = $policy.ChainElements[$policy.ChainElements.Count - 1].Certificate
-            $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($top.RawData)
-            return (([BitConverter]::ToString($hash)) -replace '-', '') -eq $script:EohRootFingerprint
-        } catch { return $false }
-    }
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-} elseif ($TlsFingerprint) {
-    $script:EohTlsFingerprint = $TlsFingerprint
-    [Net.ServicePointManager]::ServerCertificateValidationCallback = {
-        param($sender, $cert, $chain, $errors)
-        $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData)
-        (([BitConverter]::ToString($hash)) -replace '-', '') -eq $script:EohTlsFingerprint
-    }
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-}
-Invoke-WebRequest -Uri "$Server/api/agent-bundle/eyeofhorus-agent.mjs" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-agent.mjs"
-Invoke-WebRequest -Uri "$Server/api/agent-bundle/yara/eyeofhorus.yar" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\yara\\eyeofhorus.yar"
-# Native scan sidecar (phase 18, Rust): optional accelerator, JS fallback.
-try {
-    New-Item -ItemType Directory -Force -Path "$installDir\\native" | Out-Null
-    Invoke-WebRequest -Uri "$Server/api/agent-bundle/native/windows-x64/horus-scan.exe" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\native\\horus-scan.exe"
-    Write-Host "[+] Native scan sidecar installed (windows-x64)"
-} catch { Write-Warning "No native scan sidecar in console bundle; agent will use the JS scanner." }
-# Tray icon (user session, status only; cannot stop/uninstall the agent):
-# download it and register it under HKLM Run so it starts at every logon.
-try {
-    Invoke-WebRequest -Uri "$Server/api/agent-bundle/packaging/eyeofhorus-tray.ps1" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\eyeofhorus-tray.ps1"
-    New-Item -ItemType Directory -Force -Path "$installDir\\icons" | Out-Null
-    foreach ($icon in @("eyeofhorus.ico","eyeofhorus-protected.ico","eyeofhorus-attention.ico","eyeofhorus-offline.ico","eyeofhorus.png","eyeofhorus-protected.png","eyeofhorus-attention.png","eyeofhorus-offline.png")) {
-        Invoke-WebRequest -Uri "$Server/api/agent-bundle/packaging/icons/$icon" -Headers @{ "x-agent-key" = $RegistrationKey } -OutFile "$installDir\\icons\\$icon"
-    }
-    $trayCmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $installDir + '\\eyeofhorus-tray.ps1"'
-    New-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "EyeOfHorusAgentTray" -Value $trayCmd -PropertyType String -Force | Out-Null
-    Write-Host "[OK] Horus logo tray icon registered (starts at logon; status only)"
-} catch { Write-Warning "Tray icon install failed; agent service is unaffected. Status UI: http://127.0.0.1:8917" }
-# AV engine: ClamAV for Windows via winget when available (honest warning otherwise).
-if (-not (Get-Command clamscan -ErrorAction SilentlyContinue)) {
-    Write-Host "[+] ClamAV not found; attempting winget install (Cisco.ClamAV)"
-    try { winget install --id Cisco.ClamAV --silent --accept-package-agreements --accept-source-agreements }
-    catch { Write-Warning "ClamAV install failed; agent will report it missing. Install manually per docs/AGENT.md." }
-}
-[Net.ServicePointManager]::ServerCertificateValidationCallback = $null
-$config = @{ server = $Server; tlsPin = $TlsPinValue; caCertFile = $caCertFile; key = $RegistrationKey; instanceId = "$env:EOH_INSTANCE_ID"; licenseId = "$env:EOH_LICENSE_ID"; updateServerUrl = "$env:EOH_UPDATE_SERVER"; installDir = $installDir; stateDir = "$configDir\\state" } | ConvertTo-Json
-Set-Content -Path "$configDir\\config.json" -Value $config
-# Restrict config (contains the agent key) to SYSTEM + Administrators.
-icacls $configDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
-Write-Host "[+] Enrolling with console (auto-promotes this host into Agents)"
-& $node "$installDir\\eyeofhorus-agent.mjs" enroll --config "$configDir\\config.json"
-$binPath = '"' + $node + '" "' + $installDir + '\\eyeofhorus-agent.mjs" run --config "' + $configDir + '\\config.json"'
-sc.exe stop EyeOfHorusAgent 2>$null | Out-Null
-sc.exe delete EyeOfHorusAgent 2>$null | Out-Null
-sc.exe create EyeOfHorusAgent binPath= $binPath start= auto DisplayName= "EyeofHorus Endpoint Agent" | Out-Null
-sc.exe failure EyeOfHorusAgent reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
-sc.exe start EyeOfHorusAgent | Out-Null
-Write-Host "[OK] EyeOfHorusAgent service installed and started. Status UI: http://127.0.0.1:8917"
-try { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',"$installDir\\eyeofhorus-tray.ps1" } catch { }
-Write-Host "     Uninstall only from the web console (tamper lock)."
-`;
-}
-
 // ---------------------------------------------------------------------------
 // Routes. Returns handlers for the legacy route slots in server.ts so those
 // stay one-line delegations; everything new is registered here.
@@ -1079,6 +1044,23 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     let agent = !isBindingOrGlobal && rawKey
       ? agents.find((a) => agentKeyMatches(a, rawKey)) : undefined;
     const authenticatedAsAgent = !!agent;
+    // Phase 55 tombstone: old per-agent key can never re-enroll.
+    if (!agent && rawKey && tombstoneForKey(rawKey)) {
+      return res.status(410).json({ removed: true,
+        error: 'This device was removed from the console by an administrator. ' +
+          'Enrollment with its old key is refused; an admin must create a ' +
+          'fresh pre-registration to re-deploy this host.' });
+    }
+    // Same machine via binding/global/operator credential after a
+    // delete is resurrection, not re-deploy, unless an admin created a
+    // fresh pre-registration (that record authenticates by its own new
+    // per-agent key above, so `agent` is set in the legitimate case).
+    if (!agent && machineId && tombstoneForMachine(String(machineId))) {
+      return res.status(410).json({ removed: true,
+        error: 'This device was removed from the console by an administrator. ' +
+          'Silent re-enrollment is refused; an admin must create a fresh ' +
+          'pre-registration (Deploy Agent) to re-deploy this host.' });
+    }
     if (!agent && machineId) {
       const byMachine = agents.find((a) => a.machineId && a.machineId === String(machineId).slice(0, 200));
       if (byMachine) {
@@ -1201,6 +1183,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     } catch (e: any) {
       console.error('[Eyeofhorus] agent cert issuance failed:', e.message);
     }
+    if (machineId) clearMachineTombstones(String(machineId));
     ctx.saveState();
     return res.status(201).json({
       success: true, agent: enrichAgent(ctx, agent), agentId: agent.id,
@@ -1266,7 +1249,10 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     // Plaintext key shown exactly once to the creating admin.
     const pin = agentTlsPin();
     return res.status(201).json({ ...ctx.sanitizeAgent(newAgent), key: plainKey, scanResult: null,
-      tlsPin: pin?.pinSha256 || null, tlsFingerprint: pin?.fingerprint256 || null });
+      tlsPin: pin?.pinSha256 || null, tlsFingerprint: pin?.fingerprint256 || null,
+      tlsLeafPin: pin?.leafPinSha256 || null,
+      tlsLeafFingerprint: pin?.leafFingerprint256 || null,
+      tlsCaIssued: !!pin?.caIssued });
   };
 
   // --- Console actions wired to the command channel (were 501) ---
@@ -1395,47 +1381,42 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     });
   };
 
-  // Console device removal: online agent gets an uninstall command and the
-  // record is deleted when it acks; offline removal is record-only and
-  // must be explicitly forced (the daemon stays on the host).
+  // Console device removal (phase 55: delete means deleted,
+  // everywhere, immediately). Any state -- online, offline,
+  // never-connected -- hard-deletes the record now via finalizeRemoval
+  // (tombstone + purge + cert revoke + audit). There is no
+  // pendingRemoval ghost waiting on an ack that may never come: the
+  // daemon learns of the removal on its next heartbeat/poll as
+  // 410 Gone and self-uninstalls (service + files). force is accepted
+  // for back-compat and no longer changes behavior. A second delete
+  // is idempotent (200 alreadyRemoved), not a re-queue.
   const removeDevice = async (req: any, res: any) => {
     if (!requireAdmin(req, res)) return;
     const agent = findAgentScoped(ctx, req, req.params.id);
-    if (!agent) return res.status(404).json({ error: 'Agent not found' });
-    const force = req.query.force === 'true' || req.body?.force === true;
-    if (isAgentOnline(agent) && !force) {
-      agent.pendingRemoval = true;
-      // mTLS cert is revoked when the agent acks the uninstall (or on
-      // force record removal) -- revoking now would lock it out
-      // before it can receive/ack the uninstall command.
-      const cmd = queueCommand(ctx, agent, 'uninstall', {}, req.auth?.email || '');
-      pushAlert(ctx, {
-        agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
-        description: `Console-initiated uninstall sent to "${agent.name}"; device will be removed when the agent acks.`,
-        level: 7, ruleId: '80120', rule: 'Console Device Removal Initiated',
-      });
-      ctx.saveState();
-      return res.status(202).json({
-        success: true, uninstallQueued: true, command: cmd,
-        message: 'Uninstall command sent to the agent; the device is removed from the console when it acks.',
-      });
+    if (!agent) {
+      const tomb = tombstoneForAgentId(String(req.params.id));
+      if (tomb && (!ctx.inScope || ctx.inScope(req, tomb)))
+        return res.json({ success: true, removed: tomb.agentId,
+          alreadyRemoved: true,
+          message: 'Device was already removed from the console.' });
+      return res.status(404).json({ error: 'Agent not found' });
     }
-    if (!force && agent.lastSeen) {
-      return res.status(409).json({
-        success: false, offline: true,
-        error: `Agent "${agent.name}" is offline, so the console cannot uninstall it from the host. Retry with force=true to remove only the console record (the daemon remains on the host and will re-enroll if it reconnects).`,
-      });
-    }
-    revokeAgentCerts(agent.id, 'device removed');
-    ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
-    delete ctx.getInventories()[agent.id];
-    pushAlert(ctx, {
-      agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
-      description: `Device "${agent.name}" removed from the console${force ? ' (record-only force removal; daemon may still be on the host)' : ''}.`,
-      level: 7, ruleId: '80121', rule: 'Console Device Removed',
-    });
+    const wasOnline = isAgentOnline(agent);
+    const neverConnected = !agent.lastSeen;
+    finalizeRemoval(ctx, agent, req.auth?.email || '',
+      wasOnline ? 'console delete (online; daemon self-uninstalls on 410)'
+        : neverConnected ? 'console delete (never connected)'
+        : 'console delete (offline; daemon self-uninstalls on reconnect 410)');
     ctx.saveState();
-    return res.json({ success: true, removed: agent.id, recordOnly: !!force });
+    return res.json({
+      success: true, removed: agent.id, recordOnly: false,
+      uninstallSignalled: wasOnline, neverConnected,
+      message: neverConnected
+        ? `Device "${agent.name}" removed from the console. It had never connected.`
+        : `Device "${agent.name}" removed from the console everywhere. ` +
+          'The agent daemon self-uninstalls when it next contacts the ' +
+          'console (410 Gone) and cannot re-enroll itself.',
+    });
   };
 
   const installerShHandler = (req: any, res: any) => {
@@ -1447,8 +1428,40 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   const installerPs1Handler = (req: any, res: any) => {
     if (!agentBundleDir())
       return res.status(503).json({ error: 'Agent bundle not found on server (agent/eyeofhorus-agent.mjs missing); cannot serve Deploy Agent installer.' });
+    const body = installerPs1();
     res.setHeader('Content-Type', 'text/plain');
-    return res.send(installerPs1());
+    res.setHeader('X-Content-SHA256',
+      crypto.createHash('sha256').update(body).digest('hex'));
+    return res.send(body);
+  };
+  // Personalized double-click Windows launcher (phase 55). Auth is the
+  // installer-route credential (per-agent/binding/global key header,
+  // or operator session + the created agent's key in x-agent-key).
+  const installerCmdHandler = (req: any, res: any) => {
+    if (!agentBundleDir())
+      return res.status(503).json({ error: 'Agent bundle not found on server (agent/eyeofhorus-agent.mjs missing); cannot serve Deploy Agent installer.' });
+    const key = String(req.get('x-agent-key') || req.query.key || '');
+    if (!key)
+      return res.status(400).json({ error: 'x-agent-key header (the created agent key) is required to personalize the Windows installer.' });
+    let server = String(req.query.server || '');
+    try {
+      const u = new URL(server);
+      if (!['http:', 'https:'].includes(u.protocol)) throw new Error('protocol');
+      server = u.origin;
+    } catch {
+      const host = String(req.get('host') || '');
+      server = host ? `${req.protocol}://${host}` : '';
+    }
+    if (!server)
+      return res.status(400).json({ error: 'server query parameter (console origin) is required.' });
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition',
+      'attachment; filename="EyeofhorusAgentSetup.cmd"');
+    return res.send(installerCmd({
+      server, key,
+      instanceId: String(req.query.instanceId || ''),
+      licenseId: String(req.query.licenseId || ''),
+    }));
   };
   const inventoryGet = (req: any, res: any) => {
     if (!requireOperator(req, res)) return;
@@ -1489,6 +1502,63 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
   };
 
   // --- New routes ---
+  // AV signature status (phase 55): the Agents banner probes this; it
+  // aggregates agent-REPORTED per-engine state only. Never-connected
+  // agents are counted separately, never as stale.
+  app.get('/api/signatures/status', (req: any, res: any) => {
+    if (!requireOperator(req, res)) return;
+    const agents = ctx.getAgents()
+      .filter((a) => !ctx.inScope || ctx.inScope(req, a));
+    const rows = agents.map((a) => {
+      const neverConnected = !a.lastSeen;
+      const sig = a.signatures || null;
+      const stale = neverConnected ? false
+        : typeof sig?.stale === 'boolean' ? sig.stale
+        : !sig?.updatedAt ||
+          Date.now() - Date.parse(sig.updatedAt) > SIGNATURE_STALE_MS;
+      const missingAv = !neverConnected &&
+        (!sig?.clamav?.installed || !sig?.yara?.installed);
+      return {
+        agentId: a.id, name: a.name, online: isAgentOnline(a),
+        neverConnected, stale, missingAv,
+        clamav: sig?.clamav ? { installed: !!sig.clamav.installed,
+          version: sig.clamav.version || null,
+          dbUpdatedAt: sig.clamav.dbUpdatedAt || null } : null,
+        yara: sig?.yara ? { installed: !!sig.yara.installed,
+          ruleFiles: sig.yara.ruleFiles ?? null,
+          updatedAt: sig.yara.updatedAt || null } : null,
+        updatedAt: sig?.updatedAt || null,
+      };
+    });
+    const connected = rows.filter((r) => !r.neverConnected);
+    const counts = {
+      total: rows.length,
+      online: rows.filter((r) => r.online).length,
+      neverConnected: rows.filter((r) => r.neverConnected).length,
+      stale: connected.filter((r) => r.stale).length,
+      missingAv: connected.filter((r) => r.missingAv).length,
+      fresh: connected.filter((r) => !r.stale && !r.missingAv).length,
+    };
+    const dbTimes = connected.map((r) => r.clamav?.dbUpdatedAt)
+      .filter(Boolean).sort() as string[];
+    const message = counts.total === 0
+      ? 'No agents registered yet — signature status unknown until an agent connects.'
+      : connected.length === 0
+      ? 'Waiting for first agent connection — signature status unknown (never-connected agents are not stale).'
+      : counts.missingAv > 0
+      ? `AV signatures: ${counts.missingAv} connected agent(s) missing ClamAV and/or YARA, ${counts.stale} stale, ${counts.fresh} fresh.`
+      : counts.stale > 0
+      ? `AV signatures: ${counts.stale} connected agent(s) stale (>48h), ${counts.fresh} fresh.`
+      : `AV signatures fresh on ${counts.fresh} connected agent(s) (ClamAV + YARA).`;
+    return res.json({
+      engine: 'ClamAV + YARA', counts, message,
+      updatedAt: dbTimes.length ? dbTimes[0] : null,
+      newestDbUpdatedAt: dbTimes.length ? dbTimes[dbTimes.length - 1] : null,
+      stale: counts.stale > 0 || counts.missingAv > 0,
+      agents: rows,
+    });
+  });
+
   app.get('/api/agent-bundle/*splat', (req: any, res: any) => {
     const rel = Array.isArray(req.params.splat) ? req.params.splat.join('/') : String(req.params.splat || '');
     const mapped = BUNDLE_FILES[rel];
@@ -1510,6 +1580,20 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       res.setHeader('Content-Type', rel.endsWith('.mjs') ? 'text/javascript' : 'text/plain');
     }
     res.setHeader('Content-Length', String(size));
+    // Phase 55: content hash so installers verify before renaming a
+    // .partial download into place (cached by path+mtime+size).
+    try {
+      const st = fs.statSync(file);
+      const cacheKey = `${file}:${st.mtimeMs}:${st.size}`;
+      let hash = bundleHashCache.get(cacheKey);
+      if (!hash) {
+        hash = crypto.createHash('sha256')
+          .update(fs.readFileSync(file)).digest('hex');
+        if (bundleHashCache.size > 64) bundleHashCache.clear();
+        bundleHashCache.set(cacheKey, hash);
+      }
+      res.setHeader('X-Content-SHA256', hash);
+    } catch { /* hash is advisory; size check still applies */ }
     return fs.createReadStream(file).pipe(res);
   });
 
@@ -1641,14 +1725,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
         agent.quarantineCount = cmd.result.entries.length;
       }
       if (cmd.type === 'uninstall') {
-        pushAlert(ctx, {
-          agentId: agent.id, agentName: agent.name, instanceId: agent.instanceId || 'default', tactic: 'Agent Management',
-          description: `Agent "${agent.name}" acked console uninstall and is removing itself; device removed from console.`,
-          level: 7, ruleId: '80122', rule: 'Console Uninstall Completed',
-        });
-        revokeAgentCerts(agent.id, 'device removed (uninstall acked)');
-        ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
-        delete ctx.getInventories()[agent.id];
+        // Phase 55: same finalize as console delete (tombstone etc.).
+        finalizeRemoval(ctx, agent, 'agent uninstall ack',
+          'console uninstall acked');
       }
     }
     ctx.saveState();
@@ -1738,9 +1817,10 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       description: `Unlock token redeemed for local uninstall of "${agent.name}".`,
       level: 7, ruleId: '80124', rule: 'Agent Unlock Token Redeemed',
     });
-    // The daemon removes itself after redeeming; drop the console record.
-    ctx.setAgents(ctx.getAgents().filter((a) => a.id !== agent.id));
-    delete ctx.getInventories()[agent.id];
+    // The daemon removes itself after redeeming; finalize the console
+    // record the same way as a console delete (tombstone + revoke).
+    finalizeRemoval(ctx, agent, record.issuedBy || 'unlock token',
+      'unlock token redeemed');
     ctx.saveState();
     return res.json({ valid: true });
   });
@@ -1852,6 +1932,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
 
   return {
     enroll, heartbeat, createAgent, scan, isolate, xdrAction, liveQuery,
-    removeDevice, installerShHandler, installerPs1Handler, inventoryGet, inventoryPost,
+    removeDevice, installerShHandler, installerPs1Handler, installerCmdHandler,
+    inventoryGet, inventoryPost,
   };
 }

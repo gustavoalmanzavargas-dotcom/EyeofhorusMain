@@ -6,6 +6,7 @@ import {
 import { safeFetch, readBodyCapped } from './security';
 import { createSchedulerGuard } from './schedulerGuard';
 import { applyBackupS3Preset, testBackupS3Connection } from './backup';
+import { NOVA_ENGINE_PIN, NOVA_ADAPTER_VERSION } from './nova/adapter';
 
 // ---------------------------------------------------------------------------
 // Cyverax Nova integrations (Workstream C): connection-ready surfaces for
@@ -53,7 +54,8 @@ export const CYVERAX_NOVA_BRANDING = {
   stack: 'Cyverax Nova',
   product: 'Eyeofhorus',
   note: 'Eyeofhorus is the SOC/XDR/SIEM backbone of the Cyverax Nova stack ' +
-    '(Horus Support, Nexus RMM, LightNas, NovaCloud) by Cyverax Solutions.',
+    '(Horus Support, Nexus RMM, NovaMDM, Nexus CRM, NovaCloud, LightNas, ' +
+    'Nexus Workspace, Nova Engine) by Cyverax Solutions.',
 };
 
 export interface IntegrationsContext {
@@ -63,7 +65,8 @@ export interface IntegrationsContext {
   getInstances: () => any[];
 }
 
-type ConnectorKey = 'horusSupport' | 'nexusRmm' | 'lightnas' | 'novacloud';
+type ConnectorKey = 'horusSupport' | 'nexusRmm' | 'lightnas' | 'novacloud'
+  | 'novaMdm' | 'nexusCrm' | 'nexusWorkspace' | 'novaEngine';
 
 interface ConnectorConfig {
   enabled: boolean;
@@ -160,13 +163,47 @@ const CONNECTOR_META: Record<ConnectorKey, {
       'NovaCloud provisioning API spec (instance create/list payloads, plans/regions/images) and the OVH bare-metal hosts NovaCloud will run on',
     ],
   },
+  novaMdm: {
+    label: 'NovaMDM',
+    envUrl: 'NOVAMDM_URL', envKey: 'NOVAMDM_API_KEY',
+    defaultPaths: { devices: '/api/devices', state: '/api/state', health: '/api/health' },
+    needsFromGustavo: [
+      'NovaMDM base URL (NOVAMDM_URL) and API key (NOVAMDM_API_KEY) once deployed',
+    ],
+  },
+  nexusCrm: {
+    label: 'Nexus CRM',
+    envUrl: 'NEXUS_CRM_URL', envKey: 'NEXUS_CRM_API_KEY',
+    defaultPaths: {
+      contacts: '/api/contacts', companies: '/api/companies',
+      deals: '/api/deals', health: '/api/health',
+    },
+    needsFromGustavo: [
+      'Nexus CRM base URL (NEXUS_CRM_URL) and API key (NEXUS_CRM_API_KEY) once deployed; paths are configurable if its routes differ',
+    ],
+  },
+  nexusWorkspace: {
+    label: 'Nexus Workspace',
+    envUrl: 'NEXUS_WORKSPACE_URL', envKey: 'NEXUS_WORKSPACE_API_KEY',
+    defaultPaths: { health: '/api/health' },
+    needsFromGustavo: [
+      'Nexus Workspace base URL (NEXUS_WORKSPACE_URL) and API key (NEXUS_WORKSPACE_API_KEY) once deployed (health/status connector; Workspace keeps its own engine)',
+    ],
+  },
+  novaEngine: {
+    label: 'Nova Engine',
+    // In-process library, not a remote service: no URL/key exists.
+    envUrl: '', envKey: '',
+    defaultPaths: { health: '/api/health' },
+    needsFromGustavo: [],
+  },
 };
 
 function defaultConfig(key: ConnectorKey): ConnectorConfig {
   const meta = CONNECTOR_META[key];
   return {
     enabled: true,
-    baseUrl: process.env[meta.envUrl] || '',
+    baseUrl: meta.envUrl ? process.env[meta.envUrl] || '' : '',
     healthPath: meta.defaultPaths.health || '/api/health',
     authHeader: 'bearer',
     timeoutMs: 5000,
@@ -180,6 +217,10 @@ const store = new KvStore<IntegrationsState>('cyveraxNova.integrations.v1', () =
     nexusRmm: defaultConfig('nexusRmm'),
     lightnas: defaultConfig('lightnas'),
     novacloud: defaultConfig('novacloud'),
+    novaMdm: defaultConfig('novaMdm'),
+    nexusCrm: defaultConfig('nexusCrm'),
+    nexusWorkspace: defaultConfig('nexusWorkspace'),
+    novaEngine: defaultConfig('novaEngine'),
   },
   tickets: [], webhookEventIds: [], actionLog: [], deploymentLog: [],
   lastHealth: {}, healthHistory: {}, lastSync: {}, lightnasBackupPreset: null,
@@ -213,6 +254,16 @@ interface ResolvedConnector {
 function resolve(state: IntegrationsState, key: ConnectorKey): ResolvedConnector {
   const meta = CONNECTOR_META[key];
   const config = state.config[key];
+  if (key === 'novaEngine') {
+    // Honest in_tree state: report the real pin/adapter, never fake a
+    // remote connection. Disabled-by-admin is the only missing state.
+    return {
+      key, label: meta.label, enabled: config.enabled, baseUrl: '',
+      apiKey: '', configured: config.enabled,
+      missing: config.enabled ? [] : ['connector disabled by admin'],
+      config,
+    };
+  }
   const baseUrl = (config.baseUrl || process.env[meta.envUrl] || '').replace(/\/+$/, '');
   const apiKey = process.env[meta.envKey] || '';
   const missing: string[] = [];
@@ -230,7 +281,16 @@ function connectorStatus(state: IntegrationsState, key: ConnectorKey) {
   const meta = CONNECTOR_META[key];
   return {
     connector: key, label: r.label, ...CYVERAX_NOVA_BRANDING,
-    status: r.configured ? 'configured' : 'not_configured',
+    status: key === 'novaEngine'
+      ? (r.enabled ? 'in_tree' : 'not_configured')
+      : r.configured ? 'configured' : 'not_configured',
+    ...(key === 'novaEngine' ? {
+      novaEnginePin: NOVA_ENGINE_PIN,
+      novaAdapterVersion: NOVA_ADAPTER_VERSION,
+      note: 'Nova Engine is an in-process library pinned at ' +
+        `${NOVA_ENGINE_PIN} (adapter v${NOVA_ADAPTER_VERSION}), not a ` +
+        'remote service; there is no URL or API key to configure.',
+    } : {}),
     enabled: r.enabled,
     baseUrl: r.baseUrl || null,
     apiKeyConfigured: !!r.apiKey,
@@ -377,6 +437,19 @@ async function connectorRequest(
 async function healthCheck(state: IntegrationsState, key: ConnectorKey) {
   const r = resolve(state, key);
   let result: Record<string, any>;
+  if (key === 'novaEngine') {
+    result = {
+      connector: key, ok: r.enabled, status: r.enabled ? 'in_tree' : 'not_configured',
+      missing: r.missing, configured: r.configured, attempts: 0,
+      checkedAt: nowIso(), novaEnginePin: NOVA_ENGINE_PIN,
+      novaAdapterVersion: NOVA_ADAPTER_VERSION,
+      detail: r.enabled
+        ? `Nova Engine is in-process (pin ${NOVA_ENGINE_PIN}, adapter ` +
+          `v${NOVA_ADAPTER_VERSION}); no request was sent because it is ` +
+          'a library, not a remote service.'
+        : 'Nova Engine connector disabled by admin; no request was sent.',
+    };
+  } else
   if (!r.baseUrl || !r.enabled) {
     result = {
       connector: key, ok: false, status: 'not_configured', missing: r.missing,
@@ -793,6 +866,7 @@ export function registerCyveraxNovaIntegrations(
     for (const key of Object.keys(CONNECTOR_META) as ConnectorKey[]) {
       const incoming = body[key];
       if (!incoming || typeof incoming !== 'object') continue;
+      if (key === 'novaEngine') continue; // in-process: nothing to configure
       if (incoming.apiKey !== undefined || incoming.api_key !== undefined) {
         res.status(400).json({
           error: `API keys are environment-only and are never stored. Set ` +
@@ -816,6 +890,10 @@ export function registerCyveraxNovaIntegrations(
         const incoming = body[key];
         if (!incoming || typeof incoming !== 'object') continue;
         const cfg = s.config[key];
+        if (key === 'novaEngine') {
+          if (incoming.enabled !== undefined) cfg.enabled = incoming.enabled === true;
+          continue;
+        }
         if (incoming.enabled !== undefined) cfg.enabled = incoming.enabled === true;
         if (incoming.baseUrl !== undefined) cfg.baseUrl = cleanStr(incoming.baseUrl, 500);
         if (incoming.healthPath !== undefined && cleanStr(incoming.healthPath, 200).startsWith('/')) {
@@ -845,7 +923,9 @@ export function registerCyveraxNovaIntegrations(
 
   for (const key of Object.keys(CONNECTOR_META) as ConnectorKey[]) {
     const slug = { horusSupport: 'horus-support', nexusRmm: 'nexus-rmm',
-      lightnas: 'lightnas', novacloud: 'novacloud' }[key];
+      lightnas: 'lightnas', novacloud: 'novacloud', novaMdm: 'nova-mdm',
+      nexusCrm: 'nexus-crm', nexusWorkspace: 'nexus-workspace',
+      novaEngine: 'nova-engine' }[key];
     app.get(`/api/integrations/${slug}/status`, asyncRoute(async (_req, res) => {
       res.json(connectorStatus(await loadState(), key));
     }));
@@ -1197,6 +1277,25 @@ export function registerCyveraxNovaIntegrations(
     if (!result.ok) { sendProxy(res, r, result); return; }
     res.status(202).json(log);
   }));
+
+  // --- NovaMDM / Nexus CRM read-only proxies (phase 55) ---
+  // Read-only only: no guessed write/command vocabulary for MDM/CRM.
+  app.get('/api/integrations/nova-mdm/devices', asyncRoute(async (_req, res) => {
+    const state = await loadState();
+    const r = resolve(state, 'novaMdm');
+    if (!requireConfigured(res, r)) return;
+    sendProxy(res, r, await connectorRequest(r, 'GET', r.config.paths.devices));
+  }));
+  for (const resource of ['contacts', 'companies', 'deals'] as const) {
+    app.get(`/api/integrations/nexus-crm/${resource}`,
+      asyncRoute(async (_req, res) => {
+        const state = await loadState();
+        const r = resolve(state, 'nexusCrm');
+        if (!requireConfigured(res, r)) return;
+        sendProxy(res, r,
+          await connectorRequest(r, 'GET', r.config.paths[resource]));
+      }));
+  }
 
   // --- LightNas: Tier 3 backup preset + inventory hook ---
   app.post('/api/integrations/lightnas/backup-preset', requireMasterAdmin,

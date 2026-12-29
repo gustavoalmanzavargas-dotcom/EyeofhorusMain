@@ -52,6 +52,8 @@ Section "Agent"
   CreateShortCut "$SMPROGRAMS\EyeOfHorus\Eyeofhorus Agent Status.lnk" "powershell.exe" '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"' "$INSTDIR\icons\eyeofhorus.ico"
   ; Tray icon at every user logon (status only; cannot stop/uninstall).
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "EyeOfHorusAgentTray" 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"'
+  File "${STAGE_DIR}\EyeOfHorusAgentService.exe"
+  File "${STAGE_DIR}\WinSW-LICENSE.txt"
   File "${STAGE_DIR}\VERSION"
   File "${STAGE_DIR}\LICENSE"
   File "${STAGE_DIR}\INTEGRITY.json"
@@ -85,11 +87,32 @@ Section "Agent"
       MessageBox MB_OK|MB_ICONEXCLAMATION "Enrollment failed (exit $R3). Check the server URL/key and network, then run the console Deploy Agent command."
       Abort
     enroll_ok:
-    nsExec::ExecToLog 'sc.exe stop EyeOfHorusAgent'
-    nsExec::ExecToLog 'sc.exe delete EyeOfHorusAgent'
-    nsExec::ExecToLog 'sc.exe create EyeOfHorusAgent binPath= "\"$INSTDIR\runtime\node\node.exe\" \"$INSTDIR\eyeofhorus-agent.mjs\" run --config \"$R1\EyeOfHorusAgent\config.json\"" start= auto DisplayName= "EyeofHorus Endpoint Agent"'
-    nsExec::ExecToLog 'sc.exe failure EyeOfHorusAgent reset= 86400 actions= restart/5000/restart/5000/restart/5000'
-    nsExec::ExecToLog 'sc.exe start EyeOfHorusAgent'
+    ; AV auto-configure (best effort, verified by the agent's own
+    ; signature status afterwards; failure is reported, not hidden).
+    DetailPrint "Installing ClamAV + YARA via winget (if available)"
+    nsExec::ExecToLog 'winget install --id Cisco.ClamAV -e --silent --accept-package-agreements --accept-source-agreements'
+    nsExec::ExecToLog 'winget install --id VirusTotal.YARA -e --silent --accept-package-agreements --accept-source-agreements'
+    DetailPrint "Updating AV signatures (freshclam + YARA rules)"
+    nsExec::ExecToLog '"$INSTDIR\runtime\node\node.exe" "$INSTDIR\eyeofhorus-agent.mjs" update-signatures --config "$R1\EyeOfHorusAgent\config.json"'
+    ; Service via WinSW wrapper (node.exe alone cannot talk to SCM).
+    CreateDirectory "$R1\EyeOfHorusAgent\logs"
+    FileOpen $R2 "$INSTDIR\EyeOfHorusAgentService.xml" w
+    FileWrite $R2 "<service>$\r$\n<id>EyeOfHorusAgent</id>$\r$\n<name>Eyeofhorus Endpoint Agent</name>$\r$\n<executable>$INSTDIR\runtime\node\node.exe</executable>$\r$\n<arguments>$\"$INSTDIR\eyeofhorus-agent.mjs$\" run --config $\"$R1\EyeOfHorusAgent\config.json$\"</arguments>$\r$\n<workingdirectory>$INSTDIR</workingdirectory>$\r$\n<startmode>Automatic</startmode>$\r$\n<onfailure action=$\"restart$\" delay=$\"5 sec$\"/>$\r$\n<logpath>$R1\EyeOfHorusAgent\logs</logpath>$\r$\n</service>$\r$\n"
+    FileClose $R2
+    nsExec::ExecToLog '"$INSTDIR\EyeOfHorusAgentService.exe" stop'
+    nsExec::ExecToLog '"$INSTDIR\EyeOfHorusAgentService.exe" uninstall'
+    nsExec::ExecToLog '"$INSTDIR\EyeOfHorusAgentService.exe" install'
+    Pop $R3
+    StrCmp $R3 "0" svc_install_ok
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Service install failed (exit $R3). Logs: $R1\EyeOfHorusAgent\logs"
+      Abort
+    svc_install_ok:
+    nsExec::ExecToLog '"$INSTDIR\EyeOfHorusAgentService.exe" start'
+    Pop $R3
+    StrCmp $R3 "0" svc_start_ok
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Service start failed (exit $R3). Logs: $R1\EyeOfHorusAgent\logs"
+      Abort
+    svc_start_ok:
     DetailPrint "EyeOfHorusAgent service installed and started. Status UI: http://127.0.0.1:8917"
     Goto done
   no_enroll:

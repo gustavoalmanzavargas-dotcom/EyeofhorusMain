@@ -20,7 +20,7 @@
 
 export type FrameworkId =
   | 'soc2' | 'iso27001' | 'hipaa' | 'pci-dss' | 'nist-csf' | 'nist-800-53'
-  | 'gdpr' | 'cmmc' | 'cis';
+  | 'gdpr' | 'cmmc' | 'cis' | 'fedramp' | 'ferpa' | 'coppa' | 'cipa';
 
 export interface Framework {
   id: FrameworkId;
@@ -40,6 +40,14 @@ export const FRAMEWORKS: Framework[] = [
   { id: 'gdpr', name: 'GDPR', version: 'EU 2016/679', description: 'EU/EEA data-protection regulation: lawful processing, data-subject rights, security of processing (Art. 32).', assessorNote: 'Accountability rests with the controller/processor; a DPO/legal review is required for applicability.' },
   { id: 'cmmc', name: 'CMMC', version: '2.0 (Level 2 / NIST SP 800-171)', description: 'Cybersecurity Maturity Model Certification for the defense industrial base (CUI protection).', assessorNote: 'Level 2 requires a C3PAO assessment (or self-assessment for select contracts).' },
   { id: 'cis', name: 'CIS Controls', version: 'v8', description: '18 prioritized safeguards (IG1/IG2/IG3) from the Center for Internet Security.', assessorNote: 'Self-assessed implementation groups; CIS benchmarks provide configuration baselines.' },
+  // Phase 55: education/federal frameworks. NOT ASSESSED until scanned;
+  // a scan only evidences mapped automated checks. Applicability is the
+  // operator's determination -- Horus does not decide it, and nothing
+  // here makes a deployment compliant, certified, or authorized.
+  { id: 'fedramp', name: 'FedRAMP', version: 'Rev. 5 baselines (Low/Moderate/High; baseline not selected)', description: 'Federal Risk and Authorization Management Program: SP 800-53 controls with FedRAMP parameter values for cloud service offerings. Applies only if pursuing a FedRAMP authorization; applicability and baseline are the operator/agency determination.', assessorNote: 'FedRAMP authorization requires a FedRAMP-recognized 3PAO assessment plus FedRAMP Board/agency ATO, continuous monitoring and POA&M. This tool grants none of that; FedRAMP parameter values are NOT ASSESSED here.' },
+  { id: 'ferpa', name: 'FERPA', version: '20 U.S.C. 1232g / 34 CFR Part 99', description: 'Family Educational Rights and Privacy Act. Applies only if a school deploys Horus over education records or student device/user data; applicability is the school/operator determination. Horus has no education-record rights/disclosure workflow.', assessorNote: 'No FERPA certification exists. The school determines legitimate educational interest / school-official status and owns consent, access/amendment rights, and disclosure records.' },
+  { id: 'coppa', name: 'COPPA', version: '15 U.S.C. 6501-6506 / 16 CFR Part 312 (incl. amended rule; operator confirms current duties)', description: "Children's Online Privacy Protection Act. Applies only if directed to children under 13 or with actual knowledge of collecting their personal information (e.g. school endpoints); applicability is the operator determination. Horus has no consent, age-screening, or parental-rights workflow.", assessorNote: 'No COPPA certification is granted by this tool. Verifiable parental consent (or school-consent basis), notice, and parental review/deletion duties rest with the operator/school.' },
+  { id: 'cipa', name: 'CIPA', version: '47 U.S.C. 254(h) (E-rate schools/libraries)', description: 'Children\'s Internet Protection Act technology-protection measure for E-rate schools/libraries. Applies only to E-rate recipients; applicability is the school/library determination. Horus DNS filtering is not certified to meet CIPA and category efficacy is unassessed.', assessorNote: 'CIPA compliance is certified by the E-rate applicant (internet safety policy, public notice/hearing, filtering, monitoring, education). This tool only evidences whether DNS filtering entries exist.' },
 ];
 
 export const FRAMEWORK_IDS = FRAMEWORKS.map((f) => f.id);
@@ -333,6 +341,43 @@ export const CHECKS: CheckDef[] = [
   },
 ];
 
+// Phase 55 CIPA evidence check: real DNS blocklist config only.
+CHECKS.push({
+  id: 'web-content-filtering', title: 'Web content filtering (DNS blocklist) configured',
+  category: 'Network Security', severity: 'high',
+  description: 'A technology-protection measure exists: categorized domains on the console DNS blocklist, enforced by agents via hosts-file sinkhole. Category efficacy (obscene/CSAM/harmful-to-minors coverage) is NOT assessed by this check.',
+  guidance: 'Add categorized blocked domains in the DNS blocklist and confirm agents enforce them. This evidences a filtering measure exists; it does not certify CIPA category coverage.',
+  remediation: manual('Configure DNS filtering categories', 'Which categories/domains to block is the school/library policy decision; add entries in the console DNS blocklist.'),
+  mappings: { cipa: ['47 U.S.C. 254(h)'] },
+});
+
+// Phase 55 cross-mappings for the new frameworks. FedRAMP reuses the
+// SP 800-53 mapping per check (parameter values NOT assessed). FERPA /
+// COPPA map only checks that truly evidence the safeguard; everything
+// else stays a manual control below. CIPA maps only real filtering.
+const EXTRA_MAPPINGS: Record<string, Partial<Record<FrameworkId, string[]>>> = {
+  'rbac-roles': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.8'] },
+  'privileged-accounts': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.8'] },
+  'mfa-enrollment': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.8'] },
+  'password-policy': { ferpa: ['34 CFR 99.31'] },
+  'session-security': { ferpa: ['34 CFR 99.31'] },
+  'public-signup': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.5'] },
+  'api-key-hygiene': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.8'] },
+  'audit-logging': { ferpa: ['34 CFR 99.12', '34 CFR 99.31'], coppa: ['16 CFR 312.8'] },
+  'encryption-in-transit': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.8'] },
+  'encryption-at-rest': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.8'] },
+  'secrets-management': { coppa: ['16 CFR 312.8'] },
+  'data-retention-privacy': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.10'] },
+  'incident-response': { ferpa: ['34 CFR 99.31'], coppa: ['16 CFR 312.8'] },
+  'backup-freshness': { ferpa: ['34 CFR 99.31'] },
+};
+for (const check of CHECKS) {
+  if (check.mappings['nist-800-53'])
+    check.mappings.fedramp = [...check.mappings['nist-800-53']];
+  const extra = EXTRA_MAPPINGS[check.id];
+  if (extra) Object.assign(check.mappings, extra);
+}
+
 export const CHECK_BY_ID = new Map(CHECKS.map((c) => [c.id, c]));
 
 // Manual-only controls: real framework requirements this scanner cannot
@@ -417,5 +462,43 @@ export const MANUAL_CONTROLS: Record<FrameworkId, ManualControl[]> = {
     { id: '17', title: 'Incident response management (process)', guidance: 'IR plan, roles, exercises (beyond tooling).' },
     { id: '18', title: 'Penetration testing', guidance: 'Periodic pen tests with remediation tracking.' },
     { id: '3.8', title: 'Data classification scheme', guidance: 'Classify data by sensitivity; handle accordingly.' },
+  ],
+  fedramp: [
+    { id: 'SSP/boundary', title: 'Authorization boundary + System Security Plan', guidance: 'Define the authorization boundary and SSP with control implementations; baseline (Low/Moderate/High) selected with the agency sponsor.' },
+    { id: 'FIPS 140-3', title: 'FIPS 140-3 validated cryptography', guidance: 'Use FIPS-validated crypto modules. GAP: Horus own-CA/internal crypto is not FIPS-validated.' },
+    { id: '3PAO', title: 'FedRAMP-recognized 3PAO assessment', guidance: 'Independent assessment by a FedRAMP-recognized 3PAO; this tool is not an assessor.' },
+    { id: 'ATO', title: 'Agency sponsor + authorization (ATO)', guidance: 'Agency sponsorship and FedRAMP Board/agency authorization decision.' },
+    { id: 'ConMon', title: 'Continuous monitoring + monthly POA&M/scans', guidance: 'Continuous-monitoring plan, monthly POA&M and vulnerability scan submissions.' },
+    { id: 'IR-reporting', title: 'Incident reporting to US-CERT/agency', guidance: 'FedRAMP incident reporting timelines and agency notification procedures.' },
+    { id: 'Supply-chain/PS', title: 'Supply-chain + personnel screening', guidance: 'Supply-chain risk management and personnel screening per baseline.' },
+    { id: 'CP-testing', title: 'Contingency/DR testing', guidance: 'Contingency plan testing with dated results.' },
+  ],
+  ferpa: [
+    { id: '99.31-applicability', title: 'Applicability + school-official determination', guidance: 'School determines legitimate educational interest / school-official status and contract terms before deployment over education records.' },
+    { id: '99.30-consent', title: 'Consent + directory-information handling', guidance: 'Prior written consent process and directory-information opt-out handling.' },
+    { id: '99.10-rights', title: 'Parent/eligible-student access & amendment rights', guidance: 'Access, amendment and hearing process. GAP: Horus has no education-record rights workflow.' },
+    { id: '99.12-disclosures', title: 'Record of disclosures + redisclosure limits', guidance: 'Maintain disclosure records (99.12) and enforce redisclosure limits contractually.' },
+    { id: '99-training', title: 'Staff training (FERPA)', guidance: 'Role-based FERPA training with records.' },
+    { id: '99-retention', title: 'Retention/deletion + return of records', guidance: 'Retention schedule, deletion, and return of education records at contract end.' },
+    { id: '99-subprocessors', title: 'Sub-processor list', guidance: 'Current sub-processor list shared with the school.' },
+    { id: '99-breach', title: 'Breach notification to the school', guidance: 'Contractual breach-notification timeline and procedure to the school.' },
+  ],
+  coppa: [
+    { id: '312-applicability', title: 'Applicability / actual-knowledge determination', guidance: 'Determine whether the service is directed to children under 13 or has actual knowledge of collecting their personal information.' },
+    { id: '312.5-consent', title: 'Verifiable parental consent', guidance: 'Verifiable parental consent (or documented school-consent basis) before collection. GAP: Horus has no consent or age-screening workflow.' },
+    { id: '312.4-notice', title: 'Direct notice + privacy policy content', guidance: 'Direct notice to parents and COPPA privacy-policy disclosures.' },
+    { id: '312.6-rights', title: 'Parental review/deletion/refusal process', guidance: 'Parent review, deletion, and refusal-of-further-collection process. GAP: no parental-rights workflow in Horus.' },
+    { id: '312-minimization', title: 'Data minimization + purpose limitation', guidance: 'Collect only what is reasonably necessary; no conditioning participation on excess data.' },
+    { id: '312.10-retention', title: 'Retention + secure deletion', guidance: 'Retain only as long as reasonably necessary, then secure deletion.' },
+    { id: '312.8-providers', title: 'Service-provider contracts + confidentiality/security', guidance: 'Contracts requiring service providers to protect confidentiality, security and integrity of children\'s information.' },
+  ],
+  cipa: [
+    { id: '254h-policy', title: 'Internet safety policy + public notice/hearing', guidance: 'Adopted internet safety policy with public notice and hearing/meeting.' },
+    { id: '254h-cert', title: 'E-rate CIPA certification', guidance: 'Applicant certification on the E-rate forms; Horus cannot certify for the school/library.' },
+    { id: '254h-filtering', title: 'Filtering obscene/CSAM/harmful-to-minors material', guidance: 'Technology protection measure blocking visual depictions that are obscene, child pornography, or harmful to minors. GAP: Horus filtering category efficacy is unassessed and not certified for CIPA.' },
+    { id: '254h-monitoring', title: "Monitoring minors' online activities", guidance: 'Monitoring process for minors\' online activities per policy.' },
+    { id: '254h-disable', title: 'Disabling filter for adult/bona-fide research use', guidance: 'Authorized disabling of the filter for adults / bona-fide research, with procedure.' },
+    { id: '254h-education', title: 'Education on appropriate online behavior', guidance: 'Age-appropriate education on online behavior, cyberbullying awareness/response.' },
+    { id: '254h-review', title: 'Annual policy review', guidance: 'Annual review of the internet safety policy.' },
   ],
 };

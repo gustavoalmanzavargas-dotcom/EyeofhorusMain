@@ -28,10 +28,10 @@ check('static: 12 phase54 YARA files added (35 total urls)',
    'hktl_bruteratel_c4', 'gen_fake_amsi_dll',
    'mal_ransom_esxi_attacks'].every((f) => agentSrc.includes(f)) &&
   (agentSrc.match(/signature-base\/master\/yara\//g) || []).length === 35);
-check('static: no 15-device lock / trial / terms intact, v0.54.0',
+check('static: no 15-device lock / trial / terms intact, v0.55.0',
   read('server/masterLicensing.ts').includes('UNLICENSED_DEVICE_LIMIT = 0') &&
   read('TERMS.md').includes('pursue all available legal remedies') &&
-  JSON.parse(read('package.json')).version === '0.54.0');
+  JSON.parse(read('package.json')).version === '0.55.0');
 
 // --- booted console ---
 const PORT = 3597, BASE = `http://127.0.0.1:${PORT}`;

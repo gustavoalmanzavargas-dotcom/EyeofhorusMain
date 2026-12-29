@@ -94,6 +94,7 @@ import {
 } from './agentUpdates';
 import { verifyBundleIntegrity } from './integrity';
 import { agentTlsPin } from './tls';
+import { installerCmd } from './agentInstaller';
 import { sendEmail } from './siem/alerting';
 
 // Phase 45: no free tier in Horus (see header). Without a paid
@@ -734,6 +735,7 @@ export function computeAgentHealth(agent: any, targetVersion: string | null) {
   const heartbeat = ageMs === null ? 0 : ageMs <= 90_000 ? 40 : ageMs <= 600_000 ? 25 : ageMs <= 3600_000 ? 10 : 0;
   parts.push({ name: 'heartbeat', score: heartbeat, max: 40,
     detail: ageMs === null ? 'never connected' : `last seen ${Math.round(ageMs / 1000)}s ago` });
+  const neverConnected = !agent.lastSeen;
   const sigAt = agent.signatures?.updatedAt || null;
   const sigAgeH = sigAt ? (Date.now() - Date.parse(sigAt)) / 3600000 : null;
   const sigScore = sigAgeH === null ? 0 : sigAgeH <= 24 ? 25 : sigAgeH <= 48 ? 15 : sigAgeH <= 168 ? 5 : 0;
@@ -756,7 +758,13 @@ export function computeAgentHealth(agent: any, targetVersion: string | null) {
     agentId: agent.id, name: agent.name, instanceId: agent.instanceId || 'default',
     version: version || null, status: agent.status || null, isolated: !!agent.isolated,
     online: ageMs !== null && ageMs <= 90_000, lastSeen: agent.lastSeen || null,
-    signatureUpdatedAt: sigAt, signatureStale: sigAgeH === null || sigAgeH > 48,
+    neverConnected,
+    // Phase 55: never-connected is not stale-signatures.
+    signatureUpdatedAt: sigAt,
+    signatureStale: neverConnected ? false
+      : typeof agent.signatures?.stale === 'boolean'
+        ? agent.signatures.stale
+        : sigAgeH === null || sigAgeH > 48,
     licenseOverage: !!agent.licenseOverage,
     healthScore: score,
     band: score >= 80 ? 'healthy' : score >= 50 ? 'degraded' : 'critical',
@@ -1359,28 +1367,17 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     // Self-signed console: wrapper downloads verify the cert pin and
     // the agent inherits it (phase 23). Null over HTTP / CA cert.
     const pin = base.startsWith('https://') ? agentTlsPin() : null;
-    const pinHex = (pin?.fingerprint256 || '').replace(/:/g, '');
     if (osName === 'windows') {
-      res.setHeader('Content-Type', 'text/plain');
-      res.setHeader('Content-Disposition', 'attachment; filename="eyeofhorus-agent-install.ps1"');
-      res.send([
-        '# Eyeofhorus agent installer (pre-bound to your client + license).',
-        '# Auto-enrolls this host into the right tenant. Run as Administrator.',
-        `$env:EOH_SERVER = "${base}"`,
-        `$env:EOH_KEY = "${token}"`,
-        `$env:EOH_INSTANCE_ID = "${bound.instanceId}"`,
-        `$env:EOH_LICENSE_ID = "${bound.licenseId || ''}"`,
-        ...(pin ? [
-          `$env:EOH_TLS_PIN = "${pin.pinSha256}"`,
-          `$script:EohTlsFingerprint = "${pinHex}"`,
-          '[Net.ServicePointManager]::ServerCertificateValidationCallback = { param($s, $c, $ch, $e) (([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.RawData))) -replace \'-\', \'\') -eq $script:EohTlsFingerprint }',
-          '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
-        ] : []),
-        `$tmp = Join-Path $env:TEMP "eoh-agent-installer.ps1"`,
-        `Invoke-WebRequest -Uri "${base}/api/agent-installer.ps1" -Headers @{ "x-agent-key" = "${token}" } -OutFile $tmp`,
-        `& $tmp -Server "${base}" -RegistrationKey "${token}"${pin ? ` -TlsPin "${pin.pinSha256}"` : ''}`,
-        '',
-      ].join('\r\n'));
+      // Phase 55: double-click .cmd (token embedded, chain-to-root TLS,
+      // fail-closed hash-verified download). No PowerShell for the user,
+      // no leaf-vs-root fingerprint, no stale fixed-name script.
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition',
+        'attachment; filename="eyeofhorus-agent-install.cmd"');
+      res.send(installerCmd({
+        server: base, key: token,
+        instanceId: bound.instanceId, licenseId: bound.licenseId || '',
+      }));
       return;
     }
     res.setHeader('Content-Type', 'text/x-shellscript');
@@ -1397,7 +1394,8 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
       ...(pin ? [`export EOH_TLS_PIN="${pin.pinSha256}"`] : []),
       // -k disables CA verification only; --pinnedpubkey still checks
       // the console cert public key before the key header is trusted.
-      `curl -fsSL${pin ? ` -k --pinnedpubkey "sha256//${pin.pinSha256}"` : ''} -H "x-agent-key: ${token}" "${base}/api/agent-installer.sh" | bash`,
+      // --pinnedpubkey checks the LEAF key: pin the leaf, not the root.
+      `curl -fsSL${pin ? ` -k --pinnedpubkey "sha256//${pin.leafPinSha256}"` : ''} -H "x-agent-key: ${token}" "${base}/api/agent-installer.sh" | bash`,
       '',
     ].join('\n'));
   }));
@@ -1438,7 +1436,8 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
       generatedAt: nowIso(), targetVersion: target,
       summary: { total: rows.length, online: rows.filter((r) => r.online).length,
         isolated: rows.filter((r) => r.isolated).length,
-        signatureStale: rows.filter((r) => r.signatureStale).length, bands,
+        signatureStale: rows.filter((r) => r.signatureStale).length,
+        neverConnected: rows.filter((r) => r.neverConnected).length, bands,
         averageScore: rows.length
           ? Math.round(rows.reduce((n, r) => n + r.healthScore, 0) / rows.length) : null },
       agents: rows,

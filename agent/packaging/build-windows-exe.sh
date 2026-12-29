@@ -32,6 +32,15 @@ cp agent/packaging/icons/eyeofhorus.ico agent/packaging/icons/eyeofhorus-protect
    agent/packaging/icons/eyeofhorus-attention.png agent/packaging/icons/eyeofhorus-offline.png \
    "$STAGE/icons/"
 cp agent/yara/eyeofhorus.yar "$STAGE/yara/"
+# Phase 55: pinned WinSW service wrapper (node.exe is not SCM-aware;
+# the old sc.exe service never really started). Same pin as the
+# console Windows installer.
+WINSW_URL="https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe"
+WINSW_SHA256="05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da"
+curl -fL --retry 3 -o "$STAGE/EyeOfHorusAgentService.exe.part" "$WINSW_URL"
+echo "$WINSW_SHA256  $STAGE/EyeOfHorusAgentService.exe.part" | sha256sum -c -
+mv "$STAGE/EyeOfHorusAgentService.exe.part" "$STAGE/EyeOfHorusAgentService.exe"
+cp installer/windows/WinSW-LICENSE.txt "$STAGE/WinSW-LICENSE.txt"
 stage_node_runtime "win-x64" "$STAGE"
 cat > "$STAGE/VERSION" <<EOF
 eyeofhorus-agent $VERSION (windows-x64, self-contained: bundled Node $EOH_NODE_VERSION, unsigned)

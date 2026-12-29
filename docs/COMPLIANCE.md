@@ -7,8 +7,11 @@ all compliance documentation.**
 ## Frameworks
 
 SOC 2 (TSC), ISO/IEC 27001:2022, HIPAA Security Rule, PCI DSS v4.0,
-NIST CSF 2.0, NIST SP 800-53 Rev. 5, GDPR, CMMC 2.0, CIS Controls v8.
-37 evidence checks are cross-mapped to controls in every framework, so
+NIST CSF 2.0, NIST SP 800-53 Rev. 5, GDPR, CMMC 2.0, CIS Controls v8,
+FedRAMP (Rev. 5 baselines, baseline not selected), FERPA
+(20 U.S.C. 1232g / 34 CFR Part 99), COPPA (15 U.S.C. 6501-6506 /
+16 CFR Part 312), CIPA (47 U.S.C. 254(h)) — 13 frameworks.
+38 evidence checks are cross-mapped to controls in every framework, so
 one real check can satisfy many frameworks at once. Each framework also
 lists manual-only controls (governance, training, physical security,
 vendor management, …) that a scanner cannot observe.
@@ -25,6 +28,16 @@ vendor management, …) that a scanner cannot observe.
   assesses them.
 - This is a readiness tool, **not a certification**. SOC 2 needs a CPA
   firm, ISO 27001 a certification body, PCI DSS a QSA/SAQ, CMMC a C3PAO.
+- FedRAMP/FERPA/COPPA/CIPA start **NOT ASSESSED**; a scan only
+  evidences mapped automated checks (FedRAMP reuses the SP 800-53
+  mapping, parameter values not assessed; CIPA maps only real DNS
+  filtering config). Applicability is the operator/school
+  determination. Nothing here is compliant, certified, or authorized:
+  FedRAMP needs a 3PAO + Board/agency ATO (own-CA crypto is not
+  FIPS-validated); FERPA/COPPA consent, rights, and policy duties and
+  CIPA policy/certification/filtering-efficacy duties rest with the
+  deploying school/operator. Horus has no education-record,
+  parental-consent, or age-screening workflow.
 
 ## Scan scope
 
