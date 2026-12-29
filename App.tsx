@@ -28,6 +28,7 @@ import ClientSocView from './components/views/ClientSocView';
 
 // Elastic-Class Horus Search & Analytics Suite
 import { HorusSearchView } from './components/views/HorusSearchView';
+import { HorusSiemView } from './components/views/HorusSiemView';
 import { HorusTimelineView } from './components/views/HorusTimelineView';
 import { HorusAttackDiscoveryView } from './components/views/HorusAttackDiscoveryView';
 import { HorusEntityAnalyticsView } from './components/views/HorusEntityAnalyticsView';
@@ -249,6 +250,8 @@ export default function App() {
         return <HorusIncidentGraphView />;
       case 'socQueue':
         return <HorusSocQueueView />;
+      case 'horusSiem':
+        return <HorusSiemView />;
       case 'hunt':
         return <SecurityEventsView data={data.securityEvents || []} onRefresh={reloadData} focusAlertId={focusItem?.view === 'securityEvents' ? focusItem.id : undefined} focusNonce={focusItem?.nonce} />;
       case 'automate':
@@ -361,10 +364,8 @@ export default function App() {
           if (window.innerWidth < 768) setSidebarOpen(false);
         }}
       />
-      <div className={`flex flex-col flex-1 min-w-0 transition-all duration-300 ease-in-out ml-0 ${sidebarOpen ? 'md:ml-64' : 'md:ml-20'} h-full`}>
-        <Header 
-          sidebarOpen={sidebarOpen} 
-          onToggleSidebar={() => handleToggleSidebar()}
+      <div className={`flex flex-col flex-1 min-w-0 transition-all duration-300 ease-in-out ml-20 ${sidebarOpen ? 'md:ml-64' : 'md:ml-20'} h-full`}>
+        <Header
           onNavigate={(v, itemId) => {
             if (itemId) setFocusItem({ view: v, id: itemId, nonce: Date.now() });
             setCurrentView(v);

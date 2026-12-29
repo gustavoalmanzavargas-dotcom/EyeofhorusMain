@@ -50,24 +50,18 @@ const AgentCreationModal: React.FC<{
         if (onRefresh) onRefresh();
     };
 
+    const isWindows = os.toLowerCase().includes('windows');
     const getInstallCommand = () => {
-        if (!createdAgent) return '';
+        if (!createdAgent || isWindows) return '';
         const origin = window.location.origin;
         const key = createdAgent.key || '';
-
-        // Self-signed console (https + pin from agent creation): the
-        // download verifies the console cert pin/fingerprint and the
-        // agent inherits the pin for enroll/heartbeat.
+        // Root pin goes to the agent/installer (chain verification);
+        // curl --pinnedpubkey checks the LEAF key, so pin the leaf
+        // there. (Leaf-vs-root was the TLS enrollment failure.)
         const tlsPin = createdAgent.tlsPin || '';
-        const tlsFingerprint = String(createdAgent.tlsFingerprint || '').replace(/:/g, '');
-        if (os.toLowerCase().includes('windows')) {
-            if (tlsPin && tlsFingerprint) {
-                return `$script:EohTlsFingerprint="${tlsFingerprint}"; [Net.ServicePointManager]::ServerCertificateValidationCallback={param($s,$c,$ch,$e) (([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.RawData))) -replace '-','') -eq $script:EohTlsFingerprint}; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri "${origin}/api/agent-installer.ps1" -Headers @{"x-agent-key"="${key}"} -OutFile "eoh-agent.ps1"; .\\eoh-agent.ps1 -Server "${origin}" -RegistrationKey "${key}" -TlsPin "${tlsPin}"`;
-            }
-            return `Invoke-WebRequest -Uri "${origin}/api/agent-installer.ps1" -Headers @{"x-agent-key"="${key}"} -OutFile "eoh-agent.ps1"; .\\eoh-agent.ps1 -Server "${origin}" -RegistrationKey "${key}"`;
-        }
+        const tlsLeafPin = createdAgent.tlsLeafPin || tlsPin;
         if (tlsPin) {
-            return `curl -ksSL --pinnedpubkey "sha256//${tlsPin}" -H "x-agent-key: ${key}" ${origin}/api/agent-installer.sh | sudo EOH_TLS_PIN="${tlsPin}" EOH_KEY="${key}" EOH_SERVER="${origin}" bash`;
+            return `curl -ksSL --pinnedpubkey "sha256//${tlsLeafPin}" -H "x-agent-key: ${key}" ${origin}/api/agent-installer.sh | sudo EOH_TLS_PIN="${tlsPin}" EOH_KEY="${key}" EOH_SERVER="${origin}" bash`;
         }
         return `curl -sSL -H "x-agent-key: ${key}" ${origin}/api/agent-installer.sh | sudo EOH_KEY="${key}" EOH_SERVER="${origin}" bash`;
     };
@@ -79,9 +73,12 @@ const AgentCreationModal: React.FC<{
     };
 
     const downloadScript = async () => {
-        const isWin = os.toLowerCase().includes('windows');
-        const url = isWin ? '/api/agent-installer.ps1' : '/api/agent-installer.sh';
-        const filename = isWin ? 'eoh-agent-installer.ps1' : 'eoh-agent-installer.sh';
+        const isWin = isWindows;
+        // Windows: personalized double-click .cmd (key embedded).
+        const url = isWin
+            ? `/api/agent-installer.cmd?server=${encodeURIComponent(window.location.origin)}`
+            : '/api/agent-installer.sh';
+        const filename = isWin ? 'EyeofhorusAgentSetup.cmd' : 'eoh-agent-installer.sh';
         // Installer routes require auth (x-agent-key or operator ID token);
         // a plain <a href> download sends neither and gets a 401.
         try {
@@ -114,10 +111,17 @@ const AgentCreationModal: React.FC<{
                             <div className="text-xs text-emerald-800 dark:text-emerald-200/80 mt-0.5">
                                 {t('Host:')} <span className="font-bold">{createdAgent.name}</span> {t('• IP:')} <span className="font-mono font-bold">{createdAgent.ip}</span> {t('• Key:')} <span className="font-mono font-bold">{createdAgent.key}</span>
                             </div>
-                            <div className="text-xs text-emerald-900 dark:text-emerald-300 mt-1 font-semibold">{t('Run the install command on the host to connect the agent.')}</div>
+                            <div className="text-xs text-emerald-900 dark:text-emerald-300 mt-1 font-semibold">{isWindows
+                                    ? t('Download the Windows installer, double-click it on the host, and approve the admin prompt. No PowerShell needed.')
+                                    : t('Run the install command on the host to connect the agent.')}</div>
                         </div>
                     </div>
 
+                    {isWindows ? (
+                        <div className="bg-slate-900 p-3.5 rounded-xl border border-slate-800 text-xs text-emerald-400 shadow-inner">
+                            {t('1. Download EyeofhorusAgentSetup.cmd below. 2. Double-click it on the Windows host. 3. Approve the admin (UAC) prompt and wait for the success message. 4. Delete the setup file afterwards — it contains the enrollment key. If SmartScreen prompts, choose More info, then Run anyway (the file is unsigned).')}
+                        </div>
+                    ) : (
                     <div>
                         <div className="flex items-center justify-between mb-2">
                             <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-gray-300 flex items-center">
@@ -132,10 +136,11 @@ const AgentCreationModal: React.FC<{
                             {getInstallCommand()}
                         </div>
                     </div>
+                    )}
 
                     <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-gray-700">
                         <button onClick={downloadScript} className="text-xs bg-slate-100 dark:bg-gray-700 hover:bg-slate-200 dark:hover:bg-gray-600 text-slate-800 dark:text-gray-200 font-semibold px-4 py-2 rounded-xl flex items-center border border-slate-200 dark:border-gray-600 transition-colors">
-                            <Download size={15} className="mr-2 text-indigo-600 dark:text-indigo-400" /> {t('Download Installer Script')}
+                            <Download size={15} className="mr-2 text-indigo-600 dark:text-indigo-400" /> {isWindows ? t('Download Windows installer') : t('Download Installer Script')}
                         </button>
                         <button onClick={handleClose} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-xl text-sm shadow-md transition-transform hover:scale-105">
                             {t('Verify & Finish Setup')}
@@ -182,18 +187,18 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
     // Agent health + update-framework status (master licensing module).
     const [fleet, setFleet] = useState<any | null>(null);
     const [updates, setUpdates] = useState<any | null>(null);
+    const [assetRefreshKey, setAssetRefreshKey] = useState(0);
 
-    useEffect(() => {
-        let cancelled = false;
-        api.probeOptional('/api/master/agent-health').then((d) => { if (!cancelled) setFleet(d); });
-        api.probeOptional('/api/agent-updates/status').then((d) => { if (!cancelled) setUpdates(d); });
+    const refreshPanels = () => {
+        api.probeOptional('/api/master/agent-health').then(setFleet);
+        api.probeOptional('/api/agent-updates/status').then(setUpdates);
         api.probeOptional('/api/signatures/status').then((data) => {
-            if (cancelled) return;
             setSignatures(data);
             setSignaturesChecked(true);
         });
-        return () => { cancelled = true; };
-    }, []);
+        setAssetRefreshKey((k) => k + 1);
+    };
+    useEffect(() => { refreshPanels(); }, []);
 
     const handleDeployAgent = async (newAgentData: Partial<Agent>): Promise<Agent> => {
         const created = await api.createAgent(newAgentData);
@@ -238,19 +243,17 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
     };
 
     const handleDeleteAgent = async (agent: Agent) => {
+        if (!window.confirm(`Remove device "${agent.name}" from the console everywhere? The agent daemon will self-uninstall when it next contacts the console and cannot re-enroll itself. Historical alerts stay as evidence.`)) return;
         try {
             const res = await api.deleteAgent(agent.id);
             setScanMessage(res.message || `Device ${agent.name} removed from the console.`);
         } catch (error) {
             const msg = error instanceof Error ? error.message : 'unknown error';
-            if (msg.includes('offline') && window.confirm(`${msg}\n\nRemove only the console record?`)) {
-                await api.deleteAgent(agent.id, true);
-                setScanMessage(`Console record for ${agent.name} removed. The agent daemon may still be installed on the host.`);
-            } else {
-                setScanMessage(`Remove device failed: ${msg}`);
-            }
+            setScanMessage(`Remove device failed: ${msg}`);
         }
+        // Delete means deleted in every panel, not just the agent list.
         if (onRefresh) onRefresh();
+        refreshPanels();
     };
 
     return (
@@ -265,9 +268,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                 <ShieldCheck size={18} className="shrink-0 text-indigo-500" />
                 {signatures ? (
                     <span>
-                        AV signatures: {signatures.engine || 'engine'} {signatures.version || ''}
-                        {signatures.updatedAt ? ` — updated ${signatures.updatedAt}` : ''}
-                        {signatures.stale ? ' (STALE — update signatures)' : ''}
+                        {signatures.message || `AV signatures: ${signatures.engine || 'engine'}`}
+                        {signatures.updatedAt ? ` Oldest ClamAV DB: ${signatures.updatedAt}.` : ''}
                     </span>
                 ) : (
                     <span>{signaturesChecked
@@ -280,7 +282,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                 <div className="p-4 bg-white dark:bg-gray-800/90 border border-slate-200 dark:border-gray-800 rounded-2xl flex items-center space-x-3 text-xs font-semibold text-slate-700 dark:text-gray-300">
                     <ShieldCheck size={18} className="shrink-0 text-indigo-500" />
                     <span>
-                        {fleet ? `Fleet health: ${fleet.summary.online}/${fleet.summary.total} online, average score ${fleet.summary.averageScore ?? '—'}/100 (${fleet.summary.bands.healthy} healthy, ${fleet.summary.bands.degraded} degraded, ${fleet.summary.bands.critical} critical), ${fleet.summary.signatureStale} stale signatures, ${fleet.summary.isolated} isolated. ` : ''}
+                        {fleet ? `Fleet health: ${fleet.summary.online}/${fleet.summary.total} online, average score ${fleet.summary.averageScore ?? '—'}/100 (${fleet.summary.bands.healthy} healthy, ${fleet.summary.bands.degraded} degraded, ${fleet.summary.bands.critical} critical), ${fleet.summary.signatureStale} stale signatures, ${fleet.summary.neverConnected ?? 0} never connected, ${fleet.summary.isolated} isolated. ` : ''}
                         {updates ? (updates.configured
                             ? `Updates: target ${updates.config.targetVersion || '—'} on ${updates.config.channel} at ${updates.config.rolloutPercent}% rollout (${Object.entries(updates.byCompliance || {}).map(([k, v]) => `${k}: ${v}`).join(', ') || 'no agents'}).`
                             : t('Updates: no update server configured yet (separate system; set it via the agent-updates API).')) : ''}
@@ -310,7 +312,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                                 {agent.status}
                             </span>
                             <div className="text-[10px] text-slate-400 mt-1">
-                                {agent.lastSeen ? `${t('Last seen')} ${new Date(agent.lastSeen).toLocaleString()}` : t('Never connected')}
+                                {agent.lastSeen ? `${t('Last seen')} ${new Date(agent.lastSeen).toLocaleString()}` : t('Never connected — waiting for installer')}
                                 {agent.signatureStale ? <span className="text-red-500 font-bold"> {t('· signatures stale/missing')}</span> : null}
                             </div>
                         </td>
@@ -353,7 +355,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                 )} 
             />
 
-            <AssetRegisterPanel />
+            <AssetRegisterPanel key={assetRefreshKey} />
 
             <AgentCreationModal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} onDeploy={handleDeployAgent} onRefresh={onRefresh} />
         </div>

@@ -501,6 +501,7 @@ export function installHardening(app: Express): void {
   );
   app.use(
     ['/api/agents/enroll', '/api/agent-installer.sh', '/api/agent-installer.ps1',
+     '/api/agent-installer.cmd',
      '/api/agent-bundle', '/api/master/agent-download', '/api/mdm/device/enroll',
      '/api/client/invites/accept'],
     failureLockout({ windowMs, max: intEnv('RATE_LIMIT_ENROLL_FAIL_MAX', 20), scope: 'enrollment-failures' })

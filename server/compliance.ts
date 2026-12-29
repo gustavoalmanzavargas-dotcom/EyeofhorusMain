@@ -529,6 +529,24 @@ async function runChecks(ctx: ComplianceContext, instanceId = 'default'): Promis
     ? pass(`${myAudit.length} compliance action(s) in this instance's audit trail with actor/timestamp.`, 'Full change-approval workflow remains organizational.')
     : fail('No recorded change/audit evidence yet for this instance; run scans/remediations through the console to build the trail.'));
 
+  // Phase 55 CIPA: real DNS blocklist config is the only filtering
+  // evidence. No entries = no measure configured (FAIL); no snapshot
+  // source at all = NOT ASSESSED. Efficacy is never claimed.
+  const dnsEntries: any[] = Array.isArray(raw.dnsBlocklist)
+    ? raw.dnsBlocklist.filter((e: any) => recInstance(e) === instanceId) : [];
+  if (!Array.isArray(raw.dnsBlocklist)) {
+    r.set('web-content-filtering', na(
+      'No DNS blocklist config source in this console snapshot; filtering cannot be assessed.'));
+  } else if (dnsEntries.length) {
+    const cats = [...new Set(dnsEntries.map((e: any) => e.category).filter(Boolean))];
+    r.set('web-content-filtering', pass(
+      `${dnsEntries.length} categorized domain(s) on the DNS blocklist (${cats.join(', ') || 'uncategorized'}), enforced by agents via hosts-file sinkhole.`,
+      'Category efficacy for obscene/CSAM/harmful-to-minors material is NOT assessed; this is not a CIPA certification.'));
+  } else {
+    r.set('web-content-filtering', fail(
+      'DNS blocklist is empty: no web content filtering measure is configured.'));
+  }
+
   r.set('data-retention-privacy', retention > 0 && cfg.adminEmail
     ? pass(`Retention configured (${retention}d) and privacy/security contact ${cfg.adminEmail}.`)
     : fail(`Retention ${retention || '(unset)'}d; privacy/security contact ${cfg.adminEmail || '(unset)'}.`));
@@ -1198,7 +1216,10 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
         'history.json (retained scan trend + hashes), remediations.json, audit.json,\n' +
         'regressions.json, cross-mapping.json, manifest.json (SHA-256 of every other file).\n\n' +
         'This bundle is readiness evidence, not a certification: SOC 2 / ISO 27001 /\n' +
-        'PCI DSS / CMMC still require their respective auditors/assessors.\n' },
+        'PCI DSS / CMMC still require their respective auditors/assessors. FedRAMP\n' +
+        'authorization requires a 3PAO + FedRAMP Board/agency ATO; FERPA/COPPA/CIPA\n' +
+        'duties rest with the deploying school/operator. Nothing here is compliant,\n' +
+        'certified, or authorized.\n' },
       { name: 'scan.json', data: JSON.stringify(scan, null, 2) },
       { name: 'gap-register.csv', data: gapsCsv(scan) },
       { name: 'attestations.json', data: JSON.stringify({

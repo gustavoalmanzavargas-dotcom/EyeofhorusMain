@@ -1,12 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, CheckCircle, Bell, ChevronDown, RefreshCw, AlertTriangle, Shield, Server, Bug, X, LogOut, Sun, Moon, Monitor, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Search, CheckCircle, Bell, ChevronDown, RefreshCw, AlertTriangle, Shield, Server, Bug, X, LogOut, Sun, Moon, Monitor } from 'lucide-react';
 import { api } from '../services/api';
 import { t, useLanguage, setLanguage, Language } from '../services/i18n';
 import { notify } from '../services/toast';
 
 interface HeaderProps {
-  sidebarOpen: boolean;
-  onToggleSidebar?: () => void;
   onNavigate?: (view: string, itemId?: string) => void;
   currentUser?: { email: string; name: string } | null;
   onLogout?: () => void;
@@ -14,9 +12,7 @@ interface HeaderProps {
   onThemeChange?: (mode: 'dark' | 'light' | 'auto') => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({ 
-  sidebarOpen, 
-  onToggleSidebar,
+export const Header: React.FC<HeaderProps> = ({
   onNavigate, 
   currentUser, 
   onLogout,
@@ -138,22 +134,9 @@ export const Header: React.FC<HeaderProps> = ({
     <header className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-slate-800 dark:text-gray-100 z-30 transition-all duration-300 ease-in-out select-none">
       <div className="flex items-center justify-between h-16 px-3 sm:px-4 md:px-6 gap-2">
         
-        {/* Left Section: Sidebar Toggle & Global Search */}
+        {/* Left Section: Global Search */}
         <div className="flex items-center space-x-2 sm:space-x-3 md:space-x-4 min-w-0 flex-1">
           
-          {/* Sidebar Toggle Button */}
-          {onToggleSidebar && (
-            <button
-              onClick={onToggleSidebar}
-              title={sidebarOpen ? t('Collapse sidebar') : t('Expand sidebar')}
-              aria-label={sidebarOpen ? t('Collapse sidebar') : t('Expand sidebar')}
-              aria-expanded={sidebarOpen}
-              className="p-2 rounded-xl bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 text-slate-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-500 transition-all shadow-2xs"
-            >
-              {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
-            </button>
-          )}
-
           {/* Search Input with Live Dropdown */}
           <div className="relative min-w-0 flex-1 sm:flex-none" ref={searchRef}>
             <div className="flex items-center bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-3.5 py-1.5 hover:border-indigo-500/60 transition-colors w-full min-w-0 max-w-[11rem] sm:max-w-none sm:w-64 md:w-80 shadow-xs">

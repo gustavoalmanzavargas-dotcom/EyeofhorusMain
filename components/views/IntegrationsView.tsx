@@ -7,8 +7,219 @@ import {
 import { api } from '../../services/api';
 import { apiUrl } from '../../services/serverUrl';
 
+
+// Cyverax Nova suite panel (phase 55): all 8 suite apps with honest
+// configured / not-configured / in-tree state, master-admin config
+// (base URL only -- API keys are environment-only, never entered here),
+// connection tests, and the HorusSupport ticket surface. Queued /
+// not-configured tickets are labelled plainly, never shown as synced.
+const SUITE_SLUGS: Record<string, string> = {
+  horusSupport: 'horus-support', nexusRmm: 'nexus-rmm', lightnas: 'lightnas',
+  novacloud: 'novacloud', novaMdm: 'nova-mdm', nexusCrm: 'nexus-crm',
+  nexusWorkspace: 'nexus-workspace', novaEngine: 'nova-engine',
+};
+const SUITE_ENV_KEYS: Record<string, string> = {
+  horusSupport: 'HORUS_SUPPORT_API_KEY', nexusRmm: 'NEXUS_RMM_API_KEY',
+  lightnas: 'LIGHTNAS_API_KEY', novacloud: 'NOVACLOUD_API_KEY',
+  novaMdm: 'NOVAMDM_API_KEY', nexusCrm: 'NEXUS_CRM_API_KEY',
+  nexusWorkspace: 'NEXUS_WORKSPACE_API_KEY', novaEngine: '',
+};
+const SuitePanel: React.FC = () => {
+  const [suite, setSuite] = useState<any | null>(null);
+  const [error, setError] = useState('');
+  const [forms, setForms] = useState<Record<string, any>>({});
+  const [health, setHealth] = useState<Record<string, any>>({});
+  const [tickets, setTickets] = useState<any[]>([]);
+  const [ticketForm, setTicketForm] = useState({ subject: '', description: '', category: 'general', priority: 'normal' });
+  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
+  const isAdmin = (() => {
+    try { return JSON.parse(localStorage.getItem('eoh_operator_user') || '{}').role === 'admin'; }
+    catch { return false; }
+  })();
+  const load = async () => {
+    try {
+      const d = await api.getSuiteStatus();
+      setSuite(d); setError('');
+      const f: Record<string, any> = {};
+      for (const c of d.connectors || []) {
+        f[c.connector] = { baseUrl: c.baseUrl || '', enabled: c.enabled !== false,
+          authHeader: c.authHeader || 'bearer', healthPath: c.healthPath || '/api/health' };
+      }
+      setForms(f);
+    } catch (e: any) {
+      setError(e?.message || 'Suite status endpoint unreachable (this is not the same as not configured).');
+    }
+    try { setTickets(await api.getSupportTickets()); } catch { /* shown via suite error */ }
+  };
+  useEffect(() => { load(); }, []);
+  const saveConfig = async (key: string) => {
+    try {
+      await api.updateSuiteConfig({ [key]: forms[key] });
+      await load();
+    } catch (e: any) { setError(e?.message || 'Config save failed.'); }
+  };
+  const testConnection = async (key: string) => {
+    try {
+      const r = await api.suiteHealthCheck(SUITE_SLUGS[key]);
+      setHealth((h) => ({ ...h, [key]: r }));
+      await load();
+    } catch (e: any) { setError(e?.message || 'Health check failed.'); }
+  };
+  const createTicket = async () => {
+    try {
+      await api.createSupportTicket(ticketForm);
+      setTicketForm({ subject: '', description: '', category: 'general', priority: 'normal' });
+      await load();
+    } catch (e: any) { setError(e?.message || 'Ticket create failed.'); }
+  };
+  const inputCls = 'w-full bg-slate-50 dark:bg-gray-900 border border-slate-200 dark:border-gray-700 rounded-lg px-2 py-1.5 text-xs text-slate-800 dark:text-white';
+  const btnCls = 'bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-3 py-1.5 rounded-lg text-xs transition-colors';
+  const ghostCls = 'bg-slate-100 dark:bg-gray-700 hover:bg-slate-200 dark:hover:bg-gray-600 text-slate-800 dark:text-gray-200 font-semibold px-3 py-1.5 rounded-lg text-xs border border-slate-200 dark:border-gray-600 transition-colors';
+  if (error && !suite) return (
+    <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/30 rounded-2xl text-xs font-semibold text-red-800 dark:text-red-300">
+      {t('Cyverax Nova suite status unavailable:')} {error}
+    </div>
+  );
+  if (!suite) return <div className="text-xs text-slate-500 dark:text-gray-400">{t('Loading Cyverax Nova suite status…')}</div>;
+  return (
+    <div className="space-y-6">
+      {error && <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/30 rounded-xl text-xs font-semibold text-red-800 dark:text-red-300">{error}</div>}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {(suite.connectors || []).map((c: any) => (
+          <div key={c.connector} className="bg-white dark:bg-gray-900/90 border border-slate-200 dark:border-gray-800 rounded-2xl p-5 space-y-3 shadow-xs">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-slate-900 dark:text-white text-sm">{c.label}</h3>
+              <span className={`px-2.5 py-0.5 rounded text-xs font-bold ${c.status === 'configured' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : c.status === 'in_tree' ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'}`}>
+                {c.status === 'in_tree' ? t('In-tree') : c.status === 'configured' ? t('Configured') : t('Not configured')}
+              </span>
+            </div>
+            <div className="text-xs text-slate-600 dark:text-gray-400 space-y-1">
+              {c.connector === 'novaEngine' ? (
+                <div>{c.note}</div>
+              ) : (
+                <>
+                  <div>{t('Base URL:')} <span className="font-mono">{c.baseUrl || t('not set')}</span></div>
+                  <div>{t('API key (environment only):')} {c.apiKeyConfigured ? t('set') : `${t('not set')} (${SUITE_ENV_KEYS[c.connector]})`}</div>
+                  {c.missing?.length > 0 && <div>{t('Missing:')} {c.missing.join(', ')}</div>}
+                  {(c.needsFromGustavo || []).map((n: string) => <div key={n}>• {n}</div>)}
+                </>
+              )}
+              <div>{c.lastHealth
+                ? `${t('Last health check:')} ${c.lastHealth.status} ${t('at')} ${c.lastHealth.checkedAt}`
+                : t('No health check has run yet.')}</div>
+              {health[c.connector] && (
+                <div className="font-semibold">{t('Test result:')} {health[c.connector].status} — {health[c.connector].detail}</div>
+              )}
+            </div>
+            {isAdmin && c.connector !== 'novaEngine' && (
+              <div className="space-y-2">
+                <input className={inputCls} placeholder="https://app.example.com"
+                  value={forms[c.connector]?.baseUrl || ''}
+                  onChange={(e) => setForms((f) => ({ ...f, [c.connector]: { ...f[c.connector], baseUrl: e.target.value } }))} />
+                <div className="flex gap-2">
+                  <input className={inputCls} placeholder="/api/health"
+                    value={forms[c.connector]?.healthPath || ''}
+                    onChange={(e) => setForms((f) => ({ ...f, [c.connector]: { ...f[c.connector], healthPath: e.target.value } }))} />
+                  <select className={inputCls} value={forms[c.connector]?.authHeader || 'bearer'}
+                    onChange={(e) => setForms((f) => ({ ...f, [c.connector]: { ...f[c.connector], authHeader: e.target.value } }))}>
+                    <option value="bearer">Bearer</option>
+                    <option value="x-api-key">x-api-key</option>
+                  </select>
+                  <label className="flex items-center gap-1 text-xs text-slate-600 dark:text-gray-400">
+                    <input type="checkbox" checked={forms[c.connector]?.enabled !== false}
+                      onChange={(e) => setForms((f) => ({ ...f, [c.connector]: { ...f[c.connector], enabled: e.target.checked } }))} />
+                    {t('Enabled')}
+                  </label>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-gray-500">
+                  {t('API keys are never entered or stored here — set')} {SUITE_ENV_KEYS[c.connector]} {t('in the server environment.')}
+                </div>
+                <div className="flex gap-2">
+                  <button className={btnCls} onClick={() => saveConfig(c.connector)}>{t('Save')}</button>
+                  <button className={ghostCls} onClick={() => testConnection(c.connector)}>{t('Test connection')}</button>
+                </div>
+              </div>
+            )}
+            {isAdmin && c.connector === 'novaEngine' && (
+              <button className={ghostCls} onClick={() => testConnection(c.connector)}>{t('Test connection')}</button>
+            )}
+          </div>
+        ))}
+      </div>
+
+      <div className="bg-white dark:bg-gray-900/90 border border-slate-200 dark:border-gray-800 rounded-2xl p-5 space-y-4 shadow-xs">
+        <div className="flex items-center justify-between">
+          <h3 className="font-bold text-slate-900 dark:text-white text-sm">{t('HorusSupport tickets')}</h3>
+          {isAdmin && <button className={ghostCls} onClick={async () => { try { await api.syncAllSupportTickets(); await load(); } catch (e: any) { setError(e?.message || 'Sync failed.'); } }}>{t('Sync all')}</button>}
+        </div>
+        <div className="text-xs text-slate-600 dark:text-gray-400">
+          {suite.supportTickets
+            ? `${suite.supportTickets.total} ${t('total')}, ${suite.supportTickets.queued} ${t('queued')}, ${suite.supportTickets.notConfigured} ${t('not configured (stored in Horus, not synced)')}, ${suite.supportTickets.synced} ${t('synced')}, ${suite.supportTickets.deadLetter} ${t('dead-letter')}.`
+            : ''}
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+          <input className={inputCls} placeholder={t('Subject')} value={ticketForm.subject}
+            onChange={(e) => setTicketForm({ ...ticketForm, subject: e.target.value })} />
+          <div className="flex gap-2">
+            <input className={inputCls} placeholder={t('Category')} value={ticketForm.category}
+              onChange={(e) => setTicketForm({ ...ticketForm, category: e.target.value })} />
+            <select className={inputCls} value={ticketForm.priority}
+              onChange={(e) => setTicketForm({ ...ticketForm, priority: e.target.value })}>
+              <option value="low">low</option><option value="normal">normal</option>
+              <option value="high">high</option><option value="urgent">urgent</option>
+            </select>
+          </div>
+          <textarea className={inputCls} placeholder={t('Description')} value={ticketForm.description}
+            onChange={(e) => setTicketForm({ ...ticketForm, description: e.target.value })} />
+          <div><button className={btnCls} onClick={createTicket}>{t('Create ticket')}</button></div>
+        </div>
+        <div className="space-y-2">
+          {tickets.map((tk: any) => (
+            <div key={tk.id} className="border border-slate-200 dark:border-gray-800 rounded-xl p-3 text-xs space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-900 dark:text-white">{tk.subject}</span>
+                <span className="text-slate-500 dark:text-gray-400">{tk.status} · {tk.priority} · {t('sync:')} {tk.syncStatus}{tk.remoteId ? ` · remote ${tk.remoteId}` : ''}</span>
+              </div>
+              <div className="text-slate-600 dark:text-gray-400">{tk.description}</div>
+              {tk.lastSyncError && <div className="text-amber-700 dark:text-amber-300">{tk.lastSyncError}{tk.nextRetryAt ? ` ${t('Next retry:')} ${tk.nextRetryAt}` : ''}</div>}
+              {(tk.comments || []).map((cm: any) => (
+                <div key={cm.id} className="text-slate-600 dark:text-gray-400">💬 {cm.author}: {cm.body}</div>
+              ))}
+              <div className="flex gap-2">
+                <input className={inputCls} placeholder={t('Add a comment')}
+                  value={commentDrafts[tk.id] || ''}
+                  onChange={(e) => setCommentDrafts((d) => ({ ...d, [tk.id]: e.target.value }))} />
+                <button className={ghostCls} onClick={async () => {
+                  try {
+                    await api.updateSupportTicket(tk.id, { comment: commentDrafts[tk.id] || '' });
+                    setCommentDrafts((d) => ({ ...d, [tk.id]: '' }));
+                    await load();
+                  } catch (e: any) { setError(e?.message || 'Comment failed.'); }
+                }}>{t('Comment')}</button>
+                <select className={inputCls} value={tk.status} onChange={async (e) => {
+                  try { await api.updateSupportTicket(tk.id, { status: e.target.value }); await load(); }
+                  catch (err: any) { setError(err?.message || 'Status change failed.'); }
+                }}>
+                  <option value="open">open</option><option value="in_progress">in_progress</option>
+                  <option value="pending_customer">pending_customer</option>
+                  <option value="resolved">resolved</option><option value="closed">closed</option>
+                </select>
+                <button className={ghostCls} onClick={async () => {
+                  try { await api.syncSupportTicket(tk.id); await load(); }
+                  catch (e: any) { setError(e?.message || 'Sync failed.'); }
+                }}>{t('Sync now')}</button>
+              </div>
+            </div>
+          ))}
+          {tickets.length === 0 && <div className="text-xs text-slate-500 dark:text-gray-400">{t('No support tickets yet.')}</div>}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const IntegrationsView: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'ldaps' | 'saml' | 'jira' | 'chat' | 'syslog' | 'cloud'>('ldaps');
+  const [activeTab, setActiveTab] = useState<'suite' | 'ldaps' | 'saml' | 'jira' | 'chat' | 'syslog' | 'cloud'>('suite');
 
   // LDAPS Form State
   const [ldapsConfig, setLdapsConfig] = useState({
@@ -198,6 +409,7 @@ export const IntegrationsView: React.FC = () => {
       {/* Navigation Tabs */}
       <div className="flex border-b border-slate-200 dark:border-gray-800 overflow-x-auto space-x-2 pb-2 custom-scrollbar">
         {[
+          { id: 'suite', label: 'Cyverax Nova Suite', icon: <Sparkles size={16} /> },
           { id: 'ldaps', label: 'Active Directory / LDAPS', icon: <Network size={16} /> },
           { id: 'saml', label: 'SAML 2.0 / Okta SSO', icon: <Lock size={16} /> },
           { id: 'jira', label: 'Jira & ITSM Sync', icon: <ExternalLink size={16} /> },
@@ -219,6 +431,8 @@ export const IntegrationsView: React.FC = () => {
           </button>
         ))}
       </div>
+
+      {activeTab === 'suite' && <SuitePanel />}
 
       {/* TAB 1: LDAPS */}
       {activeTab === 'ldaps' && (

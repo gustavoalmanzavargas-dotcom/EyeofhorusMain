@@ -636,6 +636,47 @@ export const api = {
     return handleResponse<any>(await authFetch(`${API_BASE}/integrations`));
   },
 
+  // Cyverax Nova suite integrations (phase 55)
+  async getSuiteStatus() {
+    return handleResponse<any>(await authFetch(`${API_BASE}/integrations/cyverax-nova/status`));
+  },
+  async updateSuiteConfig(config: any) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/integrations/cyverax-nova/config`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config)
+    }));
+  },
+  async suiteHealthCheck(slug: string) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/integrations/${slug}/health-check`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    }));
+  },
+  async getSupportTickets() {
+    return handleResponse<any[]>(await authFetch(`${API_BASE}/support/tickets`));
+  },
+  async createSupportTicket(ticket: any) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/support/tickets`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(ticket)
+    }));
+  },
+  async updateSupportTicket(id: string, patch: any) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/support/tickets/${id}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    }));
+  },
+  async syncSupportTicket(id: string) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/support/tickets/${id}/sync`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    }));
+  },
+  async syncAllSupportTickets() {
+    return handleResponse<any>(await authFetch(`${API_BASE}/support/sync`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    }));
+  },
+
   async updateIntegrations(integrations: any) {
     return handleResponse<any>(await authFetch(`${API_BASE}/integrations`, {
       method: 'PUT',
@@ -1118,12 +1159,11 @@ export const api = {
     notify('success', 'Wazuh XML rules exported.');
   },
 
-  // Notifications clear: persists server-side when the endpoint
-  // exists; resolves false when it does not, so the caller can fall
-  // back to an honestly-labeled device-local clear.
+  // Notifications clear: marks the given ids read server-side
+  // (per-user read state); resolves false on failure.
   async clearNotifications(ids: string[]): Promise<boolean> {
     try {
-      const res = await authFetch(`${API_BASE}/notifications/clear`, {
+      const res = await authFetch(`${API_BASE}/notifications/read`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
         body: JSON.stringify({ ids }),

@@ -63,7 +63,9 @@ staffed human SOC, and must not be sold as one.
    curl -fsSL "https://<console>/api/master/agent-download/linux?token=<redacted>" | sudo bash
    ```
    ```powershell
-   irm "https://<console>/api/master/agent-download/windows?token=<redacted>" | iex
+   # Windows: download eyeofhorus-agent-install.cmd from the binding
+# download link and double-click it (approve the admin prompt).
+# No PowerShell needed; delete the .cmd after install (contains token).
    ```
 2. Pilot first: 1–2 endpoints (one per OS in scope). Verify in the
    console: agent Active with real hostname/OS/version, heartbeat

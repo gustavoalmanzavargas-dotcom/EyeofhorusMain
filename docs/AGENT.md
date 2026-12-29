@@ -17,7 +17,18 @@ Agents with its real hostname/OS/IP/version and starts heartbeating
   user-prefix + background process otherwise (weaker, stated at install).
 - macOS: launchd daemon `com.eyeofhorus.agent` (script built/inspected;
   **not live-tested on a real Mac**; unsigned/un-notarized).
-- Windows: `EyeOfHorusAgent` service via the PowerShell installer
+- Windows: download `EyeofhorusAgentSetup.cmd` from Deploy Agent,
+  double-click it, approve the admin (UAC) prompt — no PowerShell.
+  It downloads the installer with chain-to-root TLS verification and
+  SHA-256 check (fail-closed; a failed download runs nothing), then
+  installs the `EyeOfHorusAgent` service under the pinned WinSW
+  wrapper, enrolls, auto-configures ClamAV/YARA, and reports the real
+  AV state. Delete the .cmd afterwards (it contains the key).
+  Unsigned: SmartScreen may prompt (More info → Run anyway).
+  Deleting an agent in the console removes it everywhere immediately
+  and tombstones it: the daemon self-uninstalls on its next contact
+  (410 Gone) and cannot re-enroll itself; re-deploy needs a fresh
+  Deploy Agent pre-registration.
   (built/inspected; **not live-tested on real Windows**; unsigned).
 - **No pre-installed Node is required.** Offline packages bundle a pinned
   Node.js 24.22.1 runtime (official nodejs.org artifact, SHA-256 verified

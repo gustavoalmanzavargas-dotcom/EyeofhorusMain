@@ -488,10 +488,43 @@ function run(cmd, args, opts = {}) {
       }));
   });
 }
+const whichCache = new Map();
 function which(bin) {
-  const r = spawnSync(IS_WIN ? 'where' : 'which', [bin], { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024, windowsHide: true });
-  const p = (r.stdout || '').split(/\r?\n/)[0].trim();
-  return r.status === 0 && p ? p : '';
+  if (whichCache.has(bin)) return whichCache.get(bin);
+  let found = '';
+  // Phase 55: env overrides + known install paths. The SYSTEM service
+  // PATH does not include ClamAV's install dir, so a successful winget
+  // install used to report not-installed forever.
+  const envOverride = { clamscan: process.env.EOH_CLAMSCAN,
+    clamdscan: process.env.EOH_CLAMDSCAN,
+    freshclam: process.env.EOH_FRESHCLAM,
+    yara: process.env.EOH_YARA, yara64: process.env.EOH_YARA }[bin];
+  if (envOverride && fs.existsSync(envOverride)) found = envOverride;
+  if (!found) {
+    const r = spawnSync(IS_WIN ? 'where' : 'which', [bin], { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024, windowsHide: true });
+    const p = (r.stdout || '').split(/\r?\n/)[0].trim();
+    if (r.status === 0 && p && fs.existsSync(p)) found = p;
+  }
+  if (!found && IS_WIN) {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const installDir = path.dirname(SELF);
+    const known = {
+      clamscan: [`${pf}\\ClamAV\\clamscan.exe`, `${pf86}\\ClamAV\\clamscan.exe`,
+        path.join(installDir, 'clamav', 'clamscan.exe')],
+      clamdscan: [`${pf}\\ClamAV\\clamdscan.exe`, `${pf86}\\ClamAV\\clamdscan.exe`],
+      freshclam: [`${pf}\\ClamAV\\freshclam.exe`, `${pf86}\\ClamAV\\freshclam.exe`,
+        path.join(installDir, 'clamav', 'freshclam.exe')],
+      yara: [path.join(installDir, 'yara-bin', 'yara.exe'),
+        path.join(installDir, 'yara-bin', 'yara64.exe'),
+        `${pf}\\YARA\\yara.exe`, `${pf}\\YARA\\yara64.exe`],
+      yara64: [path.join(installDir, 'yara-bin', 'yara64.exe'),
+        `${pf}\\YARA\\yara64.exe`],
+    }[bin] || [];
+    found = known.find((c) => fs.existsSync(c)) || '';
+  }
+  whichCache.set(bin, found);
+  return found;
 }
 async function collectProcesses(limit = 500) {
   const rows = [];
@@ -897,6 +930,11 @@ async function enroll(cfg) {
     log(`mTLS client certificate issued by console CA (serial ${res.mtls.serial}, expires ${res.mtls.expiresAt})`);
   }
   applyUpdateDirective(cfg, res.updateDirective);
+  // Phase 55: the binding token is install-time only. Once enrolled,
+  // the per-agent key + mTLS cert are the identity; persisting the
+  // binding token let a deleted daemon resurrect itself with it.
+  if (cfg.agentId && cfg.key && !String(cfg.key).startsWith('eoh_bind_'))
+    cfg.bindingToken = '';
   saveConfig(cfg);
   log(`enrolled as agent ${cfg.agentId} (${os.hostname()})`);
   return res;
@@ -1006,9 +1044,17 @@ function signatureStatus(cfg) {
   let yaraRules = 0;
   try { yaraRules = fs.readdirSync(path.join(sigDir(cfg), 'yara')).filter((f) => f.endsWith('.yar')).length; } catch { /* none */ }
   const bundledYara = fs.existsSync(path.join(path.dirname(SELF), 'yara', 'eyeofhorus.yar')) ? 1 : 0;
-  const updatedCandidates = [db?.updatedAt, hashDb?.updatedAt, yaraMeta?.updatedAt].filter(Boolean).sort();
-  const updatedAt = updatedCandidates.length ? updatedCandidates[updatedCandidates.length - 1] : null;
+  // Phase 55 per-engine honesty: updatedAt is the OLDEST required
+  // engine (ClamAV DB, YARA rules), never the newest -- fresh YARA
+  // rules must not hide a missing ClamAV database. Hash IOCs are
+  // optional (need an abuse.ch key) and do not gate freshness.
   const staleAfterMs = 48 * 3600 * 1000;
+  const clamStale = !clamscan || !db?.updatedAt ||
+    Date.now() - Date.parse(db.updatedAt) > staleAfterMs;
+  const yaraStale = !yaraBin || !yaraMeta?.updatedAt ||
+    Date.now() - Date.parse(yaraMeta.updatedAt) > staleAfterMs;
+  const requiredTimes = [db?.updatedAt, yaraMeta?.updatedAt].filter(Boolean).sort();
+  const updatedAt = requiredTimes.length === 2 ? requiredTimes[0] : null;
   return {
     clamav: {
       installed: !!clamscan, binary: clamscan || null, version: clamavVersion || null,
@@ -1030,7 +1076,16 @@ function signatureStatus(cfg) {
       sources: yaraMeta?.sources || [],
       updatedAt: yaraMeta?.updatedAt || null },
     updatedAt,
-    stale: !updatedAt || (Date.now() - Date.parse(updatedAt) > staleAfterMs),
+    stale: clamStale || yaraStale,
+    engines: {
+      clamav: { installed: !!clamscan, stale: clamStale,
+        dbUpdatedAt: db?.updatedAt || null },
+      yara: { installed: !!yaraBin, stale: yaraStale,
+        updatedAt: yaraMeta?.updatedAt || null },
+      hashIoc: { count: hashDb ? Object.keys(hashDb.hashes || {}).length : 0,
+        updatedAt: hashDb?.updatedAt || null,
+        configured: !!(hashDb && Object.keys(hashDb.hashes || {}).length) },
+    },
   };
 }
 
@@ -6205,6 +6260,19 @@ async function acquireDaemonLock(cfg) {
   }
   try { writeJson(lockPath, { pid: process.pid, at: new Date().toISOString() }); } catch { /* best effort */ }
 }
+// Phase 55: console deleted this device (410 Gone). Stop, write the
+// authorized-shutdown marker, self-uninstall service + files, exit.
+// Never re-enroll: deletion is an admin decision, not a key rotation.
+function isRemovedError(e) { return /HTTP 410/.test(String(e?.message || e)); }
+function handleConsoleRemoval(cfg) {
+  log('console removed this device (410 Gone); self-uninstalling, not re-enrolling');
+  try {
+    writeJson(stateFile(cfg, 'authorized-shutdown.json'),
+      { at: new Date().toISOString(), reason: 'console delete (410)' });
+  } catch { /* state dir may be gone */ }
+  spawnUninstallHelper(cfg);
+  setTimeout(() => process.exit(0), 500);
+}
 async function runDaemon(cfg) {
   cfg._daemon = true;
   fs.mkdirSync(cfg.stateDir, { recursive: true });
@@ -6231,7 +6299,11 @@ async function runDaemon(cfg) {
   }
   for (;;) {
     try { await enroll(cfg); break; }
-    catch (e) { log(`enroll failed (${e.message}); retrying in 30s`); await new Promise((r) => setTimeout(r, 30000)); }
+    catch (e) {
+      if (isRemovedError(e)) { handleConsoleRemoval(cfg); return; }
+      log(`enroll failed (${e.message}); retrying in 30s`);
+      await new Promise((r) => setTimeout(r, 30000));
+    }
   }
   markUpdateBootHealthy(cfg);
   startStatusServer(cfg);
@@ -6245,7 +6317,15 @@ async function runDaemon(cfg) {
   await heartbeat(cfg).catch((e) => log(`heartbeat failed: ${e.message}`));
   // Initial signature update + inventory in the background.
   updateSignatures(cfg)
-    .then((r) => log(`signature update: clamav=${r.clamav?.ok} hashIoc=${r.hashIoc?.ok} yara=${r.yara?.ok}`))
+    .then((r) => {
+      log(`signature update: clamav=${r.clamav?.ok} hashIoc=${r.hashIoc?.ok} yara=${r.yara?.ok}`);
+      const sig = signatureStatus(cfg);
+      if (sig.stale)
+        log(`AV protection DEGRADED: clamav installed=${sig.clamav.installed} ` +
+          `db=${sig.clamav.dbUpdatedAt || 'none'} yara installed=${sig.yara.installed} ` +
+          `rules=${sig.yara.updatedAt || 'none'}; console reports this state, ` +
+          'scheduled signature updates keep retrying');
+    })
     .catch((e) => log(`signature update failed: ${e.message}`))
     .finally(() => heartbeat(cfg).catch(() => {}));
   collectInventory()
@@ -6283,9 +6363,14 @@ async function runDaemon(cfg) {
     try { await pollCommands(cfg); }
     catch (e) {
       log(`command poll failed: ${e.message}`);
+      if (isRemovedError(e)) { handleConsoleRemoval(cfg); return; }
       if (/HTTP 404|HTTP 401/.test(e.message)) {
-        // Console removed us or key rotated: try one re-enroll.
-        try { await enroll(cfg); } catch (e2) { log(`re-enroll failed: ${e2.message}`); }
+        // Key rotated (no tombstone): try one re-enroll.
+        try { await enroll(cfg); }
+        catch (e2) {
+          if (isRemovedError(e2)) { handleConsoleRemoval(cfg); return; }
+          log(`re-enroll failed: ${e2.message}`);
+        }
       }
     }
     const now = Date.now();
@@ -6311,7 +6396,10 @@ async function runDaemon(cfg) {
     }
     if (now - lastHeartbeat >= cfg.heartbeatSec * 1000) {
       lastHeartbeat = now;
-      await heartbeat(cfg).catch((e) => log(`heartbeat failed: ${e.message}`));
+      await heartbeat(cfg).catch((e) => {
+        if (isRemovedError(e)) { handleConsoleRemoval(cfg); return; }
+        log(`heartbeat failed: ${e.message}`);
+      });
     }
     if (now - lastInventory >= cfg.inventorySec * 1000) {
       lastInventory = now;

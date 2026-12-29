@@ -109,7 +109,9 @@ scripts:
 curl -fsSL "https://<console>/api/master/agent-download/linux?token=eoh_bind_…" | sudo bash
 ```
 ```powershell
-irm "https://<console>/api/master/agent-download/windows?token=eoh_bind_…" | iex
+# Windows: download eyeofhorus-agent-install.cmd from the binding
+# download link and double-click it (approve the admin prompt).
+# No PowerShell needed; delete the .cmd after install (contains token).
 ```
 
 The binding token is signed, tenant+license pinned, expiring, and
