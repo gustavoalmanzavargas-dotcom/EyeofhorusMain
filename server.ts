@@ -138,6 +138,9 @@ import {
   registerSocNetworkRoutes, getSocNetworkState, setSocNetworkState,
   clearSocNetworkState,
 } from './server/socNetwork';
+import {
+  registerGraphRoutes, getGraphState, setGraphState, clearGraphState,
+} from './server/graphCore';
 import { registerAssetsRegisterRoutes } from './server/assetsRegister';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
@@ -646,6 +649,7 @@ function snapshotState(): StateSnapshot {
       socParity: getSocParityState(),
       socDepth: getSocDepthState(),
       socNetwork: getSocNetworkState(),
+      graphCore: getGraphState(),
     },
   };
 }
@@ -754,6 +758,7 @@ function applyState(snapshot: StateSnapshot) {
   if (kv.socParity) setSocParityState(kv.socParity);
   if (kv.socDepth) setSocDepthState(kv.socDepth);
   if (kv.socNetwork) setSocNetworkState(kv.socNetwork);
+  if (kv.graphCore) setGraphState(kv.graphCore);
   // Scrub the exact invented defaults older builds persisted, so an
   // existing database does not keep presenting them as configuration.
   const inventedDefaults = new Set([
@@ -2909,6 +2914,17 @@ async function startServer() {
     audit, inScope, createInstanceId,
   });
 
+  // Phase 56 graph database core (server/graphCore.ts): attack
+  // paths / identity / assets from real stored records; standalone,
+  // NovaCloud-provisioned, or hybrid -- never hard-coupled.
+  registerGraphRoutes(app, {
+    audit, createInstanceId,
+    getData: (req) => ({
+      agents: scoped(req, agents), alerts: scoped(req, securityAlerts),
+      cases: scoped(req, cases), entityProfiles: scoped(req, entityProfiles),
+    }),
+  });
+
   // REST API Routes
 
   // Reset / Clear Data
@@ -2945,6 +2961,7 @@ async function startServer() {
     clearSocParityState();
     clearSocDepthState();
     clearSocNetworkState();
+    clearGraphState();
     inventories = {};
     clearComplianceState();
     resetAgentChannel();
@@ -5735,7 +5752,7 @@ async function startServer() {
         note: 'Structured summary generated extractively from stored records with citations; Gemini was not used for this evidence record.' });
     }
     try {
-      const systemPrompt = `You are Horus Oracle, an AI security assistant for the Eye of Horus platform.
+      const systemPrompt = `You are Horus Oracle, the AI for the Eye of Horus system only (SOC, SIEM, agents, alerts, cases, compliance). You are NOT a ticketing or helpdesk system: support tickets belong to HorusSupport, integrated with Horus; redirect ticket requests there and do not create, promise, or track tickets.
 Ground every claim in these stored facts (extractive summary); do not add hosts, scores, or actions not present:
 ${local.reply}
 

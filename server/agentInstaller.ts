@@ -196,8 +196,8 @@ try {
             Download-EohFile -Uri "$Server/api/agent-bundle/packaging/icons/$icon" -Dest "$installDir\\icons\$icon" -Headers $keyHeader
         }
         $trayCmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $installDir + '\\eyeofhorus-tray.ps1"'
-        New-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "EyeOfHorusAgentTray" -Value $trayCmd -PropertyType String -Force | Out-Null
-        Write-Host "[OK] Horus logo tray icon registered (starts at logon; status only)"
+        New-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "HorusSentinel" -Value $trayCmd -PropertyType String -Force | Out-Null
+        Write-Host "[OK] Horus Sentinel registered (tray logo at logon; double-click opens the desktop app)"
     } catch { Write-Warning "Tray icon install failed; agent service is unaffected. Status UI: http://127.0.0.1:8917" }
 } finally {
     # Public downloads below (ClamAV/YARA/WinSW) use normal public CA

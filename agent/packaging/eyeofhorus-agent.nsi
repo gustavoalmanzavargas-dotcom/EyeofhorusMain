@@ -21,7 +21,7 @@ Unicode True
 !ifndef OUTFILE
   !define OUTFILE "eyeofhorus-agent-${VERSION}-windows-x64-setup.exe"
 !endif
-Name "Eyeofhorus Agent ${VERSION}"
+Name "Horus Sentinel (Eyeofhorus Agent) ${VERSION}"
 ; Installer/uninstaller carry the Horus logo, same as the tray.
 Icon "${STAGE_DIR}\icons\eyeofhorus.ico"
 UninstallIcon "${STAGE_DIR}\icons\eyeofhorus.ico"
@@ -49,9 +49,10 @@ Section "Agent"
   SetOutPath "$INSTDIR"
   ; Start Menu entry with the Horus logo (opens the tray status).
   CreateDirectory "$SMPROGRAMS\EyeOfHorus"
-  CreateShortCut "$SMPROGRAMS\EyeOfHorus\Eyeofhorus Agent Status.lnk" "powershell.exe" '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"' "$INSTDIR\icons\eyeofhorus.ico"
+  CreateShortCut "$SMPROGRAMS\EyeOfHorus\Horus Sentinel.lnk" "powershell.exe" '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1" -Open' "$INSTDIR\icons\eyeofhorus.ico"
   ; Tray icon at every user logon (status only; cannot stop/uninstall).
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "EyeOfHorusAgentTray" 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"'
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "EyeOfHorusAgentTray"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "HorusSentinel" 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\eyeofhorus-tray.ps1"'
   File "${STAGE_DIR}\EyeOfHorusAgentService.exe"
   File "${STAGE_DIR}\WinSW-LICENSE.txt"
   File "${STAGE_DIR}\VERSION"
@@ -124,6 +125,6 @@ Section "Agent"
 SectionEnd
 Section "Uninstall"
   ; Tamper lock: refuse local uninstall; use the web console.
-  MessageBox MB_OK|MB_ICONSTOP "The Eyeofhorus agent is tamper-locked. Uninstall it from the web console, or redeem a console-issued unlock token (see docs/AGENT.md)."
+  MessageBox MB_OK|MB_ICONSTOP "Horus Sentinel is tamper-locked. Uninstall it from the web console, or redeem a console-issued unlock token (see docs/AGENT.md)."
   Abort
 SectionEnd

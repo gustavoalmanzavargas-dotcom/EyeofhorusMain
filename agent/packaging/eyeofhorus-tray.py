@@ -74,7 +74,7 @@ class Tray:
         self.menu = Gtk.Menu()
         self.items = {}
         for key, label in [
-            ("title", "Eye of Horus - Offline"),
+            ("title", "Horus Sentinel - Offline"),
             ("device", ""),
             ("heartbeat", ""),
             ("scan_info", ""),
@@ -150,13 +150,13 @@ class Tray:
         path = icon_path(self.state)
         if self.indicator is not None:
             if path:
-                self.indicator.set_icon_full(path, f"Eye of Horus - {label}")
-            self.indicator.set_title(f"Eye of Horus - {label}")
+                self.indicator.set_icon_full(path, f"Horus Sentinel - {label}")
+            self.indicator.set_title(f"Horus Sentinel - {label}")
         elif self.status_icon is not None:
             if path:
                 self.status_icon.set_from_file(path)
-            self.status_icon.set_tooltip_text(f"Eye of Horus - {label}")
-        self.items["title"].set_label(f"Eye of Horus - {label}")
+            self.status_icon.set_tooltip_text(f"Horus Sentinel - {label}")
+        self.items["title"].set_label(f"Horus Sentinel - {label}")
         if status:
             self.items["device"].set_label(
                 f"Device: {status.get('hostname', 'unknown')} "

@@ -11,6 +11,16 @@
 // records and say what an operator should verify/decide; they never
 // claim containment or remediation already happened.
 //
+// Scope (Gustavo, 2026-12-28): Oracle AI is for the Horus system only
+// (SOC/SIEM/agents/alerts/cases/compliance). It is NOT ticketing:
+// support tickets live in HorusSupport, integrated with Horus both
+// ways. Ticket-shaped questions are redirected there, never answered
+// as if Oracle owned a ticket queue.
+export const ORACLE_SCOPE = {
+  scope: 'horus-system-only',
+  ticketing: 'HorusSupport (integrated with Horus; Oracle does not create or track tickets)',
+} as const;
+
 // Severity policy (Gustavo, standing): neural severity 1-6 is handled
 // autonomously by the AI; 7+ escalates to Gustavo for human decision.
 
@@ -858,7 +868,12 @@ export function localOracleAnswer(query: string, data: OracleData,
       severityLines(c, crit.slice(0, 10), lang, s).join('\n'));
     sections.push(es ? `Casos abiertos: ${f.openCases} de ${f.totalCases}.`
       : `Open cases: ${f.openCases} of ${f.totalCases}.`);
-  } else if (/case|ticket|caso/.test(q)) {
+  } else if (/ticket|help ?desk|support request|open a (ticket|request)|tiquete|mesa de ayuda|solicitud de soporte/.test(q)) {
+    intent = 'ticketing-redirect';
+    sections.push(es
+      ? 'Oracle es la IA del sistema Horus (SOC/SIEM, agentes, alertas, casos de seguridad, cumplimiento); no es el sistema de tickets. Los tickets de soporte viven en HorusSupport, integrado con Horus en ambos sentidos: cree y siga el ticket allí. Oracle puede resumir el caso de seguridad de Horus relacionado si me da su ID (CASE-…).'
+      : 'Oracle is the AI for the Horus system (SOC/SIEM, agents, alerts, security cases, compliance); it is not the ticketing system. Support tickets live in HorusSupport, integrated with Horus both ways: create and track the ticket there. Oracle can summarize the related Horus security case if you give its ID (CASE-…).');
+  } else if (/case|caso/.test(q)) {
     intent = 'cases';
     const cases = [...(data.cases || [])].sort((a, b) => ts(b) - ts(a));
     sections.push(cases.length

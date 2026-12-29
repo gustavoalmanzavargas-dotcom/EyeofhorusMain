@@ -65,9 +65,9 @@ function setIcon() {
     statusItem.button.title = '';
   } else {
     // Broken install fallback: text only, never a fake logo.
-    statusItem.button.title = 'Eye of Horus: ' + stateLabel(state);
+    statusItem.button.title = 'Horus Sentinel: ' + stateLabel(state);
   }
-  statusItem.button.toolTip = 'Eye of Horus - ' + stateLabel(state) +
+  statusItem.button.toolTip = 'Horus Sentinel - ' + stateLabel(state) +
     (status && status.hostname ? ' - ' + status.hostname : '');
 }
 
@@ -81,7 +81,7 @@ function addItem(title, action, enabled) {
 
 function rebuildMenu() {
   menu.removeAllItems;
-  addItem('Eye of Horus - ' + stateLabel(state), null, false);
+  addItem('Horus Sentinel - ' + stateLabel(state), null, false);
   if (status) {
     addItem('Device: ' + (status.hostname || 'unknown'), null, false);
     addItem('Agent version: ' + (status.version || 'unknown'), null, false);
@@ -123,13 +123,13 @@ function poll() {
     if (state === 'attention' && status) {
       var first = (status.alerts || [])[0];
       app.displayNotification(first ? first.message : 'This device needs attention.',
-        { withTitle: 'Eye of Horus - Attention' });
+        { withTitle: 'Horus Sentinel - Attention' });
     } else if (state === 'offline' && lastNotified) {
       app.displayNotification('Agent status service unreachable on this device.',
-        { withTitle: 'Eye of Horus - Offline' });
+        { withTitle: 'Horus Sentinel - Offline' });
     } else if (state === 'protected' && lastNotified) {
       app.displayNotification('This device is protected again.',
-        { withTitle: 'Eye of Horus - Protected' });
+        { withTitle: 'Horus Sentinel - Protected' });
     }
     lastNotified = state;
   }
@@ -145,7 +145,7 @@ ObjC.registerSubclass({
         app.displayNotification(
           ok !== null ? 'Scan started; results go to the console.'
                       : 'Agent status service unreachable.',
-          { withTitle: 'Eye of Horus' });
+          { withTitle: 'Horus Sentinel' });
         poll();
       }
     },

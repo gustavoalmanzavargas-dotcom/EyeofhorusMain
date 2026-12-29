@@ -10,13 +10,33 @@ import { api } from '../../services/api';
 import { AttackDiscoveryStory, MlAnomalyRecord } from '../../types';
 
 export const HorusAttackDiscoveryView: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'stories' | 'ml'>('stories');
+  const [activeTab, setActiveTab] = useState<'stories' | 'ml' | 'graph'>('stories');
   const [stories, setStories] = useState<AttackDiscoveryStory[]>([]);
   const [selectedStory, setSelectedStory] = useState<AttackDiscoveryStory | null>(null);
   const [mlAnomalies, setMlAnomalies] = useState<MlAnomalyRecord[]>([]);
   const [containmentResult, setContainmentResult] = useState<string | null>(null);
   const [isGeneratingAiAnalysis, setIsGeneratingAiAnalysis] = useState(false);
   const [aiReport, setAiReport] = useState<string | null>(null);
+  const [graphStatus, setGraphStatus] = useState<any>(null);
+  const [graphMsg, setGraphMsg] = useState<string | null>(null);
+  const [pathFrom, setPathFrom] = useState('');
+  const [pathTo, setPathTo] = useState('');
+  const [pathResult, setPathResult] = useState<any>(null);
+  const loadGraph = async () => {
+    try { setGraphStatus(await api.getGraphStatus()); }
+    catch (e) { setGraphMsg('Graph status unavailable: ' + String((e as any)?.message || e)); }
+  };
+  const handleRebuildGraph = async () => {
+    try {
+      const r = await api.rebuildGraph();
+      setGraphMsg(`Graph rebuilt from stored records: ${r.nodes} node(s), ${r.edges} edge(s).`);
+      loadGraph();
+    } catch (e) { setGraphMsg('Rebuild failed (admin required): ' + String((e as any)?.message || e)); }
+  };
+  const handleGraphPath = async () => {
+    try { setPathResult(await api.getGraphPath(pathFrom.trim(), pathTo.trim())); }
+    catch (e) { setGraphMsg('Path query failed: ' + String((e as any)?.message || e)); }
+  };
 
   useEffect(() => {
     loadData();
@@ -89,6 +109,17 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
             <BrainCircuit size={14} />
             <span>ML Anomaly Detections ({mlAnomalies.length})</span>
           </button>
+          <button
+            onClick={() => { setActiveTab('graph'); loadGraph(); }}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+              activeTab === 'graph'
+                ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
+                : 'bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 text-slate-700 dark:text-gray-300 hover:bg-slate-50'
+            }`}
+          >
+            <GitCommit size={14} />
+            <span>Graph Core (Attack Paths)</span>
+          </button>
         </div>
       </PageHeader>
 
@@ -102,7 +133,11 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
         </div>
       )}
 
-      {activeTab === 'stories' ? (
+      {activeTab === 'graph' ? (
+        <GraphCorePanel status={graphStatus} msg={graphMsg} pathFrom={pathFrom} pathTo={pathTo}
+          setPathFrom={setPathFrom} setPathTo={setPathTo} pathResult={pathResult}
+          onRebuild={handleRebuildGraph} onPath={handleGraphPath} onRefresh={loadGraph} />
+      ) : activeTab === 'stories' ? (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Stories List */}
           <div className="space-y-4">
@@ -358,3 +393,53 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
     </div>
   );
 };
+
+// Phase 56 graph database core panel: real counts/mode from
+// /api/graph/status, rebuild from stored records, shortest directed
+// attack-path query. Empty graph and no-path states are honest.
+const GraphCorePanel: React.FC<any> = ({ status, msg, pathFrom, pathTo, setPathFrom, setPathTo, pathResult, onRebuild, onPath, onRefresh }) => (
+  <div className="space-y-4">
+    <Card className="p-6 space-y-3">
+      <h3 className="text-sm font-black text-slate-900 dark:text-white">Eye of Horus Graph Core</h3>
+      <p className="text-xs text-slate-500 dark:text-gray-400">
+        Attack paths, identity, and assets as a graph, built only from stored console records
+        (agents, alerts, cases, entities). Standalone on-prem, NovaCloud-provisioned, or hybrid
+        sync — Horus is not hard-coupled to NovaCloud.
+      </p>
+      {status ? (
+        <div className="text-xs font-mono text-slate-700 dark:text-gray-300 space-y-1">
+          <div>Mode: {status.mode} · Endpoint: {status.endpoint || 'not configured'} · Sync: {status.syncConfigured ? 'configured' : 'not configured'}</div>
+          <div>Nodes: {status.nodes} · Edges: {status.edges}</div>
+          <div>By kind: {Object.entries(status.byKind || {}).map(([k, v]) => `${k}=${v}`).join(', ') || 'empty graph — rebuild after agents/alerts exist'}</div>
+          <div>{status.note}</div>
+          {status.lastSyncResult && <div>Last sync: {status.lastSyncResult}</div>}
+        </div>
+      ) : <p className="text-xs italic text-slate-400">Loading graph status…</p>}
+      {msg && <p className="text-xs font-bold text-cyan-600 dark:text-cyan-400">{msg}</p>}
+      <div className="flex gap-2">
+        <button onClick={onRebuild} className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white">Rebuild from stored records</button>
+        <button onClick={onRefresh} className="px-4 py-2 rounded-xl text-xs font-bold bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 text-slate-700 dark:text-gray-300">Refresh</button>
+      </div>
+    </Card>
+    <Card className="p-6 space-y-3">
+      <h3 className="text-sm font-black text-slate-900 dark:text-white">Shortest attack path</h3>
+      <p className="text-xs text-slate-500 dark:text-gray-400">Node ids are kind:key, e.g. identity:alice → asset:WS-01.</p>
+      <div className="flex flex-wrap gap-2">
+        <input value={pathFrom} onChange={(e) => setPathFrom(e.target.value)} placeholder="from (identity:alice)"
+          className="px-3 py-2 rounded-xl text-xs border border-slate-200 dark:border-gray-800 bg-white dark:bg-gray-950 text-slate-900 dark:text-white" />
+        <input value={pathTo} onChange={(e) => setPathTo(e.target.value)} placeholder="to (asset:WS-01)"
+          className="px-3 py-2 rounded-xl text-xs border border-slate-200 dark:border-gray-800 bg-white dark:bg-gray-950 text-slate-900 dark:text-white" />
+        <button onClick={onPath} className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white">Find path</button>
+      </div>
+      {pathResult && (pathResult.found ? (
+        <p className="text-xs font-mono text-emerald-600 dark:text-emerald-400">
+          {(pathResult.path || []).map((n: any) => n.id).join(' → ')}
+        </p>
+      ) : (
+        <p className="text-xs font-mono text-amber-600 dark:text-amber-400">
+          No directed path in the stored graph ({pathResult.reason}). Nothing is fabricated.
+        </p>
+      ))}
+    </Card>
+  </div>
+);
