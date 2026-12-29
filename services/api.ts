@@ -763,6 +763,21 @@ export const api = {
     }));
   },
 
+  async getGraphStatus(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/graph/status`));
+  },
+  async rebuildGraph(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/graph/rebuild`, { method: 'POST' }));
+  },
+  async getGraphPath(from: string, to: string): Promise<any> {
+    return handleResponse<any>(await authFetch(
+      `${API_BASE}/graph/path?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`));
+  },
+  async getGraphNodes(q: string): Promise<any> {
+    return handleResponse<any>(await authFetch(
+      `${API_BASE}/graph/nodes?limit=100&q=${encodeURIComponent(q)}`));
+  },
+
   async getOracleSummary(kind: 'shift-handover' | 'daily-briefing' |
       'case' | 'alert' | 'entity', params: Record<string, string> = {}): Promise<any> {
     const q = new URLSearchParams({ lang: getLanguage(), ...params });

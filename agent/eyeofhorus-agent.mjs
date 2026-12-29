@@ -290,6 +290,14 @@ function loadConfig(args) {
     fimIntervalSec: Number(cfg.fimIntervalSec ?? 300),
     persistenceIntervalHours: Number(cfg.persistenceIntervalHours ?? 24),
     statusPort: Number(cfg.statusPort ?? 8917),
+    // Horus Sentinel desktop settings (phase 56): real, persisted,
+    // applied by the agent service. Removal is NOT a setting --
+    // tamper lock keeps uninstall console-only.
+    sentinel: {
+      firewall: cfg.sentinel?.firewall !== false,
+      webShield: cfg.sentinel?.webShield !== false,
+      realtime: cfg.sentinel?.realtime !== false,
+    },
     watchdog: cfg.watchdog !== false,
     abuseChAuthKey: cfg.abuseChAuthKey || process.env.ABUSE_CH_AUTH_KEY || '',
     // Client binding (pre-bound installer) + update-framework connection.
@@ -3302,6 +3310,8 @@ async function applyDnsBlocklist(cfg, domains, reason) {
   return { domains: sorted, hostsPath };
 }
 async function dnsBlock(cfg, domainRaw, category) {
+  if (cfg.sentinel?.webShield === false)
+    throw new Error('WebShield is turned off in Horus Sentinel settings on this device; domain NOT blocked');
   const domain = normalizeDnsDomain(domainRaw);
   if (!domain) throw new Error(`invalid domain: ${domainRaw}`);
   const state = dnsState(cfg);
@@ -4978,6 +4988,10 @@ function stopRealtimeMonitor() {
   realtime.timers.clear();
 }
 function ensureRealtimeMonitor(cfg, opts = {}) {
+  if (cfg.sentinel?.realtime === false) {
+    if (realtime.watchers.length) stopRealtimeMonitor();
+    return realtimeStatus(cfg);
+  }
   loadRealtimeQueue(cfg);
   const policy = preventionPolicy(cfg);
   if (!policy.enabled || !policy.rules.realtimeFile) {
@@ -6132,7 +6146,83 @@ function desktopStatus(cfg) {
     state: attention ? 'attention' : 'protected',
     alerts, lastHeartbeatAt, lastHeartbeatError: lastHeartbeatError || null,
     ...t,
+    // Horus Sentinel desktop (phase 56): name, real settings, and
+    // the tamper-lock removal rule, straight from the agent.
+    sentinel: {
+      name: 'Horus Sentinel',
+      settings: { ...cfg.sentinel },
+      realtime: realtimeStatus(cfg),
+      signaturesUpdating: !!sentinelSigUpdate.running,
+      signaturesUpdateResult: sentinelSigUpdate.result,
+      removal: 'console-only',
+      tamperLock: 'enabled',
+    },
   };
+}
+// --- Horus Sentinel settings (phase 56) --------------------------------
+// Applied by the agent service (which runs elevated), persisted in
+// config, and reported back honestly per control: a control that
+// cannot be applied on this host returns its real error and the
+// setting is NOT flipped. There is deliberately no uninstall/stop
+// control here -- removal is console-only (tamper lock).
+const sentinelSigUpdate = { running: false, result: null };
+async function applyFirewallSetting(enabled) {
+  if (IS_WIN) {
+    const r = await run('netsh', ['advfirewall', 'set', 'allprofiles', 'state', enabled ? 'on' : 'off'],
+      { timeout: 30000 });
+    if (r.code !== 0) throw new Error(`netsh advfirewall failed (exit ${r.code}): ${(r.stderr || r.stdout || '').trim().slice(0, 200)}`);
+    return 'windows-firewall all profiles ' + (enabled ? 'on' : 'off');
+  }
+  if (IS_MAC) {
+    const bin = '/usr/libexec/ApplicationFirewall/socketfilterfw';
+    const r = await run(bin, ['--setglobalstate', enabled ? 'on' : 'off'], { timeout: 30000 });
+    if (r.code !== 0) throw new Error(`socketfilterfw failed (exit ${r.code}): ${(r.stderr || r.stdout || '').trim().slice(0, 200)}`);
+    return 'macos application firewall ' + (enabled ? 'on' : 'off');
+  }
+  if (which('ufw')) {
+    const r = await run('ufw', enabled ? ['--force', 'enable'] : ['disable'], { timeout: 30000 });
+    if (r.code !== 0) throw new Error(`ufw failed (exit ${r.code}): ${(r.stderr || r.stdout || '').trim().slice(0, 200)}`);
+    return 'ufw ' + (enabled ? 'enabled' : 'disabled');
+  }
+  throw new Error('no supported host firewall tool (ufw) found on this device; setting not changed');
+}
+async function applySentinelSettings(cfg, patch) {
+  const applied = {};
+  for (const key of ['firewall', 'webShield', 'realtime']) {
+    if (typeof patch?.[key] !== 'boolean') continue;
+    const want = patch[key];
+    if (cfg.sentinel[key] === want) { applied[key] = { ok: true, value: want, detail: 'already set' }; continue; }
+    try {
+      let detail = '';
+      if (key === 'firewall') detail = await applyFirewallSetting(want);
+      if (key === 'webShield') {
+        if (!want) {
+          const domains = dnsState(cfg).domains;
+          writeJson(stateFile(cfg, 'webshield-suspended.json'),
+            { domains, suspendedAt: new Date().toISOString() });
+          await applyDnsBlocklist(cfg, [], 'webshield off (Horus Sentinel)');
+          detail = `WebShield off; ${domains.length} sinkholed domain(s) suspended (restored when turned back on)`;
+        } else {
+          const suspended = readJson(stateFile(cfg, 'webshield-suspended.json'), { domains: [] });
+          await applyDnsBlocklist(cfg, suspended.domains || [], 'webshield on (Horus Sentinel)');
+          detail = `WebShield on; ${(suspended.domains || []).length} domain(s) sinkholed again`;
+        }
+      }
+      if (key === 'realtime') {
+        cfg.sentinel.realtime = want;
+        if (want) { const st = ensureRealtimeMonitor(cfg); detail = `realtime protection on (${st.mechanism}, ${st.dirs.length} dir(s) watched)`; }
+        else { stopRealtimeMonitor(); detail = 'realtime protection off (watchers stopped)'; }
+      }
+      cfg.sentinel[key] = want;
+      applied[key] = { ok: true, value: want, detail };
+    } catch (e) {
+      if (key === 'realtime') cfg.sentinel.realtime = !want;
+      applied[key] = { ok: false, value: cfg.sentinel[key], error: String(e?.message || e) };
+    }
+  }
+  saveConfig(cfg);
+  log(`Horus Sentinel settings: ${JSON.stringify(applied)}`);
+  return applied;
 }
 function startStatusServer(cfg) {
   if (!cfg.statusPort) return null;
@@ -6181,16 +6271,51 @@ function startStatusServer(cfg) {
         .catch((e) => log(`status-ui scan failed: ${e.message}`));
       return;
     }
+    if ((url.pathname === '/api/settings' || url.pathname === '/api/signatures/update') &&
+        req.method === 'POST') {
+      if (req.headers['x-eyeofhorus-status'] !== '1') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'forbidden: missing X-Eyeofhorus-Status header' }));
+      }
+      if (url.pathname === '/api/signatures/update') {
+        if (sentinelSigUpdate.running) {
+          res.writeHead(202, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ started: false, alreadyRunning: true }));
+        }
+        sentinelSigUpdate.running = true;
+        sentinelSigUpdate.result = null;
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ started: true }));
+        updateSignatures(cfg)
+          .then((r) => { sentinelSigUpdate.result = { ok: true, at: new Date().toISOString(), detail: r }; })
+          .catch((e) => { sentinelSigUpdate.result = { ok: false, at: new Date().toISOString(), error: String(e?.message || e) }; })
+          .finally(() => { sentinelSigUpdate.running = false; });
+        return;
+      }
+      let body = '';
+      for await (const chunk of req) {
+        body += chunk;
+        if (body.length > 4096) { res.writeHead(413); return res.end('too large'); }
+      }
+      let patch;
+      try { patch = JSON.parse(body || '{}'); } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'invalid JSON' }));
+      }
+      const applied = await applySentinelSettings(cfg, patch);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ applied, settings: cfg.sentinel }));
+    }
     if (url.pathname === '/' && req.method === 'GET') {
       const t = telemetry(cfg);
       const sig = t.signatures;
       const stale = sig.stale ? '<p style="color:#b91c1c"><strong>Signatures are stale or missing.</strong></p>' : '';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'" });
-      return res.end(`<!doctype html><html><head><title>Eyeofhorus Agent</title>
+      return res.end(`<!doctype html><html><head><title>Horus Sentinel</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px">
-<h1>Eyeofhorus Agent ${AGENT_VERSION}</h1>
+<h1>Horus Sentinel ${AGENT_VERSION}</h1>
 <p>Host: <strong>${esc(os.hostname())}</strong> (${esc(t.os)})<br>Console: ${esc(cfg.server)}<br>Agent ID: ${esc(cfg.agentId || 'not enrolled')}</p>
 <h2>Protection</h2><ul>
 <li>ClamAV: ${sig.clamav.installed ? `installed (${sig.clamav.version || 'version unknown'})` : 'not installed'}</li>
@@ -6297,6 +6422,10 @@ async function runDaemon(cfg) {
       await reportTamper(cfg, 'stop-attempt', `${sig} received without console authorization; agent kept running`);
     });
   }
+  // Horus Sentinel status UI starts before enrollment so the desktop
+  // app shows the honest not-enrolled/offline-console state instead
+  // of a dead loopback port while enrollment retries.
+  startStatusServer(cfg);
   for (;;) {
     try { await enroll(cfg); break; }
     catch (e) {
@@ -6306,7 +6435,6 @@ async function runDaemon(cfg) {
     }
   }
   markUpdateBootHealthy(cfg);
-  startStatusServer(cfg);
   writeWatchdogHeartbeat(cfg);
   // Independent heartbeat timer: a long scan/command must not look like
   // a hung daemon to the watchdog; only a blocked event loop starves it.
