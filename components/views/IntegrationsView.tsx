@@ -369,27 +369,27 @@ export const IntegrationsView: React.FC = () => {
   };
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6">
+    <div className="p-6 max-w-7xl mx-auto space-y-6 w-full min-w-0 box-border">
       
       {/* Top Banner */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-gradient-to-r from-indigo-900/40 via-purple-900/30 to-gray-900 border border-indigo-500/30 p-6 rounded-2xl shadow-xl backdrop-blur-md">
-        <div>
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 w-full min-w-0 box-border bg-gradient-to-r from-indigo-950 via-purple-950 to-gray-900 border border-indigo-400/50 p-6 rounded-2xl shadow-xl">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 mb-1">
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider bg-indigo-500/30 text-indigo-100 border border-indigo-300/60">
               Enterprise Suite
             </span>
-            <span className="text-xs font-mono text-gray-400">{t('Identity & Connectors')}</span>
+            <span className="text-xs font-mono font-semibold text-gray-200">{t('Identity & Connectors')}</span>
           </div>
           <h1 className="text-2xl font-black text-white dark:text-white tracking-tight flex items-center gap-2">
             Enterprise Integrations
           </h1>
-          <p className="text-xs text-gray-300 dark:text-gray-300 mt-1 max-w-2xl">
+          <p className="text-xs text-gray-100 mt-1 max-w-2xl leading-relaxed">
             Configure directory services (LDAP/LDAPS), Single Sign-On (SAML 2.0), ITSM ticketing, log forwarders, and alert webhooks. Settings are stored on the server; a connector only runs once it is configured and enabled server-side.
           </p>
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
-          <div className="px-3 py-2 bg-emerald-950/60 border border-emerald-500/40 rounded-xl text-emerald-400 text-xs font-bold flex items-center gap-2">
+          <div className="px-3 py-2 bg-emerald-950 border border-emerald-400/60 rounded-xl text-emerald-300 text-xs font-bold flex items-center gap-2">
             <CheckCircle2 size={16} />
             <span>{t('Configure integration')}</span>
           </div>
@@ -407,7 +407,7 @@ export const IntegrationsView: React.FC = () => {
       )}
 
       {/* Navigation Tabs */}
-      <div className="flex border-b border-slate-200 dark:border-gray-800 overflow-x-auto space-x-2 pb-2 custom-scrollbar">
+      <div className="flex flex-wrap border-b border-slate-200 dark:border-gray-800 gap-2 pb-2">
         {[
           { id: 'suite', label: 'Cyverax Nova Suite', icon: <Sparkles size={16} /> },
           { id: 'ldaps', label: 'Active Directory / LDAPS', icon: <Network size={16} /> },
@@ -420,7 +420,7 @@ export const IntegrationsView: React.FC = () => {
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id as any)}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap max-w-full shrink-0 ${
               activeTab === tab.id
                 ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30'
                 : 'bg-white dark:bg-gray-800/60 text-slate-700 dark:text-gray-400 border border-slate-200 dark:border-gray-800 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-gray-800'
