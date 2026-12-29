@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.52.0",
+  "version": "0.53.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -94,7 +94,8 @@
     "test:phase49": "node scripts/phase49-trial-notices-reset-e2e.mjs",
     "test:phase50": "node scripts/phase50-binding-lifecycle-e2e.mjs",
     "test:phase51": "node scripts/phase51-api-key-lifecycle-e2e.mjs",
-    "test:phase52": "node scripts/phase52-soc-parity-e2e.mjs"
+    "test:phase52": "node scripts/phase52-soc-parity-e2e.mjs",
+    "test:phase53": "node scripts/phase53-soc-depth-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

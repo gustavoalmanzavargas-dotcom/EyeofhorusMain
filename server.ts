@@ -130,6 +130,10 @@ import {
   registerSocParityRoutes, getSocParityState, setSocParityState,
   clearSocParityState,
 } from './server/socParity';
+import {
+  registerSocDepthRoutes, getSocDepthState, setSocDepthState,
+  clearSocDepthState,
+} from './server/socDepth';
 import { registerAssetsRegisterRoutes } from './server/assetsRegister';
 import {
   registerAgentRoutes, serializeAgentChannel, restoreAgentChannel,
@@ -635,6 +639,7 @@ function snapshotState(): StateSnapshot {
       blocklistFeed: getBlocklistFeedState(),
       auditChain: { anchor: auditChainAnchor, seq: auditSeq },
       socParity: getSocParityState(),
+      socDepth: getSocDepthState(),
     },
   };
 }
@@ -741,6 +746,7 @@ function applyState(snapshot: StateSnapshot) {
     integrationsConfig = merged;
   }
   if (kv.socParity) setSocParityState(kv.socParity);
+  if (kv.socDepth) setSocDepthState(kv.socDepth);
   // Scrub the exact invented defaults older builds persisted, so an
   // existing database does not keep presenting them as configuration.
   const inventedDefaults = new Set([
@@ -2864,6 +2870,12 @@ async function startServer() {
       queueCommand(agentChannelCtx, agent, type, params, createdBy),
     audit, inScope, createInstanceId,
   });
+  // Phase 53 depth (server/socDepth.ts): BloodHound-lite AD graph,
+  // multi-provider enrichment verdict, IOC match, Zeek flow analytics.
+  registerSocDepthRoutes(app, {
+    getIntegrations: () => integrationsConfig,
+    audit, inScope, createInstanceId,
+  });
 
   // REST API Routes
 
@@ -2899,6 +2911,7 @@ async function startServer() {
     dnsQueryLogs = [];
     threatIntelHashes = [];
     clearSocParityState();
+    clearSocDepthState();
     inventories = {};
     clearComplianceState();
     resetAgentChannel();

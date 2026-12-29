@@ -922,6 +922,26 @@ const YARA_RULE_URLS = [
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_dde_in_office_docs.yar',
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_doc_follina.yar',
   'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/expl_log4j_cve_2021_44228.yar',
+  // Phase 53 signature expansion (Gustavo 2026-12-28: Horus should
+  // access far more signatures): twelve more verified files from the
+  // same DRL-1.1 source, filenames checked against the upstream yara/
+  // directory listing (759 files) on 2026-12-28 -- mimikatz, generic
+  // ransomware, webshells, metasploit, PowerShell Empire, Sliver,
+  // impacket, kerberoasting, Linux malware indicators, Mirai,
+  // suspicious LNK, ProxyShell. Fetched at update time and counted
+  // per source; never bundled into the release.
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_mimikatz.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_ransom_generic.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_webshells.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_metasploit_payloads.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_powershell_empire.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_gcti_sliver.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_impacket_tools.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_kerberoast.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_lnx_malware_indicators.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/crime_mirai.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_susp_lnk_files.yar',
+  'https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/expl_proxyshell.yar',
 ];
 function sigDir(cfg) { return path.join(cfg.stateDir, 'signatures'); }
 function clamavDbDirs(cfg) {
