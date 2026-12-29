@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Backup-UI polish E2E: status health summary, config validation,
 // encrypted download (hash-verified, no plaintext), restore-test,
 // operator denial, delete. Boots the built server on a throwaway DB.
@@ -15,7 +17,7 @@ const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
   BACKUP_DIR: path.join(tmp, 'backups'),
   EYEOFHORUS_BACKUP_KEY: crypto.randomBytes(32).toString('base64'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex') };
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let log = ''; srv.stdout.on('data', (d) => { log += d; }); srv.stderr.on('data', (d) => { log += d; });

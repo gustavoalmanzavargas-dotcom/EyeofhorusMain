@@ -154,7 +154,7 @@ async function boot(port, syslogPort, extraEnv) {
   const env = { ...process.env, NODE_ENV: 'production', PORT: String(port),
     SYSLOG_PORT: String(syslogPort),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, `db-${port}.sqlite`),
-    ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     JWT_SECRET: 'phase35-test-secret-at-least-32-chars-long', ...extraEnv };
   delete env.SYSLOG_ALLOW_IPS; delete env.SYSLOG_ALLOW_ALL;
   Object.assign(env, extraEnv);

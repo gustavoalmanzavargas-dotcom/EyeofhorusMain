@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 9C E2E (functional depth, no credentials/machines needed):
 //  1. IPv6 end to end: IOC import/canonicalization (ip + CIDR, mapped
 //     unwrap, invalid refused), ingest + message-embedded matching,
@@ -22,7 +24,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p9c-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5596', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase9-depth-e2e-secret-0123456789abcdef',
   AGENT_ENROLLMENT_KEY: 'enroll-key-p9c',
   ALLOW_PRIVATE_OUTBOUND: 'true', ALLOW_HTTP_OUTBOUND: 'true',

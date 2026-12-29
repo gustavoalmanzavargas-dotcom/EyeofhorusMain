@@ -70,6 +70,16 @@ Cloudflare Tunnel, or any provider: see
 [docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md) (with measured
 before/after benchmarks).
 
+**Phase 57 (v0.57.0):** Login-10 + User-11 fixes -- browser session
+moved from localStorage to an HttpOnly cookie (Bearer kept for
+non-browser API/native clients, revocation unchanged), admin
+two-factor enforcement (restricted session until TOTP enrollment;
+`REQUIRE_ADMIN_2FA=false` break-glass), email verification with
+hashed single-use expiring tokens and an honest not-configured state
+when SMTP is missing, show/hide password toggle, shared
+loading/empty-state partials, and two-user concurrency tests. See
+[docs/PHASE57.md](docs/PHASE57.md).
+
 **Phase 56 (v0.56.0):** Horus Sentinel desktop endpoint app
 (regular resizable window, real Horus logo/colors, dark/light/system
 themes, green Protected / realtime / heartbeat / last scan /

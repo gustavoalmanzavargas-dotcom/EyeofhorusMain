@@ -96,7 +96,7 @@ async function boot(extraEnv = {}) {
   const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
     SYSLOG_PORT: '5692', DB_CLIENT: 'better-sqlite3',
     DB_FILENAME: path.join(tmp, 'test.db'),
-    ADMIN_EMAIL: 'master@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'master@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     JWT_SECRET: 'phase49-test-secret-0123456789abcdef', TRIAL_NOTICE_RETRY_MS: '0',
     NODE_PATH: path.join(process.cwd(), 'node_modules'), ...extraEnv };
   delete env.SMTP_HOST; delete env.SMTP_PORT; delete env.PUBLIC_URL;

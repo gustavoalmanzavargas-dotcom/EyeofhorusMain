@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Agent NGAV-depth E2E (Phase 6A). Boots the built server on a
 // throwaway SQLite DB, runs the real agent daemon against it, and
 // verifies: real-time file monitoring (inotify), deep string/YARA
@@ -42,7 +44,7 @@ const EICAR = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$
 
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT), SYSLOG_PORT: '5531',
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(24).toString('hex'),
   AGENT_ENROLLMENT_KEY: 'global-enroll-key-test' };
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });

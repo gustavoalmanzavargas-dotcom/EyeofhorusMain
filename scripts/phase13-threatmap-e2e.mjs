@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 13 threat-map / event-filter depth E2E.
 // Map: envelope totals/caps, expired excluded by default, honest
 // threatType/MITRE/status, provenance/freshness, tenant-scoped
@@ -18,7 +20,7 @@ const PORT = 3453, BASE = `http://127.0.0.1:${PORT}`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p13-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex') };
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let log = ''; srv.stdout.on('data', (d) => { log += d; }); srv.stderr.on('data', (d) => { log += d; });

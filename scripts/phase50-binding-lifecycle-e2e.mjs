@@ -41,7 +41,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p50-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5693', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'master@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'master@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase50-test-secret-0123456789abcdef',
   BINDING_MAX_ACTIVE_PER_INSTANCE: '3',
   BINDING_MAX_RETAINED: '5',

@@ -45,7 +45,7 @@ const PORT = 3681;
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5681',
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'db.sqlite'),
-  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase38-test-secret-0123456789abcdef',
   OIDC_ISSUER: 'http://127.0.0.1:3682', OIDC_CLIENT_ID: 'p38',
   OIDC_CLIENT_SECRET: 'p38-secret',

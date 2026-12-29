@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 26 E2E: Nova engine core (bounded queue/backpressure, TTL/LRU
 // cache, coalescing scheduler, circuit breaker, retry), learned
 // white-noise suppression from real analyst dispositions, and
@@ -185,7 +187,7 @@ function req(port, method, p, { token, body, headers = {} } = {}) {
   });
 }
 async function boot(port, extraEnv = {}) {
-  const env = { ...process.env, NODE_ENV: 'production', PORT: String(port),
+  const env = { ...process.env, REQUIRE_ADMIN_2FA: 'false', NODE_ENV: 'production', PORT: String(port),
     SYSLOG_PORT: String(5600 + (port % 100)), DB_CLIENT: 'better-sqlite3',
     DB_FILENAME: path.join(tmp, `db-${port}.sqlite`),
     JWT_SECRET: 'phase26-test-secret-phase26-test-secret-0123456789',

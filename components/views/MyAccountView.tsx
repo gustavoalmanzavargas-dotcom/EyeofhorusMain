@@ -1,9 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Server, CheckCircle, ShieldCheck, KeyRound, Clock, Building2 } from 'lucide-react';
-import { PageHeader, Card } from '../UI';
+import { PageHeader, Card, LoadingState, EmptyState } from '../UI';
 import { t } from '../../services/i18n';
 import { api } from '../../services/api';
-import { applySessionToken } from '../../services/auth';
 
 interface MyAccountViewProps {
   currentUser?: { email: string; name: string; uid?: string } | null;
@@ -60,7 +59,8 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
     if (pw.next.length < 8) throw new Error(t('New password must be at least 8 characters long.'));
     if (pw.next !== pw.confirm) throw new Error(t('New passwords do not match.'));
     const r = await api.changePassword(pw.current, pw.next);
-    if (r?.token) applySessionToken(r.token);
+    // Phase 57: fresh session arrives as the HttpOnly cookie.
+    void r;
     setPw({ current: '', next: '', confirm: '' });
     return t('Password changed. All other sessions were revoked.');
   });
@@ -74,17 +74,40 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
 
   const confirmMfa = () => run(async () => {
     const r = await api.mfaConfirm(mfaCode);
-    if (r?.token) applySessionToken(r.token);
+    // Phase 57: fresh session arrives as the HttpOnly cookie.
+    void r;
     setMfaSecret(null); setMfaPw(''); setMfaCode('');
+    if (user.mfaEnrollmentRequired) {
+      // Restricted admin session lifts now; reload to refresh flags.
+      setTimeout(() => window.location.reload(), 600);
+    }
     return t('MFA enabled. All other sessions were revoked.');
   });
 
   const disableMfa = () => run(async () => {
     const r = await api.mfaDisable(mfaPw, mfaCode);
-    if (r?.token) applySessionToken(r.token);
+    // Phase 57: fresh session arrives as the HttpOnly cookie.
+    void r;
     setMfaPw(''); setMfaCode('');
     return t('MFA disabled. All other sessions were revoked.');
   });
+
+  const resendVerification = () => run(async () => {
+    const r = await api.requestEmailVerification();
+    // Server message is honest about SMTP not being configured.
+    return r?.message || t('Verification email sent. The link expires in 24 hours.');
+  });
+
+  if (!account && !loadError) {
+    return (
+      <div className="p-8 space-y-8 max-w-6xl mx-auto">
+        <PageHeader title="My Account" />
+        <Card className="border border-slate-200 dark:border-gray-800">
+          <LoadingState label={t('Loading your account…')} />
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="p-8 space-y-8 max-w-6xl mx-auto">
@@ -98,6 +121,25 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
       )}
       {error && (
         <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-2xl text-xs font-semibold text-red-800 dark:text-red-200">{error}</div>
+      )}
+
+      {user.mfaEnrollmentRequired && (
+        <div role="alert" className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200">
+          {t('Administrator two-factor authentication is required. Enroll an authenticator app below to unlock the full console.')}
+        </div>
+      )}
+      {account && !user.emailVerified && (
+        <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200 flex flex-wrap items-center gap-3">
+          <span>{t('Your email address is not verified yet.')}</span>
+          <button className={ghostCls} disabled={busy} onClick={resendVerification}>
+            {t('Send verification email')}
+          </button>
+        </div>
+      )}
+      {account && user.emailVerified && (
+        <div className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+          {t('Email address verified.')}
+        </div>
       )}
 
       {/* Profile Overview Card */}
@@ -267,7 +309,7 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
         <div>
           <div className={labelCls}>{t('Your recent activity')}</div>
           {(account?.recentActivity || []).length === 0 && (
-            <div className="text-xs text-slate-500">{t('No recorded activity yet.')}</div>
+            <EmptyState message={t('No recorded activity yet.')} />
           )}
           <div className="space-y-1">
             {(account?.recentActivity || []).map((a: any, i: number) => (

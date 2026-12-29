@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 11 depth E2E (functional, localhost only):
 //  1. Neural feedback integrity: strict labels (garbage/unconfirmed
 //     refused, not_malicious is negative), same-record dedupe,
@@ -27,7 +29,7 @@ const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   BACKUP_DIR: path.join(tmp, 'backups'),
   EYEOFHORUS_BACKUP_KEY: backupKey,
   BACKUP_SCHEDULER_TICK_MS: '500',
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase11-test-secret-0123456789abcdef',
   AGENT_ENROLLMENT_KEY: 'enroll-key-p11',
   ALLOW_PRIVATE_OUTBOUND: 'true', ALLOW_HTTP_OUTBOUND: 'true' };

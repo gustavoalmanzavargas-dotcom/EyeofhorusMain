@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 8B E2E: Oracle summary persistence/history/search, scheduled
 // daily briefing + shift handover with real delivery through the
 // configured alerting channels (local webhook/Slack/Teams receivers +
@@ -22,7 +24,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p8b-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5591', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex'),
   DETECTION_INTERVAL_MS: '5000',
   // Neural triage off for this scale run: with it on, every escalated

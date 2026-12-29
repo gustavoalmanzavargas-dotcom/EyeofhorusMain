@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Incident-graph + attack-discovery correlation E2E (phase 7D-C).
 // Real deterministic correlation over ingested alerts: cross-host chains
 // via shared user/hash, technique-only must NOT link, time window gates
@@ -15,7 +17,7 @@ const PORT = 3451, BASE = `http://127.0.0.1:${PORT}`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-corr-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(24).toString('hex') };
 let srv, log = '';
 const start = () => {

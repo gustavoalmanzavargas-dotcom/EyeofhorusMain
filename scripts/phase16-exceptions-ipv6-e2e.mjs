@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 16B security-exceptions IPv6/governance gaps E2E.
 // Boots the built server on a throwaway DB and verifies, against live
 // ingest: IPv4-mapped IPv6 CIDR matching (stored canonicalized),
@@ -19,7 +21,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-exc16b-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5535', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase16b-exceptions-e2e-secret-0123456789',
   AGENT_ENROLLMENT_KEY: 'phase16b-e2e-enroll-key' };
 let srv = null, log = '';

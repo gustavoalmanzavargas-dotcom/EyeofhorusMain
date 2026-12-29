@@ -43,7 +43,7 @@ const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   HTTP_HEADERS_TIMEOUT_MS: '1500', HTTP_REQUEST_TIMEOUT_MS: '4000',
   HTTP_MAX_HEADERS: '10',
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'db.sqlite'),
-  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase36-test-secret-phase36-test-secret-0123456789' };
 const srv = spawn('node', ['dist/server.cjs'], { cwd: repo, env,
   stdio: ['ignore', 'pipe', 'pipe'] });

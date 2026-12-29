@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // FIRST EPSS exposure enrichment E2E (Phase 12).
 // Boots the built server on a throwaway DB against a local mock of the
 // FIRST EPSS API (api.first.org shape: rows only for scored CVEs) and
@@ -48,7 +50,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-epss-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5528', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex'),
   AGENT_ENROLLMENT_KEY: 'epss-e2e-enroll-key',
   EPSS_API_BASE_URL: `http://127.0.0.1:${MOCK_PORT}/data/v1/epss`,

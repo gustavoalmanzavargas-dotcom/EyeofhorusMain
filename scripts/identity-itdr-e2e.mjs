@@ -78,7 +78,7 @@ const mockBase = `http://127.0.0.1:${mockHttp.address().port}`;
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5537', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'itdr-e2e-secret-at-least-32-chars-long!!',
   AGENT_ENROLLMENT_KEY: 'global-enroll-key-test',
   OUTBOUND_ALLOW_HOSTS: '127.0.0.1' };

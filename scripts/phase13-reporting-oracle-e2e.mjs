@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 13 E2E (mock-verified): reporting/Oracle delivery hardening on
 // top of phase 11A/12 (PDF MIME attachment + Oracle delivery history
 // already existed). Proves: RFC 2047 encoded subjects (accented client
@@ -101,7 +103,7 @@ const PORT = 3571, BASE = `http://127.0.0.1:${PORT}`;
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5771', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'e2e-test-secret-p13-0123456789abcdef',
   REPORT_DELIVERY_RETRY_MS: '10', ALERT_DELIVERY_RETRY_BASE_MS: '10',
   ALLOW_PRIVATE_OUTBOUND: 'true', ALLOW_HTTP_OUTBOUND: 'true',

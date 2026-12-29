@@ -12,6 +12,43 @@ export const LoadingSpinner: React.FC = () => {
   );
 };
 
+// Phase 57 shared loading / empty partials: one honest presentation
+// for "still loading" and "loaded, nothing here" so views stop
+// hand-rolling spinners and blank panels. Same design tokens as the
+// rest of the console; no layout or styling change to existing views
+// that do not opt in.
+export const LoadingState: React.FC<{ label?: string }> = ({ label }) => {
+  useLanguage();
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 py-10 w-full"
+      role="status" aria-live="polite" aria-label={label || t('Loading')}>
+      <Loader2 className="animate-spin text-indigo-400" size={28} aria-hidden="true" />
+      <p className="text-xs font-semibold text-slate-500 dark:text-gray-400">
+        {label || t('Loading…')}
+      </p>
+    </div>
+  );
+};
+
+export const EmptyState: React.FC<{
+  title?: string; message?: string; children?: React.ReactNode;
+}> = ({ title, message, children }) => {
+  useLanguage();
+  return (
+    <div className="flex flex-col items-center justify-center gap-2 py-10 px-6 w-full text-center"
+      role="status">
+      <Info className="text-slate-400 dark:text-gray-500" size={28} aria-hidden="true" />
+      <p className="text-sm font-bold text-slate-700 dark:text-gray-200">
+        {title || t('Nothing here yet')}
+      </p>
+      {message && (
+        <p className="text-xs text-slate-500 dark:text-gray-400 max-w-sm">{message}</p>
+      )}
+      {children}
+    </div>
+  );
+};
+
 export const ErrorDisplay: React.FC<{ message: string }> = ({ message }) => {
   useLanguage();
   return (

@@ -6,7 +6,7 @@ import {
   KvStore, asyncRoute, cleanStr, nowIso, sha256Hex, uid,
 } from './suitesStore';
 import {
-  createAuthUser, findAuthUserByEmail, issueToken, listAuthUsers, updateAuthUser,
+  createAuthUser, findAuthUserByEmail, issueToken, listAuthUsers, updateAuthUser, setSessionCookie,
   MAX_PASSWORD_LENGTH, passwordTooLong,
 } from './auth';
 import { getPasswordMinLength } from './compliance';
@@ -501,10 +501,13 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
       const inv = s.invites.find((i) => i.id === invite.id);
       if (inv) { inv.status = 'accepted'; inv.acceptedAt = nowIso(); }
     });
+    const sessionToken = await issueToken(account);
+    setSessionCookie(req, res, sessionToken);
     res.status(201).json({
-      token: await issueToken(account),
+      token: sessionToken,
       user: { email: account.email, name: account.name, uid: account.id,
-        role: account.role, instanceIds: [invite.instanceId] },
+        role: account.role, instanceIds: [invite.instanceId],
+        emailVerified: false, mfaEnrollmentRequired: false },
     });
   }));
 

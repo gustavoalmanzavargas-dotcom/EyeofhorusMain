@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 21 E2E: per-IP+email login lockout and first-run setup attempt
 // limit persist across console restarts; a successful login clears the
 // pair bucket. Run: npm run build && node scripts/phase21-persisted-login-lockout-e2e.mjs
@@ -17,7 +19,7 @@ const check = (name, cond, extra = '') => {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p21-'));
 function bootApp(dbFile, extraEnv) {
   const env = {
-    ...process.env, NODE_ENV: 'production', PORT: String(APP_PORT),
+    ...process.env, REQUIRE_ADMIN_2FA: 'false', NODE_ENV: 'production', PORT: String(APP_PORT),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: dbFile,
     JWT_SECRET: 'phase21-e2e-secret-at-least-32-chars-long!!',
     RATE_LIMIT_LOGIN_FAIL_MAX: '100', // isolate the pair lockout

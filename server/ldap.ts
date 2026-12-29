@@ -4,7 +4,7 @@ import net from 'net';
 import tls from 'tls';
 import {
   consumeTotp, createAuthUser, findAuthUserByEmail, findAuthUserById,
-  getMfaState, issueToken, updateAuthUser,
+  getMfaState, issueToken, updateAuthUser, setSessionCookie, mfaEnrollmentRequired,
 } from './auth';
 import { hitPersistedBucket } from './ephemeralStore';
 import { readFileCappedSync } from './security';
@@ -812,6 +812,7 @@ export function registerLdap(app: any, deps: LdapDeps): void {
     }
 
     const token = await issueToken(account);
+    setSessionCookie(req, res, token);
     deps.audit(req, 'auth.ldap.login', `${email} via ${cfg.providerName}${cfg.secure ? ' (ldaps)' : ' (PLAINTEXT ldap)'}`);
     return res.json({
       token,
@@ -820,6 +821,8 @@ export function registerLdap(app: any, deps: LdapDeps): void {
         role: deps.normalizeRole(account.role),
         instanceIds: account.instanceIds || ['default'],
         mfaEnabled: mfa.enabled,
+        emailVerified: !!account.emailVerified,
+        mfaEnrollmentRequired: mfaEnrollmentRequired({ role: deps.normalizeRole(account.role), mfaEnabled: mfa.enabled }),
       },
     });
   });

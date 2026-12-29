@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 28 E2E: DevTools threat simulation as a full-pipeline dry run.
 // Proves the last 501 stub is now real AND safe: verdicts mirror the
 // ingest pipeline (fallback alert, rule match, suppression, event
@@ -15,7 +17,7 @@ const check = (name, cond, extra = '') => { cond ? pass++ : fail++;
 
 const PORT = 3491;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p28-'));
-const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
+const env = { ...process.env, REQUIRE_ADMIN_2FA: 'false', NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5691', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
   JWT_SECRET: 'p28-test-secret-not-a-real-credential',

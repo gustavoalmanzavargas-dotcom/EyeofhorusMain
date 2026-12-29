@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 8C E2E (other partial depth):
 //  1. Neural-triage persist bottleneck: split persistence (cold KV +
 //     runtime KV + per-record action/escalation/drift collections),
@@ -22,7 +24,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p8c-'));
 const dbFile = path.join(tmp, 'test.db');
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5595', DB_CLIENT: 'better-sqlite3', DB_FILENAME: dbFile,
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase8-depth-e2e-secret-0123456789abcdef',
   ALLOW_PRIVATE_OUTBOUND: 'true', ALLOW_HTTP_OUTBOUND: 'true' };
 delete env.GEMINI_API_KEY; delete env.NEURAL_ENABLED; // neural ON

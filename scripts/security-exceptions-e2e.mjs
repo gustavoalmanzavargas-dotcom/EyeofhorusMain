@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Security-exception enforcement E2E (Phase 7D-A + 8A completion:
 // agent-channel/prevention/SOAR alerts, legacy migration, separation
 // of duties).
@@ -22,7 +24,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-exceptions-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5533', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex'),
   AGENT_ENROLLMENT_KEY: 'exceptions-e2e-enroll-key' };
 let srv = null, log = '';

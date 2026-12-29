@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 20 E2E: persisted ephemeral security state.
 // OIDC pending flow + exchange code survive console restarts (single-use
 // still enforced), brute-force login lockout survives a restart, SAML
@@ -98,7 +100,7 @@ function bootApp() {
   const env = {
     ...process.env, NODE_ENV: 'production', PORT: String(APP_PORT),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: dbFile,
-    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     JWT_SECRET: 'phase20-e2e-secret-at-least-32-chars-long!!',
     RATE_LIMIT_LOGIN_FAIL_MAX: '3',
     OIDC_ISSUER: ISSUER, OIDC_CLIENT_ID: 'horus-client',

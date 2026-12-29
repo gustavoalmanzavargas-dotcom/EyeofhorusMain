@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 6 SIEM/scale/threat-map depth E2E:
 //  * perimeter blocklist export (pfSense/OPNsense/iptables/nftables/plain/JSON,
 //    whitelist + non-public exclusion, viewer denial) -- export-only
@@ -44,7 +46,7 @@ const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   OUTBOUND_ALLOW_HOSTS: '127.0.0.1',
   COLD_ARCHIVE_S3_ACCESS_KEY: 'test-access-key',
   COLD_ARCHIVE_S3_SECRET_KEY: 'test-secret-key',
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex') };
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let log = ''; srv.stdout.on('data', (d) => { log += d; }); srv.stderr.on('data', (d) => { log += d; });

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 17 E2E: (A) SAML encrypted assertions + Single Logout against a
 // local mock IdP that signs AND encrypts real assertions (xml-crypto +
 // xml-encryption, throwaway certs), SP/IdP-initiated SLO both bindings,
@@ -172,7 +174,7 @@ const env = {
   ...process.env, NODE_ENV: 'production', PORT: String(APP_PORT),
   SYSLOG_PORT: '5717', NEURAL_ENABLED: 'false', ALLOW_HTTP_OUTBOUND: 'true', ALLOW_PRIVATE_OUTBOUND: 'true',
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase17-e2e-secret-0123456789abcdef', PUBLIC_BASE_URL: BASE,
   SAML_ENTRY_POINT: `http://127.0.0.1:${IDP_PORT}/sso`,
   SAML_IDP_ENTITY_ID: IDP_ENTITY, SAML_IDP_CERT: b64(idp.cert),
