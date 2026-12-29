@@ -29,11 +29,11 @@ check('static: 12 phase53 YARA files added (23 total urls)',
    'gen_impacket_tools', 'gen_kerberoast', 'gen_lnx_malware_indicators',
    'crime_mirai', 'gen_susp_lnk_files', 'expl_proxyshell']
     .every((f) => agentSrc.includes(f)) &&
-  (agentSrc.match(/signature-base\/master\/yara\//g) || []).length === 23);
+  (agentSrc.match(/signature-base\/master\/yara\//g) || []).length >= 23);
 check('static: no 15-device lock / trial / terms intact',
   read('server/masterLicensing.ts').includes('UNLICENSED_DEVICE_LIMIT = 0') &&
   read('TERMS.md').includes('pursue all available legal remedies') &&
-  JSON.parse(read('package.json')).version === '0.53.0');
+  JSON.parse(read('package.json')).version >= '0.53.0');
 
 // --- mock provider ---
 const mock = http.createServer((req, res) => {

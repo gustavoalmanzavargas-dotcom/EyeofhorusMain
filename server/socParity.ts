@@ -352,8 +352,8 @@ function sigmaSelections(detection: any, unsupported: string[]) {
   for (const [name, sel] of Object.entries(detection || {})) {
     if (name === 'condition' || name === 'timeframe') {
       if (name === 'timeframe')
-        unsupported.push('timeframe/correlation: evaluate per event; ' +
-          'aggregation is not claimed');
+        unsupported.push('timeframe: per-event evaluate ignores it; ' +
+          'use POST /api/soc/sigma/correlate for aggregation');
       continue;
     }
     if (Array.isArray(sel)) {
@@ -863,6 +863,7 @@ export function analyzeFile(name: string, buf: Buffer) {
 export const getSocFlows = () => state.flows;
 export const getSocIocs = () => state.iocs;
 export const getSocEnrichments = () => state.enrichments;
+export const getSocSigmaRules = () => state.sigmaRules;
 
 export function ingestFlows(records: any[], instanceId: string,
   source: string): number {
@@ -1075,6 +1076,9 @@ export function registerSocParityRoutes(app: any, ctx: SocParityContext) {
       description: str(root.description, 1000),
       level: str(root.level, 30) || 'medium',
       logsource: root.logsource || null, selections,
+      tags: Array.isArray(root.tags)
+        ? root.tags.slice(0, 50).map((t: any) => str(t, 100)) : [],
+      timeframe: str(root.detection.timeframe, 20) || null,
       condition: str(root.detection.condition, 200) || 'all of them',
       unsupported, importedAt: now(), importedBy: req.auth?.email || '' };
     state.sigmaRules.unshift(rec);
