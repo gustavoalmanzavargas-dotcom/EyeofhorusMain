@@ -67,6 +67,8 @@ import {
   revokeSessions,
   consumeTotp,
   setMfaPendingSecret,
+  setSessionCookie, clearSessionCookie, sessionCookieToken,
+  mfaEnrollmentRequired, markEmailVerified,
 } from './server/auth';
 import {
   normalizeEvent, parseSyslog, parseWazuh, applyDecoders, cdbMatches,
@@ -2391,6 +2393,11 @@ async function startServer() {
     // hash-stored reset token itself (see routes below).
     if (req.method === 'POST' && (req.path === '/auth/password-reset/request' ||
         req.path === '/auth/password-reset/confirm')) return next();
+    // Phase 57 email verification: confirm authenticates by the
+    // single-use, hash-stored verification token itself; the request
+    // (resend) route stays behind the session like other self-service.
+    if (req.method === 'POST' && req.path === '/auth/email-verification/confirm')
+      return next();
     // First-run setup: status + create-first-admin authenticate by the
     // zero-admins gate itself (server/auth.ts createFirstAdmin); both
     // close permanently once any admin exists.
@@ -2578,7 +2585,11 @@ async function startServer() {
     }
 
     const authHeader = req.get('authorization') || '';
-    const bearer = /^Bearer\s+(.+)$/i.exec(authHeader)?.[1];
+    // Phase 57: the web console session is the HttpOnly cookie;
+    // Bearer stays for non-browser API/native clients. Either way the
+    // same signed token + token_version revocation check applies.
+    const bearer = /^Bearer\s+(.+)$/i.exec(authHeader)?.[1] ||
+      sessionCookieToken(req);
     if (!bearer) {
       res.setHeader('WWW-Authenticate', 'Bearer');
       return res.status(401).json({ error: 'Unauthorized: session token required' });
@@ -2649,6 +2660,26 @@ async function startServer() {
             auditTrialExpiries().catch(() => {});
             return res.status(403).json({ error: blocked.message, trial: blocked });
           }
+        }
+      }
+      // Phase 57 admin 2FA enforcement: an admin without TOTP gets a
+      // restricted session -- self-service only (profile, password,
+      // MFA enrollment, email verification, logout, account reads) --
+      // until MFA is enabled. Sign-in itself is never refused, so the
+      // admin can always reach enrollment; REQUIRE_ADMIN_2FA=false is
+      // the documented break-glass opt-out.
+      if (mfaEnrollmentRequired({ role, mfaEnabled: !!account.mfaEnabled })) {
+        const enrollAllowed =
+          ['/auth/me', '/auth/account', '/auth/permissions',
+           '/auth/logout', '/auth/change-password', '/auth/profile',
+           '/auth/email-verification/request'].includes(req.path) ||
+          req.path.startsWith('/auth/mfa/');
+        if (!enrollAllowed) {
+          return res.status(403).json({
+            error: 'Administrator two-factor authentication is required. ' +
+              'Enroll an authenticator app in My Account to continue.',
+            mfaEnrollmentRequired: true,
+          });
         }
       }
       // RBAC enforcement per route.
@@ -3139,9 +3170,13 @@ async function startServer() {
     req.auth = { email: account.email, role: 'admin' };
     audit(req, 'auth.setup.create-admin', `${account.email} (terms 2026-12-28 accepted)`);
     const token = await issueToken(account);
+    setSessionCookie(req, res, token);
+    const verification = await sendEmailVerification(req, account)
+      .catch(() => ({ sent: false, configured: false }));
     res.status(201).json({
       token,
-      user: { email: account.email, name: account.name, uid: account.id, role: 'admin', instanceIds: account.instanceIds || ['default'], mfaEnabled: false },
+      emailVerification: verification,
+      user: { email: account.email, name: account.name, uid: account.id, role: 'admin', instanceIds: account.instanceIds || ['default'], mfaEnabled: false, emailVerified: false, mfaEnrollmentRequired: mfaEnrollmentRequired(account) },
     });
   });
 
@@ -3221,7 +3256,8 @@ async function startServer() {
     }
     audit(req, 'auth.login', email);
     const token = await issueToken(account);
-    res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: mfa.enabled } });
+    setSessionCookie(req, res, token);
+    res.json({ token, user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), instanceIds: account.instanceIds || ['default'], mfaEnabled: mfa.enabled, emailVerified: !!account.emailVerified, mfaEnrollmentRequired: mfaEnrollmentRequired({ role: normalizeRole(account.role), mfaEnabled: mfa.enabled }) } });
   });
 
   // --- Phase 49: self-service forgot-password ---
@@ -3386,6 +3422,118 @@ async function startServer() {
           ? ' MFA is still enabled on your account; you will need your authenticator code.' : '') });
   });
 
+  // --- Phase 57: email-address verification ---
+  // Same token discipline as password reset: 32 random bytes, stored
+  // only hash-keyed (ephemeralStore hashes the key, encrypts the
+  // value), single-use, latest-link-only, 24-hour expiry, bounded
+  // store, rate-limited confirm. Honest no-SMTP state: when email
+  // delivery is not configured NO token is minted and the response
+  // says so plainly -- verification is tracked/surfaced, never a
+  // sign-in gate, so a no-SMTP console is never locked out. The link
+  // uses only a configured public console URL, never the Host header.
+  const VERIFY_TOKEN_STORE = 'p57.email-verification.tokens';
+  const VERIFY_LATEST_STORE = 'p57.email-verification.latest';
+  const VERIFY_TTL_MS = Math.min(7 * 24 * 3600000, Math.max(60000,
+    Number(process.env.EMAIL_VERIFICATION_TTL_MS) || 24 * 3600000));
+
+  async function sendEmailVerification(
+    req: any, account: { id: string; email: string; emailVerified?: boolean },
+  ): Promise<{ sent: boolean; configured: boolean; alreadyVerified?: boolean }> {
+    if (account.emailVerified) return { sent: false, configured: true, alreadyVerified: true };
+    const emailCfg: any = integrationsConfig.email || {};
+    if (!(emailCfg.host || process.env.SMTP_HOST)) {
+      audit(req, 'email_verification_not_configured',
+        `${account.email} (SMTP host is not configured; no verification email sent)`);
+      return { sent: false, configured: false };
+    }
+    const token = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    await putEphemeral(VERIFY_TOKEN_STORE, token,
+      { userId: account.id, email: account.email }, VERIFY_TTL_MS, 1000);
+    await putEphemeral(VERIFY_LATEST_STORE, account.id,
+      { tokenHash }, VERIFY_TTL_MS, 1000);
+    const base = configuredPublicBaseUrl();
+    const link = base ? `${base}/?verify_token=${encodeURIComponent(token)}` : '';
+    const body = [
+      'Verify the email address for your Eyeofhorus account.',
+      link
+        ? `Open this link within 24 hours to verify ${account.email}:\r\n${link}`
+        : `Open the Eyeofhorus console sign-in page, choose "Verify email", and paste this token within 24 hours:\r\n${token}`,
+      'The link/token can be used once. If you did not create this account, ignore this email.',
+      '',
+      'Verifique la dirección de correo de su cuenta de Eyeofhorus.',
+      link
+        ? `Abra este enlace dentro de 24 horas para verificar ${account.email}:\r\n${link}`
+        : `Abra la página de inicio de sesión de Eyeofhorus, elija "Verificar correo" y pegue este token dentro de 24 horas:\r\n${token}`,
+    ].join('\r\n');
+    const result = await sendEmail(
+      { ...emailCfg, to: account.email,
+        subject: '[Eyeofhorus] Verify your email / Verifique su correo', body },
+      { level: 0, rule: 'email verification' });
+    if (!result.ok) {
+      await removeEphemeral(VERIFY_TOKEN_STORE, token, 1000).catch(() => {});
+      await removeEphemeral(VERIFY_LATEST_STORE, account.id, 1000).catch(() => {});
+      audit(req, 'email_verification_delivery_failed',
+        `${account.email} configured=${result.configured}`);
+      return { sent: false, configured: !!result.configured };
+    }
+    audit(req, 'email_verification_sent', account.email);
+    return { sent: true, configured: true };
+  }
+
+  // Resend for the signed-in operator's own address.
+  app.post('/api/auth/email-verification/request', async (req: any, res: any) => {
+    const account = await findAuthUserById(req.auth?.uid || '');
+    if (!account) return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
+    if (account.emailVerified)
+      return res.json({ success: true, sent: false, configured: true,
+        emailVerified: true, message: 'Your email address is already verified.' });
+    if (await resetBucketLimited('p57.email-verification.pair',
+          `${String(req.ip || 'unknown')}:${account.id}`, 5)) {
+      res.setHeader('Retry-After', '900');
+      return res.status(429).json({
+        error: 'Too many verification emails requested. Please wait and try again.' });
+    }
+    const result = await sendEmailVerification(req, account);
+    return res.json({ success: result.sent, ...result, emailVerified: false,
+      message: result.sent
+        ? 'Verification email sent. The link expires in 24 hours.'
+        : result.configured
+          ? 'The verification email could not be delivered. Check the SMTP integration and try again.'
+          : 'Email delivery (SMTP) is not configured on this server, so no verification email can be sent yet. Your account still works; ask an administrator to configure SMTP under Integrations > Email.' });
+  });
+
+  app.post('/api/auth/email-verification/confirm', async (req: any, res: any) => {
+    const token = String(req.body?.token || '').trim();
+    const invalid = () => res.status(400).json({
+      error: 'This verification link is invalid or has expired. Sign in and request a new one from My Account.',
+    });
+    if (token.length < 20 || token.length > 128) return invalid();
+    if (await resetBucketLimited('p57.email-verification.confirm-ip',
+          String(req.ip || 'unknown'), 10)) {
+      res.setHeader('Retry-After', '900');
+      return res.status(429).json({
+        error: 'Too many verification attempts. Please wait and try again.' });
+    }
+    const entry = await getEphemeral(VERIFY_TOKEN_STORE, token, 1000)
+      .catch(() => null);
+    if (!entry?.userId) return invalid();
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const latest = await getEphemeral(VERIFY_LATEST_STORE, entry.userId, 1000)
+      .catch(() => null);
+    if (latest?.tokenHash !== tokenHash) return invalid();
+    const taken = await takeEphemeral(VERIFY_TOKEN_STORE, token, 1000)
+      .catch(() => null);
+    if (!taken || taken.userId !== entry.userId) return invalid();
+    await removeEphemeral(VERIFY_LATEST_STORE, entry.userId, 1000).catch(() => {});
+    const account = await findAuthUserById(entry.userId);
+    if (!account || account.disabled) return invalid();
+    await markEmailVerified(account.id);
+    audit(req, 'email_verification_completed', account.email);
+    return res.json({ success: true, emailVerified: true,
+      message: 'Email address verified. You can sign in as usual.' });
+  });
+
   registerOidc(app, {
     allowedUserEmails: ALLOWED_USER_EMAILS,
     normalizeRole,
@@ -3426,16 +3574,29 @@ async function startServer() {
     if (await findAuthUserByEmail(email)) {
       return res.status(409).json({ error: 'An operator account with this email address already exists.' });
     }
-    const account = await createAuthUser({ email, password, name: name || undefined, role: 'operator', instanceIds: ['default'] });
+    let account;
+    try {
+      account = await createAuthUser({ email, password, name: name || undefined, role: 'operator', instanceIds: ['default'] });
+    } catch (e: any) {
+      // Phase 57 user-11 race: two concurrent registrations for the
+      // same email -- the unique constraint decides, the loser gets
+      // the same clean 409 as a sequential duplicate, never a 500.
+      if (await findAuthUserByEmail(email))
+        return res.status(409).json({ error: 'An operator account with this email address already exists.' });
+      throw e;
+    }
     ensureDirectoryUser(account, 'r2');
     const token = await issueToken(account);
-    res.status(201).json({ token, user: { email: account.email, name: account.name, uid: account.id, role: account.role } });
+    setSessionCookie(req, res, token);
+    const verification = await sendEmailVerification(req, account)
+      .catch(() => ({ sent: false, configured: false }));
+    res.status(201).json({ token, emailVerification: verification, user: { email: account.email, name: account.name, uid: account.id, role: account.role, emailVerified: false, mfaEnrollmentRequired: false } });
   });
 
   app.get('/api/auth/me', async (req: any, res) => {
     const account = await findAuthUserById(req.auth?.uid || '');
     if (!account) return res.status(401).json({ error: 'Unauthorized: invalid or expired token' });
-    res.json({ user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), roleId: (req as any).auth?.roleId, permissions: (req as any).auth?.permissions || [], instanceIds: account.instanceIds || ['default'], mfaEnabled: !!account.mfaEnabled } });
+    res.json({ user: { email: account.email, name: account.name, uid: account.id, role: normalizeRole(account.role), roleId: (req as any).auth?.roleId, permissions: (req as any).auth?.permissions || [], instanceIds: account.instanceIds || ['default'], mfaEnabled: !!account.mfaEnabled, emailVerified: !!account.emailVerified, mfaEnrollmentRequired: mfaEnrollmentRequired({ role: normalizeRole(account.role), mfaEnabled: !!account.mfaEnabled }) } });
   });
 
   app.get('/api/auth/permissions', (req: any, res) => {
@@ -3458,6 +3619,8 @@ async function startServer() {
         roleName: roles.find((r) => r.id === req.auth?.roleId)?.name || null,
         permissions: req.auth?.permissions || [],
         mfaEnabled: !!account.mfaEnabled, createdAt: account.createdAt,
+        emailVerified: !!account.emailVerified,
+        mfaEnrollmentRequired: mfaEnrollmentRequired({ role: normalizeRole(account.role), mfaEnabled: !!account.mfaEnabled }),
         disabled: !!account.disabled },
       instances: assigned.map((id) => ({
         id, name: instances.find((i) => i.id === id)?.name || id,
@@ -3506,7 +3669,9 @@ async function startServer() {
     await setAuthUserPasswordById(req.auth.uid, String(newPassword));
     audit(req, 'auth.change-password');
     const fresh = await findAuthUserById(req.auth.uid);
-    res.json({ success: true, token: fresh ? await issueToken(fresh) : undefined,
+    const freshToken = fresh ? await issueToken(fresh) : undefined;
+    if (freshToken) setSessionCookie(req, res, freshToken);
+    res.json({ success: true, token: freshToken,
       note: 'All other sessions were revoked.' });
   });
 
@@ -3534,8 +3699,10 @@ async function startServer() {
     await setMfaSecret(req.auth.uid, mfa.pendingSecret, true);
     audit(req, 'auth.mfa.enabled');
     const fresh = await findAuthUserById(req.auth.uid);
-    res.json({ success: true, mfaEnabled: true,
-      token: fresh ? await issueToken(fresh) : undefined,
+    const freshToken = fresh ? await issueToken(fresh) : undefined;
+    if (freshToken) setSessionCookie(req, res, freshToken);
+    res.json({ success: true, mfaEnabled: true, token: freshToken,
+      mfaEnrollmentRequired: false,
       note: 'All other sessions were revoked.' });
   });
   app.post('/api/auth/mfa/disable', async (req: any, res) => {
@@ -3548,8 +3715,10 @@ async function startServer() {
     await setMfaSecret(req.auth.uid, null, false);
     audit(req, 'auth.mfa.disabled');
     const fresh = await findAuthUserById(req.auth.uid);
-    res.json({ success: true, mfaEnabled: false,
-      token: fresh ? await issueToken(fresh) : undefined,
+    const freshToken = fresh ? await issueToken(fresh) : undefined;
+    if (freshToken) setSessionCookie(req, res, freshToken);
+    res.json({ success: true, mfaEnabled: false, token: freshToken,
+      mfaEnrollmentRequired: mfaEnrollmentRequired(fresh || undefined),
       note: 'All other sessions were revoked.' });
   });
 
@@ -3557,6 +3726,7 @@ async function startServer() {
     // Server-side revocation: every outstanding token for this account
     // stops working, not just the copy the client discards.
     if (req.auth?.uid) await revokeSessions(req.auth.uid);
+    clearSessionCookie(req, res);
     res.json({ success: true });
   });
 
@@ -4268,6 +4438,7 @@ async function startServer() {
       return { id: a.id, name: a.name, email: a.email, role: a.role,
         roleId: dir?.roleId || roleToRoleId(normalizeRole(a.role)),
         disabled: a.disabled, mfaEnabled: !!a.mfaEnabled,
+        emailVerified: !!a.emailVerified,
         instanceIds: a.instanceIds?.length ? a.instanceIds : ['default'], createdAt: a.createdAt };
     }));
   });
@@ -4294,7 +4465,14 @@ async function startServer() {
       if (role === 'admin' && instanceIds.includes('default'))
         return res.status(403).json({ error: 'Forbidden: only the master admin can create master-side admin accounts.' });
     }
-    const account = await createAuthUser({ email, password, name: req.body?.name || undefined, role, instanceIds });
+    let account;
+    try {
+      account = await createAuthUser({ email, password, name: req.body?.name || undefined, role, instanceIds });
+    } catch (e: any) {
+      if (await findAuthUserByEmail(email))
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      throw e;
+    }
     const assignedRoleId = roles.some((r) => r.id === req.body?.roleId)
       ? req.body.roleId : roleToRoleId(role);
     const record = { id: account.id, name: account.name, email, roleId: assignedRoleId, role, instanceIds };

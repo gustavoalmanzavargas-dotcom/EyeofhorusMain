@@ -32,6 +32,7 @@ export interface AuthUser {
   disabled: boolean;
   createdAt: string;
   mfaEnabled?: boolean;
+  emailVerified?: boolean;
   instanceIds?: string[];
   tokenVersion?: number;
 }
@@ -45,6 +46,7 @@ function toAuthUser(row: any): AuthUser {
     disabled: !!row.disabled,
     createdAt: row.created_at,
     mfaEnabled: !!row.mfa_enabled,
+    emailVerified: !!row.email_verified_at,
     tokenVersion: Number(row.token_version || 0),
     instanceIds: (() => { try { return row.instance_ids ? JSON.parse(row.instance_ids) : []; } catch { return []; } })(),
   };
@@ -184,6 +186,10 @@ export async function createAuthUser(input: {
   name?: string;
   role?: string;
   instanceIds?: string[];
+  /** True only when the address was already proven (e.g. an OIDC
+   *  email_verified claim). Local sign-ups start unverified and prove
+   *  the address through the hashed, expiring verification token. */
+  emailVerified?: boolean;
 }): Promise<AuthUser> {
   assertPasswordLength(input.password);
   const email = input.email.trim().toLowerCase();
@@ -196,6 +202,7 @@ export async function createAuthUser(input: {
     role: input.role || 'operator',
     disabled: 0,
     instance_ids: input.instanceIds ? JSON.stringify(input.instanceIds) : null,
+    email_verified_at: input.emailVerified ? now : null,
     created_at: now,
     updated_at: now,
   };
@@ -363,6 +370,95 @@ export async function verifyToken(token: string): Promise<any> {
   if (payload.exp - payload.iat > AUTH_TOKEN_TTL_MAX_HOURS * 3600 + 30)
     throw new Error('Token lifetime exceeds maximum');
   return payload;
+}
+
+// --- Browser session cookie (phase 57) ----------------------------------
+// Authentication (password / MFA / SSO proof) is separate from the
+// session that follows it. The web console's session travels ONLY in
+// this HttpOnly cookie -- never in localStorage, where any script
+// could read it. The same signed token is still returned in login
+// JSON and accepted as a Bearer credential for non-browser API /
+// native clients; the web client ignores that copy and never stores
+// it. Revocation is unchanged: token_version is checked on every
+// request, cookie or Bearer, so logout / password / MFA changes kill
+// every outstanding session. Mutating cookie-authenticated requests
+// are CSRF-guarded by SameSite=Lax plus the foreign-Origin guard in
+// server/proxy.ts.
+export const SESSION_COOKIE_NAME = 'eoh_session';
+
+export function sessionCookieSecure(req: any): boolean {
+  if (/^(1|true|yes)$/i.test(process.env.SESSION_COOKIE_SECURE || '')) return true;
+  // req.secure reflects the socket, or X-Forwarded-Proto only when a
+  // trusted proxy is configured (Express trust proxy) -- a raw
+  // forwarded header from an untrusted peer cannot force Secure on
+  // (which would break plain-HTTP LAN consoles) or off.
+  return !!(req?.secure || req?.protocol === 'https');
+}
+
+export function setSessionCookie(req: any, res: any, token: string): void {
+  const maxAge = Math.round(authTokenTtlHours() * 3600);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`,
+  ];
+  if (sessionCookieSecure(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+export function clearSessionCookie(req: any, res: any): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax',
+    'Max-Age=0', 'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+  ];
+  if (sessionCookieSecure(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+/** Read the session cookie from a request (no cookie-parser needed). */
+export function sessionCookieToken(req: any): string {
+  const header = String(req?.headers?.cookie || '');
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === SESSION_COOKIE_NAME) {
+      try { return decodeURIComponent(part.slice(eq + 1).trim()); }
+      catch { return ''; }
+    }
+  }
+  return '';
+}
+
+// --- Admin two-factor enforcement (phase 57) -----------------------------
+// An admin account without TOTP enrolled gets a RESTRICTED session:
+// sign-in succeeds (so the admin can reach My Account and enroll --
+// refusing sign-in would lock the console permanently), but the API
+// middleware serves only self-service routes until MFA is enabled.
+// REQUIRE_ADMIN_2FA=false is the documented break-glass opt-out.
+export function adminTwoFactorRequired(): boolean {
+  return !/^(0|false|no|off)$/i.test(
+    (process.env.REQUIRE_ADMIN_2FA || '').trim());
+}
+
+export function mfaEnrollmentRequired(user: {
+  role?: string; mfaEnabled?: boolean;
+} | null | undefined): boolean {
+  return !!user && adminTwoFactorRequired() &&
+    String(user.role || '').toLowerCase() === 'admin' && !user.mfaEnabled;
+}
+
+/** Mark an account's email address proven (verification token or a
+ *  verified IdP claim). Idempotent; never un-verifies. */
+export async function markEmailVerified(id: string): Promise<void> {
+  await getDb()('auth_users').where({ id })
+    .whereNull('email_verified_at')
+    .update({ email_verified_at: new Date().toISOString(),
+      updated_at: new Date().toISOString() })
+    .catch(async () => {
+      // Column exists from migration 005; a pre-migration database in
+      // a unit harness must not break sign-in over verification state.
+      await getDb()('auth_users').where({ id })
+        .update({ updated_at: new Date().toISOString() }).catch(() => undefined);
+    });
 }
 
 /**

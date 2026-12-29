@@ -18,7 +18,7 @@ async function boot(extraEnv = {}, { cwd = process.cwd(), serverFile = 'dist/ser
   const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
     SYSLOG_PORT: String(5700 + PORT % 100),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: dbFile || path.join(tmp, 'test.db'),
-    ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     JWT_SECRET: 'phase14-test-jwt-secret-0123456789abcdef',
     AGENT_ENROLLMENT_KEY: 'phase14-enroll-key',
     NODE_PATH: path.join(process.cwd(), 'node_modules'),

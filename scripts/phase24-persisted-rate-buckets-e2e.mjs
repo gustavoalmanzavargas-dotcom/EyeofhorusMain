@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 24 E2E: the tight auth / sso / command rate buckets and the
 // LDAP per-IP+username attempt limit persist across console restarts
 // (p24.rate.* in app_state, hashed keys, encrypted values), so a
@@ -24,7 +26,7 @@ function bootApp() {
     ...process.env, NODE_ENV: 'production', PORT: String(APP_PORT),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: dbFile,
     JWT_SECRET: 'phase24-e2e-secret-at-least-32-chars-long!!',
-    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     // Tight buckets under test; failure lockouts raised so they do
     // not mask the buckets (they already persist since phase 20/21).
     RATE_LIMIT_SSO_MAX: '2',

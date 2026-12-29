@@ -56,7 +56,7 @@ function req(method, p, { token, body, headers = {}, ca, cert, key } = {}) {
   });
 }
 async function boot(extraEnv, port = PORT) {
-  const env = { ...process.env, NODE_ENV: 'production', PORT: String(port),
+  const env = { ...process.env, REQUIRE_ADMIN_2FA: 'false', NODE_ENV: 'production', PORT: String(port),
     SYSLOG_PORT: String(5600 + (port % 100)),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, `db-${port}.sqlite`),
     JWT_SECRET: 'phase33-test-secret-0123456789abcdef',

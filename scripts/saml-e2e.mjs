@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // SAML SP end-to-end test against a local mock identity provider.
 // The mock signs real assertions (enveloped XML signature, RSA-SHA256,
 // exclusive C14N via xml-crypto) with a throwaway self-signed cert, so
@@ -109,7 +111,7 @@ function bootApp(extraEnv) {
   const env = {
     ...process.env, NODE_ENV: 'production', PORT: String(APP_PORT),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
-    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     JWT_SECRET: crypto.randomBytes(32).toString('hex'),
     PUBLIC_BASE_URL: BASE, ...extraEnv,
   };

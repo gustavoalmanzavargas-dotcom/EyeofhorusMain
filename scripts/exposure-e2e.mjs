@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Exposure risk prioritization E2E (Phase 7B).
 // Boots the built server on a throwaway DB and verifies: honest empty /
 // catalog-not-loaded state, KEV matching (a real entry fetched live from
@@ -20,7 +22,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-exposure-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5527', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex'),
   AGENT_ENROLLMENT_KEY: 'exposure-e2e-enroll-key' };
 let srv = null, log = '';

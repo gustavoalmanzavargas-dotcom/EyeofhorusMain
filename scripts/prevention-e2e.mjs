@@ -22,7 +22,7 @@ for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(watchDir, `doc${i}.txt`),
 
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT), SYSLOG_PORT: '5529',
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'prevention-e2e-secret-at-least-32-chars!!',
   AGENT_ENROLLMENT_KEY: 'global-enroll-key-test' };
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });

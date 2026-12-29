@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 22 E2E: blocklist-feed auth-failure limit persists across
 // console restarts (p22.lockout.feed-authfail); a valid feed token is
 // unaffected by the failure bucket. Run: npm run build &&
@@ -22,7 +24,7 @@ function bootApp() {
     ...process.env, NODE_ENV: 'production', PORT: String(APP_PORT),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: dbFile,
     JWT_SECRET: 'phase22-e2e-jwt-secret-0123456789abcdef',
-    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     BLOCKLIST_FEED_AUTH_FAILURE_LIMIT_PER_MIN: '3',
     BLOCKLIST_FEED_IP_RATE_LIMIT_PER_MIN: '1000',
     BLOCKLIST_FEED_RATE_LIMIT_PER_MIN: '1000',

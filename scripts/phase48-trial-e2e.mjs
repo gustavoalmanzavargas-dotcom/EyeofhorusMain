@@ -40,7 +40,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p48-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5691', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'master@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'master@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'phase48-test-secret-0123456789abcdef',
   NODE_PATH: path.join(process.cwd(), 'node_modules') };
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });

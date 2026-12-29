@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { SAML } from '@node-saml/node-saml';
-import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, revokeSessions, updateAuthUser, verifyToken } from './auth';
+import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, revokeSessions, updateAuthUser, verifyToken, setSessionCookie, sessionCookieToken, mfaEnrollmentRequired } from './auth';
 import type { OidcDeps } from './oidc';
 import { getStateValue, setStateValue } from './db/stateStore';
 import {
@@ -460,6 +460,8 @@ export function registerSaml(app: any, deps: OidcDeps): void {
           role: deps.normalizeRole(account.role),
           instanceIds: account.instanceIds || ['default'],
           mfaEnabled: !!account.mfaEnabled,
+          emailVerified: !!account.emailVerified,
+          mfaEnrollmentRequired: mfaEnrollmentRequired({ role: deps.normalizeRole(account.role), mfaEnabled: !!account.mfaEnabled }),
         },
       }, 60_000);
       deps.audit(req, 'auth.saml.login', `${email} via ${cfg.providerName}`);
@@ -476,7 +478,8 @@ export function registerSaml(app: any, deps: OidcDeps): void {
   // Local sessions are revoked FIRST -- the account is signed out of
   // this console even if the browser never follows the IdP URL.
   app.post('/api/auth/saml/logout', async (req: any, res: any) => {
-    const bearer = /^Bearer\s+(.+)$/i.exec(req.get('authorization') || '')?.[1];
+    const bearer = /^Bearer\s+(.+)$/i.exec(req.get('authorization') || '')?.[1] ||
+      sessionCookieToken(req);
     if (!bearer) return res.status(401).json({ error: 'Unauthorized: session token required' });
     let account: any;
     try {
@@ -626,6 +629,7 @@ export function registerSaml(app: any, deps: OidcDeps): void {
       ? await takeEphemeral<{ token: string; user: any }>(SAML_EXCHANGE_KEY, code)
       : null; // single-use, persisted
     if (!entry) return res.status(401).json({ error: 'SSO exchange code is invalid or expired. Please sign in again.' });
+    setSessionCookie(req, res, entry.token);
     return res.json({ token: entry.token, user: entry.user });
   });
 }

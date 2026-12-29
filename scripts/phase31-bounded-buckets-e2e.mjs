@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 31 E2E: strictly bounded bucket/cache maps (fail-closed).
 // The host's fixed-window buckets were plain Maps: rotating random
 // bearer tokens minted a new per-credential bucket per request and
@@ -82,7 +84,7 @@ const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5693', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
   JWT_SECRET: 'p31-test-jwt-secret-0123456789abcdef',
-  ADMIN_EMAIL: 'admin@p31.local', ADMIN_PASSWORD: 'P31AdminPass123!',
+  ADMIN_EMAIL: 'admin@p31.local', ADMIN_PASSWORD: 'P31AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   RATE_LIMIT_MAX_KEYS: '8' };
 delete env.ALLOWED_USER_EMAILS;
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });

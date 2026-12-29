@@ -82,7 +82,7 @@ async function boot() {
   const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
     SYSLOG_PORT: String(5700 + (PORT % 100)),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: dbFile,
-    ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     JWT_SECRET: 'intrel-test-secret-0123456789abcdef',
     ALLOW_PRIVATE_OUTBOUND: 'true',
     ALERT_DELIVERY_MAX_ATTEMPTS: '3', ALERT_DELIVERY_RETRY_BASE_MS: '20',

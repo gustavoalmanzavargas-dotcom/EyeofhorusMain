@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 30 E2E: neural triage/score batches on the SHARED Nova
 // Engine BoundedPipeline (vendored v0.2.2), not the in-tree queue.
 // Proves: ordered results, severity routing AI 1-6 / Gustavo 7+,
@@ -84,7 +86,7 @@ const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5692', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
   JWT_SECRET: 'p30-test-secret-not-a-real-credential',
-  ADMIN_EMAIL: 'admin@p30.local', ADMIN_PASSWORD: 'P30AdminPass123!',
+  ADMIN_EMAIL: 'admin@p30.local', ADMIN_PASSWORD: 'P30AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   NOVA_TRIAGE_MAX_QUEUE: '16', NOVA_SCORE_MAX_QUEUE: '16' };
 delete env.ALLOWED_USER_EMAILS;
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });

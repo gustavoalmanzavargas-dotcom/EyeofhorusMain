@@ -136,6 +136,27 @@ export const migrations: Migration[] = [
       }).catch(() => undefined);
     },
   },
+  {
+    // Phase 57: email-address verification state. NULL = not proven
+    // yet (every pre-existing account starts honestly unverified --
+    // nothing backfills a proof that never happened); a timestamp is
+    // set only by the hashed, expiring verification-token flow or a
+    // verified IdP email claim. Verification is tracked and surfaced,
+    // not a sign-in gate, so no-SMTP installs are never locked out.
+    name: '005_email_verification',
+    async up(knex) {
+      if (!(await knex.schema.hasColumn('auth_users', 'email_verified_at'))) {
+        await knex.schema.alterTable('auth_users', (t) => {
+          t.string('email_verified_at', 64).nullable();
+        });
+      }
+    },
+    async down(knex) {
+      await knex.schema.alterTable('auth_users', (t) => {
+        t.dropColumn('email_verified_at');
+      });
+    },
+  },
 ];
 
 /** Knex custom migration source backed by the in-code list above. */

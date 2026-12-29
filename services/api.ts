@@ -2,7 +2,7 @@ import {
   DashboardData, Alert, Vulnerability, FimEvent, MitreItem, Agent, User, Role, Policy, InventoryData, IpLists,
   ScaPolicy, PersistentFoothold, RansomwareCanary, DnsQueryLog, ThreatIntelHash
 } from '../types';
-import { getAuthToken, NETWORK_ERROR_MESSAGE } from './auth';
+import { NETWORK_ERROR_MESSAGE } from './auth';
 import { notify } from './toast';
 import { t, getLanguage } from './i18n';
 import { apiUrl } from './serverUrl';
@@ -34,8 +34,10 @@ function serverMessage(bodyText: string): string | null {
   return null;
 }
 
-// Attach the signed-in operator's session token to every API call; the
-// server requires it on all /api/* routes except GET /api/health.
+// Phase 57: the session travels in the HttpOnly eoh_session cookie
+// (credentials: 'same-origin'); no token is stored in or read from
+// localStorage. The server requires the session on all /api/* routes
+// except the public health/branding/setup/SSO entry points.
 //
 // Every mutating action (non-GET) surfaces its honest result as a
 // toast: the server's own message verbatim (including 501
@@ -49,14 +51,12 @@ export async function authFetch(rawInput: string, init: RequestInit = {}): Promi
   const headers = new Headers(init.headers);
   const silent = headers.get('x-eoh-silent') === '1';
   headers.delete('x-eoh-silent');
-  const token = getAuthToken();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
   const instanceId = localStorage.getItem('eoh-instance-id');
   if (instanceId) headers.set('x-instance-id', instanceId);
   const method = (init.method || 'GET').toUpperCase();
   let res: Response;
   try {
-    res = await fetch(input, { ...init, headers });
+    res = await fetch(input, { ...init, headers, credentials: 'same-origin' });
   } catch {
     // Never surface the browser's raw "Failed to fetch" (phase 25).
     if (!silent && method !== 'GET') {
@@ -473,6 +473,13 @@ export const api = {
   async deleteUser(id: string) {
     return handleResponse<{ success: boolean }>(await authFetch(`${API_BASE}/users/${id}`, {
       method: 'DELETE'
+    }));
+  },
+
+  async requestEmailVerification(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/auth/email-verification/request`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify({})
     }));
   },
 

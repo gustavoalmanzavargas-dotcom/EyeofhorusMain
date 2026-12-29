@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Direct-alert exception enforcement E2E (Phase 9B).
 // Boots the built server on a throwaway DB and verifies approved
 // security exceptions gate every direct-alert path that bypasses
@@ -23,7 +25,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-direct-exc-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5534', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex'),
   AGENT_ENROLLMENT_KEY: 'direct-exc-e2e-enroll-key',
   // Operator allowlist feature: lets the dark-web breach check reach the

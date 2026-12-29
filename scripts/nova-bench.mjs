@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Nova engine benchmark: boots the built server on a throwaway DB and
 // measures, on this host, with one fixed workload:
 //   startup-to-health, batch ingest ev/s, single ingest ev/s,
@@ -25,7 +27,7 @@ const summ = (lat) => { const s = [...lat].sort((a, b) => a - b);
 const r1 = (x) => Math.round(x * 10) / 10;
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-nova-bench-'));
-const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
+const env = { ...process.env, REQUIRE_ADMIN_2FA: 'false', NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: String(5900 + PORT % 90), DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'bench.db'),
   JWT_SECRET: 'nova-bench-secret-nova-bench-secret-0123456789',

@@ -6,10 +6,13 @@
 // is no baked-in base URL to go stale. Network failures are reported
 // as a friendly, actionable message, never the browser's raw
 // "Failed to fetch".
-// The server issues a JWT from POST /api/auth/login; it is stored locally
-// and attached to API calls by authFetch in services/api.ts. A stored
-// token alone never grants access -- App.tsx validates it against
-// GET /api/auth/me on load, and the server verifies it on every request.
+// Phase 57: authentication is separate from the session. The server
+// sets the session as an HttpOnly cookie (eoh_session) on sign-in;
+// the web console never stores or reads the session token -- nothing
+// in localStorage can grant access, and App.tsx validates the cookie
+// session against GET /api/auth/me on load. Login JSON still carries
+// a token copy for non-browser API/native clients; this client
+// deliberately ignores it.
 
 import { apiUrl } from './serverUrl';
 
@@ -18,28 +21,22 @@ export interface OperatorUser {
   name: string;
   uid?: string;
   role?: string;
+  emailVerified?: boolean;
+  mfaEnabled?: boolean;
+  mfaEnrollmentRequired?: boolean;
 }
 
-const TOKEN_KEY = 'eoh_auth_token';
+const LEGACY_TOKEN_KEY = 'eoh_auth_token';
 const USER_KEY = 'eoh_operator_user';
 
-export function getAuthToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
 export function clearSession() {
-  localStorage.removeItem(TOKEN_KEY);
+  // Also drop any pre-phase-57 token copy an older console stored.
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
 }
 
-/** Replace the stored session token after password/MFA changes revoke
- *  every other session (the server returns a fresh token). */
-export function applySessionToken(token: string) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-}
-
-function storeSession(token: string, user: OperatorUser) {
-  localStorage.setItem(TOKEN_KEY, token);
+function storeSession(user: OperatorUser) {
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
   localStorage.setItem(USER_KEY, JSON.stringify(user));
 }
 
@@ -54,14 +51,13 @@ export const NETWORK_ERROR_MESSAGE =
   'then try again.';
 
 async function authRequest(path: string, body?: Record<string, any>): Promise<any> {
-  const token = getAuthToken();
   let res: Response;
   try {
     res = await fetch(apiUrl(path), {
       method: body ? 'POST' : 'GET',
+      credentials: 'same-origin',
       headers: {
         ...(body ? { 'Content-Type': 'application/json' } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
       // A hung connection (dead LAN route, tunnel down) must surface
@@ -95,7 +91,7 @@ export async function login(
   const data = await authRequest('/api/auth/login', {
     identifier, password, ...(totpCode ? { totpCode } : {}),
   });
-  storeSession(data.token, data.user);
+  storeSession(data.user);
   return data.user;
 }
 
@@ -104,7 +100,7 @@ export async function login(
  *  normal sign-in screen -- setup never blocks an existing console. */
 export async function fetchSetupStatus(): Promise<{ setupRequired: boolean; passwordMinLength: number }> {
   try {
-    const res = await fetch(apiUrl('/api/auth/setup-status'));
+    const res = await fetch(apiUrl('/api/auth/setup-status'), { credentials: 'same-origin' });
     if (!res.ok) return { setupRequired: false, passwordMinLength: 12 };
     const data = await res.json();
     return {
@@ -120,7 +116,7 @@ export async function fetchSetupStatus(): Promise<{ setupRequired: boolean; pass
  *  refuses once any admin exists. */
 export async function setupFirstAdmin(email: string, password: string, name?: string, termsAccepted = false): Promise<OperatorUser> {
   const data = await authRequest('/api/auth/setup', { email, password, name, termsAccepted });
-  storeSession(data.token, data.user);
+  storeSession(data.user);
   return data.user;
 }
 
@@ -133,22 +129,31 @@ export async function confirmPasswordReset(token: string, newPassword: string): 
   return authRequest('/api/auth/password-reset/confirm', { token, newPassword });
 }
 
+/** Phase 57 email verification: resend for the signed-in operator
+ *  (honest not-configured answer when SMTP is missing) and confirm a
+ *  single-use token from the verification email. */
+export async function requestEmailVerification(): Promise<any> {
+  return authRequest('/api/auth/email-verification/request', {});
+}
+export async function confirmEmailVerification(token: string): Promise<{ message: string }> {
+  return authRequest('/api/auth/email-verification/confirm', { token });
+}
+
 export async function register(email: string, password: string, name?: string): Promise<OperatorUser> {
   const data = await authRequest('/api/auth/register', { email, password, name });
-  storeSession(data.token, data.user);
+  storeSession(data.user);
   return data.user;
 }
 
 /** Accept a client invite: creates the invited login and signs in. */
 export async function acceptInvite(token: string, password: string, name?: string): Promise<OperatorUser> {
   const data = await authRequest('/api/client/invites/accept', { token, password, name });
-  storeSession(data.token, data.user);
+  storeSession(data.user);
   return data.user;
 }
 
 /** Validate the stored session against the server; null when signed out. */
 export async function fetchCurrentUser(): Promise<OperatorUser | null> {
-  if (!getAuthToken()) return null;
   try {
     const data = await authRequest('/api/auth/me');
     localStorage.setItem(USER_KEY, JSON.stringify(data.user));
@@ -171,7 +176,7 @@ export async function logout(): Promise<void> {
 /** OIDC SSO: whether the server has an IdP configured, and its label. */
 export async function fetchOidcStatus(): Promise<{ configured: boolean; providerName: string | null }> {
   try {
-    const res = await fetch(apiUrl('/api/auth/oidc/status'));
+    const res = await fetch(apiUrl('/api/auth/oidc/status'), { credentials: 'same-origin' });
     if (!res.ok) return { configured: false, providerName: null };
     return await res.json();
   } catch {
@@ -183,13 +188,13 @@ export async function fetchOidcStatus(): Promise<{ configured: boolean; provider
  *  for a local session. The session token itself never travels in a URL. */
 export async function exchangeOidcCode(code: string): Promise<OperatorUser> {
   const data = await authRequest('/api/auth/oidc/exchange', { code });
-  storeSession(data.token, data.user);
+  storeSession(data.user);
   return data.user;
 }
 
 export async function fetchSamlStatus(): Promise<{ configured: boolean; providerName: string | null }> {
   try {
-    const res = await fetch(apiUrl('/api/auth/saml/status'));
+    const res = await fetch(apiUrl('/api/auth/saml/status'), { credentials: 'same-origin' });
     if (!res.ok) return { configured: false, providerName: null };
     return await res.json();
   } catch {
@@ -204,7 +209,7 @@ export async function exchangeSsoCode(code: string): Promise<OperatorUser> {
     return await exchangeOidcCode(code);
   } catch {
     const data = await authRequest('/api/auth/saml/exchange', { code });
-    storeSession(data.token, data.user);
+    storeSession(data.user);
     return data.user;
   }
 }
@@ -212,7 +217,7 @@ export async function exchangeSsoCode(code: string): Promise<OperatorUser> {
 /** LDAP/LDAPS directory sign-in: whether configured, and its label. */
 export async function fetchLdapStatus(): Promise<{ configured: boolean; providerName: string | null }> {
   try {
-    const res = await fetch(apiUrl('/api/auth/ldap/status'));
+    const res = await fetch(apiUrl('/api/auth/ldap/status'), { credentials: 'same-origin' });
     if (!res.ok) return { configured: false, providerName: null };
     return await res.json();
   } catch {
@@ -223,6 +228,6 @@ export async function fetchLdapStatus(): Promise<{ configured: boolean; provider
 /** Sign in with directory (LDAP/LDAPS/AD) credentials. */
 export async function loginLdap(username: string, password: string): Promise<OperatorUser> {
   const data = await authRequest('/api/auth/ldap/login', { username, password });
-  storeSession(data.token, data.user);
+  storeSession(data.user);
   return data.user;
 }

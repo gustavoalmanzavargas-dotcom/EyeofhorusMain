@@ -128,7 +128,7 @@ const PORT = 3693;
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5693',
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'db.sqlite'),
-  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'p40-test-secret-p40-test-secret-0123456789',
   BACKUP_DIR: path.join(tmp, 'backups'), OUTBOUND_ALLOW_HOSTS: '127.0.0.1',
   BACKUP_S3_ACCESS_KEY: 'p40-access', BACKUP_S3_SECRET_KEY: 'p40-secret' };

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 17C offsite-backup E2E against an in-process mock S3 endpoint
 // (SigV4-verifying, path-style -- the LightNas shape): honest
 // not-configured / missing-credentials states, LightNas preset +
@@ -74,7 +76,7 @@ async function boot(port, extraEnv) {
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
     BACKUP_DIR: path.join(tmp, 'backups'),
     EYEOFHORUS_BACKUP_KEY: crypto.randomBytes(32).toString('base64'),
-    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     JWT_SECRET: 'p17c-test-secret-p17c-test-secret-p17c-test', BACKUP_SCHEDULER_TICK_MS: '250',
     OUTBOUND_ALLOW_HOSTS: '127.0.0.1', ...extraEnv };
   delete env.BACKUP_S3_ACCESS_KEY; delete env.BACKUP_S3_SECRET_KEY;

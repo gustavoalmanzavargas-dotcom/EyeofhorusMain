@@ -119,7 +119,7 @@ try {
   const env = { ...process.env, PORT: String(PORT), NODE_ENV: 'production',
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: DB, SYSLOG_PORT: '5598',
     JWT_SECRET: 'phase55-test-secret-0123456789abcdef',
-    ADMIN_EMAIL: 'master@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+    ADMIN_EMAIL: 'master@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
     AGENT_ENROLLMENT_KEY: 'global-enroll-key-55', EYEOFHORUS_NO_TLS: '1' };
   for (const k of Object.keys(env)) {
     if (/^(HORUS_SUPPORT|NEXUS_RMM|LIGHTNAS|NOVACLOUD|NOVAMDM|NEXUS_CRM|NEXUS_WORKSPACE)_/.test(k)) delete env[k];

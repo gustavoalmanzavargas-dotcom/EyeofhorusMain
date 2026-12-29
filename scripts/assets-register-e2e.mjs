@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Phase 12 asset-register depth E2E (functional, localhost only):
 // agents + MDM + shadow-IT unified live with manual/CSV records,
 // identity-signal dedupe (serial/MAC/hostname/IP, no agent-vs-agent IP
@@ -15,7 +17,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-p12-assets-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5612', DB_CLIENT: 'better-sqlite3',
   DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'p12-assets-e2e-jwt-secret-0123456789abcdef',
   AGENT_ENROLLMENT_KEY: 'p12-assets-enroll-key' };
 delete env.GEMINI_API_KEY;

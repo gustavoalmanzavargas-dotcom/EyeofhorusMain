@@ -116,7 +116,7 @@ const PORT = 3695;
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   SYSLOG_PORT: '5695',
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'db.sqlite'),
-  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: 'p41-test-secret-at-least-32-chars-long!!' };
 const srv = spawn('node', ['dist/server.cjs'], { cwd: repo, env,
   stdio: ['ignore', 'pipe', 'pipe'] });

@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, updateAuthUser } from './auth';
+import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, updateAuthUser, setSessionCookie, markEmailVerified, mfaEnrollmentRequired } from './auth';
 import { putEphemeral, takeEphemeral } from './ephemeralStore';
 import { readJsonCapped } from './security';
 
@@ -276,6 +276,9 @@ export function registerOidc(app: any, deps: OidcDeps): void {
           name: String(claims.name || email.split('@')[0]).slice(0, 120),
           role: inAdminGroup ? 'admin' : 'operator',
           instanceIds: ['default'],
+          // Phase 57: an IdP email_verified=true claim proves the
+          // address (false is refused above); absent claim = unverified.
+          emailVerified: claims.email_verified === true,
         });
         deps.ensureDirectoryUser(created, inAdminGroup ? 'r1' : 'r2');
         row = await findAuthUserByEmail(email);
@@ -287,6 +290,10 @@ export function registerOidc(app: any, deps: OidcDeps): void {
         account = (await updateAuthUser(account.id, { role: 'admin' })) || account;
         deps.audit(req, 'auth.oidc.admin-group-promotion', email);
       }
+      if (claims.email_verified === true && !account.emailVerified) {
+        await markEmailVerified(account.id);
+        account = { ...account, emailVerified: true };
+      }
       const token = await issueToken(account);
       const exchangeCode = crypto.randomBytes(32).toString('base64url');
       await putEphemeral(OIDC_EXCHANGE_KEY, exchangeCode, {
@@ -296,6 +303,8 @@ export function registerOidc(app: any, deps: OidcDeps): void {
           role: deps.normalizeRole(account.role),
           instanceIds: account.instanceIds || ['default'],
           mfaEnabled: !!account.mfaEnabled,
+          emailVerified: !!account.emailVerified,
+          mfaEnrollmentRequired: mfaEnrollmentRequired({ role: deps.normalizeRole(account.role), mfaEnabled: !!account.mfaEnabled }),
         },
       }, 60_000);
       deps.audit(req, 'auth.oidc.login', `${email} via ${cfg.providerName}`);
@@ -311,6 +320,7 @@ export function registerOidc(app: any, deps: OidcDeps): void {
       ? await takeEphemeral<{ token: string; user: any }>(OIDC_EXCHANGE_KEY, code)
       : null; // single-use, persisted
     if (!entry) return res.status(401).json({ error: 'SSO exchange code is invalid or expired. Please sign in again.' });
+    setSessionCookie(req, res, entry.token);
     return res.json({ token: entry.token, user: entry.user });
   });
 }

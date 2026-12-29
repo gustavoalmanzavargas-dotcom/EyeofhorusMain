@@ -77,7 +77,7 @@ export default function App() {
 
   // Session is established only by the server (see fetchCurrentUser below).
   // A value in localStorage alone must never grant access.
-  const [currentUser, setCurrentUser] = useState<{ email: string; name: string; uid?: string } | null>(null);
+  const [currentUser, setCurrentUser] = useState<{ email: string; name: string; uid?: string; emailVerified?: boolean; mfaEnrollmentRequired?: boolean } | null>(null);
   const [isAuthChecking, setIsAuthChecking] = useState(true);
 
   // Sync theme to document element
@@ -114,6 +114,7 @@ export default function App() {
     fetchCurrentUser().then((user) => {
       if (cancelled) return;
       setCurrentUser(user);
+      if (user?.mfaEnrollmentRequired) setCurrentView('myAccount');
       setIsAuthChecking(false);
     });
     return () => { cancelled = true; };
@@ -179,6 +180,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (currentUser?.mfaEnrollmentRequired) {
+      // Phase 57 restricted admin session: console data APIs refuse
+      // until MFA enrollment; My Account is the way through.
+      setIsLoading(false);
+      return;
+    }
     if (currentUser) {
       reloadData();
       // Agents live in the server database now; refresh periodically so
@@ -209,6 +216,7 @@ export default function App() {
         onThemeChange={setThemeMode}
         onLoginSuccess={(u) => {
           setCurrentUser(u);
+          if (u.mfaEnrollmentRequired) setCurrentView('myAccount');
           localStorage.setItem('eoh_operator_user', JSON.stringify(u));
         }} 
       />
@@ -376,6 +384,11 @@ export default function App() {
           onThemeChange={setThemeMode}
         />
         <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto overflow-x-hidden bg-slate-50 dark:bg-gray-950 relative pb-[env(safe-area-inset-bottom)]">
+          {currentUser.mfaEnrollmentRequired && currentView !== 'myAccount' && (
+            <div role="alert" className="m-4 mb-0 p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200">
+              {t('Administrator two-factor authentication is required. Enroll an authenticator app in My Account to unlock the full console.')}
+            </div>
+          )}
           {renderView()}
         </main>
         <ToastViewport />

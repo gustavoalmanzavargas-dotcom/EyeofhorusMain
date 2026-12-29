@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Phase 57: harness admin has no TOTP; admin-2FA enforcement is
+// covered by phase57-login-user11-e2e.mjs, so this harness opts out.
 // Threat-map real-data-only E2E (Gustavo 2026-12-21): no simulated
 // attacks, no invented coordinates/countries, source+timestamp+
 // freshness envelope, honest empty/stale states, KEV/EPSS context
@@ -15,7 +17,7 @@ const PORT = 3461, BASE = `http://127.0.0.1:${PORT}`;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-map-'));
 const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
   DB_CLIENT: 'better-sqlite3', DB_FILENAME: path.join(tmp, 'test.db'),
-  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!',
+  ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'AdminPass123!', REQUIRE_ADMIN_2FA: 'false',
   JWT_SECRET: crypto.randomBytes(32).toString('hex'),
   THREAT_FEED_AUTO_REFRESH: 'false', EPSS_DISABLED: 'true' };
 const srv = spawn('node', ['dist/server.cjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });

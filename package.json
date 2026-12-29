@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.56.0",
+  "version": "0.57.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -98,7 +98,8 @@
     "test:phase53": "node scripts/phase53-soc-depth-e2e.mjs",
     "test:phase54": "node scripts/phase54-soc-network-e2e.mjs",
     "test:phase55": "node scripts/phase55-enroll-delete-suite-compliance-e2e.mjs",
-    "test:phase56": "node scripts/phase56-sentinel-graph-oracle-e2e.mjs"
+    "test:phase56": "node scripts/phase56-sentinel-graph-oracle-e2e.mjs",
+    "test:phase57": "node scripts/phase57-login-user11-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

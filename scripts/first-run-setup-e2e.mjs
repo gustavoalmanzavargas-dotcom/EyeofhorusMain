@@ -17,7 +17,7 @@ let portSeq = 3460;
 async function boot(extraEnv = {}, dbFile = null) {
   const PORT = portSeq++;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eoh-setup-'));
-  const env = { ...process.env, NODE_ENV: 'production', PORT: String(PORT),
+  const env = { ...process.env, REQUIRE_ADMIN_2FA: 'false', NODE_ENV: 'production', PORT: String(PORT),
     SYSLOG_PORT: String(5600 + PORT % 100),
     DB_CLIENT: 'better-sqlite3', DB_FILENAME: dbFile || path.join(tmp, 'test.db'),
     JWT_SECRET: 'setup-e2e-secret-at-least-32-characters-long',
