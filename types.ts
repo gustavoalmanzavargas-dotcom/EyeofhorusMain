@@ -76,6 +76,10 @@ export interface DashboardStats {
   totalAlerts: number;
   level12Alerts: number;
   authFailure: number;
+  severity?: { critical: number; high: number; medium: number; low: number };
+  last24h?: number;
+  agentsTotal?: number;
+  agentsOnline?: number;
 }
 
 export interface DashboardData {

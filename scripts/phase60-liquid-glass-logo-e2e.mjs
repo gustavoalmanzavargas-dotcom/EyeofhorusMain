@@ -51,10 +51,10 @@ check('new windows on real APIs, no fake rows',
   read('components/views/GlassViews.tsx').includes('/api/billing/status') &&
   read('components/views/GlassViews.tsx').includes('api.getCases()') &&
   read('components/views/GlassViews.tsx').includes('WorldAttackMap'));
-check('invariants: 2-month trial, paid per-endpoint, T&C, v0.60.0',
+check('invariants: 2-month trial, paid per-endpoint, T&C, v0.61.0',
   read('server/masterLicensing.ts').includes('TRIAL_MONTHS = 2') &&
   /legal remedies/i.test(read('TERMS.md')) &&
-  JSON.parse(read('package.json')).version === '0.60.0' &&
+  JSON.parse(read('package.json')).version === '0.61.0' &&
   !read('components/views/GlassViews.tsx').includes('15-device lock is'));
 
 const PORT = 3464, BASE = `http://127.0.0.1:${PORT}`;
