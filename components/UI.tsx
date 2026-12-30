@@ -7,7 +7,7 @@ export const LoadingSpinner: React.FC = () => {
   useLanguage();
   return (
     <div className="flex items-center justify-center h-full w-full" role="status" aria-label={t('Loading')}>
-      <Loader2 className="animate-spin text-indigo-400" size={48} aria-hidden="true" />
+      <Loader2 className="animate-spin text-[#007aff]" size={48} aria-hidden="true" />
     </div>
   );
 };
@@ -22,7 +22,7 @@ export const LoadingState: React.FC<{ label?: string }> = ({ label }) => {
   return (
     <div className="flex flex-col items-center justify-center gap-3 py-10 w-full"
       role="status" aria-live="polite" aria-label={label || t('Loading')}>
-      <Loader2 className="animate-spin text-indigo-400" size={28} aria-hidden="true" />
+      <Loader2 className="animate-spin text-[#007aff]" size={28} aria-hidden="true" />
       <p className="text-xs font-semibold text-slate-500 dark:text-gray-400">
         {label || t('Loading…')}
       </p>
@@ -63,15 +63,15 @@ export const ErrorDisplay: React.FC<{ message: string }> = ({ message }) => {
 export const PageHeader: React.FC<{ title: string; children?: React.ReactNode }> = ({ title, children }) => {
   useLanguage();
   return (
-    <div className="flex items-center justify-between mb-6">
-      <h1 className="text-2xl md:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">{t(title)}</h1>
+    <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
+      <h1 className="text-[26px] md:text-[30px] font-extrabold text-slate-900 dark:text-white tracking-[-0.022em]">{t(title)}</h1>
       <div>{children}</div>
     </div>
   );
 };
 
 export const Card: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className = '' }) => (
-  <div className={`bg-white dark:bg-gray-800/90 text-slate-900 dark:text-gray-100 rounded-2xl shadow-sm border border-slate-200/80 dark:border-gray-800 p-6 ${className}`}>
+  <div className={`eoh-glass-soft text-slate-900 dark:text-gray-100 rounded-[20px] p-6 ${className}`}>
     {children}
   </div>
 );
@@ -101,9 +101,9 @@ export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children }
   }, [isOpen, onClose]);
   if (!isOpen) return null;
   return (
-    <div className="fixed inset-0 bg-slate-900/50 dark:bg-black/70 backdrop-blur-xs z-50 flex items-center justify-center p-4" onClick={onClose}>
+    <div className="fixed inset-0 bg-slate-900/35 dark:bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-4" onClick={onClose}>
       <div role="dialog" aria-modal="true" aria-labelledby={titleId}
-        className="bg-white dark:bg-gray-900 text-slate-900 dark:text-gray-100 rounded-2xl shadow-2xl border border-slate-200 dark:border-gray-800 w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
+        className="eoh-glass text-slate-900 dark:text-gray-100 rounded-[24px] w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100 dark:border-gray-800">
           <h2 id={titleId} className="text-lg font-bold text-slate-900 dark:text-white">{t(title)}</h2>
           <button ref={closeRef} onClick={onClose} aria-label={t('Close')}
@@ -118,7 +118,7 @@ export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children }
 export const BackButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
   useLanguage();
   return (
-    <button onClick={onClick} aria-label={t('Back')} className="mr-3 p-2 rounded-xl bg-slate-100 dark:bg-gray-800 hover:bg-slate-200 dark:hover:bg-gray-700 transition-colors">
+    <button onClick={onClick} aria-label={t('Back')} className="mr-3 rounded-full border border-[var(--eoh-hairline)] bg-white/60 p-2 transition-colors hover:text-[#007aff] dark:bg-white/10">
         <ArrowLeft size={18} className="text-slate-700 dark:text-gray-200" aria-hidden="true" />
     </button>
   );

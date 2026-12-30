@@ -249,15 +249,15 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   );
 
   return (
-    <div className="min-h-dvh bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white flex flex-col justify-center items-center p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] relative overflow-x-hidden select-none transition-colors duration-300">
+    <div className="min-h-dvh text-slate-900 dark:text-white flex flex-col justify-center items-center p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] relative overflow-x-hidden select-none transition-colors duration-300">
       {/* Background Cyber Grid & Glow FX */}
-      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-indigo-200/40 via-slate-50 to-slate-100 dark:from-indigo-950/40 dark:via-slate-950 dark:to-slate-950 pointer-events-none" />
-      <div className="absolute -top-40 -left-40 w-96 h-96 bg-indigo-500/10 dark:bg-indigo-600/10 rounded-full blur-3xl pointer-events-none" />
-      <div className="absolute -bottom-40 -right-40 w-96 h-96 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
+      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-sky-200/40 via-transparent to-transparent dark:from-sky-950/40 dark:via-transparent dark:to-transparent pointer-events-none" />
+      <div className="absolute -top-40 -left-40 w-96 h-96 bg-sky-400/20 dark:bg-sky-500/15 rounded-full blur-3xl pointer-events-none" />
+      <div className="absolute -bottom-40 -right-40 w-96 h-96 bg-teal-300/20 rounded-full blur-3xl pointer-events-none" />
 
       {/* Top Right Theme Selector */}
       <div className="absolute top-4 right-4 sm:top-6 sm:right-6 z-20 flex flex-wrap justify-end items-center gap-2 max-w-[calc(100vw-2rem)]">
-        <div className="flex items-center bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-2xl p-1 shadow-lg backdrop-blur-md" title={t('Language / Idioma')}>
+        <div className="flex items-center eoh-glass rounded-full p-1" title={t('Language / Idioma')}>
           {(['en', 'es'] as Language[]).map((lang) => (
             <button
               key={lang}
@@ -273,7 +273,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </button>
           ))}
         </div>
-        <div className="flex items-center bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-2xl p-1 shadow-lg backdrop-blur-md">
+        <div className="flex items-center eoh-glass rounded-full p-1">
         {[
           { id: 'dark', label: 'Dark', icon: <Moon size={14} /> },
           { id: 'light', label: 'Light', icon: <Sun size={14} /> },
@@ -297,18 +297,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       </div>
 
       {/* Main Container */}
-      <div className="w-full max-w-md bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl backdrop-blur-xl p-5 sm:p-8 mt-14 sm:mt-0 relative z-10 space-y-6">
+      <div className="eoh-glass w-full max-w-md rounded-[28px] p-5 sm:p-8 mt-14 sm:mt-0 relative z-10 space-y-6">
         
         {/* Corporate Header Logo */}
         <div className="flex flex-col items-center text-center space-y-3">
           <HorusLogo size={76} />
           <div className="space-y-1">
-            <h1 className="text-xl font-bold tracking-[0.14em] text-slate-900 dark:text-white uppercase font-sans">
-              {orgName || 'EYE OF HORUS'}
+            <h1 className="text-[26px] font-bold tracking-[-0.02em] text-slate-900 dark:text-white">
+              {orgName || 'Eye of Horus'}
             </h1>
             <div className="flex items-center justify-center gap-2">
               <span className="text-[10px] font-mono font-bold text-slate-500 dark:text-slate-400 tracking-[0.16em] uppercase">
-                CYVERAX SECURITY
+                SOC CONSOLE
               </span>
               <span className="text-[10px] text-amber-500 font-bold">•</span>
               <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold uppercase">

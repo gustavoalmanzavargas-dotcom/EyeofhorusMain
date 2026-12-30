@@ -43,7 +43,7 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
     );
     
     return (
-        <div className="p-8 space-y-8">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <PageHeader title="HORUS COMMAND — Threat Hunting & Global Security Operations">
                 {onRefresh && (
                     <button 
@@ -64,7 +64,7 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                 <StatCard title="Auth Failures" value={data?.stats?.authFailure} color="text-amber-600 dark:text-orange-300" />
             </Card>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                 <Card className="min-h-[400px]">
                     <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">{t('Alerts Level Evolution')}</h3>
                     {(!data?.alertsEvolution || data.alertsEvolution.length === 0) ? (
@@ -129,7 +129,7 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
                 </Card>
             </div>
             
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                 <Card className="min-h-[400px]">
                     <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-6">{t('Top 5 Agents by Volume')}</h3>
                     {(!data?.topAgents || data.topAgents.length === 0) ? (

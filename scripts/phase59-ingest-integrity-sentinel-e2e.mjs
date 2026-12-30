@@ -22,10 +22,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- static invariants ----------
 const licensing = read('server/masterLicensing.ts');
-check('trial exactly 2 months, one per client, paid per-endpoint, v0.59.0',
+check('trial exactly 2 months, one per client, paid per-endpoint, v0.60.0',
   licensing.includes('TRIAL_MONTHS = 2') &&
   licensing.includes('already had its one free trial') &&
-  JSON.parse(read('package.json')).version === '0.59.0');
+  JSON.parse(read('package.json')).version === '0.60.0');
 check('no 15-device lock claim for Horus; T&C legal remedies',
   !read('README.md').includes('15-device lock intact') &&
   /legal remedies/i.test(read('TERMS.md')));
