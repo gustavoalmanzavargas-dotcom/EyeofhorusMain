@@ -23,7 +23,9 @@ export const HorusLogo: React.FC<HorusLogoProps> = ({
   const branding = useBranding();
   useLanguage();
   const orgName = branding.orgName.trim();
-  const src = branding.customLogoUrl.trim() || '/eyeofhorus-logo.png';
+  const src = branding.logoPreset === 'custom-upload' && branding.customLogoUrl.trim()
+    ? branding.customLogoUrl.trim()
+    : '/eyeofhorus-logo.png?v=0.60.0-bc';
   return (
     <div className={`inline-flex items-center gap-2.5 select-none ${className}`} id="brand-logo-container">
       <img

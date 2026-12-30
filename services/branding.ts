@@ -22,7 +22,7 @@ export interface Branding {
 
 export const DEFAULT_BRANDING: Branding = {
   orgName: '',
-  logoPreset: 'horus-corporate',
+  logoPreset: 'horus-bc',
   customLogoUrl: '',
   primaryColor: 'indigo',
   loginSubtitle: '',

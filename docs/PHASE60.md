@@ -39,3 +39,12 @@ Intelligence mocks and the merged B+C logo sheet.
   T&C/legal remedies, own-CA internal only, AI severity 1-6 /
   Gustavo 7+. Not full production: Win/Mac unsigned/un-notarized,
   real-device/container upgrade Gustavo-side, keys pending.
+
+- Compact login/home (Gustavo 2026-12-30, his updated server):
+  login card max 400px with 20-32px edge margins at every width,
+  64px logo; dashboard max 1380px with wider side margins —
+  neither touches the screen edges. Exact B+C logo everywhere
+  (login/favicon/sidebar/PWA/tray/Sentinel/GitHub), old
+  corporate/sapphire shield presets removed, favicon/logo
+  cache-busted (`?v=0.60.0-bc`) and service-worker shell cache
+  bumped so an upgraded server cannot serve the old favicon.
