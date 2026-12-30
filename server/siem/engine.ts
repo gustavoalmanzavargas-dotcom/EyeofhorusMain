@@ -63,7 +63,15 @@ export function parseSyslog(line: string): any {
   if (pri) { priority = Number(pri[1]); rest = rest.slice(pri[0].length); }
   // RFC5424: version timestamp host app pid msgid structured msg
   const rfc5424 = /^1\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\[.*?\]|-)\s?(.*)$/.exec(rest);
-  if (rfc5424) return { raw, priority, timestamp: rfc5424[1], host: rfc5424[2], app: rfc5424[3], message: rfc5424[7] || raw };
+  if (rfc5424) {
+    // Phase 59: an explicit structured-data event id is the only
+    // syslog dedupe key (MSGID is a message type, not unique, and
+    // identical RFC3164 lines are real repeated events that must
+    // still count toward correlation thresholds).
+    const sdId = /\beventId="([^"]{1,200})"/.exec(rfc5424[6] || '');
+    return { raw, priority, timestamp: rfc5424[1], host: rfc5424[2], app: rfc5424[3],
+      message: rfc5424[7] || raw, sourceEventId: sdId ? sdId[1] : null };
+  }
   // RFC3164: Mmm dd hh:mm:ss host app[pid]: msg
   const rfc3164 = /^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^:\[]+)(?:\[\d+\])?:\s?(.*)$/.exec(rest);
   if (rfc3164) {
@@ -160,8 +168,18 @@ export function normalizeEvent(input: any, opts: { source: string; instanceId: s
     (/fail|denied|invalid|blocked|refused/i.test(message) ? 'failure'
       : /success|accepted|allowed/i.test(message) ? 'success' : 'unknown');
   const id = uid('hsc');
+  // Phase 59: explicit producer id for ingest idempotency. Only a
+  // bounded string/number the producer actually sent counts; the
+  // internal hsc id is never reused as a dedupe key.
+  const rawSourceId = input.sourceEventId ?? input.event_id ??
+    input.idempotencyKey ?? input.event?.id;
+  const sourceEventId = (typeof rawSourceId === 'string' &&
+      rawSourceId.trim() && rawSourceId.length <= 200)
+    ? rawSourceId.trim()
+    : (typeof rawSourceId === 'number' && Number.isFinite(rawSourceId))
+      ? String(rawSourceId) : null;
   return {
-    id, timestamp: ts, instanceId: opts.instanceId, ingestionSource: opts.source,
+    id, sourceEventId, timestamp: ts, instanceId: opts.instanceId, ingestionSource: opts.source,
     message, raw: typeof input.raw === 'string' ? input.raw : message,
     level, ruleId: String(input.ruleId || ''), rule: input.rule || input.ruleDescription || '',
     agentId: String(input.agentId || ''), agentName: input.agentName || hostName,

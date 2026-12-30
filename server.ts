@@ -502,7 +502,7 @@ let auditLog: any[] = [];
 let auditChainAnchor: AuditChainAnchor | null = null;
 let auditSeq = 0;
 let notificationReads: any[] = [];
-let ingestionCounters: any = { total: 0, bytes: 0, suppressed: 0, filtered: 0, parserErrors: 0, bySource: {}, startedAt: new Date().toISOString(), lastEventAt: null };
+let ingestionCounters: any = { total: 0, bytes: 0, suppressed: 0, filtered: 0, duplicates: 0, parserErrors: 0, bySource: {}, startedAt: new Date().toISOString(), lastEventAt: null };
 
 let integrationsConfig = {
   ldaps: {
@@ -1800,6 +1800,26 @@ function ingestEvent(rawInput: any, opts: { source: string; instanceId?: string;
 function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: string; remoteIp?: string; explicitAlert?: boolean }) {
   const instanceId = opts.instanceId || 'default';
   const event = normalizeEvent(rawInput, { source: opts.source, instanceId, remoteIp: opts.remoteIp });
+  // Phase 59 ingest idempotency: a redelivery carrying the same
+  // explicit producer event id (same tenant + source) returns the
+  // original event and creates nothing -- no double-count toward
+  // correlation thresholds, no duplicate alert/case. Events without
+  // an explicit id are never deduped (identical repeated telemetry
+  // is real). Duplicates are counted honestly, not as new ingest.
+  if (event.sourceEventId) {
+    const existing = hscEvents.find((e: any) =>
+      recordInstance(e) === instanceId &&
+      e.ingestionSource === opts.source &&
+      e.sourceEventId === event.sourceEventId);
+    if (existing) {
+      ingestionCounters.duplicates = (ingestionCounters.duplicates || 0) + 1;
+      const srcDup = ingestionCounters.bySource[opts.source] ||=
+        { count: 0, bytes: 0, lastEventAt: null, parserErrors: 0, duplicates: 0 };
+      srcDup.duplicates = (srcDup.duplicates || 0) + 1;
+      return { event: existing, alerts: [], filtered: false,
+        suppressed: false, duplicate: true };
+    }
+  }
   ingestionCounters.total += 1;
   // Nova core: serialize once per event (was 2-3x on the hot path).
   const rawBytes = Buffer.byteLength(JSON.stringify(rawInput || {}));
@@ -1872,7 +1892,7 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
     f.filteredBytes = (f.filteredBytes || 0) + rawBytes;
     f.lastFilteredAt = new Date().toISOString();
     f.lastFilteredSample = filterSample();
-    return { event, alerts: [], filtered: true, suppressed: false,
+    return { event, alerts: [], filtered: true, suppressed: false, duplicate: false,
       filteredBy: { id: f.id, name: f.name } };
   }
 
@@ -1889,7 +1909,7 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
       const exc = (securityExceptions as any[]).find((e) => e.id === event.exceptionId);
       if (exc) auditExceptionSuppression(exc, event);
     }
-    return { event, alerts: [], filtered: false, suppressed: true, suppressionReason: reason };
+    return { event, alerts: [], filtered: false, suppressed: true, duplicate: false, suppressionReason: reason };
   }
 
   // Threat-intel IOC matching against the persistent IOC store: a hit
@@ -1988,7 +2008,7 @@ function ingestEventInner(rawInput: any, opts: { source: string; instanceId?: st
     else alerts.push(createAlertFromEvent(event, fallbackRule).alert);
   }
   pruneRetention();
-  return { event, alerts, filtered: false,
+  return { event, alerts, filtered: false, duplicate: false,
     suppressed: exceptedAlerts > 0 && !alerts.length,
     suppressionReason: exceptedAlerts > 0 && !alerts.length
       ? `exception:${event.suppressedAlerts?.[0]?.exceptionTitle || event.suppressedAlerts?.[0]?.exceptionId || ''}`
@@ -2236,7 +2256,7 @@ function syslogMessageHandler(line: string, remoteIp: string, transport: 'udp' |
       const result = ingestEvent({
         message: parsed.message, raw: line, host: parsed.host, agentName: parsed.host,
         app: parsed.app, level, rule: parsed.app ? `syslog:${parsed.app}` : 'syslog',
-        timestamp: parsed.timestamp,
+        timestamp: parsed.timestamp, sourceEventId: parsed.sourceEventId || undefined,
       }, { source: `syslog-${transport}`, instanceId: (systemConfig as any).syslogInstanceId || 'default', remoteIp });
       scheduleSyslogSave();
     } catch (e) {
@@ -3003,7 +3023,7 @@ async function startServer() {
       attackDiscoveryStories, mlAnomalies, logSourceHealth, dataLifecycles, securityContentPacks]) {
       collection.length = 0;
     }
-    ingestionCounters = { total: 0, bytes: 0, suppressed: 0, filtered: 0, parserErrors: 0, bySource: {}, startedAt: new Date().toISOString(), lastEventAt: null };
+    ingestionCounters = { total: 0, bytes: 0, suppressed: 0, filtered: 0, duplicates: 0, parserErrors: 0, bySource: {}, startedAt: new Date().toISOString(), lastEventAt: null };
     lastColdArchiveResult = null; lastRetentionResult = null;
     res.json({ success: true, message: 'Telemetry logs and runtime events reset. User accounts, instances and API keys were kept.' });
   });
@@ -3801,18 +3821,59 @@ async function startServer() {
     }
     // Bounded by default so a large alert store cannot produce an
     // unbounded response; callers page with ?limit=&offset= (max 5000).
+    // Phase 59: stable total order (timestamp desc, id desc as the
+    // tiebreak) so same-timestamp batches page with no dup/skip --
+    // insertion order alone shifted under dedupe mutations.
+    filtered = [...filtered].sort((a: any, b: any) =>
+      String(b.timestamp || '').localeCompare(String(a.timestamp || '')) ||
+      String(b.id || '').localeCompare(String(a.id || '')));
     const total = filtered.length;
-    const limit = Math.min(5000, Math.max(1, Number(req.query.limit) || 1000));
-    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const limit = Math.min(5000, Math.max(1,
+      Math.floor(Number(req.query.limit)) || 1000));
+    const offset = Math.max(0, Math.floor(Number(req.query.offset)) || 0);
     res.setHeader('X-Total-Count', String(total));
     res.json(filtered.slice(offset, offset + limit));
   });
 
   const ingestHandler = (source: string) => async (req: any, res: any) => {
-    const body = req.body || {};
+    const body = req.body;
+    // Phase 59: validate the whole request BEFORE ingesting any of
+    // it -- a malformed item mid-batch used to leave the earlier
+    // items stored/alerted (partial mutation behind an error), and
+    // non-object items silently became empty events. Rejections are
+    // counted as parser errors, never reported as success.
+    const rejectIngest = (status: number, error: string) => {
+      ingestionCounters.parserErrors += 1;
+      const srcErr = ingestionCounters.bySource[source] ||=
+        { count: 0, bytes: 0, lastEventAt: null, parserErrors: 0, duplicates: 0 };
+      srcErr.parserErrors = (srcErr.parserErrors || 0) + 1;
+      return res.status(status).json({ error });
+    };
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      return rejectIngest(400, 'Ingest body must be a JSON object (single event) or { events: [...] }.');
+    if (body.events !== undefined && !Array.isArray(body.events))
+      return rejectIngest(400, 'events must be an array of event objects.');
     const items = Array.isArray(body.events) ? body.events : [body];
+    if (!items.length)
+      return rejectIngest(400, 'events must contain at least one event.');
     if (items.length > MAX_BATCH)
-      return res.status(413).json({ error: `Batch too large: at most ${MAX_BATCH} events per request.` });
+      return rejectIngest(413, `Batch too large: at most ${MAX_BATCH} events per request.`);
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item) ||
+          !Object.keys(item).length)
+        return rejectIngest(400, `Event at index ${i} must be a non-empty JSON object; nothing was ingested.`);
+      let itemBytes = 0;
+      try { itemBytes = Buffer.byteLength(JSON.stringify(item)); }
+      catch { return rejectIngest(400, `Event at index ${i} is not serializable JSON; nothing was ingested.`); }
+      if (itemBytes > 256 * 1024)
+        return rejectIngest(413, `Event at index ${i} exceeds the 256 KiB per-event cap; nothing was ingested.`);
+      const sid = item.sourceEventId ?? item.event_id ?? item.idempotencyKey;
+      if (sid !== undefined && sid !== null &&
+          !((typeof sid === 'string' && sid.trim() && sid.length <= 200) ||
+            (typeof sid === 'number' && Number.isFinite(sid))))
+        return rejectIngest(400, `Event at index ${i}: sourceEventId must be a string of at most 200 characters; nothing was ingested.`);
+    }
     // Backpressure: bounded concurrency + bounded queue, honest 429.
     if (!(await acquireIngestSlot())) {
       res.setHeader('Retry-After', '2');
@@ -3860,8 +3921,12 @@ async function startServer() {
     await saveIngestIncremental({ newAlerts, dedupedAlerts, newCases })
       .catch((e) => console.error('[Eyeofhorus] Ingest persistence failed:', e));
     const first = results[0];
+    if (!Array.isArray(body.events) && first.duplicate)
+      return res.status(200).json({ duplicate: true, event: first.event, alerts: [] });
     if (Array.isArray(body.events))
-      return res.status(201).json({ ingested: results.length,
+      return res.status(201).json({
+        ingested: results.filter((r: any) => !r.duplicate).length,
+        duplicates: results.filter((r: any) => r.duplicate).length,
         alerts: results.flatMap(r => r.alerts), suppressed: results.filter(r => r.suppressed).length,
         filtered: results.filter(r => r.filtered).length });
     if (first.suppressed)
@@ -5461,18 +5526,32 @@ async function startServer() {
   // Global Search
   app.get('/api/search', (req: any, res) => {
     const q = String(req.query.q || '').slice(0, 200).toLowerCase();
-    if (!q) return res.json({ agents: [], alerts: [], rules: [], vulnerabilities: [] });
+    if (!q) return res.json({ agents: [], alerts: [], rules: [], vulnerabilities: [], totals: { agents: 0, alerts: 0, rules: 0, vulnerabilities: 0 }, limit: 100, offset: 0 });
 
     const matchedAgents = scoped(req as any, agents).filter(a => String(a.name||'').toLowerCase().includes(q) || String(a.ip||'').includes(q) || String(a.id||'').includes(q)).map(sanitizeAgent);
-    const matchedAlerts = scoped(req, securityAlerts).filter(a => String(a.description||'').toLowerCase().includes(q) || String(a.rule||'').toLowerCase().includes(q) || String(a.ruleId||'').includes(q));
+    // Phase 59: search was unbounded (every matching alert/agent/rule
+    // in one response) with no totals. Page each collection with the
+    // same stable order as /api/security-events; totals report the
+    // full tenant-scoped match count so pages can be walked exactly.
+    const matchedAlerts = scoped(req, securityAlerts).filter(a => String(a.description||'').toLowerCase().includes(q) || String(a.rule||'').toLowerCase().includes(q) || String(a.ruleId||'').includes(q))
+      .sort((a: any, b: any) =>
+        String(b.timestamp || '').localeCompare(String(a.timestamp || '')) ||
+        String(b.id || '').localeCompare(String(a.id || '')));
     const matchedRules = scoped(req, rules).filter(r => String(r.id||'').includes(q) || String(r.description||'').toLowerCase().includes(q) || String(r.category||'').toLowerCase().includes(q));
-    const matchedVulns = scoped(req, vulnerabilities).filter(v => String(v.cve||'').toLowerCase().includes(q) || String(v.package||'').toLowerCase().includes(q)).slice(0, 100);
+    const matchedVulns = scoped(req, vulnerabilities).filter(v => String(v.cve||'').toLowerCase().includes(q) || String(v.package||'').toLowerCase().includes(q));
+    const limit = Math.min(500, Math.max(1,
+      Math.floor(Number(req.query.limit)) || 100));
+    const offset = Math.max(0, Math.floor(Number(req.query.offset)) || 0);
+    const page = (arr: any[]) => arr.slice(offset, offset + limit);
 
     res.json({
-      agents: matchedAgents,
-      alerts: matchedAlerts,
-      rules: matchedRules,
-      vulnerabilities: matchedVulns
+      agents: page(matchedAgents),
+      alerts: page(matchedAlerts),
+      rules: page(matchedRules),
+      vulnerabilities: page(matchedVulns),
+      totals: { agents: matchedAgents.length, alerts: matchedAlerts.length,
+        rules: matchedRules.length, vulnerabilities: matchedVulns.length },
+      limit, offset,
     });
   });
 
@@ -6881,7 +6960,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       gbPerDay: Math.round((c.bytes / uptimeSec) * 86400 / 1e9 * 10000) / 10000,
       lastEventTime: c.lastEventAt || '',
       status: c.lastEventAt && now - Date.parse(c.lastEventAt) < 15 * 60000 ? 'HEALTHY' : 'DELAYED',
-      parserErrors: c.parserErrors || 0, queueDepth: '0',
+      parserErrors: c.parserErrors || 0, duplicates: c.duplicates || 0, queueDepth: '0',
       totalEvents: c.count,
     }));
     const expectedSources = evaluateLogSources(expectedLogSources(req), ingestionCounters.bySource);
@@ -6900,6 +6979,8 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
         failingConnectors: sources.filter(s2 => s2.status !== 'HEALTHY').length,
         avgPipelineLatencyMs: 0,
         suppressed: ingestionCounters.suppressed, filtered: ingestionCounters.filtered,
+        duplicates: ingestionCounters.duplicates || 0,
+        parserErrors: ingestionCounters.parserErrors || 0,
       },
     });
   });
@@ -7065,7 +7146,9 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
       ingestion: {
         total: ingestionCounters.total, bytes: ingestionCounters.bytes,
         suppressed: ingestionCounters.suppressed, filtered: ingestionCounters.filtered,
-        parserErrors: ingestionCounters.parserErrors, lastEventAt: ingestionCounters.lastEventAt,
+        duplicates: ingestionCounters.duplicates || 0,
+        parserErrors: ingestionCounters.parserErrors || 0,
+        lastEventAt: ingestionCounters.lastEventAt,
         bySource: ingestionCounters.bySource,
       },
       stores: {

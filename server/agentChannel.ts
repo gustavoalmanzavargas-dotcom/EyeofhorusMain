@@ -430,6 +430,7 @@ function applyScanResult(ctx: AgentChannelContext, agent: any, scan: any) {
   if (!scan || typeof scan !== 'object') return 0;
   agent.lastScan = {
     finishedAt: scan.finishedAt || nowIso(),
+    cancelled: !!scan.cancelled,
     filesScanned: scan.filesScanned ?? null,
     detections: Array.isArray(scan.detections) ? scan.detections.length : 0,
     enginesUsed: scan.enginesUsed || [],
@@ -1816,6 +1817,20 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     let fimCreated = 0;
     let persistenceResult: any = null;
     if (req.body?.kind === 'scan' && req.body.scan) detectionsCreated = applyScanResult(ctx, agent, sanitizeValue(req.body.scan, 0));
+    else if (req.body?.kind === 'quarantine' && req.body.quarantine &&
+        ['restore', 'delete'].includes(req.body.quarantine.action)) {
+      // Phase 59: Sentinel quarantine restore/delete audited to the
+      // console (capped trail on the agent record; the vault entry
+      // itself is already gone locally, so this is the record).
+      const q = sanitizeValue(req.body.quarantine, 0);
+      agent.quarantineAudit = [...(agent.quarantineAudit || []), {
+        action: q.action, id: String(q.id || '').slice(0, 200),
+        originalPath: q.originalPath ? String(q.originalPath).slice(0, 1024) : null,
+        at: q.at && !isNaN(Date.parse(q.at)) ? q.at : nowIso(),
+        source: String(q.source || 'agent').slice(0, 50),
+      }].slice(-100);
+      agent.quarantineCount = Math.max(0, (agent.quarantineCount || 1) - 1);
+    }
     else if (req.body?.kind === 'fim' && Array.isArray(req.body.events))
       fimCreated = ingestFimEvents(ctx, agent, sanitizeValue(req.body.events.slice(0, 500), 0));
     else if (req.body?.kind === 'persistence' && req.body.persistence)
