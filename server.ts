@@ -484,7 +484,7 @@ let systemConfig = {
   // it before sign-in; only operators can change it (PUT).
   branding: {
     orgName: '',
-    logoPreset: 'horus-corporate',
+    logoPreset: 'horus-bc',
     customLogoUrl: '',
     primaryColor: 'indigo',
     loginSubtitle: '',
@@ -5220,7 +5220,7 @@ async function startServer() {
     if (customLogoUrl && !/^https:\/\//i.test(customLogoUrl)) customLogoUrl = '';
     return {
       orgName: str(b.orgName, 80),
-      logoPreset: ['horus-corporate', 'horus-sapphire', 'custom-upload'].includes(b.logoPreset) ? b.logoPreset : 'horus-corporate',
+      logoPreset: ['horus-bc', 'custom-upload'].includes(b.logoPreset) ? b.logoPreset : 'horus-bc',
       customLogoUrl,
       primaryColor: ['indigo', 'amber', 'emerald', 'crimson'].includes(b.primaryColor) ? b.primaryColor : 'indigo',
       loginSubtitle: str(b.loginSubtitle, 160),

@@ -8,7 +8,7 @@ import { notify } from '../../services/toast';
 export const BrandingView: React.FC = () => {
   const saved = getBranding();
   const [orgName, setOrgName] = useState(saved.orgName || '');
-  const [logoPreset, setLogoPreset] = useState(saved.logoPreset || 'horus-corporate');
+  const [logoPreset, setLogoPreset] = useState(saved.logoPreset === 'custom-upload' ? 'custom-upload' : 'horus-bc');
   const [customLogoUrl, setCustomLogoUrl] = useState(saved.customLogoUrl || '');
   const [primaryColor, setPrimaryColor] = useState(saved.primaryColor || 'indigo');
   const [loginSubtitle, setLoginSubtitle] = useState(saved.loginSubtitle || '');
@@ -130,10 +130,9 @@ export const BrandingView: React.FC = () => {
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-gray-300 mb-2">
                 Console Header Logo Style
               </label>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {[
-                  { id: 'horus-corporate', name: 'Horus Corporate Shield', desc: 'Authoritative obsidian & gold enterprise seal' },
-                  { id: 'horus-sapphire', name: 'Horus Precision Sapphire', desc: 'High-contrast sovereign cyber defense mark' },
+                  { id: 'horus-bc', name: 'Eye of Horus (locked B+C)', desc: 'Exact approved falcon-eye shield — login, favicon, sidebar, PWA, tray and Sentinel' },
                   { id: 'custom-upload', name: 'Custom Enterprise SVG', desc: 'Upload or host custom organization mark' },
                 ].map((preset) => (
                   <button

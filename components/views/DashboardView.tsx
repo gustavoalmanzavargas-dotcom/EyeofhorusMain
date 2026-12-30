@@ -43,7 +43,7 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh }) => {
     );
     
     return (
-        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
+        <div className="mx-auto w-full max-w-[1380px] space-y-5 px-5 py-6 sm:px-7 md:px-9 md:py-8">
             <PageHeader title="HORUS COMMAND — Threat Hunting & Global Security Operations">
                 {onRefresh && (
                     <button 
