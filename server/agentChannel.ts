@@ -54,6 +54,39 @@ export interface AgentChannelContext {
 
 const OFFLINE_AFTER_MS = Math.max(15, Number(process.env.AGENT_OFFLINE_AFTER_SEC || 90)) * 1000;
 const SIGNATURE_STALE_MS = 48 * 3600 * 1000;
+// Phase 58: agent-reported per-source signature rows are untrusted
+// input to the console (a compromised/buggy agent must not poison the
+// fleet view with inflated counts, invented states, or a "fresh"
+// claim on an old database). Sanitize shape, cap counts, validate
+// dates, and recompute staleness server-side from updatedAt for the
+// required engines (ClamAV/YARA): an old DB is stale no matter what
+// state the agent asserted.
+export function sanitizeSignatureSources(raw: any): any[] {
+  if (!Array.isArray(raw)) return [];
+  const str = (v: any, max: number) =>
+    typeof v === 'string' ? v.slice(0, max) : '';
+  const num = (v: any) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0
+      ? Math.min(Math.floor(v), 100_000_000) : null;
+  const date = (v: any) => {
+    const t = typeof v === 'string' ? Date.parse(v) : NaN;
+    return Number.isFinite(t) ? new Date(t).toISOString() : null;
+  };
+  return raw.slice(0, 12).map((src: any) => {
+    const kind = str(src?.kind, 40) || 'unknown';
+    const updatedAt = date(src?.updatedAt);
+    let state = str(src?.state, 120) || 'unknown';
+    if ((kind === 'clamav' || kind === 'yara') &&
+        !/not-installed|missing|degraded/i.test(state) &&
+        (!updatedAt || Date.now() - Date.parse(updatedAt) > SIGNATURE_STALE_MS))
+      state = 'stale';
+    return {
+      name: str(src?.name, 160) || kind, kind,
+      count: num(src?.count), unit: str(src?.unit, 40),
+      files: num(src?.files), updatedAt, state,
+    };
+  });
+}
 export const COMMAND_TYPES = [
   'scan', 'quarantine_file', 'quarantine_restore', 'quarantine_delete', 'quarantine_list',
   'kill_process', 'isolate', 'release_isolation', 'block_ip', 'flush_dns',
@@ -1534,7 +1567,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
           updatedAt: sig.hashIoc.updatedAt || null } : null,
         // Phase 57 per-source real counts/freshness as reported by
         // the agent (never invented server-side).
-        sources: Array.isArray(sig?.sources) ? sig.sources.slice(0, 12) : [],
+        sources: sanitizeSignatureSources(sig?.sources),
         updatedAt: sig?.updatedAt || null,
       };
     });
@@ -1546,6 +1579,9 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       stale: connected.filter((r) => r.stale).length,
       missingAv: connected.filter((r) => r.missingAv).length,
       fresh: connected.filter((r) => !r.stale && !r.missingAv).length,
+      degraded: connected.filter((r) => r.stale || r.missingAv ||
+        (r as any).sources.some((src: any) =>
+          /stale|missing|not-installed|degraded/i.test(String(src.state || '')))).length,
     };
     const dbTimes = connected.map((r) => r.clamav?.dbUpdatedAt)
       .filter(Boolean).sort() as string[];
@@ -1567,12 +1603,17 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       if (!key) continue;
       const cur = sourceAgg.get(key) || { kind: key, name: src.name,
         unit: src.unit || '', maxCount: null, agentsReporting: 0,
-        newestUpdatedAt: null, states: {} as Record<string, number> };
+        newestUpdatedAt: null, oldestUpdatedAt: null,
+        degradedAgents: 0, states: {} as Record<string, number> };
       cur.agentsReporting++;
       if (typeof src.count === 'number')
         cur.maxCount = cur.maxCount == null ? src.count : Math.max(cur.maxCount, src.count);
       if (src.updatedAt && (!cur.newestUpdatedAt || src.updatedAt > cur.newestUpdatedAt))
         cur.newestUpdatedAt = src.updatedAt;
+      if (src.updatedAt && (!cur.oldestUpdatedAt || src.updatedAt < cur.oldestUpdatedAt))
+        cur.oldestUpdatedAt = src.updatedAt;
+      if (/stale|missing|not-installed|not-configured|degraded/i.test(String(src.state || '')))
+        cur.degradedAgents++;
       const st = String(src.state || 'unknown');
       cur.states[st] = (cur.states[st] || 0) + 1;
       sourceAgg.set(key, cur);
@@ -1583,6 +1624,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       updatedAt: dbTimes.length ? dbTimes[0] : null,
       newestDbUpdatedAt: dbTimes.length ? dbTimes[dbTimes.length - 1] : null,
       stale: counts.stale > 0 || counts.missingAv > 0,
+      degraded: counts.degraded > 0,
       agents: rows,
     });
   });

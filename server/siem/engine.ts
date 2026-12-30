@@ -66,7 +66,20 @@ export function parseSyslog(line: string): any {
   if (rfc5424) return { raw, priority, timestamp: rfc5424[1], host: rfc5424[2], app: rfc5424[3], message: rfc5424[7] || raw };
   // RFC3164: Mmm dd hh:mm:ss host app[pid]: msg
   const rfc3164 = /^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^:\[]+)(?:\[\d+\])?:\s?(.*)$/.exec(rest);
-  if (rfc3164) return { raw, priority, timestamp: rfc3164[1], host: rfc3164[2], app: rfc3164[3].trim(), message: rfc3164[4] || raw };
+  if (rfc3164) {
+    // Phase 58: RFC3164 carries no year. Returning the bare
+    // "Jan  1 00:00:00" made normalizeEvent stamp the event months
+    // in the past, so threshold-correlation windows (and search
+    // timelines) silently excluded real syslog events. Resolve to
+    // the current year, stepping back a year when that lands more
+    // than a day in the future (Dec 31 log read on Jan 1).
+    const parsed = new Date(`${rfc3164[1]} ${new Date().getFullYear()}`);
+    if (!isNaN(parsed.getTime()) && parsed.getTime() > Date.now() + 86400e3)
+      parsed.setFullYear(parsed.getFullYear() - 1);
+    return { raw, priority,
+      timestamp: isNaN(parsed.getTime()) ? rfc3164[1] : parsed.toISOString(),
+      host: rfc3164[2], app: rfc3164[3].trim(), message: rfc3164[4] || raw };
+  }
   // ISO timestamp prefix
   const iso = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(\S+)\s+(.*)$/.exec(rest);
   if (iso) return { raw, priority, timestamp: iso[1], host: iso[2], app: '', message: iso[3] };
