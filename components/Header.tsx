@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, CheckCircle, Bell, ChevronDown, RefreshCw, AlertTriangle, Shield, Server, Bug, X, LogOut, Sun, Moon, Monitor } from 'lucide-react';
+import { Search, Bell, ChevronDown, RefreshCw, AlertTriangle, Shield, Server, Bug, X, LogOut, Sun, Moon, Monitor, CircleHelp, Plus } from 'lucide-react';
 import { api } from '../services/api';
 import { t, useLanguage, setLanguage, Language } from '../services/i18n';
 import { notify } from '../services/toast';
@@ -46,12 +46,20 @@ export const Header: React.FC<HeaderProps> = ({
   const language = useLanguage();
   
   const [profileOpen, setProfileOpen] = useState(false);
-  const [themeOpen, setThemeOpen] = useState(false);
 
   const searchRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
   const notifRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
-  const themeRef = useRef<HTMLDivElement>(null);
 
   const userInitials = currentUser?.name
     ? currentUser.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase()
@@ -71,9 +79,6 @@ export const Header: React.FC<HeaderProps> = ({
       }
       if (profileRef.current && !profileRef.current.contains(event.target as Node)) {
         setProfileOpen(false);
-      }
-      if (themeRef.current && !themeRef.current.contains(event.target as Node)) {
-        setThemeOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -131,7 +136,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="bg-slate-100 dark:bg-gray-950 border-b border-slate-200 dark:border-gray-800 text-slate-800 dark:text-gray-100 z-30 transition-all duration-300 ease-in-out select-none">
+    <header className="eoh-glass text-slate-800 dark:text-gray-100 z-30 transition-all duration-300 ease-in-out select-none" style={{ borderLeft: 'none', borderRight: 'none', borderTop: 'none' }}>
       <div className="flex items-center justify-between h-16 px-3 sm:px-4 md:px-6 gap-2">
         
         {/* Left Section: Global Search */}
@@ -139,9 +144,10 @@ export const Header: React.FC<HeaderProps> = ({
           
           {/* Search Input with Live Dropdown */}
           <div className="relative min-w-0 flex-1 sm:flex-none" ref={searchRef}>
-            <div className="flex items-center bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-3.5 py-1.5 hover:border-indigo-500/60 transition-colors w-full min-w-0 max-w-[11rem] sm:max-w-none sm:w-64 md:w-80 shadow-xs">
+            <div className="flex items-center bg-white/60 dark:bg-white/[0.07] border border-[var(--eoh-hairline)] rounded-full px-3.5 py-1.5 transition-colors w-full min-w-0 max-w-[11rem] sm:max-w-none sm:w-64 md:w-80">
               <Search className="text-slate-400 dark:text-gray-400 shrink-0" size={16} />
-              <input 
+              <input
+                ref={searchInputRef}
                 type="text" 
                 placeholder={t('Search CVEs, rules, IP, agents...')}
                 aria-label={t('Search CVEs, rules, IP, agents...')}
@@ -156,12 +162,14 @@ export const Header: React.FC<HeaderProps> = ({
                 <button onClick={() => setSearchQuery('')} aria-label={t('Clear search')} className="text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white">
                   <X size={14} />
                 </button>
-              ) : null}
+              ) : (
+                <kbd className="hidden shrink-0 rounded-md border border-[var(--eoh-hairline)] bg-white/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-400 dark:bg-white/10 sm:block">⌘K</kbd>
+              )}
             </div>
 
             {/* Search Dropdown Popover */}
             {showSearchDropdown && searchResults && (
-              <div className="absolute top-11 left-0 w-[min(24rem,calc(100vw-1.5rem))] bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-3 z-50 max-h-96 overflow-y-auto space-y-3">
+              <div className="absolute top-11 left-0 w-[min(24rem,calc(100vw-1.5rem))] eoh-glass rounded-[20px] p-3 z-50 max-h-96 overflow-y-auto space-y-3">
                 {searchResults.agents.length > 0 && (
                   <div>
                     <div className="text-[10px] font-bold text-slate-400 dark:text-gray-400 uppercase tracking-wider mb-1.5 flex items-center">
@@ -257,7 +265,7 @@ export const Header: React.FC<HeaderProps> = ({
           
           {/* Language Toggle (EN/ES core navigation & labels) */}
           <div
-            className="hidden min-[420px]:flex items-center bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl p-1 shadow-xs"
+            className="hidden min-[420px]:flex items-center bg-white/60 dark:bg-white/[0.07] border border-[var(--eoh-hairline)] rounded-full p-1 shadow-xs"
             title={t('Language / Idioma')}
           >
             {(['en', 'es'] as Language[]).map((lang) => (
@@ -275,54 +283,26 @@ export const Header: React.FC<HeaderProps> = ({
             ))}
           </div>
 
-          {/* Theme Switcher Dropdown (Dark, Light, Auto System) */}
-          <div className="relative" ref={themeRef}>
-            <button
-              onClick={() => setThemeOpen(!themeOpen)}
-              className="p-2 rounded-xl bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 text-slate-700 dark:text-gray-300 hover:border-indigo-500 transition-colors flex items-center gap-1.5 shadow-xs"
-              title={t('Change UI Theme')}
-            >
-              {themeMode === 'dark' && <Moon size={16} className="text-indigo-500 dark:text-indigo-400" />}
-              {themeMode === 'light' && <Sun size={16} className="text-amber-500 dark:text-amber-400" />}
-              {themeMode === 'auto' && <Monitor size={16} className="text-emerald-500 dark:text-emerald-400" />}
-              <ChevronDown size={12} className="text-gray-500" />
-            </button>
-
-            {themeOpen && (
-              <div className="absolute right-0 top-11 w-44 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-2 z-50 text-xs space-y-1">
-                <div className="px-2 py-1 text-[10px] font-mono font-bold uppercase text-slate-400 dark:text-gray-500">{t('Appearance Mode')}</div>
-                {[
-                  { id: 'dark', label: t('Dark Mode'), icon: <Moon size={14} className="text-indigo-500 dark:text-indigo-400" /> },
-                  { id: 'light', label: t('Light Mode'), icon: <Sun size={14} className="text-amber-500 dark:text-amber-400" /> },
-                  { id: 'auto', label: t('System Auto'), icon: <Monitor size={14} className="text-emerald-500 dark:text-emerald-400" /> },
-                ].map((mode) => (
-                  <button
-                    key={mode.id}
-                    onClick={() => {
-                      if (onThemeChange) onThemeChange(mode.id as any);
-                      setThemeOpen(false);
-                    }}
-                    className={`w-full text-left px-3 py-2 rounded-xl font-bold transition-all flex items-center justify-between ${
-                      themeMode === mode.id
-                        ? 'bg-indigo-600 text-white shadow-md'
-                        : 'text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      {mode.icon}
-                      <span>{mode.label}</span>
-                    </div>
-                    {themeMode === mode.id && <CheckCircle size={14} />}
-                  </button>
-                ))}
-              </div>
-            )}
+          {/* Appearance: Dark / Light / System segmented control (phase 60) */}
+          <div className="eoh-segmented flex items-center gap-0.5" role="group" aria-label={t('Appearance Mode')}>
+            {([
+              { id: 'light', label: t('Light Mode'), icon: <Sun size={14} /> },
+              { id: 'dark', label: t('Dark Mode'), icon: <Moon size={14} /> },
+              { id: 'auto', label: t('System Auto'), icon: <Monitor size={14} /> },
+            ] as const).map((mode) => (
+              <button key={mode.id} type="button" title={mode.label} aria-label={mode.label}
+                aria-pressed={themeMode === mode.id}
+                onClick={() => onThemeChange?.(mode.id)}
+                className="p-1.5 text-slate-500 hover:text-[#007aff] dark:text-slate-300">
+                {mode.icon}
+              </button>
+            ))}
           </div>
 
           {instances.length > 1 && (
             <select value={instanceId} title={t('Instance')} aria-label={t('Instance')}
               onChange={(e) => { setInstanceId(e.target.value); localStorage.setItem('eoh-instance-id', e.target.value); window.location.reload(); }}
-              className="hidden sm:block max-w-[9rem] bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl px-2 py-2 text-xs font-bold text-slate-700 dark:text-gray-300">
+              className="hidden sm:block max-w-[9rem] bg-white/60 dark:bg-white/[0.07] border border-[var(--eoh-hairline)] rounded-full px-2 py-2 text-xs font-bold text-slate-700 dark:text-gray-300">
               <option value="all">{t('All instances')}</option>
               {instances.map((i: any) => <option key={i.id} value={i.id}>{i.name}</option>)}
             </select>
@@ -335,7 +315,7 @@ export const Header: React.FC<HeaderProps> = ({
               aria-label={t('Critical Alerts')}
               aria-expanded={notificationsOpen}
               aria-haspopup="true"
-              className="relative p-2 bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 rounded-xl hover:border-indigo-500 transition-colors shadow-xs"
+              className="relative p-2 bg-white/60 dark:bg-white/[0.07] border border-[var(--eoh-hairline)] rounded-full hover:border-indigo-500 transition-colors shadow-xs"
             >
               <Bell size={18} className="text-slate-600 hover:text-indigo-600 dark:text-gray-400 dark:hover:text-indigo-400" />
               {alertsList.length > 0 && (
@@ -345,7 +325,7 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Notifications Dropdown */}
             {notificationsOpen && (
-              <div className="absolute right-0 top-11 w-[min(20rem,calc(100vw-1.5rem))] bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-4 z-50 space-y-3">
+              <div className="absolute right-0 top-11 w-[min(20rem,calc(100vw-1.5rem))] eoh-glass rounded-[20px] p-4 z-50 space-y-3">
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-800 pb-2">
                   <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center">
                     <AlertTriangle size={14} className="text-red-500 dark:text-red-400 mr-2" /> {t('Critical Alerts')} ({alertsList.length})
@@ -372,6 +352,16 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </div>
 
+          <button type="button" onClick={() => onNavigate?.('help')}
+            aria-label={t('Help')} title={t('Help')}
+            className="hidden rounded-full border border-[var(--eoh-hairline)] bg-white/60 p-2 text-slate-600 transition-colors hover:text-[#007aff] dark:bg-white/[0.07] dark:text-slate-300 sm:block">
+            <CircleHelp size={17} />
+          </button>
+          <button type="button" onClick={() => onNavigate?.('socQueue')}
+            className="hidden items-center gap-1.5 rounded-full bg-indigo-600 px-4 py-2 text-xs font-bold text-white transition-all hover:bg-indigo-700 md:flex">
+            <Plus size={14} />{t('New Incident')}
+          </button>
+
           {/* User Profile */}
           <div className="relative" ref={profileRef}>
             <button type="button"
@@ -379,9 +369,9 @@ export const Header: React.FC<HeaderProps> = ({
               aria-label={t('My Account')}
               aria-expanded={profileOpen}
               aria-haspopup="menu"
-              className="flex items-center space-x-2.5 cursor-pointer bg-white dark:bg-gray-900 border border-slate-300 dark:border-gray-800 p-1.5 px-2.5 rounded-xl transition-all hover:border-indigo-500 shadow-xs"
+              className="flex items-center space-x-2.5 cursor-pointer bg-white/60 dark:bg-white/[0.07] border border-[var(--eoh-hairline)] p-1.5 px-2.5 rounded-full transition-all hover:border-indigo-500 shadow-xs"
             >
-              <div className="w-7 h-7 rounded-lg bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center font-extrabold text-xs text-white shadow-md">
+              <div className="w-7 h-7 rounded-full bg-gradient-to-br from-[#007aff] to-[#00c7be] flex items-center justify-center font-extrabold text-xs text-white shadow-md">
                 {userInitials}
               </div>
               <span className="hidden md:inline text-xs font-bold text-slate-800 dark:text-gray-200">{userName}</span>
@@ -389,7 +379,7 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
 
             {profileOpen && (
-              <div className="absolute right-0 top-11 w-56 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl shadow-2xl p-2 z-50 text-xs space-y-1">
+              <div className="absolute right-0 top-11 w-56 eoh-glass rounded-[20px] p-2 z-50 text-xs space-y-1">
                 <div className="px-3 py-2 border-b border-slate-100 dark:border-gray-800">
                   <p className="font-bold text-slate-900 dark:text-white truncate">{userName}</p>
                   <p className="text-slate-400 dark:text-gray-400 text-[10px] truncate font-mono">{userEmail}</p>

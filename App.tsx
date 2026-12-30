@@ -25,6 +25,7 @@ import BrandingView from './components/views/BrandingView';
 import SuitesView from './components/views/SuitesView';
 import AdditionsView from './components/views/AdditionsView';
 import ClientSocView from './components/views/ClientSocView';
+import { CasesView, AssetsView, ThreatMapView, ReportsView, BillingView, HelpView } from './components/views/GlassViews';
 
 // Elastic-Class Horus Search & Analytics Suite
 import { HorusSearchView } from './components/views/HorusSearchView';
@@ -336,6 +337,18 @@ export default function App() {
         return <AdditionsView />;
       case 'clientSoc':
         return <ClientSocView />;
+      case 'cases':
+        return <CasesView />;
+      case 'assets':
+        return <AssetsView />;
+      case 'threatMap':
+        return <ThreatMapView />;
+      case 'reports':
+        return <ReportsView />;
+      case 'billing':
+        return <BillingView />;
+      case 'help':
+        return <HelpView onNavigate={setCurrentView} version="0.60.0" />;
       case 'branding':
         return <BrandingView />;
       case 'configuration':
@@ -350,7 +363,7 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-dvh bg-slate-50 dark:bg-gray-950 text-slate-900 dark:text-gray-100 font-sans overflow-hidden">
+    <div className="flex h-dvh text-slate-900 dark:text-gray-100 font-sans overflow-hidden">
       <a href="#main-content" className="skip-link">{t('Skip to main content')}</a>
       {/* Phone backdrop for the off-canvas nav (phase 25) */}
       {sidebarOpen && (
@@ -371,8 +384,12 @@ export default function App() {
           // Navigating on a phone closes the off-canvas nav.
           if (window.innerWidth < 768) setSidebarOpen(false);
         }}
+        currentUser={currentUser}
+        agentsTotal={(data.agents || []).length}
+        agentsOnline={(data.agents || []).filter((a: any) => /^(online|active)$/i.test(String(a.status || '').trim()) && !a.isolated).length}
+        criticalAlerts={(data.securityEvents || []).filter((a: any) => Number(a.level) >= 12).length}
       />
-      <div className={`flex flex-col flex-1 min-w-0 transition-all duration-300 ease-in-out ml-20 ${sidebarOpen ? 'md:ml-64' : 'md:ml-20'} h-full`}>
+      <div className={`flex flex-col flex-1 min-w-0 transition-all duration-300 ease-in-out ml-[76px] ${sidebarOpen ? 'md:ml-64' : 'md:ml-[76px]'} h-full`}>
         <Header
           onNavigate={(v, itemId) => {
             if (itemId) setFocusItem({ view: v, id: itemId, nonce: Date.now() });
@@ -383,7 +400,7 @@ export default function App() {
           themeMode={themeMode}
           onThemeChange={setThemeMode}
         />
-        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto overflow-x-hidden bg-slate-50 dark:bg-gray-950 relative pb-[env(safe-area-inset-bottom)]">
+        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto overflow-x-hidden relative pb-[env(safe-area-inset-bottom)]">
           {currentUser.mfaEnrollmentRequired && currentView !== 'myAccount' && (
             <div role="alert" className="m-4 mb-0 p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200">
               {t('Administrator two-factor authentication is required. Enroll an authenticator app in My Account to unlock the full console.')}

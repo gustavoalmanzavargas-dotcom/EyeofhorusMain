@@ -97,3 +97,150 @@ img, svg, canvas, video {
     padding-bottom: env(safe-area-inset-bottom);
   }
 }
+
+/* ============================================================
+   Phase 60 (v0.60.0) — Apple HIG "Liquid Glass" redesign.
+   Gustavo approved 2026-12-30 from the SOC/SIEM/Hunt/Clients/
+   Oracle/Intelligence mocks. One design system for every window,
+   tab and side panel: translucent glass surfaces over a soft
+   blue/cyan ambient gradient, SF-style type, aligned 20px-radius
+   cards, Apple-blue primary actions, pill selection. Dark, light
+   and system (auto) all run through the same tokens. The Horus
+   logo itself is untouched and appears once, in the sidebar.
+   Existing views keep their real data and behaviour; this layer
+   restyles their shared Tailwind surfaces so no window is left
+   in the old flat style.
+   ============================================================ */
+:root {
+  --eoh-accent: #007aff;
+  --eoh-accent-2: #00c7be;
+  --eoh-glass: rgba(255, 255, 255, 0.72);
+  --eoh-glass-strong: rgba(255, 255, 255, 0.88);
+  --eoh-glass-soft: rgba(255, 255, 255, 0.5);
+  --eoh-glass-border: rgba(255, 255, 255, 0.75);
+  --eoh-hairline: rgba(60, 60, 67, 0.14);
+  --eoh-shadow: 0 8px 32px rgba(31, 78, 140, 0.10), 0 1px 3px rgba(31, 78, 140, 0.06);
+  --eoh-shadow-lg: 0 24px 64px rgba(15, 45, 90, 0.22), 0 4px 16px rgba(15, 45, 90, 0.10);
+  --eoh-ink: #0b1220;
+  --eoh-ink-2: rgba(60, 60, 67, 0.72);
+}
+.dark {
+  --eoh-glass: rgba(16, 26, 46, 0.66);
+  --eoh-glass-strong: rgba(14, 24, 44, 0.88);
+  --eoh-glass-soft: rgba(20, 34, 58, 0.5);
+  --eoh-glass-border: rgba(148, 197, 255, 0.16);
+  --eoh-hairline: rgba(148, 197, 255, 0.13);
+  --eoh-shadow: 0 10px 36px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --eoh-shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --eoh-ink: #f2f7ff;
+  --eoh-ink-2: rgba(214, 230, 255, 0.68);
+}
+
+html { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+body {
+  background:
+    radial-gradient(1100px 620px at 88% -12%, rgba(0, 199, 255, 0.30), transparent 62%),
+    radial-gradient(900px 560px at -14% 108%, rgba(0, 122, 255, 0.20), transparent 60%),
+    radial-gradient(700px 460px at 42% 112%, rgba(94, 234, 212, 0.16), transparent 62%),
+    linear-gradient(160deg, #f4f8fd 0%, #e8f1fb 55%, #eef6f8 100%);
+  background-attachment: fixed;
+  color: var(--eoh-ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+.dark body {
+  background:
+    radial-gradient(1100px 640px at 90% -14%, rgba(0, 122, 255, 0.30), transparent 62%),
+    radial-gradient(920px 580px at -16% 110%, rgba(0, 199, 190, 0.16), transparent 60%),
+    radial-gradient(720px 460px at 46% 114%, rgba(88, 86, 214, 0.18), transparent 62%),
+    linear-gradient(165deg, #060d1c 0%, #050a16 55%, #04070f 100%);
+  background-attachment: fixed;
+}
+
+/* Glass primitives (shell, toolbar, popovers, modals, toasts). */
+.eoh-glass {
+  background: linear-gradient(155deg, var(--eoh-glass-strong), var(--eoh-glass));
+  -webkit-backdrop-filter: blur(22px) saturate(1.7);
+  backdrop-filter: blur(22px) saturate(1.7);
+  border: 1px solid var(--eoh-glass-border);
+  box-shadow: var(--eoh-shadow);
+}
+.eoh-glass-soft {
+  background: linear-gradient(155deg, var(--eoh-glass), var(--eoh-glass-soft));
+  -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  backdrop-filter: blur(16px) saturate(1.5);
+  border: 1px solid var(--eoh-glass-border);
+  box-shadow: var(--eoh-shadow);
+}
+.eoh-pill-active {
+  background: linear-gradient(92deg, #007aff 0%, #00a6ff 55%, #00c7be 130%);
+  color: #fff;
+  box-shadow: 0 6px 20px rgba(0, 122, 255, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+.eoh-segmented {
+  background: rgba(120, 140, 170, 0.16);
+  border: 1px solid var(--eoh-hairline);
+  border-radius: 999px;
+  padding: 3px;
+}
+.dark .eoh-segmented { background: rgba(148, 197, 255, 0.10); }
+.eoh-segmented button { border-radius: 999px; transition: all .18s ease; }
+.eoh-segmented button[aria-pressed="true"] {
+  background: var(--eoh-glass-strong);
+  box-shadow: 0 2px 10px rgba(15, 45, 90, 0.16), inset 0 1px 0 rgba(255,255,255,.6);
+  color: var(--eoh-ink);
+}
+
+/* Every existing card/panel surface becomes aligned glass. */
+main .bg-white, main .bg-slate-50, header .bg-white,
+.dark main .dark\:bg-gray-900, .dark main .dark\:bg-gray-800,
+.dark main .dark\:bg-gray-800\/90, .dark main .dark\:bg-gray-900\/60,
+.dark main .dark\:bg-gray-900\/90, .dark main .dark\:bg-slate-900,
+.dark header .dark\:bg-gray-900 {
+  background: linear-gradient(155deg, var(--eoh-glass-strong), var(--eoh-glass));
+  border-color: var(--eoh-glass-border);
+  box-shadow: var(--eoh-shadow);
+}
+main .rounded-2xl, header .rounded-2xl { border-radius: 20px; }
+main .rounded-xl, header .rounded-xl { border-radius: 14px; }
+main .rounded-lg { border-radius: 10px; }
+main .border-slate-200, main .border-slate-100, main .border-slate-300,
+.dark main .dark\:border-gray-800, .dark main .dark\:border-gray-700,
+.dark main .dark\:border-gray-600 { border-color: var(--eoh-hairline); }
+
+/* Apple-blue primary actions everywhere (was indigo). */
+.bg-indigo-600, .hover\:bg-indigo-700:hover {
+  background: linear-gradient(92deg, #007aff 0%, #00a6ff 60%, #00c7be 135%) !important;
+  box-shadow: 0 6px 20px rgba(0, 122, 255, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+.text-indigo-600, .dark .dark\:text-indigo-400 { color: var(--eoh-accent); }
+:focus-visible { outline: 2px solid var(--eoh-accent); outline-offset: 2px; border-radius: 6px; }
+
+/* Glass form controls in every window/tab. */
+main input, main select, main textarea, header input, header select {
+  border-radius: 12px;
+}
+main input:focus, main select:focus, main textarea:focus {
+  border-color: var(--eoh-accent) !important;
+  box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.22);
+  outline: none;
+}
+
+/* Aligned tables: quiet header, hairline rows, glass hover. */
+main table th {
+  font-size: 11px; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--eoh-ink-2); font-weight: 700;
+}
+main table tbody tr { transition: background .15s ease; }
+main table tbody tr:hover { background: rgba(0, 122, 255, 0.06); }
+.dark main table tbody tr:hover { background: rgba(0, 166, 255, 0.09); }
+
+/* Headings: SF tight tracking, mock scale. */
+main h1 { letter-spacing: -0.022em; font-weight: 800; }
+main h2, main h3 { letter-spacing: -0.014em; }
+
+/* Thin glass scrollbars. */
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(100, 130, 170, 0.38); border-radius: 99px; }
+.dark ::-webkit-scrollbar-thumb { background: rgba(148, 197, 255, 0.28); }

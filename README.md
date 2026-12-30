@@ -1,4 +1,8 @@
-# Eye of Horus
+<p align="center"><img src="docs/assets/eyeofhorus-logo.svg" alt="Eye of Horus" width="180" /></p>
+
+<h1 align="center">Eye of Horus</h1>
+<p align="center"><strong>SOC · XDR · SIEM</strong> — Cyverax security operations console</p>
+
 
 Proprietary software — active development. Eyeofhorus is not open source. Development/evaluation access does not grant production-use rights. A valid Eyeofhorus license is required for authorized production, commercial, or continued licensed use. See LICENSE and TERMS.md (Terms & Conditions, also shown in the console and accepted at first-run setup).
 
@@ -69,6 +73,21 @@ Cloudflare Tunnel, or any provider: see
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) and
 [docs/NOVA_ENGINE.md](docs/NOVA_ENGINE.md) (with measured
 before/after benchmarks).
+
+**Phase 60 (v0.60.0):** Apple HIG Liquid Glass redesign (Gustavo
+approved 2026-12-30) + locked B+C Eye of Horus logo -- complete
+sidebar (Dashboard, SOC, SIEM, Incidents, Cases, Hunt, Automation,
+Exposure, Assets, Endpoints/Sentinel, Clients, Intelligence,
+Threat Map, Compliance, Integrations, Oracle, Reports, Billing,
+Users, Settings, Help; secondary tools under More tools), glass
+cards/toolbar/popovers/modals in dark, light and system themes,
+aligned grids, ⌘K search, and real Cases/Assets/Threat Map/
+Reports/Billing/Help windows on the existing APIs (no fake data).
+The exact B+C falcon-eye shield logo (assets/eyeofhorus-logo.png.b64,
+never redrawn) now drives sidebar, login, favicon, PWA, Windows
+tray, macOS menu bar/.icns, Linux launcher and Sentinel icons;
+docs/assets/social-preview.svg is the GitHub social-preview asset.
+See [docs/PHASE60.md](docs/PHASE60.md).
 
 **Phase 59 (v0.59.0):** SIEM ingest integrity + Sentinel depth --
 ingest idempotency (an explicit producer `sourceEventId` redelivery
@@ -449,10 +468,10 @@ storing nothing and moving no counters. See
 
 ## 📦 Getting Started
 
-### One-click installers (v0.59.0)
+### One-click installers (v0.60.0)
 
 The fastest way to run Eyeofhorus: download an installer from the
-[v0.59.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.59.0).
+[v0.60.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.60.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
@@ -477,7 +496,7 @@ publicly before setup is done.
 The bundled PostgreSQL listens on **127.0.0.1:55432 only** — it is not
 reachable from the network.
 
-**Windows** — download `eyeofhorus-0.59.0-windows-x64-setup.exe` and
+**Windows** — download `eyeofhorus-0.60.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt and finish the wizard,
 then create the first admin in the web UI (above); program files go to
 `%ProgramFiles%\Eyeofhorus`, data and configuration to
@@ -516,12 +535,12 @@ wget variant (bare Debian/Ubuntu):
 apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 ```
 
-Or manually download `eyeofhorus-0.59.0-linux-x64.tar.gz`, extract it,
+Or manually download `eyeofhorus-0.60.0-linux-x64.tar.gz`, extract it,
 and run the installer:
 
 ```bash
-tar -xzf eyeofhorus-0.59.0-linux-x64.tar.gz
-cd eyeofhorus-0.59.0-linux-x64
+tar -xzf eyeofhorus-0.60.0-linux-x64.tar.gz
+cd eyeofhorus-0.60.0-linux-x64
 sudo ./install.sh            # system install + systemd services
 # or, without root:  ./install.sh --prefix ~/eyeofhorus
 ```
@@ -548,7 +567,7 @@ installer upgrades in place and keeps existing data and secrets. See
 
 **macOS** (Apple Silicon `arm64`; Intel `x64` bundle builds on an Intel
 Mac — upstream argon2 has no darwin-x64 prebuild) — download
-`eyeofhorus-0.59.0-macos-arm64.tar.gz`, extract it, and run
+`eyeofhorus-0.60.0-macos-arm64.tar.gz`, extract it, and run
 `sudo ./install.sh` for a system install with launchd daemons
 (`com.eyeofhorus.postgres`, `com.eyeofhorus.console`), or
 `./install.sh --prefix ~/eyeofhorus` without admin rights. Program files go
@@ -564,10 +583,10 @@ A `.pkg` installer builds on a Mac (`installer/macos/build.sh`). See
 > test run on a real Mac, and they are unsigned/un-notarized until an Apple
 > Developer ID is available — Gatekeeper will warn on first open.
 
-Agent packages (`eyeofhorus-agent-0.59.0-linux-x64.tar.gz`,
-`eyeofhorus-agent_0.59.0_amd64.deb`,
-`eyeofhorus-agent-0.59.0-windows-x64-setup.exe`,
-`eyeofhorus-agent-0.59.0-macos-arm64.tar.gz` / `-macos-x64`) are
+Agent packages (`eyeofhorus-agent-0.60.0-linux-x64.tar.gz`,
+`eyeofhorus-agent_0.60.0_amd64.deb`,
+`eyeofhorus-agent-0.60.0-windows-x64-setup.exe`,
+`eyeofhorus-agent-0.60.0-macos-arm64.tar.gz` / `-macos-x64`) are
 self-contained with a bundled Node.js runtime; normally you deploy agents
 from the console's Deploy Agent flow, which binds each agent to its
 instance and license. See [`docs/AGENT.md`](docs/AGENT.md).

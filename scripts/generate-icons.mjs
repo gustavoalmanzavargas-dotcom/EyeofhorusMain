@@ -1,40 +1,31 @@
 #!/usr/bin/env node
-// Generate the PNG/ICO favicon + PWA icons from the Horus logo
-// geometry (components/HorusLogo.tsx, dark variant) with zero
-// dependencies -- a tiny supersampling rasterizer + PNG encoder --
-// so every build (npm run build / dev) produces them from source
-// and no binary blobs live in the repository. The SVG masters in
-// public/ carry the same geometry for browsers that prefer vector.
-//
-// Outputs (gitignored, regenerated each build):
-//   public/favicon.ico                 16/32/48 PNG-embedded ICO
-//   public/icons/favicon-32.png
-//   public/icons/icon-192.png          PWA "any"
-//   public/icons/icon-512.png          PWA "any"
-//   public/icons/maskable-512.png      PWA "maskable" (safe-zone pad)
-//   public/icons/apple-touch-icon.png  180, full-bleed for iOS
-//   agent/packaging/icons/eyeofhorus{,-protected,-attention,-offline}.ico
-//                                      Windows tray (16..256, status dot)
-//   agent/packaging/icons/eyeofhorus{,-protected,-attention,-offline}.png
-//                                      256 logo / Linux hicolor + popover
-//   agent/packaging/icons/eyeofhorus-menubar{,-protected,-attention,-offline}.png
-//                                      36 (18pt @2x) macOS menu bar
-//   agent/packaging/icons/eyeofhorus.icns  macOS app icon (PNG entries)
+// Phase 60: generate every Eye of Horus icon from the LOCKED B+C
+// logo Gustavo approved 2026-12-30 (bold falcon-eye shield, cyan ->
+// blue -> violet). The exact extracted master lives in
+// assets/eyeofhorus-logo.png.b64 (512x512, transparent; base64
+// text so it commits through the GitHub connector, which cannot
+// push binaries). Do NOT redraw it: this script only decodes,
+// downscales (premultiplied box filter) and composites it onto the
+// dark tile / status dots. Outputs (gitignored, regenerated each
+// build): favicon.ico, PWA icons, apple-touch-icon,
+// public/eyeofhorus-logo.png (sidebar/login), Windows tray .ico,
+// Linux hicolor .png, macOS menubar .png + .icns, and the exact
+// SVG wrappers (favicon.svg, icons/*.svg, docs/assets/*.svg)
+// embedding the same raster.
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-// Fast path: every packaging script calls this; skip the rasterizer
-// when all outputs already exist and are newer than this script
-// (the logo geometry lives in this file, so its mtime is the key).
+const masterB64Path = path.join(root, 'assets', 'eyeofhorus-logo.png.b64');
 {
   const self = fileURLToPath(import.meta.url);
   const expected = [
-    'public/favicon.ico', 'public/icons/favicon-32.png',
-    'public/icons/icon-192.png', 'public/icons/icon-512.png',
-    'public/icons/maskable-512.png', 'public/icons/apple-touch-icon.png',
+    'public/favicon.ico', 'public/eyeofhorus-logo.png',
+    'public/icons/favicon-32.png', 'public/icons/icon-192.png',
+    'public/icons/icon-512.png', 'public/icons/maskable-512.png',
+    'public/icons/apple-touch-icon.png',
     ...['', '-protected', '-attention', '-offline'].flatMap((sfx) => [
       `agent/packaging/icons/eyeofhorus${sfx}.ico`,
       `agent/packaging/icons/eyeofhorus${sfx}.png`,
@@ -43,172 +34,128 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
     ]),
     'agent/packaging/icons/eyeofhorus.icns',
   ].map((rel) => path.join(root, rel));
-  const scriptMtime = fs.statSync(self).mtimeMs;
-  if (expected.every((f) => fs.existsSync(f) && fs.statSync(f).mtimeMs >= scriptMtime)) {
-    console.log('icons: up to date (skipped rasterizer)');
+  const keyMtime = Math.max(fs.statSync(self).mtimeMs, fs.statSync(masterB64Path).mtimeMs);
+  if (expected.every((f) => fs.existsSync(f) && fs.statSync(f).mtimeMs >= keyMtime)) {
+    console.log('icons: up to date (locked B+C logo)');
     process.exit(0);
   }
 }
-const iconsDir = path.join(root, 'public', 'icons');
-fs.mkdirSync(iconsDir, { recursive: true });
 
-// --- geometry (100x100 logo space, copied from HorusLogo.tsx) ---
-const cubic = (p0, p1, p2, p3, n = 32) => {
-  const pts = [];
-  for (let i = 0; i <= n; i++) {
-    const t = i / n, u = 1 - t;
-    pts.push([
-      u ** 3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t ** 3 * p3[0],
-      u ** 3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t ** 3 * p3[1],
-    ]);
+// --- decode the master PNG (8-bit RGBA, non-interlaced) ---
+function decodePng(buf) {
+  let off = 8, width = 0, height = 0, bitDepth = 0, colorType = 0;
+  const idat = [];
+  while (off < buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0); height = data.readUInt32BE(4);
+      bitDepth = data[8]; colorType = data[9];
+      if (data[12] !== 0) throw new Error('interlaced master logo unsupported');
+    } else if (type === 'IDAT') idat.push(data);
+    off += 12 + len;
   }
-  return pts;
-};
-const quad = (p0, p1, p2, n = 28) => {
-  const pts = [];
-  for (let i = 0; i <= n; i++) {
-    const t = i / n, u = 1 - t;
-    pts.push([u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
-              u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]]);
-  }
-  return pts;
-};
-// Shield outline: M50,8 L84,21 C84,56 68,78 50,92 C32,78 16,56 16,21 Z
-const shield = [
-  [50, 8], [84, 21],
-  ...cubic([84, 21], [84, 56], [68, 78], [50, 92]),
-  ...cubic([50, 92], [32, 78], [16, 56], [16, 21]),
-];
-// Coarse shield outline for the fill test (the fine outline above
-// is used for the stroke); visually identical at icon sizes.
-const shieldFill = [
-  [50, 8], [84, 21],
-  ...cubic([84, 21], [84, 56], [68, 78], [50, 92], 14),
-  ...cubic([50, 92], [32, 78], [16, 56], [16, 21], 14),
-];
-const strokes = [
-  { pts: quad([28, 35], [50, 24], [72, 35]), width: 3.5, color: [34, 211, 238] },
-  { pts: cubic([25, 48], [34, 36], [66, 36], [75, 48]), width: 3.5, color: [241, 245, 249] },
-  { pts: cubic([25, 48], [34, 60], [66, 60], [75, 48]), width: 2.8, color: [100, 116, 139] },
-];
-const tail = [
-  ...cubic([68, 51], [68, 62], [59, 67], [50, 67]),
-  ...cubic([50, 67], [46, 67], [44, 64], [46, 61]),
-  ...cubic([46, 61], [48, 58], [54, 60], [54, 53]),
-];
-const tailStroke = { pts: tail, width: 2.8, color: [34, 211, 238] };
-const markerStroke = { pts: [[38, 52], [38, 66]], width: 2.8, color: [6, 182, 212] };
-const shieldStroke = { pts: [...shield, shield[0]], width: 2.5, color: [51, 65, 85] };
-for (const stroke of [...strokes, tailStroke, markerStroke, shieldStroke])
-  stroke.box = bbox(stroke.pts, stroke.width / 2 + 0.1);
-
-function dist2ToSegment(px, py, a, b) {
-  const dx = b[0] - a[0], dy = b[1] - a[1];
-  const len2 = dx * dx + dy * dy || 1;
-  let t = ((px - a[0]) * dx + (py - a[1]) * dy) / len2;
-  t = Math.max(0, Math.min(1, t));
-  const x = a[0] + t * dx - px, y = a[1] + t * dy - py;
-  return x * x + y * y;
-}
-function bbox(pts, pad) {
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const [x, y] of pts) {
-    if (x < minX) minX = x; if (x > maxX) maxX = x;
-    if (y < minY) minY = y; if (y > maxY) maxY = y;
-  }
-  return [minX - pad, minY - pad, maxX + pad, maxY + pad];
-}
-function strokeHit(px, py, stroke) {
-  const [minX, minY, maxX, maxY] = stroke.box;
-  if (px < minX || px > maxX || py < minY || py > maxY) return false;
-  const half = stroke.width / 2;
-  return dist2ToPolyline(px, py, stroke.pts, half * half) <= half * half;
-}
-function dist2ToPolyline(px, py, pts, limit2) {
-  let best = Infinity;
-  for (let i = 0; i < pts.length - 1; i++) {
-    const d = dist2ToSegment(px, py, pts[i], pts[i + 1]);
-    if (d < best) {
-      best = d;
-      if (best <= limit2) break; // hit already decided
+  if (bitDepth !== 8 || ![2, 6].includes(colorType))
+    throw new Error(`unsupported master logo PNG: depth ${bitDepth} type ${colorType}`);
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * bpp;
+  const out = Buffer.alloc(width * height * 4);
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? line[x - bpp] : 0;
+      const b = prev[x];
+      const c = x >= bpp ? prev[x - bpp] : 0;
+      let v = line[x];
+      if (filter === 1) v += a;
+      else if (filter === 2) v += b;
+      else if (filter === 3) v += (a + b) >> 1;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      } else if (filter !== 0) throw new Error(`bad PNG filter ${filter}`);
+      line[x] = v & 0xff;
     }
+    for (let x = 0; x < width; x++) {
+      const si = x * bpp, di = (y * width + x) * 4;
+      out[di] = line[si]; out[di + 1] = line[si + 1]; out[di + 2] = line[si + 2];
+      out[di + 3] = bpp === 4 ? line[si + 3] : 255;
+    }
+    prev = line;
   }
-  return best;
-}
-function inPolygon(px, py, pts) {
-  let inside = false;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    const [xi, yi] = pts[i], [xj, yj] = pts[j];
-    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi)
-      inside = !inside;
-  }
-  return inside;
-}
-const lerp = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
-
-/** Colour at a point in 100x100 canvas space; null = transparent. */
-function sample(x, y, { rounded, scale, offset, badge }) {
-  // Background tile.
-  if (rounded) {
-    const r = 20;
-    const cx = Math.max(r, Math.min(100 - r, x));
-    const cy = Math.max(r, Math.min(100 - r, y));
-    if (Math.hypot(x - cx, y - cy) > r) return null;
-  }
-  let color = lerp([15, 23, 42], [2, 6, 23], (x + y) / 200);
-  // Into logo space.
-  const lx = (x - offset) / scale, ly = (y - offset) / scale;
-  if (lx < 0 || lx > 100 || ly < 0 || ly > 100) return color;
-  if (lx >= 14 && lx <= 86 && ly >= 6 && ly <= 94 && inPolygon(lx, ly, shieldFill))
-    color = lerp([30, 41, 59], [11, 15, 25], Math.max(0, Math.min(1, (ly - 8) / 84)));
-  if (strokeHit(lx, ly, shieldStroke)) color = shieldStroke.color;
-  for (const s of strokes)
-    if (strokeHit(lx, ly, s)) color = s.color;
-  const iris = Math.hypot(lx - 50, ly - 48);
-  if (iris <= 8.5) color = iris >= 7.25 ? [34, 211, 238] : [2, 6, 23];
-  if (iris <= 4) color = [103, 232, 249];
-  if (Math.hypot(lx - 51.5, ly - 46.5) <= 1.2) color = [255, 255, 255];
-  if (strokeHit(lx, ly, tailStroke)) color = tailStroke.color;
-  if (strokeHit(lx, ly, markerStroke)) color = markerStroke.color;
-  if (Math.hypot(lx - 50, ly - 20) <= 2) color = [34, 211, 238];
-  // Status dot (tray/menu-bar variants): white ring + coloured core in
-  // the bottom-right corner, drawn in canvas space so it stays put at
-  // every icon size. Green=protected, amber=attention, red=offline.
-  if (badge) {
-    const d = Math.hypot(x - 82, y - 82);
-    if (d <= 13.5) color = [248, 250, 252];
-    if (d <= 10.5) color = badge;
-  }
-  return color;
+  return { width, height, rgba: out };
 }
 
-function render(size, opts) {
-  const ss = size >= 256 ? 2 : 4; // supersampling factor
+const masterPng = Buffer.from(fs.readFileSync(masterB64Path, 'utf8').replace(/\s/g, ''), 'base64');
+const master = decodePng(masterPng);
+if (master.width !== master.height) throw new Error('master logo must be square');
+
+// Premultiplied box downscale of the master into a size x size tile.
+// opts: rounded dark tile, logo scale/offset (fractions), badge dot.
+function render(size, { rounded = true, scale = 0.92, badge = null, tile = true } = {}) {
   const rgba = Buffer.alloc(size * size * 4);
+  const logoPx = size * scale;
+  const off = (size - logoPx) / 2;
+  const srcPerDst = master.width / logoPx;
   for (let py = 0; py < size; py++) {
     for (let px = 0; px < size; px++) {
       let r = 0, g = 0, b = 0, a = 0;
-      for (let sy = 0; sy < ss; sy++) {
-        for (let sx = 0; sx < ss; sx++) {
-          const x = ((px + (sx + 0.5) / ss) / size) * 100;
-          const y = ((py + (sy + 0.5) / ss) / size) * 100;
-          const c = sample(x, y, opts);
-          if (c) { r += c[0]; g += c[1]; b += c[2]; a += 255; }
+      if (tile) {
+        const x = (px + 0.5) / size * 100, y = (py + 0.5) / size * 100;
+        let inside = true;
+        if (rounded) {
+          const rad = 22;
+          const cx = Math.max(rad, Math.min(100 - rad, x));
+          const cy = Math.max(rad, Math.min(100 - rad, y));
+          inside = Math.hypot(x - cx, y - cy) <= rad;
+        }
+        if (inside) {
+          const t = (x + y) / 200;
+          r = 10 + (2 - 10) * t; g = 22 + (6 - 22) * t; b = 44 + (23 - 44) * t; a = 255;
         }
       }
-      const n = ss * ss, i = (py * size + px) * 4;
-      // Un-premultiply so transparent corners stay clean.
-      const alpha = a / n;
-      rgba[i] = alpha ? Math.round(r / n / (alpha / 255)) : 0;
-      rgba[i + 1] = alpha ? Math.round(g / n / (alpha / 255)) : 0;
-      rgba[i + 2] = alpha ? Math.round(b / n / (alpha / 255)) : 0;
-      rgba[i + 3] = Math.round(alpha);
+      // Logo sample: average the master box under this pixel.
+      const sx0 = (px - off) * srcPerDst, sy0 = (py - off) * srcPerDst;
+      const sx1 = sx0 + srcPerDst, sy1 = sy0 + srcPerDst;
+      if (sx1 > 0 && sy1 > 0 && sx0 < master.width && sy0 < master.height) {
+        let lr = 0, lg = 0, lb = 0, la = 0, n = 0;
+        const ix0 = Math.max(0, Math.floor(sx0)), ix1 = Math.min(master.width - 1, Math.ceil(sx1) - 1);
+        const iy0 = Math.max(0, Math.floor(sy0)), iy1 = Math.min(master.height - 1, Math.ceil(sy1) - 1);
+        for (let sy = iy0; sy <= iy1; sy++) {
+          for (let sx = ix0; sx <= ix1; sx++) {
+            const i = (sy * master.width + sx) * 4;
+            const alpha = master.rgba[i + 3] / 255;
+            lr += master.rgba[i] * alpha; lg += master.rgba[i + 1] * alpha;
+            lb += master.rgba[i + 2] * alpha; la += alpha; n++;
+          }
+        }
+        if (n > 0 && la > 0) {
+          const alpha = la / n;
+          const inv = 1 - alpha;
+          r = lr / n + r * inv; g = lg / n + g * inv; b = lb / n + b * inv;
+          a = alpha * 255 + a * inv;
+        }
+      }
+      if (badge) {
+        const x = (px + 0.5) / size * 100, y = (py + 0.5) / size * 100;
+        const d = Math.hypot(x - 82, y - 82);
+        if (d <= 13.5) { r = 248; g = 250; b = 252; a = 255; }
+        if (d <= 10.5) { [r, g, b] = badge; a = 255; }
+      }
+      const i = (py * size + px) * 4;
+      rgba[i] = Math.round(r); rgba[i + 1] = Math.round(g);
+      rgba[i + 2] = Math.round(b); rgba[i + 3] = Math.round(a);
     }
   }
   return rgba;
 }
 
-// --- minimal PNG encoder ---
+// --- minimal PNG encoder (unchanged) ---
 const crcTable = Array.from({ length: 256 }, (_, n) => {
   let c = n;
   for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
@@ -228,7 +175,7 @@ function chunk(type, data) {
 function encodePng(size, rgba) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(size, 0); ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA
+  ihdr[8] = 8; ihdr[9] = 6;
   const raw = Buffer.alloc(size * (size * 4 + 1));
   for (let y = 0; y < size; y++)
     rgba.copy(raw, y * (size * 4 + 1) + 1, y * size * 4, (y + 1) * size * 4);
@@ -241,27 +188,30 @@ function encodePng(size, rgba) {
 }
 const png = (size, opts) => encodePng(size, render(size, opts));
 
-const anyIcon = { rounded: true, scale: 0.88, offset: 6 };
-const maskable = { rounded: false, scale: 0.72, offset: 14 };
-const apple = { rounded: false, scale: 0.88, offset: 6 };
+const anyIcon = { rounded: true, scale: 0.92 };
+const maskable = { rounded: false, scale: 0.72 };
+const apple = { rounded: false, scale: 0.92 };
 const BADGES = {
-  protected: [34, 197, 94],   // green
-  attention: [245, 158, 11],  // amber
-  offline: [220, 38, 38],     // red (agent unreachable)
+  protected: [34, 197, 94],
+  attention: [245, 158, 11],
+  offline: [220, 38, 38],
 };
 
+const iconsDir = path.join(root, 'public', 'icons');
+fs.mkdirSync(iconsDir, { recursive: true });
 const outputs = [
   ['icons/favicon-32.png', png(32, anyIcon)],
   ['icons/icon-192.png', png(192, anyIcon)],
   ['icons/icon-512.png', png(512, anyIcon)],
   ['icons/maskable-512.png', png(512, maskable)],
   ['icons/apple-touch-icon.png', png(180, apple)],
+  ['eyeofhorus-logo.png', masterPng],
 ];
 for (const [rel, data] of outputs) {
   fs.writeFileSync(path.join(root, 'public', rel), data);
   console.log(`icons: public/${rel} (${data.length} bytes)`);
 }
-// PNG-embedded ICO. Size byte 0 means 256 in the ICO directory.
+
 function ico(sizes, opts) {
   const pngs = sizes.map((size) => png(size, opts));
   const header = Buffer.alloc(6 + sizes.length * 16);
@@ -272,8 +222,8 @@ function ico(sizes, opts) {
     const entry = 6 + i * 16;
     header[entry] = size >= 256 ? 0 : size;
     header[entry + 1] = size >= 256 ? 0 : size;
-    header.writeUInt16LE(1, entry + 4); // planes
-    header.writeUInt16LE(32, entry + 6); // bpp
+    header.writeUInt16LE(1, entry + 4);
+    header.writeUInt16LE(32, entry + 6);
     header.writeUInt32LE(pngs[i].length, entry + 8);
     header.writeUInt32LE(offset, entry + 12);
     offset += pngs[i].length;
@@ -284,11 +234,34 @@ const faviconIco = ico([16, 32, 48], anyIcon);
 fs.writeFileSync(path.join(root, 'public', 'favicon.ico'), faviconIco);
 console.log(`icons: public/favicon.ico (${faviconIco.length} bytes)`);
 
-// --- Desktop endpoint tray / menu-bar / launcher icons -------------
-// Same Horus logo, always visible in the Windows system tray (right
-// status bar), macOS menu bar and Linux launcher/tray, with a status
-// dot. Generated here so agent packaging + the console agent bundle
-// ship real logo files without binary blobs in git.
+// Exact SVG wrappers embedding the locked raster (no redraw).
+const dataUri = `data:image/png;base64,${masterPng.toString('base64')}`;
+const logoSvg = (pad, bg) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Eye of Horus">${bg ? `<rect width="512" height="512" rx="112" fill="#071528"/>` : ''}<image href="${dataUri}" x="${pad}" y="${pad}" width="${512 - pad * 2}" height="${512 - pad * 2}"/></svg>\n`;
+fs.writeFileSync(path.join(root, 'public', 'favicon.svg'), logoSvg(20, true));
+fs.writeFileSync(path.join(iconsDir, 'icon.svg'), logoSvg(20, true));
+fs.writeFileSync(path.join(iconsDir, 'maskable.svg'), logoSvg(72, true));
+const docsAssets = path.join(root, 'docs', 'assets');
+fs.mkdirSync(docsAssets, { recursive: true });
+fs.writeFileSync(path.join(docsAssets, 'eyeofhorus-logo.svg'), logoSvg(0, false));
+// GitHub social preview (1280x640) as committed SVG; upload the PNG
+// render in Settings -> Social preview (GitHub has no API for it).
+const social = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" role="img" aria-label="Eye of Horus">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#0a1c38"/><stop offset="0.55" stop-color="#050d1d"/><stop offset="1" stop-color="#04101f"/>
+</linearGradient><linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
+<stop offset="0" stop-color="#00e5ff"/><stop offset="0.55" stop-color="#007aff"/><stop offset="1" stop-color="#7c3aed"/>
+</linearGradient></defs>
+<rect width="1280" height="640" fill="url(#bg)"/>
+<image href="${dataUri}" x="90" y="110" width="420" height="420"/>
+<text x="570" y="290" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="84" font-weight="700" fill="#ffffff">Eye of Horus</text>
+<text x="574" y="350" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="30" letter-spacing="6" fill="#7dd3fc">SOC · XDR · SIEM</text>
+<rect x="574" y="385" width="420" height="4" rx="2" fill="url(#line)"/>
+<text x="574" y="445" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" fill="#cbd5e1">Cyverax security operations console</text>
+</svg>\n`;
+fs.writeFileSync(path.join(docsAssets, 'social-preview.svg'), social);
+console.log('icons: exact SVG wrappers + docs/assets/social-preview.svg');
+
+// Desktop Sentinel tray / menu-bar / launcher icons (same logo).
 const trayDir = path.join(root, 'agent', 'packaging', 'icons');
 fs.mkdirSync(trayDir, { recursive: true });
 const traySizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
@@ -308,7 +281,6 @@ for (const [name, badge] of [['', null], ...Object.entries(BADGES)]) {
     console.log(`icons: agent/packaging/icons/${file} (${data.length} bytes)`);
   }
 }
-// macOS .icns (PNG-compressed entries; no iconutil needed).
 const icnsEntries = [['icp4', 16], ['icp5', 32], ['icp6', 64],
   ['ic07', 128], ['ic08', 256], ['ic09', 512]];
 const icnsParts = icnsEntries.map(([type, size]) => {
