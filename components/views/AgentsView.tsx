@@ -272,7 +272,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
                         {signatures.updatedAt ? ` Oldest ClamAV DB: ${signatures.updatedAt}.` : ''}
                         {Array.isArray(signatures.sources) && signatures.sources.length ? (
                             <span className="block mt-1 font-normal">
-                                {signatures.sources.map((src: any) => `${src.name}: ${src.maxCount == null ? 'count unknown' : `${src.maxCount.toLocaleString()} ${src.unit}`} on ${src.agentsReporting} agent(s)${src.newestUpdatedAt ? `, newest ${src.newestUpdatedAt}` : ''} (${Object.entries(src.states || {}).map(([k, v]) => `${k}: ${v}`).join(', ')})`).join(' · ')}
+                                {signatures.sources.map((src: any) => `${src.name}: ${src.maxCount == null ? 'count unknown' : `${src.maxCount.toLocaleString()} ${src.unit}`} on ${src.agentsReporting} agent(s)${src.newestUpdatedAt ? `, newest ${src.newestUpdatedAt}` : ''}${src.oldestUpdatedAt && src.oldestUpdatedAt !== src.newestUpdatedAt ? `, oldest ${src.oldestUpdatedAt}` : ''}${src.degradedAgents ? `, degraded on ${src.degradedAgents} agent(s)` : ''} (${Object.entries(src.states || {}).map(([k, v]) => `${k}: ${v}`).join(', ')})`).join(' · ')}
                             </span>
                         ) : null}
                     </span>

@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.58.0",
+  "version": "0.59.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -102,7 +102,8 @@
     "test:phase57": "node scripts/phase57-login-user11-e2e.mjs",
     "test:integrations-banner-ui": "node scripts/integrations-banner-ui-check.mjs",
     "test:phase57-sentinel": "node scripts/phase57-sentinel-signatures-siem-e2e.mjs",
-    "test:phase58": "node scripts/phase58-siem-signatures-sentinel-e2e.mjs"
+    "test:phase58": "node scripts/phase58-siem-signatures-sentinel-e2e.mjs",
+    "test:phase59": "node scripts/phase59-ingest-integrity-sentinel-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

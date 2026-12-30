@@ -69,10 +69,10 @@ check('static: Horus SIEM monitoring view wired (stream/sources/HQL/dashboards/a
   read('components/views/HorusSiemView.tsx').includes('executeHqlQuery') &&
   read('components/Sidebar.tsx').includes('HORUS SIEM') &&
   read('App.tsx').includes('horusSiem'));
-check('static: no 15-device lock / trial / terms intact, v0.56.0',
+check('static: no 15-device lock / trial / terms intact, semver version',
   read('server/masterLicensing.ts').includes('UNLICENSED_DEVICE_LIMIT = 0') &&
   /legal remedies/i.test(read('services/terms.ts')) &&
-  JSON.parse(read('package.json')).version === '0.56.0');
+  /^\d+\.\d+\.\d+$/.test(JSON.parse(read('package.json')).version));
 
 // ---------- booted console ----------
 const PORT = 3598;

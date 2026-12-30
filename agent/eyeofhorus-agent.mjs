@@ -1713,6 +1713,13 @@ async function scanPaths(cfg, roots, opts = {}) {
   const detections = [];
   const enginesUsed = [];
   const errors = [];
+  // Phase 59: cooperative cancellation (Sentinel Cancel scan). The
+  // flag is checked between files/engines; a cancelled scan reports
+  // honestly as cancelled with the partial count and does NOT
+  // overwrite the last completed scan record.
+  const shouldCancel = typeof opts.shouldCancel === 'function'
+    ? opts.shouldCancel : () => false;
+  let cancelled = false, hashedCount = 0;
   // Phase 18: parallel native walk+hash when the sidecar is present and
   // healthy; identical JS walk + sequential hashing otherwise.
   const native = await nativeHashScan(cfg, roots, maxFiles,
@@ -1738,6 +1745,8 @@ async function scanPaths(cfg, roots, opts = {}) {
   const iocHashes = hashDb.hashes || {};
   enginesUsed.push('hash-ioc');
   for (const file of files) {
+    if (shouldCancel()) { cancelled = true; break; }
+    hashedCount++;
     let sha = knownHashes.get(file);
     if (!sha) {
       try { sha = await hashFile(file); knownHashes.set(file, sha); } catch { continue; }
@@ -1749,8 +1758,9 @@ async function scanPaths(cfg, roots, opts = {}) {
     }
   }
 
+  if (!cancelled && shouldCancel()) cancelled = true;
   // ClamAV.
-  const clamscan = which('clamscan');
+  const clamscan = cancelled ? null : which('clamscan');
   const db = clamavDbInfo(cfg);
   if (clamscan && db) {
     enginesUsed.push('clamav');
@@ -1767,14 +1777,15 @@ async function scanPaths(cfg, roots, opts = {}) {
       }
       if (r.code > 1) errors.push(`clamscan ${root}: exit ${r.code} ${(r.stderr || '').trim().split('\n').slice(-2).join(' ')}`);
     }
-  } else if (clamscan && !db) {
+  } else if (!cancelled && clamscan && !db) {
     errors.push('ClamAV installed but no signature database found; run update-signatures (freshclam)');
-  } else {
+  } else if (!cancelled) {
     errors.push('ClamAV not installed on this host; hash/YARA engines only');
   }
 
+  if (!cancelled && shouldCancel()) cancelled = true;
   // YARA (bundled + downloaded rules) when the binary exists.
-  const yaraBin = which('yara');
+  const yaraBin = cancelled ? null : which('yara');
   if (yaraBin) {
     const ruleFiles = [];
     const bundled = path.join(path.dirname(SELF), 'yara', 'eyeofhorus.yar');
@@ -1846,13 +1857,16 @@ async function scanPaths(cfg, roots, opts = {}) {
     }
   }
 
+  if (cancelled) errors.push('scan cancelled by operator before completion');
   const result = {
     startedAt, finishedAt: new Date().toISOString(), roots,
-    filesScanned: files.length, truncated, enginesUsed, errors,
-    detections, knownGoodSamples, signatures: signatureStatus(cfg),
+    filesScanned: cancelled ? hashedCount : files.length,
+    filesTotal: files.length, cancelled, truncated, enginesUsed, errors,
+    detections, knownGoodSamples: cancelled ? [] : knownGoodSamples,
+    signatures: signatureStatus(cfg),
     nativeScan,
   };
-  writeJson(stateFile(cfg, 'last-scan.json'), result);
+  if (!cancelled) writeJson(stateFile(cfg, 'last-scan.json'), result);
   return result;
 }
 
@@ -6246,6 +6260,8 @@ function desktopStatus(cfg) {
       realtime: realtimeStatus(cfg),
       signaturesUpdating: !!sentinelSigUpdate.running,
       scanRunning: !!sentinelScan.running,
+      scanCancelling: !!sentinelScan.cancelRequested,
+      scanResult: sentinelScan.result,
       quarantine: vaultList(cfg).slice(0, 100).map((e) => ({
         id: e.id, originalPath: e.originalPath, sha256: e.sha256,
         reason: e.reason || '', quarantinedAt: e.quarantinedAt })),
@@ -6262,7 +6278,7 @@ function desktopStatus(cfg) {
 // setting is NOT flipped. There is deliberately no uninstall/stop
 // control here -- removal is console-only (tamper lock).
 const sentinelSigUpdate = { running: false, result: null };
-const sentinelScan = { running: false, result: null };
+const sentinelScan = { running: false, result: null, cancelRequested: false };
 async function applyFirewallSetting(enabled) {
   if (IS_WIN) {
     const r = await run('netsh', ['advfirewall', 'set', 'allprofiles', 'state', enabled ? 'on' : 'off'],
@@ -6418,6 +6434,11 @@ function render(){applyTheme();renderNav();document.getElementById('title').text
   b.disabled=!!sent.scanRunning;
   b.onclick=function(){b.disabled=true;post('/api/scan').then(function(r){msg(r.alreadyRunning?'A scan is already running.':'Scan started; results go to the console.');setTimeout(refresh,3000);});};
   scan.appendChild(b);
+  if(sent.scanRunning){var cb=el('button','Cancel scan','btn');
+   cb.disabled=!!sent.scanCancelling;
+   cb.onclick=function(){cb.disabled=true;post('/api/scan/cancel').then(function(r){
+    msg(r.cancelling?'Cancelling scan…':'No scan is running.');setTimeout(refresh,3000);});};
+   scan.appendChild(cb);}
   var pathInput=document.createElement('input');pathInput.type='text';
   pathInput.placeholder='File or folder path to scan';pathInput.setAttribute('aria-label','File or folder path to scan');
   pathInput.style.cssText='background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;min-width:280px;margin-right:8px';
@@ -6537,7 +6558,8 @@ function startStatusServer(cfg) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(desktopStatus(cfg), null, 2));
     }
-    if ((url.pathname === '/api/scan' || url.pathname === '/api/quarantine/restore' ||
+    if ((url.pathname === '/api/scan' || url.pathname === '/api/scan/cancel' ||
+         url.pathname === '/api/quarantine/restore' ||
          url.pathname === '/api/quarantine/delete') && req.method === 'POST') {
       if (req.headers['x-eyeofhorus-status'] !== '1') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -6553,14 +6575,34 @@ function startStatusServer(cfg) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'invalid JSON' }));
       }
+      // Phase 59: cancel the running Sentinel scan (cooperative;
+      // frees the single-flight slot when the scan loop observes it).
+      if (url.pathname === '/api/scan/cancel') {
+        if (!sentinelScan.running) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, cancelling: false,
+            error: 'no scan is running' }));
+        }
+        sentinelScan.cancelRequested = true;
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, cancelling: true }));
+      }
       // Phase 58: quarantine restore/delete from Sentinel (same vault
       // the console commands use; restore refuses to overwrite).
+      // Phase 59: each successful action is audited to the console.
       if (url.pathname !== '/api/scan') {
         try {
           const id = String(patch.id || '');
           if (!id) throw new Error('id is required');
-          const r = url.pathname.endsWith('/restore')
+          const action = url.pathname.endsWith('/restore') ? 'restore' : 'delete';
+          const r = action === 'restore'
             ? quarantineRestore(cfg, id) : quarantineDelete(cfg, id);
+          if (cfg.agentId && cfg.key)
+            api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+              { kind: 'quarantine', quarantine: { action, id,
+                originalPath: r.restored || r.deleted || null,
+                at: new Date().toISOString(), source: 'sentinel' } })
+              .catch(() => {});
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ ok: true, ...r }));
         } catch (e) {
@@ -6587,11 +6629,13 @@ function startStatusServer(cfg) {
         return res.end(JSON.stringify({ started: false, alreadyRunning: true }));
       }
       sentinelScan.running = true; sentinelScan.result = null;
+      sentinelScan.cancelRequested = false;
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ started: true, roots }));
-      scanPaths(cfg, roots)
+      scanPaths(cfg, roots, { shouldCancel: () => sentinelScan.cancelRequested })
         .then((r) => {
-          sentinelScan.result = { ok: true, at: new Date().toISOString(),
+          sentinelScan.result = { ok: true, cancelled: !!r.cancelled,
+            at: new Date().toISOString(),
             filesScanned: r.filesScanned, detections: r.detections?.length ?? 0 };
           return api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
             { kind: 'scan', scan: r }).catch(() => {});
@@ -6600,7 +6644,7 @@ function startStatusServer(cfg) {
           sentinelScan.result = { ok: false, at: new Date().toISOString(), error: String(e?.message || e) };
           log(`status-ui scan failed: ${e.message}`);
         })
-        .finally(() => { sentinelScan.running = false; });
+        .finally(() => { sentinelScan.running = false; sentinelScan.cancelRequested = false; });
       return;
     }
     if ((url.pathname === '/api/settings' || url.pathname === '/api/signatures/update') &&
