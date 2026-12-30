@@ -36,7 +36,9 @@ fi
 mkdir -p "$ICON_BASE/256x256/apps" "$ICON_BASE/64x64/apps" "$APP_DIR" "$AUTOSTART_DIR"
 [ -f icons/eyeofhorus.png ] && cp icons/eyeofhorus.png "$ICON_BASE/256x256/apps/eyeofhorus.png"
 [ -f icons/eyeofhorus-64.png ] && cp icons/eyeofhorus-64.png "$ICON_BASE/64x64/apps/eyeofhorus.png"
-if [ -f eyeofhorus-agent-status.desktop ]; then cp eyeofhorus-agent-status.desktop "$APP_DIR/"; fi
+if [ -f eyeofhorus-agent-status.desktop ]; then
+  sed "s|^Exec=.*|Exec=$INSTALL_DIR/eyeofhorus-tray.py --window|" eyeofhorus-agent-status.desktop > "$APP_DIR/eyeofhorus-agent-status.desktop"
+fi
 if [ -f eyeofhorus-agent-tray.desktop ]; then
   sed "s|^Exec=.*|Exec=$INSTALL_DIR/eyeofhorus-tray.py|" eyeofhorus-agent-tray.desktop > "$AUTOSTART_DIR/eyeofhorus-agent-tray.desktop"
   echo "Horus logo tray autostart installed (starts at login)"

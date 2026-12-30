@@ -117,3 +117,40 @@ visible with no horizontal scrollbar. Design otherwise unchanged;
 Cyverax Nova Suite Horus Support / Nexus RMM Not configured and
 environment-only API key wording unchanged. Regression:
 `scripts/integrations-banner-ui-check.mjs`.
+
+## Sentinel Linux/macOS parity + signatures + SIEM verification (2026-12-29)
+
+- **Linux:** `agent/packaging/eyeofhorus-tray.py` now opens a regular
+  resizable Horus Sentinel Gtk window (1120x760, minimum 900x600)
+  with the same pages as Windows — Status, Protection, Scan,
+  Signatures, Alerts, Settings (dark/light/system theme),
+  Advanced Settings (firewall/WebShield/realtime switches with
+  turn-off confirmation; a failed control does not flip), About.
+  Closing hides to the tray; the tray logo always stays; the
+  Horus Sentinel launcher (`--window`) and autostart entries carry
+  the Sentinel name. No System Optimizer, no local uninstall.
+- **macOS:** menu-bar app gains "Open Horus Sentinel": a resizable
+  NSWindow (1120x760, minimum 900x600) hosting the agent loopback
+  Sentinel app in WKWebView; close hides back to the menu bar.
+- **Loopback Sentinel app:** the agent status page is now the full
+  Sentinel app (same pages/themes/logo colors, real `/api/status`
+  telemetry, header-guarded controls, real logo asset at
+  `/logo.png`), shared by macOS and the browser status page.
+- **Signatures:** per-source real counts + freshness in Sentinel and
+  console (`signatures.sources`: ClamAV total signatures from CVD
+  headers, YARA counted rules/files, abuse.ch hash count with
+  honest not-configured state without a free Auth-Key, built-in
+  EICAR). Console `/api/signatures/status` aggregates max real
+  count + reporting agents per source (no fleet double-count).
+  `updateSignatures` is single-flight across Sentinel button,
+  console command, CLI and schedule.
+- **Verification:** `scripts/phase57-sentinel-signatures-siem-e2e.mjs`
+  — static parity checks, live agent loopback (status sources,
+  Sentinel page, settings guard, signature-update single-flight,
+  EICAR scan), live console SIEM ingest -> search -> alert,
+  every-button audit, only-top sidebar collapse, trial/T&C
+  invariants. Honest limits: Gtk window and macOS NSWindow not
+  live-tested on a real Linux desktop/Mac in the sandbox;
+  Windows/macOS unsigned/un-notarized; not full production.
+  Paid per-endpoint, exactly 2-month trial, no free tier, no
+  15-device lock in Horus, T&C unchanged.

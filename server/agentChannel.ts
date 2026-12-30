@@ -1523,10 +1523,18 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
         neverConnected, stale, missingAv,
         clamav: sig?.clamav ? { installed: !!sig.clamav.installed,
           version: sig.clamav.version || null,
+          totalSignatures: sig.clamav.totalSignatures ?? null,
           dbUpdatedAt: sig.clamav.dbUpdatedAt || null } : null,
         yara: sig?.yara ? { installed: !!sig.yara.installed,
           ruleFiles: sig.yara.ruleFiles ?? null,
+          ruleCount: sig.yara.ruleCount ?? null,
           updatedAt: sig.yara.updatedAt || null } : null,
+        hashIoc: sig?.hashIoc ? { count: sig.hashIoc.count ?? 0,
+          configured: !!sig.hashIoc.configured,
+          updatedAt: sig.hashIoc.updatedAt || null } : null,
+        // Phase 57 per-source real counts/freshness as reported by
+        // the agent (never invented server-side).
+        sources: Array.isArray(sig?.sources) ? sig.sources.slice(0, 12) : [],
         updatedAt: sig?.updatedAt || null,
       };
     });
@@ -1550,8 +1558,28 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       : counts.stale > 0
       ? `AV signatures: ${counts.stale} connected agent(s) stale (>48h), ${counts.fresh} fresh.`
       : `AV signatures fresh on ${counts.fresh} connected agent(s) (ClamAV + YARA).`;
+    // Aggregate per-source counts across connected agents: the max
+    // real count any connected agent reports, plus how many report
+    // it -- a fleet total would double-count shared signatures.
+    const sourceAgg = new Map<string, any>();
+    for (const r of connected) for (const src of (r as any).sources || []) {
+      const key = String(src.kind || src.name || '');
+      if (!key) continue;
+      const cur = sourceAgg.get(key) || { kind: key, name: src.name,
+        unit: src.unit || '', maxCount: null, agentsReporting: 0,
+        newestUpdatedAt: null, states: {} as Record<string, number> };
+      cur.agentsReporting++;
+      if (typeof src.count === 'number')
+        cur.maxCount = cur.maxCount == null ? src.count : Math.max(cur.maxCount, src.count);
+      if (src.updatedAt && (!cur.newestUpdatedAt || src.updatedAt > cur.newestUpdatedAt))
+        cur.newestUpdatedAt = src.updatedAt;
+      const st = String(src.state || 'unknown');
+      cur.states[st] = (cur.states[st] || 0) + 1;
+      sourceAgg.set(key, cur);
+    }
     return res.json({
-      engine: 'ClamAV + YARA', counts, message,
+      engine: 'ClamAV + YARA + abuse.ch hashes', counts, message,
+      sources: [...sourceAgg.values()],
       updatedAt: dbTimes.length ? dbTimes[0] : null,
       newestDbUpdatedAt: dbTimes.length ? dbTimes[dbTimes.length - 1] : null,
       stale: counts.stale > 0 || counts.missingAv > 0,
