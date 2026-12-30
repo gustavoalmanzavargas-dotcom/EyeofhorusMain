@@ -73,7 +73,9 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [themeMode, setThemeMode] = useState<'dark' | 'light' | 'auto'>(() => {
-    return (localStorage.getItem('eoh_theme_mode') as 'dark' | 'light' | 'auto') || 'dark';
+    // Phase 61: first run follows the system (approved light mock
+    // on light systems); the operator's saved choice still wins.
+    return (localStorage.getItem('eoh_theme_mode') as 'dark' | 'light' | 'auto') || 'auto';
   });
 
   // Session is established only by the server (see fetchCurrentUser below).
@@ -254,7 +256,7 @@ export default function App() {
 
     switch (currentView) {
       case 'dashboard':
-        return <DashboardView data={data.dashboard as DashboardData} onRefresh={reloadData} />;
+        return <DashboardView data={data.dashboard as DashboardData} onRefresh={reloadData} onNavigate={setCurrentView} />;
       case 'incidentGraph':
         return <HorusIncidentGraphView />;
       case 'socQueue':
@@ -348,7 +350,7 @@ export default function App() {
       case 'billing':
         return <BillingView />;
       case 'help':
-        return <HelpView onNavigate={setCurrentView} version="0.60.0" />;
+        return <HelpView onNavigate={setCurrentView} version="0.61.0" />;
       case 'branding':
         return <BrandingView />;
       case 'configuration':
@@ -358,7 +360,7 @@ export default function App() {
       case 'api':
         return <ApiView />;
       default:
-        return <DashboardView data={data.dashboard as DashboardData} onRefresh={reloadData} />;
+        return <DashboardView data={data.dashboard as DashboardData} onRefresh={reloadData} onNavigate={setCurrentView} />;
     }
   };
 
@@ -402,8 +404,12 @@ export default function App() {
         />
         <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto overflow-x-hidden relative pb-[env(safe-area-inset-bottom)]">
           {currentUser.mfaEnrollmentRequired && currentView !== 'myAccount' && (
-            <div role="alert" className="m-4 mb-0 p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200">
-              {t('Administrator two-factor authentication is required. Enroll an authenticator app in My Account to unlock the full console.')}
+            <div role="alert" className="mx-5 mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-full border border-amber-200 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200 md:mx-9">
+              <span>{t('Administrator two-factor authentication is required.')}</span>
+              <button type="button" onClick={() => setCurrentView('myAccount')}
+                className="font-bold text-[#007aff] hover:underline">
+                {t('Enroll an authenticator app in My Account')}
+              </button>
             </div>
           )}
           {renderView()}

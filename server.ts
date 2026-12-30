@@ -3783,6 +3783,21 @@ async function startServer() {
     res.json({
       stats: {
         totalAlerts: alerts.length,
+        // Phase 61 dashboard KPIs: severity buckets, last-24h count
+        // and Sentinel fleet size, all from stored scoped records.
+        severity: {
+          critical: alerts.filter(a => Number(a.level) >= 12).length,
+          high: alerts.filter(a => Number(a.level) >= 9 && Number(a.level) < 12).length,
+          medium: alerts.filter(a => Number(a.level) >= 6 && Number(a.level) < 9).length,
+          low: alerts.filter(a => Number(a.level) < 6).length,
+        },
+        last24h: alerts.filter(a => {
+          const when = a.timestamp ? new Date(String(a.timestamp).replace(' ', 'T')) : null;
+          return when && !isNaN(when.getTime()) && Date.now() - when.getTime() <= 86400000;
+        }).length,
+        agentsTotal: scoped(req, agents).length,
+        agentsOnline: scoped(req, agents)
+          .filter((a: any) => /^(online|active)$/i.test(String(a.status || '').trim()) && !a.isolated).length,
         level12Alerts: alerts.filter(a => Number(a.level) >= 12).length,
         authFailure: alerts.filter(a =>
           String(a.technique || '').startsWith('T1110') ||

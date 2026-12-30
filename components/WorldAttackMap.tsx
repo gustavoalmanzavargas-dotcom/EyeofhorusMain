@@ -88,9 +88,14 @@ interface ImpactEffect {
 interface WorldAttackMapProps {
   onClose?: () => void;
   defaultClosed?: boolean;
+  // Phase 61: dashboard card form (approved mock) — same real feed
+  // data and canvas, compact height, no filter/stream panels; the
+  // full Threat Map window keeps every control.
+  compact?: boolean;
+  onViewFull?: () => void;
 }
 
-export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, defaultClosed = false }) => {
+export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, defaultClosed = false, compact = false, onViewFull }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dimensionsRef = useRef<{ width: number; height: number; dpr: number }>({ width: 900, height: 440, dpr: 1 });
@@ -566,7 +571,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
     ? new Date(v).toLocaleString([], { hour12: false }) : t('never');
 
   // Closed State Slim Bar
-  if (isClosed) {
+  if (isClosed && !compact) {
     return (
       <div className="flex items-center justify-between p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xs transition-all animate-fadeIn">
         <div className="flex items-center space-x-3">
@@ -601,8 +606,28 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
   }
 
   return (
-    <div className={`space-y-4 transition-all duration-300 ${isFullscreen ? 'fixed inset-0 z-50 bg-slate-950 p-6 overflow-y-auto' : ''}`}>
+    <div className={compact
+      ? 'eoh-glass-soft h-full rounded-[20px] p-5 text-slate-900 dark:text-gray-100'
+      : `space-y-4 transition-all duration-300 ${isFullscreen ? 'fixed inset-0 z-50 bg-slate-950 p-6 overflow-y-auto' : ''}`}>
+      {compact && (
+        <div className="mb-3 flex items-start justify-between gap-2">
+          <div>
+            <h2 className="text-[15px] font-bold text-slate-900 dark:text-white">{t('Global Threat Map')}</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {t('Verified feed IOCs only')} · {attacks.length} {t('IOCs')}
+              {lastOkAt ? ` · ${t('updated')} ${fmtTs(lastOkAt)}` : ` · ${t('feeds not fetched yet')}`}
+            </p>
+          </div>
+          {onViewFull && (
+            <button type="button" onClick={onViewFull}
+              className="flex shrink-0 items-center gap-1 text-xs font-bold text-[#007aff] hover:underline">
+              {t('View Map')} <ArrowUpRight size={13} />
+            </button>
+          )}
+        </div>
+      )}
       {/* Top Header & Tactical Controls */}
+      {!compact && (
       <div className="flex flex-wrap items-center justify-between gap-4 p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-xs">
         <div className="flex items-center space-x-3">
           <div className="w-10 h-10 rounded-2xl bg-indigo-50 dark:bg-indigo-950/80 border border-indigo-200 dark:border-indigo-800/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400 shadow-xs">
@@ -712,8 +737,10 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           </button>
         </div>
       </div>
+      )}
 
       {/* Server-side IOC filters */}
+      {!compact && (
       <div className="flex flex-wrap items-center gap-2 p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl text-xs">
         <input className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 min-w-[180px]"
           placeholder={t('Search IP, malware, country, org…')} value={mapQuery}
@@ -750,7 +777,9 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         </span>
       </div>
 
+      )}
       {/* Per-feed health: collapsible, collapsed by default */}
+      {!compact && (
       <div className="p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl text-[11px] font-mono">
         <button type="button" aria-expanded={feedHealthOpen} onClick={() => setFeedHealthOpen(!feedHealthOpen)}
           className="flex items-center gap-1.5 font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
@@ -793,11 +822,12 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
         </div>)}
       </div>
 
+      )}
       {/* Main Interactive Map Stage (Collapsible) */}
-      {!isCollapsed && (
+      {(compact || !isCollapsed) && (
         <div 
           ref={containerRef}
-          className="relative w-full h-[440px] bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800/80 rounded-3xl overflow-hidden shadow-sm transition-all"
+          className={`relative w-full ${compact ? 'h-[196px]' : 'h-[440px]'} bg-slate-50/60 dark:bg-slate-950/60 border border-[var(--eoh-hairline)] rounded-[16px] overflow-hidden transition-all`}
         >
           <canvas 
             ref={canvasRef} 
@@ -805,7 +835,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           />
 
           {/* Map Legend Overlay */}
-          <div className="absolute bottom-3 left-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 p-2.5 rounded-2xl shadow-md text-xs font-mono flex flex-wrap items-center gap-3">
+          {!compact && (<div className="absolute bottom-3 left-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 p-2.5 rounded-2xl shadow-md text-xs font-mono flex flex-wrap items-center gap-3">
             <div className="flex items-center space-x-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shadow-xs" />
               <span className="text-slate-700 dark:text-slate-300 font-semibold">{t('Critical severity IOC')}</span>
@@ -821,12 +851,12 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             <span className="text-slate-500 dark:text-slate-400">
               {plottedCount} {t('plotted')} · {attacks.length - plottedCount} {t('listed without coordinates (not plotted)')}
             </span>
-          </div>
+          </div>)}
 
           {/* Honest empty state on the map itself */}
           {!loading && plottedCount === 0 && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <div className="pointer-events-auto max-w-md text-center p-5 bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 rounded-3xl shadow-lg space-y-3">
+              <div className={`pointer-events-auto max-w-md text-center ${compact ? 'p-3 space-y-1.5' : 'p-5 space-y-3'} bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 rounded-[16px] shadow-lg`}>
                 <p className="text-sm font-bold text-slate-800 dark:text-slate-100 font-mono">
                   {attacks.length === 0 ? t('No threat feed data yet') : t('No IOC coordinates to plot')}
                 </p>
@@ -844,18 +874,24 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
           )}
 
           {/* Indexed IOC counter badge */}
-          <div className="absolute top-3 right-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 px-3 py-1.5 rounded-2xl shadow-md flex items-center space-x-2 font-mono text-xs">
+          {!compact && (<div className="absolute top-3 right-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200 dark:border-slate-800 px-3 py-1.5 rounded-2xl shadow-md flex items-center space-x-2 font-mono text-xs">
             <Crosshair size={14} className="text-rose-500 animate-spin" />
             <span className="text-slate-500 dark:text-slate-400">{t('Indexed Threat IOCs:')}</span>
             <span className="font-bold text-slate-900 dark:text-white">
               {stats?.totalRealThreatsIndexed ?? attacks.length}
             </span>
-          </div>
+          </div>)}
         </div>
+      )}
+      {compact && (
+        <p className="mt-3 text-[11px] text-slate-500 dark:text-slate-400">
+          {plottedCount} {t('plotted')} · {attacks.length - plottedCount} {t('without coordinates (not plotted)')}
+          {sourcesPresent.length ? ` · ${sourcesPresent.join(' · ')}` : ''}
+        </p>
       )}
 
       {/* Real Stream & Origin Geo Intelligence Split */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      {!compact && (<div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Live Attack Intercept Stream */}
         <div className="lg:col-span-2 p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-xs space-y-3">
           <div className="flex items-center justify-between">
@@ -952,7 +988,7 @@ export const WorldAttackMap: React.FC<WorldAttackMapProps> = ({ onClose, default
             })}
           </div>
         </div>
-      </div>
+      </div>)}
 
       {/* IOC Inspector Modal */}
       {selectedAttack && (
