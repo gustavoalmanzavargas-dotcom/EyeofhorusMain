@@ -1736,7 +1736,7 @@ function createAlertFromEvent(event: any, ruleInfo: any): any {
   // Auto-case from critical alerts (one open case per dedupe key).
   if (level >= 12 && !cases.some((c) => c.dedupeKey === dedupeKey && !/closed|resolved/i.test(c.status || ''))) {
     const c: any = {
-      id: `CASE-${Date.now()}`, title: `[Auto] ${alert.rule} on ${alert.agentName || 'unknown host'}`,
+      id: `CASE-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`, title: `[Auto] ${alert.rule} on ${alert.agentName || 'unknown host'}`,
       priority: 'CRITICAL', status: 'OPEN', owner: '', description: alert.description,
       createdAt, instanceId: alert.instanceId, alertIds: [alert.id], dedupeKey,
       notes: [], auditTrail: [{ timestamp: createdAt, actor: 'system', action: 'auto-created from critical alert', detail: alert.id }],
@@ -3876,10 +3876,30 @@ async function startServer() {
   app.post('/api/ingest/events', ingestHandler('rest'));
 
   const findAlert = (req: any) => securityAlerts.find(a => a.id === req.params.id && inScope(req, a));
+  // Phase 58: triage state is a closed vocabulary. An arbitrary status
+  // string used to stick on the alert/case (breaking SLA closed-state,
+  // dedupe reopen, and every status filter); invalid values now 400
+  // with NO mutation. Legacy spellings normalize to the canonical set.
+  const ALERT_STATUSES: Record<string, string> = {
+    new: 'New', acknowledged: 'Acknowledged', ack: 'Acknowledged',
+    'in progress': 'In Progress', in_progress: 'In Progress',
+    escalated: 'Escalated', resolved: 'Resolved', closed: 'Closed',
+  };
+  const parseAlertStatus = (v: any) =>
+    ALERT_STATUSES[String(v ?? '').trim().toLowerCase()] || null;
+  const cappedStr = (v: any, max: number) =>
+    typeof v === 'string' && v.length <= max ? v : null;
   app.post('/api/security-events/:id/acknowledge', (req: any, res) => {
     const alert = findAlert(req);
     if (!alert) return res.status(404).json({ error: 'Alert not found' });
-    alert.status = req.body?.status || 'Acknowledged';
+    const status = req.body?.status === undefined ? 'Acknowledged'
+      : parseAlertStatus(req.body.status);
+    if (!status) return res.status(400).json({ error: `status must be one of: ${[...new Set(Object.values(ALERT_STATUSES))].join(', ')}` });
+    if (req.body?.assignee !== undefined && cappedStr(req.body.assignee, 200) === null)
+      return res.status(400).json({ error: 'assignee must be a string of at most 200 characters' });
+    if (req.body?.note !== undefined && cappedStr(req.body.note, 4000) === null)
+      return res.status(400).json({ error: 'note must be a string of at most 4000 characters' });
+    alert.status = status;
     alert.acknowledgedBy = req.auth?.email || '';
     alert.acknowledgedAt = new Date().toISOString();
     if (req.body?.assignee !== undefined) alert.assignee = req.body.assignee;
@@ -3892,15 +3912,24 @@ async function startServer() {
   app.patch('/api/security-events/:id', (req: any, res) => {
     const alert = findAlert(req);
     if (!alert) return res.status(404).json({ error: 'Alert not found' });
-    for (const field of ['status', 'assignee']) if (req.body?.[field] !== undefined) alert[field] = req.body[field];
+    if (req.body?.status !== undefined && !parseAlertStatus(req.body.status))
+      return res.status(400).json({ error: `status must be one of: ${[...new Set(Object.values(ALERT_STATUSES))].join(', ')}` });
+    if (req.body?.assignee !== undefined && cappedStr(req.body.assignee, 200) === null)
+      return res.status(400).json({ error: 'assignee must be a string of at most 200 characters' });
+    if (req.body?.note !== undefined && cappedStr(req.body.note, 4000) === null)
+      return res.status(400).json({ error: 'note must be a string of at most 4000 characters' });
+    if (req.body?.status !== undefined) alert.status = parseAlertStatus(req.body.status);
+    if (req.body?.assignee !== undefined) alert.assignee = req.body.assignee;
     if (req.body?.note) (alert.notes ||= []).push({ timestamp: new Date().toISOString(), author: req.auth?.email || '', text: String(req.body.note) });
     (alert.auditTrail ||= []).push({ timestamp: new Date().toISOString(), actor: req.auth?.email || '', action: 'updated', detail: JSON.stringify({ status: alert.status, assignee: alert.assignee }) });
+    Object.assign(alert, slaFields(alert.level, alert.createdAt || alert.timestamp, alert.status));
     res.json(alert);
   });
   app.post('/api/security-events/:id/notes', (req: any, res) => {
     const alert = findAlert(req);
     if (!alert) return res.status(404).json({ error: 'Alert not found' });
-    if (!req.body?.text) return res.status(400).json({ error: 'text is required' });
+    if (!req.body?.text || typeof req.body.text !== 'string' || req.body.text.length > 4000)
+      return res.status(400).json({ error: 'text is required (string, at most 4000 characters)' });
     (alert.notes ||= []).push({ timestamp: new Date().toISOString(), author: req.auth?.email || '', text: String(req.body.text) });
     res.status(201).json(alert);
   });
@@ -5449,16 +5478,57 @@ async function startServer() {
 
   // SOC Cases Management (SLA computed from priority + creation time)
   const withSla = (c: any) => ({ ...c, ...slaFields(c.priority || 'MEDIUM', c.createdAt || new Date().toISOString(), c.status) });
+  // Phase 58: closed status/priority vocabulary + field whitelist.
+  // Case update used to mass-assign any field (SLA clocks, caseId,
+  // arbitrary status) and delete reported success for missing or
+  // cross-tenant cases; both now fail honestly with no mutation.
+  const CASE_STATUSES: Record<string, string> = {
+    open: 'OPEN', new: 'OPEN', in_progress: 'IN_PROGRESS',
+    'in progress': 'IN_PROGRESS', escalated: 'ESCALATED',
+    resolved: 'RESOLVED', closed: 'CLOSED',
+  };
+  const CASE_PRIORITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
+  const parseCaseFields = (body: any, partial: boolean) => {
+    const out: any = {};
+    const str = (k: string, max: number) => {
+      if (body?.[k] === undefined) return partial ? null : '';
+      if (typeof body[k] !== 'string' || body[k].length > max)
+        return undefined;
+      return body[k];
+    };
+    for (const [k, max] of [['title', 300], ['owner', 200], ['description', 4000]] as const) {
+      const v = str(k, max);
+      if (v === undefined) return { error: `${k} must be a string of at most ${max} characters` };
+      if (v !== null) out[k] = v;
+    }
+    if (body?.status !== undefined) {
+      const st = CASE_STATUSES[String(body.status).trim().toLowerCase()];
+      if (!st) return { error: `status must be one of: ${[...new Set(Object.values(CASE_STATUSES))].join(', ')}` };
+      out.status = st;
+    } else if (!partial) out.status = 'OPEN';
+    if (body?.priority !== undefined) {
+      const pr = String(body.priority).trim().toUpperCase();
+      if (!CASE_PRIORITIES.includes(pr))
+        return { error: `priority must be one of: ${CASE_PRIORITIES.join(', ')}` };
+      out.priority = pr;
+    } else if (!partial) out.priority = 'MEDIUM';
+    if (body?.note !== undefined &&
+        (typeof body.note !== 'string' || body.note.length > 4000))
+      return { error: 'note must be a string of at most 4000 characters' };
+    return { fields: out };
+  };
   app.get('/api/cases', (req: any, res) => res.json(scoped(req, cases).map(withSla)));
 
   app.post('/api/cases', (req: any, res) => {
+    const parsed = parseCaseFields(req.body || {}, false);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
     const createdAt = new Date().toISOString();
     const newCase: any = {
-      id: `CASE-${Date.now()}`,
-      title: req.body.title || '', priority: req.body.priority || 'MEDIUM',
-      status: req.body.status || 'OPEN',
-      owner: req.body.owner || req.auth?.email || '',
-      description: req.body.description || '', createdAt,
+      id: `CASE-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+      title: parsed.fields.title, priority: parsed.fields.priority,
+      status: parsed.fields.status,
+      owner: parsed.fields.owner || req.auth?.email || '',
+      description: parsed.fields.description, createdAt,
       instanceId: createInstanceId(req, req.body.instanceId),
       alertIds: Array.isArray(req.body.alertIds)
         ? req.body.alertIds.filter((id: string) => securityAlerts.some((a) => a.id === id && inScope(req, a)))
@@ -5473,20 +5543,25 @@ async function startServer() {
   app.put('/api/cases/:id', (req: any, res) => {
     const idx = cases.findIndex(c => c.id === req.params.id && inScope(req, c));
     if (idx === -1) return res.status(404).json({ error: 'Case not found' });
-    const updates = stripProtected(req.body, ['notes', 'auditTrail', 'createdAt', 'dedupeKey']);
-    if (Array.isArray(updates.alertIds))
-      updates.alertIds = updates.alertIds.filter((id: string) =>
+    const parsed = parseCaseFields(req.body || {}, true);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const updates: any = { ...parsed.fields };
+    if (Array.isArray(req.body?.alertIds))
+      updates.alertIds = req.body.alertIds.filter((id: string) =>
         securityAlerts.some((a) => a.id === id && inScope(req, a)));
     cases[idx] = { ...cases[idx], ...updates };
     if (req.body?.note) (cases[idx].notes ||= []).push(
       { timestamp: new Date().toISOString(), author: req.auth?.email || '', text: String(req.body.note) });
     (cases[idx].auditTrail ||= []).push({ timestamp: new Date().toISOString(),
-      actor: req.auth?.email || '', action: 'updated', detail: String(req.body?.status || '') });
+      actor: req.auth?.email || '', action: 'updated', detail: String(updates.status || '') });
     res.json(withSla(cases[idx]));
   });
 
   app.delete('/api/cases/:id', (req: any, res) => {
+    const before = cases.length;
     cases = cases.filter(c => !(c.id === req.params.id && inScope(req, c)));
+    if (cases.length === before) return res.status(404).json({ error: 'Case not found' });
+    audit(req, 'case.delete', req.params.id);
     res.json({ success: true });
   });
 
@@ -6752,7 +6827,7 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     // alerts. Endpoint isolation itself needs an agent command channel and
     // is reported as not performed rather than claimed.
     const createdAt = new Date().toISOString();
-    const c: any = { id: `CASE-${Date.now()}`, title: `[Attack discovery] ${story.title}`,
+    const c: any = { id: `CASE-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`, title: `[Attack discovery] ${story.title}`,
       priority: story.confidence === 'CRITICAL' ? 'CRITICAL' : 'HIGH', status: 'OPEN',
       owner: req.auth?.email || '', description: story.summary, createdAt,
       instanceId: createInstanceId(req, securityAlerts.find(a => (story.alertIds || []).includes(a.id) && inScope(req, a))?.instanceId),

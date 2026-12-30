@@ -1,9 +1,10 @@
 # EYE OF HORUS — FEATURE MATRIX
 
-Honest capability status refreshed 2026-12-29 for v0.57.0 (phases
-48-57: trial/licensing, SOC depth, suite integrations, compliance
+Honest capability status refreshed 2026-12-30 for v0.58.0 (phases
+48-58: trial/licensing, SOC depth, suite integrations, compliance
 frameworks, Sentinel desktop, graph core, login/user-11, Sentinel
-Linux/macOS parity + signature sources). Status means:
+Linux/macOS parity + signature sources, SIEM runtime/triage
+integrity + signature degraded honesty + Sentinel quarantine/scan). Status means:
 
 - **WORKING** — real end to end today.
 - **PARTIAL** — real records/UI, but the underlying engine or

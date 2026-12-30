@@ -1066,7 +1066,29 @@ function signatureStatus(cfg) {
   const clamavSignatures = db?.versions
     ? Object.values(db.versions).reduce((n, v) => n + (Number(v.signatures) || 0), 0) : 0;
   const hashCount = hashDb ? Object.keys(hashDb.hashes || {}).length : 0;
+  // Phase 58: a failed/partial last update is degraded, never fresh,
+  // even when the last-good database is still inside the stale window.
+  const lastUpdate = readJson(path.join(sigDir(cfg), 'last-update.json'), null);
+  const degraded = (engine, dbAt) => {
+    const r = lastUpdate?.[engine];
+    return !!(r && r.ok === false && lastUpdate.at &&
+      (!dbAt || Date.parse(lastUpdate.at) > Date.parse(dbAt)));
+  };
+  const clamState = !clamscan ? 'not-installed'
+    : !db?.updatedAt ? 'missing-db'
+    : degraded('clamav', db.updatedAt) ? 'degraded (last update failed; last-good DB in use)'
+    : clamStale ? 'stale' : 'fresh';
+  const yaraState = !yaraBin ? 'not-installed'
+    : !yaraMeta?.updatedAt ? 'missing-rules'
+    : degraded('yara', yaraMeta.updatedAt) || yaraMeta?.lastError
+      ? 'degraded (last update partial/failed; last-good rules in use)'
+    : yaraStale ? 'stale' : 'fresh';
   return {
+    lastUpdate: lastUpdate ? { at: lastUpdate.at || null,
+      clamav: lastUpdate.clamav || null, yara: lastUpdate.yara || null,
+      hashIoc: lastUpdate.hashIoc || null } : null,
+    degraded: /degraded|missing|stale|not-installed/.test(clamState) ||
+      /degraded|missing|stale|not-installed/.test(yaraState),
     // Phase 57: per-source real counts + freshness for console and
     // Horus Sentinel. Counts are only what was actually fetched /
     // counted on this host; key-gated sources say so honestly.
@@ -1074,16 +1096,17 @@ function signatureStatus(cfg) {
       { name: 'ClamAV (database.clamav.net)', kind: 'clamav',
         count: clamavSignatures || null, unit: 'signatures',
         updatedAt: db?.updatedAt || null,
-        state: !clamscan ? 'not-installed' : clamStale ? 'stale' : 'fresh' },
+        state: clamState },
       { name: 'YARA (Neo23x0 signature-base + YARA-Forge)', kind: 'yara',
         count: yaraMeta?.ruleCount ?? null, unit: 'rules',
         files: yaraRules + bundledYara,
         updatedAt: yaraMeta?.updatedAt || null,
-        state: !yaraBin ? 'not-installed' : yaraStale ? 'stale' : 'fresh' },
+        state: yaraState },
       { name: 'abuse.ch MalwareBazaar + ThreatFox + URLhaus hashes', kind: 'hashIoc',
         count: hashCount, unit: 'hashes',
         updatedAt: hashDb?.updatedAt || null,
         state: !cfg.abuseChAuthKey ? 'not-configured (free Auth-Key required)'
+          : hashDb?.lastError ? 'degraded (last update partial/failed; last-good hashes in use)'
           : hashCount ? 'active' : 'configured, no hashes fetched yet' },
       { name: 'Built-in EICAR test signature', kind: 'eicar',
         count: 1, unit: 'signature', updatedAt: null, state: 'active' },
@@ -1110,7 +1133,7 @@ function signatureStatus(cfg) {
       sources: yaraMeta?.sources || [],
       updatedAt: yaraMeta?.updatedAt || null },
     updatedAt,
-    stale: clamStale || yaraStale,
+    stale: clamStale || yaraStale || clamState !== 'fresh' || yaraState !== 'fresh',
     engines: {
       clamav: { installed: !!clamscan, stale: clamStale,
         dbUpdatedAt: db?.updatedAt || null },
@@ -1306,7 +1329,7 @@ async function updateSignaturesInner(cfg) {
       sources: hashSources, hashes,
       ...(anyOk ? {} : { lastError: hashSources.map((x) => x.error).join('; ') }),
     });
-    results.hashIoc = { ok: anyOk, configured: true, sources: hashSources,
+    results.hashIoc = { ok: allOk, partial: anyOk && !allOk, configured: true, sources: hashSources,
       total: Object.keys(hashes).length };
   }
 
@@ -1359,13 +1382,35 @@ async function updateSignaturesInner(cfg) {
         packageBytes: buf.length, files, rules });
     } catch (e) { yaraErrors.push(`yara-forge: ${e.message}`); }
   }
-  if (yaraSources.length) {
-    writeJson(path.join(dir, 'yara-sources.json'), {
-      updatedAt: new Date().toISOString(), ruleCount, sources: yaraSources,
-    });
-  }
-  results.yara = { ok: yaraOk > 0, downloaded: yaraOk, ruleCount,
+  // Phase 58: ruleCount is counted from the .yar files actually on
+  // disk after the merge (last-good files from failed sources stay),
+  // and freshness (updatedAt) advances only when every source
+  // succeeded -- a partial update is degraded, never fresh.
+  const prevYaraMeta = readJson(path.join(dir, 'yara-sources.json'), null);
+  let diskRuleCount = 0;
+  try {
+    for (const f of fs.readdirSync(path.join(dir, 'yara')).filter((x) => x.endsWith('.yar')))
+      diskRuleCount += countRules(fs.readFileSync(path.join(dir, 'yara', f), 'utf8'));
+  } catch { /* no rules on disk */ }
+  const yaraAllOk = yaraErrors.length === 0 && yaraOk > 0;
+  writeJson(path.join(dir, 'yara-sources.json'), {
+    updatedAt: yaraAllOk ? new Date().toISOString() : prevYaraMeta?.updatedAt || null,
+    lastAttemptAt: new Date().toISOString(),
+    ruleCount: diskRuleCount, sources: yaraSources.length ? yaraSources : (prevYaraMeta?.sources || []),
+    ...(yaraAllOk ? {} : { lastError: yaraErrors.join('; ') || 'no YARA source succeeded' }),
+  });
+  results.yara = { ok: yaraAllOk, partial: yaraOk > 0 && !yaraAllOk,
+    downloaded: yaraOk, ruleCount: diskRuleCount,
     sources: yaraSources, errors: yaraErrors };
+  // Record the attempt so status can report degraded honestly.
+  writeJson(path.join(dir, 'last-update.json'), {
+    at: new Date().toISOString(),
+    clamav: results.clamav ? { ok: !!results.clamav.ok,
+      error: results.clamav.ok ? null : (results.clamav.error || `freshclam exit ${results.clamav.exitCode}`) } : null,
+    yara: { ok: yaraAllOk, error: yaraAllOk ? null : (yaraErrors.join('; ') || 'no YARA source succeeded') },
+    hashIoc: results.hashIoc ? { ok: !!results.hashIoc.ok,
+      error: results.hashIoc.ok ? null : (results.hashIoc.error || 'partial/failed hash update') } : null,
+  });
   results.signatures = signatureStatus(cfg);
   return results;
 }
@@ -1835,6 +1880,10 @@ function quarantineRestore(cfg, id) {
   const list = vaultList(cfg);
   const entry = list.find((e) => e.id === id);
   if (!entry) throw new Error(`quarantine entry not found: ${id}`);
+  // Phase 58: restoring must never silently overwrite a file that now
+  // exists at the original path (that file may be the fixed version).
+  if (fs.existsSync(entry.originalPath))
+    throw new Error(`restore refused: a file already exists at ${entry.originalPath}; move it aside first (quarantine entry kept)`);
   fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
   try { fs.chmodSync(entry.vaultPath, 0o600); } catch { /* windows */ }
   try { fs.renameSync(entry.vaultPath, entry.originalPath); }
@@ -6171,10 +6220,17 @@ function desktopStatus(cfg) {
   if (t.lastScan?.detections > 0) alerts.push({ level: 'critical', message: `Last scan found ${t.lastScan.detections} detection(s).` });
   if (t.persistence?.suspicious > 0) alerts.push({ level: 'attention', message: `${t.persistence.suspicious} suspicious autostart entr${t.persistence.suspicious === 1 ? 'y' : 'ies'} found.` });
   if (t.quarantineCount > 0) alerts.push({ level: 'info', message: `${t.quarantineCount} file(s) in quarantine.` });
+  // Phase 58: "Protected" must mean the controls are actually on.
+  if (cfg.sentinel?.realtime === false) alerts.push({ level: 'attention', message: 'Realtime protection is OFF.' });
+  if (cfg.sentinel?.firewall === false) alerts.push({ level: 'attention', message: 'Firewall control is OFF.' });
+  if (cfg.sentinel?.webShield === false) alerts.push({ level: 'attention', message: 'WebShield is OFF.' });
+  if (t.signatures.degraded) alerts.push({ level: 'attention', message: 'Signature sources are degraded, stale, or missing (see Signatures).' });
   const heartbeatStale = !!cfg.agentId && (!lastHeartbeatAt ||
     Date.now() - Date.parse(lastHeartbeatAt) > Math.max(180, cfg.heartbeatSec * 6) * 1000);
-  if (heartbeatStale && lastHeartbeatError)
-    alerts.push({ level: 'attention', message: `Console heartbeat failing: ${lastHeartbeatError}` });
+  if (heartbeatStale)
+    alerts.push({ level: 'attention', message: lastHeartbeatError
+      ? `Console heartbeat failing: ${lastHeartbeatError}`
+      : 'Console heartbeat is stale; this device may show offline in the console.' });
   const attention = alerts.some((a) => a.level !== 'info');
   return {
     hostname: os.hostname(), agentId: cfg.agentId, server: cfg.server,
@@ -6189,6 +6245,10 @@ function desktopStatus(cfg) {
       settings: { ...cfg.sentinel },
       realtime: realtimeStatus(cfg),
       signaturesUpdating: !!sentinelSigUpdate.running,
+      scanRunning: !!sentinelScan.running,
+      quarantine: vaultList(cfg).slice(0, 100).map((e) => ({
+        id: e.id, originalPath: e.originalPath, sha256: e.sha256,
+        reason: e.reason || '', quarantinedAt: e.quarantinedAt })),
       signaturesUpdateResult: sentinelSigUpdate.result,
       removal: 'console-only',
       tamperLock: 'enabled',
@@ -6202,6 +6262,7 @@ function desktopStatus(cfg) {
 // setting is NOT flipped. There is deliberately no uninstall/stop
 // control here -- removal is console-only (tamper lock).
 const sentinelSigUpdate = { running: false, result: null };
+const sentinelScan = { running: false, result: null };
 async function applyFirewallSetting(enabled) {
   if (IS_WIN) {
     const r = await run('netsh', ['advfirewall', 'set', 'allprofiles', 'state', enabled ? 'on' : 'off'],
@@ -6353,9 +6414,35 @@ function render(){applyTheme();renderNav();document.getElementById('title').text
    ['Console',status.consoleUrl||status.server||'not enrolled']])));
  }
  if(page==='Scan'){
-  var scan=el('div');var b=el('button','Scan now','btn');
-  b.onclick=function(){b.disabled=true;post('/api/scan').then(function(){msg('Scan started; results go to the console.');setTimeout(refresh,3000);});};
+  var scan=el('div');var b=el('button',sent.scanRunning?'Scanning…':'Scan now','btn');
+  b.disabled=!!sent.scanRunning;
+  b.onclick=function(){b.disabled=true;post('/api/scan').then(function(r){msg(r.alreadyRunning?'A scan is already running.':'Scan started; results go to the console.');setTimeout(refresh,3000);});};
   scan.appendChild(b);
+  var pathInput=document.createElement('input');pathInput.type='text';
+  pathInput.placeholder='File or folder path to scan';pathInput.setAttribute('aria-label','File or folder path to scan');
+  pathInput.style.cssText='background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;min-width:280px;margin-right:8px';
+  var pb=el('button','Scan path','btn');pb.disabled=!!sent.scanRunning;
+  pb.onclick=function(){var target=pathInput.value.trim();if(!target){msg('Enter a file or folder path first.');return;}
+   pb.disabled=true;post('/api/scan',{path:target}).then(function(r){
+    msg(r.error?('Scan not started: '+r.error):r.alreadyRunning?'A scan is already running.':'Scan started for '+target);setTimeout(refresh,3000);});};
+  var prow=el('div');prow.style.marginTop='10px';prow.appendChild(pathInput);prow.appendChild(pb);scan.appendChild(prow);
+  var quar=sent.quarantine||[];
+  if(quar.length){var qt=el('table');var qh=el('tr');
+   ['Quarantined file','Reason','When',''].forEach(function(h){qh.appendChild(el('th',h));});qt.appendChild(qh);
+   quar.forEach(function(q){var tr=el('tr');
+    tr.appendChild(el('td',q.originalPath));tr.appendChild(el('td',q.reason||'—'));
+    tr.appendChild(el('td',q.quarantinedAt||'—'));
+    var cell=el('td');
+    var rb=el('button','Restore','btn');rb.onclick=function(){
+     if(!confirm('Restore '+q.originalPath+'?'))return;
+     post('/api/quarantine/restore',{id:q.id}).then(function(r){
+      msg(r.ok?'Restored '+r.restored:('Restore failed: '+(r.error||'unknown')));refresh();});};
+    var db=el('button','Delete','btn');db.onclick=function(){
+     if(!confirm('Permanently delete quarantined '+q.originalPath+'?'))return;
+     post('/api/quarantine/delete',{id:q.id}).then(function(r){
+      msg(r.ok?'Deleted quarantined file.':('Delete failed: '+(r.error||'unknown')));refresh();});};
+    cell.appendChild(rb);cell.appendChild(db);tr.appendChild(cell);qt.appendChild(tr);});
+   scan.appendChild(el('h2','Quarantine'));scan.appendChild(qt);}
   scan.appendChild(kv([['Last scan',status.lastScan?status.lastScan.finishedAt:'never'],
    ['Files scanned',status.lastScan?status.lastScan.filesScanned:null],
    ['Detections',status.lastScan?status.lastScan.detections:null],
@@ -6450,17 +6537,70 @@ function startStatusServer(cfg) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(desktopStatus(cfg), null, 2));
     }
-    if (url.pathname === '/api/scan' && req.method === 'POST') {
+    if ((url.pathname === '/api/scan' || url.pathname === '/api/quarantine/restore' ||
+         url.pathname === '/api/quarantine/delete') && req.method === 'POST') {
       if (req.headers['x-eyeofhorus-status'] !== '1') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'forbidden: missing X-Eyeofhorus-Status header' }));
       }
+      let body = '';
+      for await (const chunk of req) {
+        body += chunk;
+        if (body.length > 4096) { res.writeHead(413); return res.end('too large'); }
+      }
+      let patch = {};
+      try { patch = body ? JSON.parse(body) : {}; } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'invalid JSON' }));
+      }
+      // Phase 58: quarantine restore/delete from Sentinel (same vault
+      // the console commands use; restore refuses to overwrite).
+      if (url.pathname !== '/api/scan') {
+        try {
+          const id = String(patch.id || '');
+          if (!id) throw new Error('id is required');
+          const r = url.pathname.endsWith('/restore')
+            ? quarantineRestore(cfg, id) : quarantineDelete(cfg, id);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, ...r }));
+        } catch (e) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: false, error: String(e?.message || e) }));
+        }
+      }
+      // Phase 58: scan a chosen file/folder, single-flight.
+      let roots = cfg.scanPaths;
+      if (patch.path !== undefined) {
+        if (typeof patch.path !== 'string' || !patch.path.trim() || patch.path.length > 1024) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'path must be a non-empty string' }));
+        }
+        const target = path.resolve(patch.path.trim());
+        if (!fs.existsSync(target)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: `path not found: ${target}` }));
+        }
+        roots = [target];
+      }
+      if (sentinelScan.running) {
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ started: false, alreadyRunning: true }));
+      }
+      sentinelScan.running = true; sentinelScan.result = null;
       res.writeHead(202, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ started: true }));
-      scanPaths(cfg, cfg.scanPaths)
-        .then((r) => api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
-          { kind: 'scan', scan: r }).catch(() => {}))
-        .catch((e) => log(`status-ui scan failed: ${e.message}`));
+      res.end(JSON.stringify({ started: true, roots }));
+      scanPaths(cfg, roots)
+        .then((r) => {
+          sentinelScan.result = { ok: true, at: new Date().toISOString(),
+            filesScanned: r.filesScanned, detections: r.detections?.length ?? 0 };
+          return api(cfg, 'POST', `/api/agents/${encodeURIComponent(cfg.agentId)}/telemetry`,
+            { kind: 'scan', scan: r }).catch(() => {});
+        })
+        .catch((e) => {
+          sentinelScan.result = { ok: false, at: new Date().toISOString(), error: String(e?.message || e) };
+          log(`status-ui scan failed: ${e.message}`);
+        })
+        .finally(() => { sentinelScan.running = false; });
       return;
     }
     if ((url.pathname === '/api/settings' || url.pathname === '/api/signatures/update') &&
