@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Eyeofhorus Agent Tray
-Comment=Horus logo in the system tray with protection status
+Name=Horus Sentinel
+Comment=Horus Sentinel tray and desktop window with protection status
 Exec=/opt/eyeofhorus-agent/eyeofhorus-tray.py
 Icon=eyeofhorus
 Categories=Security;System;

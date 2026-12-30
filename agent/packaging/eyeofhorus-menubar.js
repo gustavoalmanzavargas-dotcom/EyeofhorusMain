@@ -8,6 +8,14 @@
 // status page. Items disable honestly when unavailable. It cannot
 // stop or uninstall the agent (tamper lock: console only).
 //
+// Phase 57: "Open Horus Sentinel" opens a regular resizable window
+// (1120x760, minimum 900x600) hosting the agent's loopback Sentinel
+// app -- same pages/themes/logo colors as Windows/Linux (Status,
+// Protection, Scan, Signatures, Alerts, Settings, Advanced
+// Settings, About; no System Optimizer; removal console-only).
+// Closing the window hides it back to the menu bar; the agent daemon
+// keeps running.
+//
 // Run by eyeofhorus-tray.sh under the com.eyeofhorus.agent.tray
 // LaunchAgent (starts at login). No compiled binary / Xcode needed:
 //   osascript -l JavaScript eyeofhorus-menubar.js
@@ -15,6 +23,7 @@
 // unsigned/un-notarized.
 ObjC.import('AppKit');
 ObjC.import('Foundation');
+ObjC.import('WebKit');
 
 var app = Application.currentApplication();
 app.includeStandardAdditions = true;
@@ -98,6 +107,7 @@ function rebuildMenu() {
     addItem('Agent status service unreachable', null, false);
   }
   menu.addItem($.NSMenuItem.separatorItem);
+  addItem('Open Horus Sentinel', 'openSentinel:', true);
   addItem('Scan now', 'scanNow:', state !== 'offline');
   addItem('Open console', 'openConsole:', !!consoleUrl());
   var hasAlerts = !!(status && (status.alerts || []).length);
@@ -135,6 +145,37 @@ function poll() {
   }
 }
 
+
+// --- Horus Sentinel desktop window (phase 57) ---
+var sentinelWindow = null;
+var sentinelWebView = null;
+function openSentinelWindow() {
+  if (!sentinelWindow) {
+    var rect = $.NSMakeRect(0, 0, 1120, 760);
+    // titled | closable | miniaturizable | resizable
+    var style = $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskClosable |
+      $.NSWindowStyleMaskMiniaturizable | $.NSWindowStyleMaskResizable;
+    sentinelWindow = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(
+      rect, style, $.NSBackingStoreBuffered, false);
+    sentinelWindow.title = 'Horus Sentinel';
+    sentinelWindow.minSize = $.NSMakeSize(900, 600);
+    sentinelWindow.releasedWhenClosed = false;
+    sentinelWindow.delegate = target;
+    var config = $.WKWebViewConfiguration.alloc.init;
+    sentinelWebView = $.WKWebView.alloc.initWithFrameConfiguration(
+      rect, config);
+    sentinelWebView.autoresizingMask =
+      $.NSViewWidthSizable | $.NSViewHeightSizable;
+    sentinelWindow.contentView = sentinelWebView;
+    sentinelWindow.center;
+  }
+  var url = $.NSURL.URLWithString(BASE + '/');
+  sentinelWebView.loadRequest($.NSURLRequest.requestWithURL(url));
+  nsApp.setActivationPolicy($.NSApplicationActivationPolicyRegular);
+  sentinelWindow.makeKeyAndOrderFront(null);
+  nsApp.activateIgnoringOtherApps(true);
+}
+
 ObjC.registerSubclass({
   name: 'EOHMenuTarget',
   methods: {
@@ -159,6 +200,19 @@ ObjC.registerSubclass({
     'openStatus:': {
       types: ['void', ['id']],
       implementation: function (sender) { sh('/usr/bin/open ' + BASE + '/'); }
+    },
+    'openSentinel:': {
+      types: ['void', ['id']],
+      implementation: function (sender) { openSentinelWindow(); }
+    },
+    'windowShouldClose:': {
+      types: ['bool', ['id']],
+      implementation: function (sender) {
+        // Close hides to the menu bar; agent keeps running.
+        if (sentinelWindow) sentinelWindow.orderOut(null);
+        nsApp.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+        return false;
+      }
     },
     'poll:': {
       types: ['void', ['id']],

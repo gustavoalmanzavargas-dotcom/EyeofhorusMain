@@ -94,10 +94,10 @@ for (const f of viewFiles) {
 }
 check(`static: button audit ${viewFiles.length} view files, ${buttons} buttons, none dead`,
   dead.length === 0 && buttons > 100, dead.slice(0, 3).join(' | '));
-check('static: no 15-device lock / trial / terms intact, v0.56.0',
+check('static: no 15-device lock / trial / terms intact, v0.57.0',
   read('server/masterLicensing.ts').includes('UNLICENSED_DEVICE_LIMIT = 0') &&
   /legal remedies/i.test(read('services/terms.ts')) &&
-  JSON.parse(read('package.json')).version === '0.56.0');
+  JSON.parse(read('package.json')).version === '0.57.0');
 
 // ---------- booted console: graph + Oracle ----------
 const PORT = 3599;

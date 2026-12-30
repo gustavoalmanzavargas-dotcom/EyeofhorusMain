@@ -1063,15 +1063,41 @@ function signatureStatus(cfg) {
     Date.now() - Date.parse(yaraMeta.updatedAt) > staleAfterMs;
   const requiredTimes = [db?.updatedAt, yaraMeta?.updatedAt].filter(Boolean).sort();
   const updatedAt = requiredTimes.length === 2 ? requiredTimes[0] : null;
+  const clamavSignatures = db?.versions
+    ? Object.values(db.versions).reduce((n, v) => n + (Number(v.signatures) || 0), 0) : 0;
+  const hashCount = hashDb ? Object.keys(hashDb.hashes || {}).length : 0;
   return {
+    // Phase 57: per-source real counts + freshness for console and
+    // Horus Sentinel. Counts are only what was actually fetched /
+    // counted on this host; key-gated sources say so honestly.
+    sources: [
+      { name: 'ClamAV (database.clamav.net)', kind: 'clamav',
+        count: clamavSignatures || null, unit: 'signatures',
+        updatedAt: db?.updatedAt || null,
+        state: !clamscan ? 'not-installed' : clamStale ? 'stale' : 'fresh' },
+      { name: 'YARA (Neo23x0 signature-base + YARA-Forge)', kind: 'yara',
+        count: yaraMeta?.ruleCount ?? null, unit: 'rules',
+        files: yaraRules + bundledYara,
+        updatedAt: yaraMeta?.updatedAt || null,
+        state: !yaraBin ? 'not-installed' : yaraStale ? 'stale' : 'fresh' },
+      { name: 'abuse.ch MalwareBazaar + ThreatFox + URLhaus hashes', kind: 'hashIoc',
+        count: hashCount, unit: 'hashes',
+        updatedAt: hashDb?.updatedAt || null,
+        state: !cfg.abuseChAuthKey ? 'not-configured (free Auth-Key required)'
+          : hashCount ? 'active' : 'configured, no hashes fetched yet' },
+      { name: 'Built-in EICAR test signature', kind: 'eicar',
+        count: 1, unit: 'signature', updatedAt: null, state: 'active' },
+    ],
     clamav: {
       installed: !!clamscan, binary: clamscan || null, version: clamavVersion || null,
-      freshclamInstalled: !!freshclam,
+      freshclamInstalled: !!freshclam, totalSignatures: clamavSignatures || null,
       dbDir: db?.dir || null, dbFiles: db?.files || [], dbVersions: db?.versions || {},
       dbUpdatedAt: db?.updatedAt || null,
     },
     hashIoc: {
-      count: hashDb ? Object.keys(hashDb.hashes || {}).length : 0,
+      count: hashCount,
+      configured: !!cfg.abuseChAuthKey,
+      sources: hashDb?.sources || [],
       updatedAt: hashDb?.updatedAt || null,
       source: hashDb?.source || null,
       lastError: hashDb?.lastError || null,
@@ -1139,7 +1165,17 @@ function unzipEntries(buf, maxTotalBytes) {
   }
   return entries;
 }
+let signatureUpdateInFlight = null;
 async function updateSignatures(cfg) {
+  // Phase 57 single-flight: Sentinel button, console command, CLI and
+  // schedule all share one update; concurrent callers get the same
+  // real result instead of racing freshclam/rule downloads.
+  if (signatureUpdateInFlight) return signatureUpdateInFlight;
+  signatureUpdateInFlight = updateSignaturesInner(cfg)
+    .finally(() => { signatureUpdateInFlight = null; });
+  return signatureUpdateInFlight;
+}
+async function updateSignaturesInner(cfg) {
   const dir = sigDir(cfg);
   fs.mkdirSync(path.join(dir, 'clamav'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'yara'), { recursive: true });
@@ -6224,10 +6260,166 @@ async function applySentinelSettings(cfg, patch) {
   log(`Horus Sentinel settings: ${JSON.stringify(applied)}`);
   return applied;
 }
+// Phase 57: full Horus Sentinel desktop app served on loopback.
+// Same pages/themes/logo colors as the Windows Sentinel window
+// (Status, Protection, Scan, Signatures, Alerts, Settings, Advanced
+// Settings, About). macOS opens this in a resizable NSWindow/WKWebView,
+// Linux mirrors it in a native Gtk window, and it is also the local
+// status page. All values come from GET /api/status (real agent
+// telemetry); controls POST to the header-guarded loopback API and a
+// failed control does not flip. No System Optimizer; no local
+// uninstall/stop -- removal is only from the web console/SOC.
+function sentinelPageHtml() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Horus Sentinel</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--cyan:#22D3EE;--sky:#38BDF8;--blue:#2563EB;--bg:#0B0F19;--panel:#111827;--text:#E5E7EB;--muted:#94A3B8;--border:#1F2937;--green:#16A34A;--amber:#D97706;--red:#DC2626}
+body.light{--bg:#F8FAFC;--panel:#FFFFFF;--text:#0F172A;--muted:#64748B;--border:#E2E8F0}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;min-height:100vh}
+nav{width:210px;flex:0 0 210px;border-right:1px solid var(--border);padding:16px 10px;background:var(--panel)}
+nav .brand{display:flex;align-items:center;gap:10px;padding:4px 8px 16px;font-weight:700}
+nav .brand img{width:36px;height:36px}
+nav button{display:block;width:100%;text-align:left;background:none;border:0;color:var(--text);padding:9px 10px;border-radius:8px;cursor:pointer;font-size:14px}
+nav button.active{background:linear-gradient(90deg,var(--blue),var(--sky));color:#fff}
+main{flex:1;padding:24px;min-width:0}h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:20px 0 8px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;margin:12px 0}
+.state{font-size:20px;font-weight:800}.protected{color:var(--green)}.attention{color:var(--amber)}.offline{color:var(--red)}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:8px}
+.muted{color:var(--muted);font-size:13px}table{border-collapse:collapse;width:100%;font-size:13px}
+td,th{border-bottom:1px solid var(--border);padding:7px 6px;text-align:left;vertical-align:top}
+.btn{background:var(--blue);color:#fff;border:0;border-radius:8px;padding:9px 16px;cursor:pointer;font-weight:600;margin-right:8px}
+.btn:disabled{opacity:.5;cursor:default}select{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:10px 0;border-bottom:1px solid var(--border)}
+.switch{width:46px;height:26px;accent-color:var(--blue)}#msg{min-height:20px;font-size:13px}
+@media(max-width:700px){nav{width:64px;flex-basis:64px}nav button{font-size:0}nav button::first-letter{font-size:15px}.brand span{display:none}}
+</style></head><body>
+<nav><div class="brand"><img src="/logo.png" alt="" onerror="this.style.display='none'"><span>Horus Sentinel</span></div>
+<div id="nav"></div></nav>
+<main><h1 id="title">Status</h1><div class="muted" id="sub"></div>
+<div id="msg" role="status"></div><div id="page"></div></main>
+<script>
+var PAGES=['Status','Protection','Scan','Signatures','Alerts','Settings','Advanced Settings','About'];
+var page='Status', status=null;
+function el(tag,text,cls){var e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e;}
+function msg(t){document.getElementById('msg').textContent=t||'';}
+function applyTheme(){var t=localStorage.getItem('horus-sentinel-theme')||'system';
+ var light=t==='light'||(t==='system'&&window.matchMedia('(prefers-color-scheme: light)').matches);
+ document.body.classList.toggle('light',light);}
+function post(path,body){return fetch(path,{method:'POST',headers:{'X-Eyeofhorus-Status':'1','Content-Type':'application/json'},body:body?JSON.stringify(body):undefined}).then(function(r){return r.json().catch(function(){return{};});});}
+function refresh(){return fetch('/api/status').then(function(r){return r.json();}).then(function(s){status=s;render();}).catch(function(){status=null;render();});}
+function kv(rows){var t=el('table');rows.forEach(function(r){var tr=el('tr');tr.appendChild(el('td',r[0],'muted'));tr.appendChild(el('td',r[1]==null||r[1]===''?'—':String(r[1])));t.appendChild(tr);});return t;}
+function card(title,node){var c=el('div',null,'card');if(title)c.appendChild(el('h2',title));c.appendChild(node);return c;}
+function stateOf(){return status?(status.state||'protected'):'offline';}
+function renderNav(){var nav=document.getElementById('nav');nav.textContent='';
+ PAGES.forEach(function(p){var b=el('button',p,p===page?'active':'');b.onclick=function(){page=p;render();};nav.appendChild(b);});}
+function toggleRow(label,key,desc){var row=el('div',null,'row');var left=el('div');
+ left.appendChild(el('div',label));left.appendChild(el('div',desc,'muted'));row.appendChild(left);
+ var sw=document.createElement('input');sw.type='checkbox';sw.className='switch';
+ sw.checked=!!(status&&status.sentinel&&status.sentinel.settings[key]);
+ sw.setAttribute('aria-label',label);
+ sw.onchange=function(){var want=sw.checked;
+  if(!want&&!confirm('Turn off '+label+'? This device will be less protected.')){sw.checked=true;return;}
+  sw.disabled=true;var patch={};patch[key]=want;
+  post('/api/settings',patch).then(function(r){var a=r.applied&&r.applied[key];
+   msg(a?(a.ok?(a.detail||'Applied.'):'Not changed: '+(a.error||'failed')):'Agent unreachable.');
+   return refresh();}).catch(function(){msg('Agent unreachable.');refresh();});};
+ row.appendChild(sw);return row;}
+function render(){applyTheme();renderNav();document.getElementById('title').textContent=page;
+ var sub=document.getElementById('sub');
+ sub.textContent=status?((status.hostname||'')+' · agent '+(status.version||'')):'Agent status service unreachable';
+ var root=document.getElementById('page');root.textContent='';
+ if(!status){var c=card(null,el('div'));c.firstChild.appendChild(el('span','● ','offline'));
+  c.firstChild.appendChild(el('span','Offline','state offline'));
+  c.appendChild(el('p','The Horus Sentinel agent service is not answering on this device. Protection state is unknown — not assumed.','muted'));
+  root.appendChild(c);return;}
+ var sig=status.signatures||{}, prot=status.protection||{}, sent=status.sentinel||{};
+ if(page==='Status'||page==='Protection'){
+  var head=el('div');var st=stateOf();
+  var dot=el('span',null,'dot');dot.style.background=st==='protected'?'#16A34A':st==='attention'?'#D97706':'#DC2626';
+  head.appendChild(dot);head.appendChild(el('span',st==='protected'?'Protected':st==='attention'?'Attention':'Offline','state '+st));
+  head.appendChild(el('p',(status.alerts||[]).map(function(a){return a.message;}).join(' ')||'All protections are on.','muted'));
+  root.appendChild(card(null,head));
+  root.appendChild(card('Protection',kv([
+   ['Realtime protection',sent.settings&&sent.settings.realtime?'On':'Off'],
+   ['Firewall',sent.settings&&sent.settings.firewall?'On':'Off'],
+   ['WebShield',sent.settings&&sent.settings.webShield?'On':'Off'],
+   ['ClamAV',sig.clamav&&sig.clamav.installed?('Installed '+(sig.clamav.version||'')):'Not installed'],
+   ['YARA',sig.yara&&sig.yara.installed?'Installed':'Not installed'],
+   ['Hash IOCs',(sig.hashIoc&&sig.hashIoc.count||0)+' hashes'],
+   ['Tamper lock','Enabled — removal only from the web console/SOC'],
+   ['Isolated',prot.isolated?'YES — isolated by the console':'No'],
+   ['Last heartbeat',status.lastHeartbeatAt||'never'],
+   ['Console',status.consoleUrl||status.server||'not enrolled']])));
+ }
+ if(page==='Scan'){
+  var scan=el('div');var b=el('button','Scan now','btn');
+  b.onclick=function(){b.disabled=true;post('/api/scan').then(function(){msg('Scan started; results go to the console.');setTimeout(refresh,3000);});};
+  scan.appendChild(b);
+  scan.appendChild(kv([['Last scan',status.lastScan?status.lastScan.finishedAt:'never'],
+   ['Files scanned',status.lastScan?status.lastScan.filesScanned:null],
+   ['Detections',status.lastScan?status.lastScan.detections:null],
+   ['Quarantined files',status.quarantineCount],
+   ['File integrity',(status.fim?status.fim.baselineFiles:0)+' file(s) baselined'],
+   ['Persistence',status.persistence?(status.persistence.footholds+' autostart entries, '+status.persistence.suspicious+' suspicious'):'not scanned yet']]));
+  root.appendChild(card('Scan',scan));
+ }
+ if(page==='Signatures'){
+  var wrap=el('div');var t=el('table');var hr=el('tr');
+  ['Source','Count','Updated','State'].forEach(function(h){hr.appendChild(el('th',h));});t.appendChild(hr);
+  (sig.sources||[]).forEach(function(s){var tr=el('tr');
+   tr.appendChild(el('td',s.name));tr.appendChild(el('td',s.count==null?'unknown':(s.count+' '+(s.unit||''))));
+   tr.appendChild(el('td',s.updatedAt||'—'));tr.appendChild(el('td',s.state||'—'));t.appendChild(tr);});
+  wrap.appendChild(t);
+  if(sig.hashIoc&&!sig.hashIoc.configured)wrap.appendChild(el('p','abuse.ch hash feeds need a free Auth-Key (ABUSE_CH_AUTH_KEY); not configured on this device.','muted'));
+  var ub=el('button',sent.signaturesUpdating?'Updating…':'Update signatures now','btn');
+  ub.disabled=!!sent.signaturesUpdating;
+  ub.onclick=function(){ub.disabled=true;post('/api/signatures/update').then(function(r){
+   msg(r.alreadyRunning?'A signature update is already running.':'Signature update started.');setTimeout(refresh,4000);});};
+  wrap.appendChild(ub);
+  if(sent.signaturesUpdateResult)wrap.appendChild(el('p','Last update: '+(sent.signaturesUpdateResult.ok?'completed '+sent.signaturesUpdateResult.at:'failed: '+(sent.signaturesUpdateResult.error||'')), 'muted'));
+  root.appendChild(card('Signature sources (real counts from this device)',wrap));
+ }
+ if(page==='Alerts'){
+  var list=el('div');var alerts=status.alerts||[];
+  if(!alerts.length)list.appendChild(el('p','No alerts on this device.','muted'));
+  alerts.forEach(function(a){list.appendChild(el('p','['+a.level+'] '+a.message));});
+  if(status.consoleUrl){var vb=el('button','View alerts in console','btn');
+   vb.onclick=function(){window.open(status.consoleUrl,'_blank');};list.appendChild(vb);}
+  root.appendChild(card('Alerts',list));
+ }
+ if(page==='Settings'){
+  var s=el('div');var row=el('div',null,'row');row.appendChild(el('div','Theme'));
+  var sel=document.createElement('select');['system','dark','light'].forEach(function(v){
+   var o=el('option',v[0].toUpperCase()+v.slice(1));o.value=v;sel.appendChild(o);});
+  sel.value=localStorage.getItem('horus-sentinel-theme')||'system';
+  sel.onchange=function(){localStorage.setItem('horus-sentinel-theme',sel.value);applyTheme();};
+  row.appendChild(sel);s.appendChild(row);
+  s.appendChild(el('p','Notifications and start-at-login are managed by the desktop tray/menu-bar app on this device.','muted'));
+  root.appendChild(card('Settings',s));
+ }
+ if(page==='Advanced Settings'){
+  var a=el('div');
+  a.appendChild(toggleRow('Firewall','firewall','Host firewall (applied by the agent service)'));
+  a.appendChild(toggleRow('WebShield','webShield','DNS sinkhole for known-malicious domains'));
+  a.appendChild(toggleRow('Realtime protection','realtime','File watchers that scan on change'));
+  a.appendChild(el('p','A control that cannot be applied on this host reports its real error and does not flip.','muted'));
+  root.appendChild(card('Advanced Settings',a));
+ }
+ if(page==='About'){
+  root.appendChild(card('About',kv([
+   ['App','Horus Sentinel'],['Agent version',status.version],
+   ['Device',status.hostname],['Operating system',status.os],
+   ['Removal','Only from the web console/SOC (tamper-locked)'],
+   ['License','Proprietary — paid per endpoint; see console Terms & Conditions']])));
+ }
+}
+refresh();setInterval(refresh,15000);
+</script></body></html>`;
+}
+
 function startStatusServer(cfg) {
   if (!cfg.statusPort) return null;
-  const esc = (v) => String(v ?? '').replace(/[&<>"']/g,
-    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const server = http.createServer(async (req, res) => {
     // Phase 36: loopback bind alone does not stop a web page the user
     // visits from reaching this UI (CSRF POST /api/scan, DNS-rebinding
@@ -6306,30 +6498,22 @@ function startStatusServer(cfg) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ applied, settings: cfg.sentinel }));
     }
+    if (url.pathname === '/logo.png' && req.method === 'GET') {
+      // Real Horus logo asset shipped beside the agent (never redrawn).
+      for (const cand of [path.join(path.dirname(SELF), 'icons', 'eyeofhorus-64.png'),
+        path.join(path.dirname(SELF), 'packaging', 'icons', 'eyeofhorus-64.png')]) {
+        try {
+          const img = fs.readFileSync(cand);
+          res.writeHead(200, { 'Content-Type': 'image/png' });
+          return res.end(img);
+        } catch { /* next candidate */ }
+      }
+      res.writeHead(404); return res.end('logo not found');
+    }
     if (url.pathname === '/' && req.method === 'GET') {
-      const t = telemetry(cfg);
-      const sig = t.signatures;
-      const stale = sig.stale ? '<p style="color:#b91c1c"><strong>Signatures are stale or missing.</strong></p>' : '';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
-        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'" });
-      return res.end(`<!doctype html><html><head><title>Horus Sentinel</title>
-<meta name="viewport" content="width=device-width,initial-scale=1"></head>
-<body style="font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px">
-<h1>Horus Sentinel ${AGENT_VERSION}</h1>
-<p>Host: <strong>${esc(os.hostname())}</strong> (${esc(t.os)})<br>Console: ${esc(cfg.server)}<br>Agent ID: ${esc(cfg.agentId || 'not enrolled')}</p>
-<h2>Protection</h2><ul>
-<li>ClamAV: ${sig.clamav.installed ? `installed (${sig.clamav.version || 'version unknown'})` : 'not installed'}</li>
-<li>ClamAV database: ${sig.clamav.dbUpdatedAt || 'none'} ${Object.entries(sig.clamav.dbVersions).map(([f, v]) => `${f} v${v.version}`).join(', ')}</li>
-<li>Hash IOCs: ${sig.hashIoc.count} (${sig.hashIoc.source || 'no feed configured'})</li>
-<li>YARA: ${sig.yara.installed ? `installed, ${sig.yara.ruleFiles} rule file(s)` : 'not installed'}</li>
-<li>Tamper lock: enabled (uninstall only from the web console)</li>
-<li>Isolated: ${t.protection.isolated ? 'YES' : 'no'}</li></ul>${stale}
-<h2>Last scan</h2><p>${t.lastScan ? `${t.lastScan.finishedAt} — ${t.lastScan.filesScanned} files, ${t.lastScan.detections} detection(s)` : 'No scan has run yet.'}</p>
-<p>Quarantined files: ${t.quarantineCount}</p>
-<p>File integrity: ${t.fim.baselineFiles} file(s) baselined${t.fim.baselineAt ? ` since ${t.fim.baselineAt}` : ' (no baseline yet)'}; last check ${t.fim.lastCheckAt || 'never'}${t.fim.lastEventCount ? ` — ${t.fim.lastEventCount} change event(s)` : ''}.</p>
-<p>Persistence inventory: ${t.persistence ? `${t.persistence.footholds} autostart entr(ies), ${t.persistence.suspicious} suspicious (scanned ${t.persistence.scannedAt})` : 'not scanned yet'}.</p>
-<button onclick="fetch('/api/scan',{method:'POST',headers:{'X-Eyeofhorus-Status':'1'}}).then(()=>alert('Scan started; results go to the console.'))">Scan now</button>
-</body></html>`);
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'" });
+      return res.end(sentinelPageHtml());
     }
     res.writeHead(404); res.end('not found');
   });

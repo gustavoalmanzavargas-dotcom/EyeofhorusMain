@@ -100,7 +100,8 @@
     "test:phase55": "node scripts/phase55-enroll-delete-suite-compliance-e2e.mjs",
     "test:phase56": "node scripts/phase56-sentinel-graph-oracle-e2e.mjs",
     "test:phase57": "node scripts/phase57-login-user11-e2e.mjs",
-    "test:integrations-banner-ui": "node scripts/integrations-banner-ui-check.mjs"
+    "test:integrations-banner-ui": "node scripts/integrations-banner-ui-check.mjs",
+    "test:phase57-sentinel": "node scripts/phase57-sentinel-signatures-siem-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",
