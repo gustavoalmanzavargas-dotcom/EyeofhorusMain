@@ -249,7 +249,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
   );
 
   return (
-    <div className="min-h-dvh text-slate-900 dark:text-white flex flex-col justify-center items-center px-5 py-8 sm:px-8 sm:py-10 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] relative overflow-x-hidden select-none transition-colors duration-300">
+    <div className="min-h-dvh text-slate-900 dark:text-white flex flex-col justify-center items-center px-4 py-6 sm:px-6 sm:py-8 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] relative overflow-x-hidden select-none transition-colors duration-300">
       {/* Background Cyber Grid & Glow FX */}
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-sky-200/40 via-transparent to-transparent dark:from-sky-950/40 dark:via-transparent dark:to-transparent pointer-events-none" />
       <div className="absolute -top-40 -left-40 w-96 h-96 bg-sky-400/20 dark:bg-sky-500/15 rounded-full blur-3xl pointer-events-none" />
@@ -297,11 +297,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       </div>
 
       {/* Main Container */}
-      <div className="eoh-glass w-full max-w-[400px] rounded-[24px] p-6 sm:p-7 my-6 relative z-10 space-y-5">
+      <div className="eoh-glass mx-auto w-[calc(100vw-2rem)] max-w-[360px] rounded-[24px] p-5 sm:p-6 my-4 relative z-10 space-y-4">
         
         {/* Corporate Header Logo */}
         <div className="flex flex-col items-center text-center space-y-3">
-          <HorusLogo size={64} />
+          <HorusLogo size={52} />
           <div className="space-y-1">
             <h1 className="text-[24px] font-bold tracking-[-0.02em] text-slate-900 dark:text-white">
               {orgName || 'Eye of Horus'}

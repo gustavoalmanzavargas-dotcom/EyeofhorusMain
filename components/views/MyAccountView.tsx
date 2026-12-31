@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Server, CheckCircle, ShieldCheck, KeyRound, Clock, Building2 } from 'lucide-react';
 import { PageHeader, Card, LoadingState, EmptyState } from '../UI';
 import { t } from '../../services/i18n';
@@ -25,7 +25,6 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
   const [mfaCode, setMfaCode] = useState('');
   const [mfaSecret, setMfaSecret] = useState<{ secret: string; otpauthUrl: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [qrDataUrl, setQrDataUrl] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [savedCodes, setSavedCodes] = useState(false);
 
@@ -40,12 +39,20 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
     }
   }, []);
   useEffect(() => { load(); }, [load]);
-  useEffect(() => {
-    if (!mfaSecret?.otpauthUrl) { setQrDataUrl(''); return; }
-    // QR is generated locally in the browser; the secret is never
-    // sent to a third-party QR service.
-    QRCode.toDataURL(mfaSecret.otpauthUrl, { width: 264, margin: 2 })
-      .then(setQrDataUrl).catch(() => setQrDataUrl(''));
+  // Phase 63: render the QR as inline SVG modules, synchronously and
+  // locally. The old async canvas/data-URL path could leave only the
+  // secret text on screen when canvas or data: images were blocked;
+  // inline SVG always paints. The secret never leaves the browser.
+  const qrSvg = useMemo(() => {
+    if (!mfaSecret?.otpauthUrl) return null;
+    try {
+      const qr = QRCode.create(mfaSecret.otpauthUrl, { errorCorrectionLevel: 'M' });
+      const size = qr.modules.size, data = qr.modules.data, quiet = 2;
+      let d = '';
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++)
+        if (data[y * size + x]) d += `M${x + quiet} ${y + quiet}h1v1h-1z`;
+      return { viewBox: `0 0 ${size + quiet * 2} ${size + quiet * 2}`, d };
+    } catch { return null; }
   }, [mfaSecret]);
 
   const name = account?.user?.name || currentUser?.name ||
@@ -80,7 +87,7 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
     const r = await api.mfaEnroll(mfaPw, user.mfaEnabled ? mfaCode : undefined);
     setMfaSecret({ secret: r.secret, otpauthUrl: r.otpauthUrl });
     setMfaCode('');
-    return t('Scan the secret with an authenticator app, then confirm with a code.');
+    return t('Scan the QR code with your authenticator app, then confirm with a code.');
   });
 
   const confirmMfa = () => run(async () => {
@@ -293,24 +300,33 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
           <li>{t('Save the recovery codes shown once after confirming.')}</li>
         </ol>
         {mfaSecret && (
-          <div className="flex flex-col items-start gap-4 rounded-[20px] border border-[var(--eoh-hairline)] bg-white/70 p-5 dark:bg-white/[0.07] sm:flex-row">
-            {qrDataUrl
-              ? <img src={qrDataUrl} alt={t('Scan this QR code with your authenticator app')}
-                  width={220} height={220} className="rounded-2xl bg-white p-2" />
-              : <p className="text-xs text-slate-500">{t('QR unavailable — use the manual key.')}</p>}
-            <div className="space-y-2 text-xs">
-              <p className="font-bold text-slate-800 dark:text-slate-100">{t('Scan with your authenticator app')}</p>
-              <p className="text-slate-500 dark:text-slate-400">{t("Can't scan? Enter this manual key in the app:")}</p>
-              <p className="break-all font-mono text-sm font-bold tracking-wider">
-                {mfaSecret.secret.replace(/(.{4})/g, '$1 ').trim()}</p>
-              <button type="button" className={ghostCls}
-                onClick={() => navigator.clipboard?.writeText(mfaSecret.secret)}>
-                {t('Copy manual key')}</button>
-              <details>
-                <summary className="cursor-pointer font-semibold text-[#007aff]">{t("Can't scan? Show setup URL")}</summary>
-                <p className="mt-1 break-all font-mono text-[11px] text-slate-500">{mfaSecret.otpauthUrl}</p>
-              </details>
-            </div>
+          <div className="flex flex-col items-center gap-4 rounded-[20px] border border-[var(--eoh-hairline)] bg-white/70 p-5 text-center dark:bg-white/[0.07]">
+            <p className="text-sm font-bold text-slate-800 dark:text-slate-100">{t('Scan this QR code with your authenticator app')}</p>
+            {qrSvg
+              ? <svg role="img" aria-label={t('Scan this QR code with your authenticator app')}
+                  viewBox={qrSvg.viewBox} width={240} height={240}
+                  className="rounded-2xl bg-white p-2" shapeRendering="crispEdges">
+                  <rect width="100%" height="100%" fill="#ffffff" />
+                  <path d={qrSvg.d} fill="#000000" />
+                </svg>
+              : <p className="text-xs text-slate-500">{t('QR unavailable — use the manual key below.')}</p>}
+            <p className="max-w-md text-xs text-slate-500 dark:text-slate-400">
+              {t('Then enter the 6-digit code from the app above and confirm. Starting enrollment again generates a brand-new QR code and the previous one stops working.')}
+            </p>
+            <details className="w-full max-w-md text-left">
+              <summary className="cursor-pointer text-center text-xs font-semibold text-[#007aff]">
+                {t("Can't scan? Show the manual key")}
+              </summary>
+              <div className="mt-3 space-y-2 rounded-2xl bg-slate-100/80 p-4 text-xs dark:bg-black/30">
+                <p className="text-slate-500 dark:text-slate-400">{t('Enter this manual key in the app instead:')}</p>
+                <p className="break-all font-mono text-sm font-bold tracking-wider">
+                  {mfaSecret.secret.replace(/(.{4})/g, '$1 ').trim()}</p>
+                <button type="button" className={ghostCls}
+                  onClick={() => navigator.clipboard?.writeText(mfaSecret.secret)}>
+                  {t('Copy manual key')}</button>
+                <p className="break-all font-mono text-[11px] text-slate-500">{mfaSecret.otpauthUrl}</p>
+              </div>
+            </details>
           </div>
         )}
         {recoveryCodes.length > 0 && (
@@ -350,6 +366,10 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
           )}
           {mfaSecret && (
             <button className={btnCls} disabled={busy || !mfaCode} onClick={confirmMfa}>{t('Confirm and enable MFA')}</button>
+          )}
+          {mfaSecret && !user.mfaEnabled && (
+            <button className={ghostCls} disabled={busy || !mfaPw} onClick={enrollMfa}>
+              {t('Generate a new QR code (old one stops working)')}</button>
           )}
           {user.mfaEnabled && !mfaSecret && (
             <button className={ghostCls} disabled={busy || !mfaPw || !mfaCode} onClick={disableMfa}>{t('Disable MFA')}</button>

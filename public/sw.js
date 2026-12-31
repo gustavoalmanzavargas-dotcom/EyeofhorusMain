@@ -8,7 +8,7 @@
 //  - Only static shell assets (icons, manifest, favicon, hashed
 //    JS/CSS bundles) are cached, in a versioned cache that is
 //    cleaned up on activation.
-const CACHE = 'eyeofhorus-shell-v2-bc-logo-0.62.0';
+const CACHE = 'eyeofhorus-shell-v2-bc-logo-0.63.0';
 const PRECACHE = [
   '/manifest.webmanifest',
   '/eyeofhorus-logo.png',
