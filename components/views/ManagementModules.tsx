@@ -32,7 +32,7 @@ export const RulesView: React.FC<{ data: Rule[]; onRefresh: () => void; focusId?
   );
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="Rules Management">
         <button onClick={() => setIsModalOpen(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
           <PlusCircle size={18} className="mr-2" />Add Custom Rule
@@ -130,7 +130,7 @@ export const DecodersView: React.FC<{ data: Decoder[]; onRefresh: () => void }> 
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="Log Decoders">
         <button onClick={() => setIsModalOpen(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
           <PlusCircle size={18} className="mr-2" />Add Decoder
@@ -273,7 +273,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="CDB Lists & IP Blacklist / Whitelist Firewall Management">
         <button onClick={() => setIsModalOpen(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
           <PlusCircle size={18} className="mr-2" />Add Custom CDB List
@@ -283,7 +283,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
       {/* Dedicated IP Blacklist & Whitelist Management Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {/* Active Response IP Blacklist Card */}
-        <div className="p-6 bg-white dark:bg-gray-800 rounded-2xl border-2 border-red-500/30 shadow-xl space-y-4">
+        <div className="p-6 eoh-glass-soft rounded-[20px] border-2 border-red-500/30 space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-700 pb-3">
             <div className="flex items-center space-x-2 text-red-600 dark:text-red-400 font-black text-lg">
               <Ban size={22} />
@@ -388,7 +388,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
         </div>
 
         {/* Trusted Network IP Whitelist Card */}
-        <div className="p-6 bg-white dark:bg-gray-800 rounded-2xl border-2 border-emerald-500/30 shadow-xl space-y-4">
+        <div className="p-6 eoh-glass-soft rounded-[20px] border-2 border-emerald-500/30 space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-700 pb-3">
             <div className="flex items-center space-x-2 text-emerald-600 dark:text-emerald-400 font-black text-lg">
               <ShieldCheck size={22} />

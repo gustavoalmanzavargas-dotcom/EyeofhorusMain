@@ -257,7 +257,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({ data, onAgentSelect, onRefresh,
     };
 
     return (
-        <div className="p-8 space-y-6">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <PageHeader title="Agents Management">
                 <button onClick={() => setIsModalOpen(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
                     <PlusCircle size={18} className="mr-2" />{t('Deploy Agent')}

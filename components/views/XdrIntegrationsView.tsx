@@ -61,7 +61,7 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="SCA - CIS Hardening & Security Configuration Assessment">
         <div className="flex items-center space-x-3">
           <button 
@@ -91,11 +91,11 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
 
       {/* SCA Policy Overview Cards */}
       {policies.length === 0 && (
-        <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent and run a scan.</Card>
+        <Card className="!p-5 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent and run a scan.</Card>
       )}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {policies.map((pol) => (
-          <div key={pol.id} className="p-6 bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl space-y-4">
+          <div key={pol.id} className="p-6 eoh-glass-soft rounded-[20px] space-y-4">
             <div className="flex justify-between items-start">
               <div>
                 <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-widest block mb-1">{pol.benchmark} • {pol.targetOS}</span>
@@ -126,7 +126,7 @@ export const ScaView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => 
       </div>
 
       {/* SCA Checks Detail Table */}
-      <div className="bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl p-6 space-y-4">
+      <div className="eoh-glass-soft rounded-[20px] p-6 space-y-4">
         <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">{t('SCA Control Audit Log')}</h3>
         
         <Table<any>
@@ -227,7 +227,7 @@ export const HuntressView: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="Persistent Footholds & Ransomware Canary Traps" />
 
       {actionMessage && (
@@ -403,7 +403,7 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="Web Threat Shield, DNS Filtering & Threat Intel Hash Database" />
 
       {/* Tabs */}
@@ -429,7 +429,7 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
       {activeTab === 'dns' ? (
         <div className="space-y-6">
           {/* Add Domain Form */}
-          <div className="p-6 bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl space-y-3">
+          <div className="p-6 eoh-glass-soft rounded-[20px] space-y-3">
             <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">{t('Block Domain on Web Threat Shield')}</h3>
             <form onSubmit={handleBlockDomain} className="flex gap-3">
               <input 
@@ -492,7 +492,7 @@ export const WebrootShieldView: React.FC<{ onRefresh?: () => void }> = ({ onRefr
       ) : (
         <div className="space-y-6">
           {/* Lookup Form */}
-          <div className="p-6 bg-white dark:bg-gray-800 rounded-2xl border border-slate-200 dark:border-gray-700 shadow-xl space-y-4">
+          <div className="p-6 eoh-glass-soft rounded-[20px] space-y-4">
             <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">{t('Threat Intelligence File Hash Lookup (MD5 / SHA256)')}</h3>
             <form onSubmit={handleHashLookup} className="flex gap-3">
               <input 

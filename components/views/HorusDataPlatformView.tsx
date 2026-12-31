@@ -71,7 +71,7 @@ export const HorusDataPlatformView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="DATA MANAGEMENT, INGESTION HEALTH & RETENTION LIFECYCLE">
         <div className="flex items-center gap-3">
           <div className="flex items-center bg-slate-100 dark:bg-gray-900 p-1 rounded-xl border border-slate-200 dark:border-gray-800 text-xs font-bold">
@@ -196,7 +196,7 @@ export const HorusDataPlatformView: React.FC = () => {
       ) : activeTab === 'lifecycle' ? (
         <div className="space-y-6">
           {lifecycles.length === 0 && (
-            <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — no storage lifecycle policies returned by the server.</Card>
+            <Card className="!p-5 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — no storage lifecycle policies returned by the server.</Card>
           )}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             {lifecycles.map((tier) => (

@@ -5,10 +5,11 @@ import {
   ExternalLink, Sliders, Database, AlertCircle, AlertTriangle, FileCode, Cpu, Radio, Zap, Mail, MessageSquare, Check, Sparkles, Lock
 } from 'lucide-react';
 import { api } from '../../services/api';
+import { PageHeader, Card, KpiCard } from '../UI';
 import { apiUrl } from '../../services/serverUrl';
 
 
-// Cyverax Nova suite panel (phase 55): all 8 suite apps with honest
+// Cyverax Nova suite panel (phase 55): all 9 suite apps with honest
 // configured / not-configured / in-tree state, master-admin config
 // (base URL only -- API keys are environment-only, never entered here),
 // connection tests, and the HorusSupport ticket surface. Queued /
@@ -16,13 +17,13 @@ import { apiUrl } from '../../services/serverUrl';
 const SUITE_SLUGS: Record<string, string> = {
   horusSupport: 'horus-support', nexusRmm: 'nexus-rmm', lightnas: 'lightnas',
   novacloud: 'novacloud', novaMdm: 'nova-mdm', nexusCrm: 'nexus-crm',
-  nexusWorkspace: 'nexus-workspace', novaEngine: 'nova-engine',
+  nexusWorkspace: 'nexus-workspace', novaEngine: 'nova-engine', novaHorizon: 'nova-horizon',
 };
 const SUITE_ENV_KEYS: Record<string, string> = {
   horusSupport: 'HORUS_SUPPORT_API_KEY', nexusRmm: 'NEXUS_RMM_API_KEY',
   lightnas: 'LIGHTNAS_API_KEY', novacloud: 'NOVACLOUD_API_KEY',
   novaMdm: 'NOVAMDM_API_KEY', nexusCrm: 'NEXUS_CRM_API_KEY',
-  nexusWorkspace: 'NEXUS_WORKSPACE_API_KEY', novaEngine: '',
+  nexusWorkspace: 'NEXUS_WORKSPACE_API_KEY', novaEngine: '', novaHorizon: 'NOVA_HORIZON_API_KEY',
 };
 const SuitePanel: React.FC = () => {
   const [suite, setSuite] = useState<any | null>(null);
@@ -72,9 +73,9 @@ const SuitePanel: React.FC = () => {
       await load();
     } catch (e: any) { setError(e?.message || 'Ticket create failed.'); }
   };
-  const inputCls = 'w-full bg-slate-50 dark:bg-gray-900 border border-slate-200 dark:border-gray-700 rounded-lg px-2 py-1.5 text-xs text-slate-800 dark:text-white';
-  const btnCls = 'bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-3 py-1.5 rounded-lg text-xs transition-colors';
-  const ghostCls = 'bg-slate-100 dark:bg-gray-700 hover:bg-slate-200 dark:hover:bg-gray-600 text-slate-800 dark:text-gray-200 font-semibold px-3 py-1.5 rounded-lg text-xs border border-slate-200 dark:border-gray-600 transition-colors';
+  const inputCls = 'w-full bg-white/70 dark:bg-white/[0.07] border border-[var(--eoh-hairline)] rounded-xl px-2.5 py-1.5 text-xs text-slate-800 dark:text-white';
+  const btnCls = 'bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-3.5 py-1.5 rounded-full text-xs transition-colors';
+  const ghostCls = 'eoh-glass-soft text-slate-700 dark:text-slate-200 font-semibold px-3.5 py-1.5 rounded-full text-xs transition-colors hover:text-[#007aff]';
   if (error && !suite) return (
     <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/30 rounded-2xl text-xs font-semibold text-red-800 dark:text-red-300">
       {t('Cyverax Nova suite status unavailable:')} {error}
@@ -86,7 +87,7 @@ const SuitePanel: React.FC = () => {
       {error && <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/30 rounded-xl text-xs font-semibold text-red-800 dark:text-red-300">{error}</div>}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {(suite.connectors || []).map((c: any) => (
-          <div key={c.connector} className="bg-white dark:bg-gray-900/90 border border-slate-200 dark:border-gray-800 rounded-2xl p-5 space-y-3 shadow-xs">
+          <div key={c.connector} className="eoh-glass-soft rounded-[20px] p-5 space-y-3 shadow-xs">
             <div className="flex items-center justify-between">
               <h3 className="font-bold text-slate-900 dark:text-white text-sm">{c.label}</h3>
               <span className={`px-2.5 py-0.5 rounded text-xs font-bold ${c.status === 'configured' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : c.status === 'in_tree' ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'}`}>
@@ -147,7 +148,7 @@ const SuitePanel: React.FC = () => {
         ))}
       </div>
 
-      <div className="bg-white dark:bg-gray-900/90 border border-slate-200 dark:border-gray-800 rounded-2xl p-5 space-y-4 shadow-xs">
+      <div className="eoh-glass-soft rounded-[20px] p-5 space-y-4 shadow-xs">
         <div className="flex items-center justify-between">
           <h3 className="font-bold text-slate-900 dark:text-white text-sm">{t('HorusSupport tickets')}</h3>
           {isAdmin && <button className={ghostCls} onClick={async () => { try { await api.syncAllSupportTickets(); await load(); } catch (e: any) { setError(e?.message || 'Sync failed.'); } }}>{t('Sync all')}</button>}
@@ -218,8 +219,187 @@ const SuitePanel: React.FC = () => {
   );
 };
 
+
+// Phase 62 Email (SMTP) panel: smart discovery (known provider /
+// MX suggestion, never auto-saved), SMTP form, branded B+C template
+// editor with live preview, and a real test send. Password is
+// write-only: the server masks it on read and a masked/empty value
+// never overwrites the stored secret.
+const EMAIL_TEMPLATES = ['verify', 'reset', 'alert', 'test'] as const;
+const EmailPanel: React.FC<{
+  config: any; setConfig: (c: any) => void; onSave: () => void; saving: boolean;
+}> = ({ config, setConfig, onSave, saving }) => {
+  const [discoverInput, setDiscoverInput] = useState('');
+  const [suggestion, setSuggestion] = useState<any>(null);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [tpl, setTpl] = useState<string>('verify');
+  const [testTo, setTestTo] = useState('');
+  const inputCls = 'w-full bg-white/70 dark:bg-white/[0.07] border border-[var(--eoh-hairline)] rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:outline-none';
+  const labelCls = 'block text-[11px] font-bold uppercase tracking-[0.07em] text-slate-500 dark:text-slate-400 mb-1.5';
+  const templates = config.templates || {};
+  const current = templates[tpl] || { subject: '', body: '' };
+  const setField = (k: string, v: any) => setConfig({ ...config, [k]: v });
+  const setTemplate = (k: string, v: string) =>
+    setConfig({ ...config, templates: { ...templates, [tpl]: { ...current, [k]: v } } });
+  const discover = async () => {
+    setErr(''); setMsg('');
+    try {
+      const r = await api.discoverEmail(discoverInput.trim());
+      setSuggestion(r.suggestion);
+      setMsg(`${r.suggestion.provider}: ${r.suggestion.host}:${r.suggestion.port}${r.suggestion.secure ? ' (SSL)' : ' (STARTTLS)'}${r.suggestion.imapHost ? ` · IMAP ${r.suggestion.imapHost}:${r.suggestion.imapPort}` : ''}. ${r.suggestion.note || ''}`);
+    } catch (e: any) { setErr(e?.message || 'Discovery failed.'); }
+  };
+  const applySuggestion = () => {
+    if (!suggestion) return;
+    setConfig({ ...config, host: suggestion.host, port: String(suggestion.port),
+      secure: !!suggestion.secure, starttls: suggestion.starttls !== false });
+    setMsg(t('Suggestion applied — add username/password, Save, then send a test email to confirm.'));
+  };
+  const sendTest = async () => {
+    setErr(''); setMsg('');
+    try {
+      const r = await api.testEmail(testTo.trim() || config.to || '');
+      setMsg(r.ok ? t('Test email delivered. Check the inbox.') : (r.error || t('Test email failed.')));
+      if (!r.ok) setErr(r.error || t('Test email failed.'));
+    } catch (e: any) { setErr(e?.message || 'Test email failed. Save SMTP settings first.'); }
+  };
+  const previewBody = String(current.body || '')
+    .replace(/\{\{email\}\}/g, 'you@company.com')
+    .replace(/\{\{link\}\}/g, 'https://your-console.example/?verify_token=…')
+    .replace(/\{\{token\}\}/g, '…');
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <KpiCard label="SMTP" value={config.host ? t('Configured') : t('Not configured')}
+          sub={config.host ? `${config.host}:${config.port || 587}` : 'Verification and reset emails cannot send yet'} />
+        <KpiCard label="From" value={config.from || config.username || '—'} sub="Sender address" />
+        <KpiCard label="Templates" value={EMAIL_TEMPLATES.length} sub="Verify · Reset · Alert · Test" />
+        <KpiCard label="Branding" value="B+C" sub="Eye of Horus logo header" />
+      </div>
+      {msg && <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-xs font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">{msg}</div>}
+      {err && <div className="rounded-2xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">{err}</div>}
+      <Card>
+        <h2 className="text-[15px] font-bold text-slate-900 dark:text-white">{t('Smart discovery')}</h2>
+        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+          {t('Enter the mailbox address. Horus suggests the SMTP/IMAP settings for known providers, or from your domain MX record. Nothing is saved until you apply and Save.')}
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <input className={`${inputCls} max-w-sm`} value={discoverInput}
+            onChange={(e) => setDiscoverInput(e.target.value)}
+            placeholder="you@company.com" aria-label={t('Email address for discovery')} />
+          <button type="button" onClick={discover} disabled={!discoverInput.trim()}
+            className="rounded-full bg-indigo-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-50">
+            {t('Discover settings')}</button>
+          {suggestion && (
+            <button type="button" onClick={applySuggestion}
+              className="eoh-glass-soft rounded-full px-4 py-2 text-xs font-bold text-slate-700 hover:text-[#007aff] dark:text-slate-200">
+              {t('Apply suggestion')}</button>
+          )}
+        </div>
+        {suggestion?.usernameHint && (
+          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">{t('Username:')} {suggestion.usernameHint}</p>
+        )}
+      </Card>
+      <Card>
+        <h2 className="text-[15px] font-bold text-slate-900 dark:text-white">{t('SMTP server')}</h2>
+        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+          {t('Used for email verification, password reset, alerts and reports. Without SMTP those emails cannot send — accounts still work.')}
+        </p>
+        <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div><label className={labelCls}>{t('SMTP host')}</label>
+            <input className={inputCls} value={config.host || ''} placeholder="smtp.company.com"
+              onChange={(e) => setField('host', e.target.value)} /></div>
+          <div><label className={labelCls}>{t('Port')}</label>
+            <input className={inputCls} value={config.port || '587'} inputMode="numeric"
+              onChange={(e) => setField('port', e.target.value)} /></div>
+          <div><label className={labelCls}>{t('Username')}</label>
+            <input className={inputCls} value={config.username || ''} placeholder="you@company.com"
+              onChange={(e) => setField('username', e.target.value)} /></div>
+          <div><label className={labelCls}>{t('Password / app password')}</label>
+            <input className={inputCls} type="password" value={config.password || ''}
+              placeholder="••••••••" autoComplete="new-password"
+              onChange={(e) => setField('password', e.target.value)} /></div>
+          <div><label className={labelCls}>{t('From address')}</label>
+            <input className={inputCls} value={config.from || ''} placeholder="horus@company.com"
+              onChange={(e) => setField('from', e.target.value)} /></div>
+          <div><label className={labelCls}>{t('Alert recipient')}</label>
+            <input className={inputCls} value={config.to || ''} placeholder="soc@company.com"
+              onChange={(e) => setField('to', e.target.value)} /></div>
+        </div>
+        <div className="mt-4 flex flex-wrap items-center gap-5 text-xs font-semibold text-slate-600 dark:text-slate-300">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={!!config.secure}
+              onChange={(e) => setField('secure', e.target.checked)} />
+            {t('SSL/TLS from the start (port 465)')}</label>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={config.starttls !== false}
+              onChange={(e) => setField('starttls', e.target.checked)} />
+            {t('STARTTLS when offered (port 587)')}</label>
+        </div>
+        <div className="mt-5 flex flex-wrap gap-2">
+          <button type="button" onClick={onSave} disabled={saving}
+            className="rounded-full bg-indigo-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-50">
+            {saving ? t('Saving…') : t('Save SMTP settings')}</button>
+          <input className={`${inputCls} max-w-xs`} value={testTo}
+            onChange={(e) => setTestTo(e.target.value)}
+            placeholder={config.to || 'test@company.com'} aria-label={t('Test recipient')} />
+          <button type="button" onClick={sendTest}
+            className="eoh-glass-soft rounded-full px-4 py-2 text-xs font-bold text-slate-700 hover:text-[#007aff] dark:text-slate-200">
+            {t('Send test email')}</button>
+        </div>
+      </Card>
+      <Card>
+        <h2 className="text-[15px] font-bold text-slate-900 dark:text-white">{t('Branded email templates')}</h2>
+        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+          {t('Every email carries the B+C Eye of Horus header. Placeholders: {{link}} {{token}} {{email}}. Plain text is always sent too.')}
+        </p>
+        <div className="eoh-segmented mt-3 inline-flex flex-wrap gap-1" role="group" aria-label={t('Email template')}>
+          {EMAIL_TEMPLATES.map((id) => (
+            <button key={id} type="button" aria-pressed={tpl === id} onClick={() => setTpl(id)}
+              className="px-3.5 py-1.5 text-xs font-semibold capitalize text-slate-600 dark:text-slate-300">{t(id)}</button>
+          ))}
+        </div>
+        <div className="mt-4 grid grid-cols-1 gap-5 lg:grid-cols-2">
+          <div className="space-y-3">
+            <div><label className={labelCls}>{t('Subject')}</label>
+              <input className={inputCls} value={current.subject || ''}
+                onChange={(e) => setTemplate('subject', e.target.value)} /></div>
+            <div><label className={labelCls}>{t('Body')}</label>
+              <textarea className={inputCls} rows={8} value={current.body || ''}
+                onChange={(e) => setTemplate('body', e.target.value)} /></div>
+            <button type="button" onClick={onSave} disabled={saving}
+              className="rounded-full bg-indigo-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-50">
+              {t('Save template')}</button>
+          </div>
+          <div aria-label={t('Template preview')} className="overflow-hidden rounded-[20px] border border-[var(--eoh-hairline)] bg-white text-left shadow-sm">
+            <div className="flex items-center gap-3 bg-gradient-to-r from-[#071a33] via-[#0a3a6b] to-[#007aff] px-5 py-4 text-white">
+              <img src="/eyeofhorus-logo.png" alt="Eye of Horus" width={40} height={40} className="rounded-xl" />
+              <div>
+                <p className="text-base font-extrabold leading-tight">Eye of Horus</p>
+                <p className="text-[11px] opacity-85">Cyverax Nova security console</p>
+              </div>
+            </div>
+            <div className="space-y-2 px-5 py-4">
+              <p className="text-sm font-bold text-slate-900">{current.subject || '—'}</p>
+              {previewBody.split('\n').filter(Boolean).map((line, i) => (
+                /^https?:\/\//.test(line.trim())
+                  ? <p key={i}><span className="inline-block rounded-full bg-gradient-to-r from-[#007aff] to-[#00a6ff] px-4 py-2 text-xs font-bold text-white">Open Eyeofhorus</span></p>
+                  : <p key={i} className="text-[13px] leading-relaxed text-slate-700">{line}</p>
+              ))}
+              <p className="pt-2 text-[11px] text-slate-400">
+                Sent by your Eyeofhorus console. Severity 1–6 is handled by AI; severity 7+ escalates to Gustavo.
+              </p>
+            </div>
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+};
+
 export const IntegrationsView: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'suite' | 'ldaps' | 'saml' | 'jira' | 'chat' | 'syslog' | 'cloud'>('suite');
+  const [activeTab, setActiveTab] = useState<'suite' | 'email' | 'ldaps' | 'saml' | 'jira' | 'chat' | 'syslog' | 'cloud'>('suite');
 
   // LDAPS Form State
   const [ldapsConfig, setLdapsConfig] = useState({
@@ -285,6 +465,10 @@ export const IntegrationsView: React.FC = () => {
     awsRoleArn: '',
     gcpSubscription: ''
   });
+  const [emailConfig, setEmailConfig] = useState<any>({
+    host: '', port: '587', secure: false, starttls: true,
+    username: '', password: '', from: '', to: '', templates: {},
+  });
 
   const [savedSuccess, setSavedSuccess] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
@@ -301,6 +485,7 @@ export const IntegrationsView: React.FC = () => {
           if (config.chat) setChatConfig(prev => ({ ...prev, ...config.chat }));
           if (config.syslog) setSyslogConfig(prev => ({ ...prev, ...config.syslog }));
           if (config.cloud) setCloudConfig(prev => ({ ...prev, ...config.cloud }));
+          if (config.email) setEmailConfig((prev: any) => ({ ...prev, ...config.email }));
         }
       } catch (err) {
         console.error("Failed to load integrations config:", err);
@@ -357,7 +542,8 @@ export const IntegrationsView: React.FC = () => {
         jira: jiraConfig,
         chat: chatConfig,
         syslog: syslogConfig,
-        cloud: cloudConfig
+        cloud: cloudConfig,
+        email: emailConfig
       });
       setSavedSuccess(`${moduleName} integration settings saved.`);
       setTimeout(() => setSavedSuccess(null), 4000);
@@ -369,32 +555,9 @@ export const IntegrationsView: React.FC = () => {
   };
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6 w-full min-w-0 box-border">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       
-      {/* Top Banner */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 w-full min-w-0 box-border bg-gradient-to-r from-indigo-950 via-purple-950 to-gray-900 border border-indigo-400/50 p-6 rounded-2xl shadow-xl">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 mb-1">
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider bg-indigo-500/30 text-indigo-100 border border-indigo-300/60">
-              Enterprise Suite
-            </span>
-            <span className="text-xs font-mono font-semibold text-gray-200">{t('Identity & Connectors')}</span>
-          </div>
-          <h1 className="text-2xl font-black text-white dark:text-white tracking-tight flex items-center gap-2">
-            Enterprise Integrations
-          </h1>
-          <p className="text-xs text-gray-100 mt-1 max-w-2xl leading-relaxed">
-            Configure directory services (LDAP/LDAPS), Single Sign-On (SAML 2.0), ITSM ticketing, log forwarders, and alert webhooks. Settings are stored on the server; a connector only runs once it is configured and enabled server-side.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-3 shrink-0">
-          <div className="px-3 py-2 bg-emerald-950 border border-emerald-400/60 rounded-xl text-emerald-300 text-xs font-bold flex items-center gap-2">
-            <CheckCircle2 size={16} />
-            <span>{t('Configure integration')}</span>
-          </div>
-        </div>
-      </div>
+      <PageHeader title="Enterprise Integrations" />
 
       {savedSuccess && (
         <div className="p-4 bg-emerald-950/80 border border-emerald-500/50 rounded-xl text-emerald-200 text-xs font-semibold flex items-center justify-between shadow-lg animate-fade-in">
@@ -407,9 +570,10 @@ export const IntegrationsView: React.FC = () => {
       )}
 
       {/* Navigation Tabs */}
-      <div className="flex flex-wrap border-b border-slate-200 dark:border-gray-800 gap-2 pb-2">
+      <div className="eoh-segmented inline-flex flex-wrap gap-1" role="group" aria-label={t('Integrations')}>
         {[
           { id: 'suite', label: 'Cyverax Nova Suite', icon: <Sparkles size={16} /> },
+          { id: 'email', label: 'Email (SMTP)', icon: <Mail size={16} /> },
           { id: 'ldaps', label: 'Active Directory / LDAPS', icon: <Network size={16} /> },
           { id: 'saml', label: 'SAML 2.0 / Okta SSO', icon: <Lock size={16} /> },
           { id: 'jira', label: 'Jira & ITSM Sync', icon: <ExternalLink size={16} /> },
@@ -420,11 +584,8 @@ export const IntegrationsView: React.FC = () => {
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id as any)}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap max-w-full shrink-0 ${
-              activeTab === tab.id
-                ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30'
-                : 'bg-white dark:bg-gray-800/60 text-slate-700 dark:text-gray-400 border border-slate-200 dark:border-gray-800 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-gray-800'
-            }`}
+            aria-pressed={activeTab === tab.id}
+            className="flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-slate-600 dark:text-slate-300"
           >
             {tab.icon}
             <span>{tab.label}</span>
@@ -433,10 +594,14 @@ export const IntegrationsView: React.FC = () => {
       </div>
 
       {activeTab === 'suite' && <SuitePanel />}
+      {activeTab === 'email' && (
+        <EmailPanel config={emailConfig} setConfig={setEmailConfig}
+          onSave={() => handleSaveAll('Email')} saving={isSaving} />
+      )}
 
       {/* TAB 1: LDAPS */}
       {activeTab === 'ldaps' && (
-        <div className="bg-white dark:bg-gray-900/90 border border-slate-200 dark:border-gray-800 rounded-2xl p-6 space-y-6 shadow-xs dark:shadow-xl">
+        <div className="eoh-glass-soft rounded-[20px] p-6 space-y-6 shadow-xs dark:shadow-xl">
           <div className="flex items-center justify-between border-b border-slate-200 dark:border-gray-800 pb-4">
             <div>
               <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">

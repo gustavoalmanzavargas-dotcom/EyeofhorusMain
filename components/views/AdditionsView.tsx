@@ -99,7 +99,7 @@ export const AdditionsView: React.FC = () => {
   );
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="Advanced Protection Additions" />
       <div className="flex flex-wrap gap-2">
         {TABS.map(([id, label]) => (

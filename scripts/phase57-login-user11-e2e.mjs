@@ -105,9 +105,9 @@ try {
     !!adminJar.cookie, `${login.status} ${login.setCookie}`);
   check('plain-HTTP LAN cookie is not forced Secure',
     !/;\s*Secure/i.test(login.setCookie));
-  check('admin without TOTP is flagged mfaEnrollmentRequired + email unverified',
+  check('admin without TOTP is flagged mfaEnrollmentRequired; owner email verified (phase62)',
     login.json.user.mfaEnrollmentRequired === true &&
-    login.json.user.emailVerified === false, JSON.stringify(login.json.user));
+    login.json.user.emailVerified === true, JSON.stringify(login.json.user));
   check('cookie-only /api/auth/me works',
     (await req(A.base, 'GET', '/api/auth/me', { jar: adminJar })).status === 200);
   check('Bearer copy still works for non-browser clients',

@@ -400,13 +400,7 @@ export const Header: React.FC<HeaderProps> = ({
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('integrations'); }}
                   className="w-full text-left px-3 py-2 text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl transition-colors font-medium"
                 >
-                  {t('Enterprise Integrations & LDAPS')}
-                </button>
-                <button 
-                  onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('configuration'); }}
-                  className="w-full text-left px-3 py-2 text-slate-700 dark:text-gray-300 hover:bg-slate-100 dark:hover:bg-gray-800 rounded-xl transition-colors font-medium"
-                >
-                  {t('System Settings')}
+                  {t('Integrations')}
                 </button>
                 <button 
                   onClick={() => { setProfileOpen(false); if (onNavigate) onNavigate('api'); }}

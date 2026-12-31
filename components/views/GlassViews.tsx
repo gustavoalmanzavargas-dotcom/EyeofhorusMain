@@ -57,8 +57,7 @@ const Stat: React.FC<{ label: string; value: React.ReactNode; sub?: string }> = 
 const Shell: React.FC<{ title: string; subtitle: string; children: React.ReactNode; actions?: React.ReactNode }> =
   ({ title, subtitle, children, actions }) => (
     <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
-      <PageHeader title={title}>{actions}</PageHeader>
-      <p className="-mt-3 text-sm text-slate-500 dark:text-slate-400">{t(subtitle)}</p>
+      <PageHeader title={title} purpose={subtitle}>{actions}</PageHeader>
       {children}
     </div>
   );

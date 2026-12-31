@@ -44,7 +44,7 @@ export const ConfigurationView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-8 max-w-5xl">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="System Configuration" />
 
       {successMsg && (
@@ -319,7 +319,7 @@ export const ApiView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-8">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="API Credentials & Documentation">
         <button onClick={() => { setCreatedToken(null); setIsModalOpen(true); }} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
           <Plus size={18} className="mr-2" />Generate New API Key

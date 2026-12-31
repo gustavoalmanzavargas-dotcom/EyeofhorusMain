@@ -5,6 +5,7 @@ import https from 'https';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import dns from 'dns';
 import { GoogleGenAI } from '@google/genai';
 import {
   hscEvents,
@@ -77,6 +78,7 @@ import {
   slaFields, parseDurationMs, getField,
 } from './server/siem/engine';
 import { dispatchAlert, testChannel, sendWebhook, sendToChannel, sendEmail, recordResults, dispatchSummary, summaryChannelStatus, SUMMARY_CHANNELS, registerAlertDeliveryRoutes, redriveDelivery } from './server/siem/alerting';
+import { DEFAULT_EMAIL_TEMPLATES, templateFor, renderTemplate, brandedEmailHtml, knownProvider, mxSuggestion } from './server/emailTemplates';
 import { listDeliveries, getDelivery } from './server/alertDeliveries';
 import {
   validateExceptionInput, expireSecurityExceptions, matchSecurityException,
@@ -555,7 +557,8 @@ let integrationsConfig = {
     username: process.env.SMTP_USER || '',
     password: process.env.SMTP_PASSWORD || '',
     from: '',
-    to: ''
+    to: '',
+    templates: JSON.parse(JSON.stringify(DEFAULT_EMAIL_TEMPLATES))
   },
   // Phase 52 key-gated SOC providers (server/socParity.ts). Empty key =
   // honest not-configured state; baseUrl override is for self-hosted
@@ -967,6 +970,18 @@ async function initStateFromDb() {
   }
   const seededAdmin = await seedAdminFromEnv();
   if (seededAdmin) ensureDirectoryUser(seededAdmin, 'r1');
+  // Phase 62 heal: existing installs have the console owner (earliest
+  // admin) unverified from before first-admin-verified; with no SMTP
+  // they could never verify and were nagged forever. Mark only that
+  // one owner verified, idempotently. Operators/clients untouched.
+  try {
+    const accounts = await listAuthUsers();
+    const owner = accounts.find((a) => normalizeRole(a.role) === 'admin');
+    if (owner && !owner.emailVerified) {
+      await markEmailVerified(owner.id);
+      console.log(`[Eyeofhorus] Console owner ${owner.email} marked email-verified (phase62 backfill).`);
+    }
+  } catch { /* boot must not fail on the heal */ }
 }
 
 // Keep the Users directory (Admin > Users) in step with auth accounts.
@@ -3191,14 +3206,54 @@ async function startServer() {
     audit(req, 'auth.setup.create-admin', `${account.email} (terms 2026-12-28 accepted)`);
     const token = await issueToken(account);
     setSessionCookie(req, res, token);
-    const verification = await sendEmailVerification(req, account)
-      .catch(() => ({ sent: false, configured: false }));
+    // Phase 62: first admin is verified at creation; no
+    // verification email is fired for the console owner.
+    const verification = { sent: false, configured: true, alreadyVerified: true };
     res.status(201).json({
       token,
       emailVerification: verification,
       user: { email: account.email, name: account.name, uid: account.id, role: 'admin', instanceIds: account.instanceIds || ['default'], mfaEnabled: false, emailVerified: false, mfaEnrollmentRequired: mfaEnrollmentRequired(account) },
     });
   });
+
+
+  // Phase 62 MFA recovery codes: 10 single-use codes, only SHA-256
+  // hashes stored (encrypted ephemeral store), plaintext returned
+  // once at confirm/regenerate. Login accepts a recovery code in
+  // place of TOTP and consumes it.
+  const RECOVERY_STORE = 'p62.mfa.recovery-codes';
+  const RECOVERY_TTL_MS = 10 * 365 * 24 * 3600000;
+  const recoveryHash = (code: string) =>
+    crypto.createHash('sha256').update(code.replace(/[^A-Za-z0-9]/g, '').toUpperCase()).digest('hex');
+  async function issueRecoveryCodes(userId: string): Promise<string[]> {
+    const codes = Array.from({ length: 10 }, () => {
+      const raw = crypto.randomBytes(6).toString('hex').toUpperCase();
+      return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+    });
+    await putEphemeral(RECOVERY_STORE, userId,
+      { hashes: codes.map(recoveryHash) }, RECOVERY_TTL_MS, 10000);
+    return codes;
+  }
+  async function recoveryCodesRemaining(userId: string): Promise<number> {
+    const entry = await getEphemeral(RECOVERY_STORE, userId, 10000).catch(() => null);
+    return Array.isArray(entry?.hashes) ? entry.hashes.length : 0;
+  }
+  async function consumeRecoveryCode(userId: string, code: string): Promise<number | null> {
+    const entry = await getEphemeral(RECOVERY_STORE, userId, 10000).catch(() => null);
+    if (!Array.isArray(entry?.hashes)) return null;
+    const hash = recoveryHash(code);
+    if (!entry.hashes.includes(hash)) return null;
+    const remaining = entry.hashes.filter((h: string) => h !== hash);
+    if (remaining.length) {
+      await putEphemeral(RECOVERY_STORE, userId, { hashes: remaining }, RECOVERY_TTL_MS, 10000);
+    } else {
+      await removeEphemeral(RECOVERY_STORE, userId, 10000).catch(() => {});
+    }
+    return remaining.length;
+  }
+  async function clearRecoveryCodes(userId: string): Promise<void> {
+    await removeEphemeral(RECOVERY_STORE, userId, 10000).catch(() => {});
+  }
 
   app.post('/api/auth/login', async (req, res) => {
     // Username or email (phase 25): `identifier` is the current
@@ -3246,10 +3301,15 @@ async function startServer() {
     if (mfa.enabled) {
       const code = String(req.body?.totpCode || req.body?.mfaCode || '');
       if (!code) return res.status(401).json({ error: 'MFA code required', mfaRequired: true });
-      if (!mfa.secret || !(await consumeTotp(account.id, mfa.secret, code))) {
-        await recordLoginFailure(lockKey, email);
-        audit(req, 'auth.login.mfa-failed', email);
-        return res.status(401).json({ error: 'Invalid or already-used MFA code', mfaRequired: true });
+      const totpOk = !!mfa.secret && await consumeTotp(account.id, mfa.secret, code);
+      if (!totpOk) {
+        const remaining = await consumeRecoveryCode(account.id, code);
+        if (remaining === null) {
+          await recordLoginFailure(lockKey, email);
+          audit(req, 'auth.login.mfa-failed', email);
+          return res.status(401).json({ error: 'Invalid or already-used MFA code', mfaRequired: true });
+        }
+        audit(req, 'auth.login.recovery-code-used', `${email} (${remaining} remaining)`);
       }
     }
     // Phase 48: client accounts whose workspace(s) are all on an
@@ -3355,26 +3415,16 @@ async function startServer() {
         await putEphemeral(RESET_LATEST_STORE, row.id,
           { tokenHash }, RESET_TTL_MS, 1000);
         const base = configuredPublicBaseUrl();
-        const link = base
-          ? `${base}/?reset_token=${encodeURIComponent(token)}` : '';
-        const body = [
-          'A password reset was requested for your Eyeofhorus account.',
-          link
-            ? `Open this link within 1 hour to choose a new password:\r\n${link}`
-            : `Open the Eyeofhorus console sign-in page, choose "Forgot password?", then "I have a reset token", and paste this token within 1 hour:\r\n${token}`,
-          'The link/token can be used once. If you did not request this, ignore this email; your password is unchanged.',
-          'Resetting your password signs out all existing sessions. If MFA is enabled on your account, you will still need your authenticator code to sign in.',
-          '',
-          'Se solicitó restablecer la contraseña de su cuenta de Eyeofhorus.',
-          link
-            ? `Abra este enlace dentro de 1 hora para elegir una nueva contraseña:\r\n${link}`
-            : `Abra la página de inicio de sesión de la consola Eyeofhorus, elija "¿Olvidó su contraseña?", luego "Tengo un token de restablecimiento", y pegue este token dentro de 1 hora:\r\n${token}`,
-          'El enlace/token se puede usar una sola vez. Si usted no lo solicitó, ignore este correo; su contraseña no cambia.',
-        ].join('\r\n');
+        const link = base ? `${base}/?reset_token=${token}` : '';
+        const rendered = renderTemplate(templateFor(emailCfg, 'reset'), {
+          email: row.email, token,
+          link: link || `Open the Eyeofhorus console sign-in page, choose "Forgot password?", then "I have a reset token", and paste this token within 1 hour: ${token}`,
+        });
         const result = await sendEmail(
-          { ...emailCfg, to: row.email,
-            subject: '[Eyeofhorus] Password reset / Restablecer contraseña',
-            body },
+          { ...emailCfg, to: row.email, subject: rendered.subject,
+            body: rendered.body,
+            html: brandedEmailHtml('Password reset', rendered.body,
+              base ? `${base}/eyeofhorus-logo.png` : '') },
           { level: 0, rule: 'password reset' });
         if (!result.ok) {
           // An undelivered token must not stay usable.
@@ -3473,22 +3523,16 @@ async function startServer() {
     await putEphemeral(VERIFY_LATEST_STORE, account.id,
       { tokenHash }, VERIFY_TTL_MS, 1000);
     const base = configuredPublicBaseUrl();
-    const link = base ? `${base}/?verify_token=${encodeURIComponent(token)}` : '';
-    const body = [
-      'Verify the email address for your Eyeofhorus account.',
-      link
-        ? `Open this link within 24 hours to verify ${account.email}:\r\n${link}`
-        : `Open the Eyeofhorus console sign-in page, choose "Verify email", and paste this token within 24 hours:\r\n${token}`,
-      'The link/token can be used once. If you did not create this account, ignore this email.',
-      '',
-      'Verifique la dirección de correo de su cuenta de Eyeofhorus.',
-      link
-        ? `Abra este enlace dentro de 24 horas para verificar ${account.email}:\r\n${link}`
-        : `Abra la página de inicio de sesión de Eyeofhorus, elija "Verificar correo" y pegue este token dentro de 24 horas:\r\n${token}`,
-    ].join('\r\n');
+    const link = base ? `${base}/?verify_token=${token}` : '';
+    const rendered = renderTemplate(templateFor(emailCfg, 'verify'), {
+      email: account.email, token,
+      link: link || `Open the Eyeofhorus console sign-in page, choose "Verify email", and paste this token within 24 hours: ${token}`,
+    });
     const result = await sendEmail(
-      { ...emailCfg, to: account.email,
-        subject: '[Eyeofhorus] Verify your email / Verifique su correo', body },
+      { ...emailCfg, to: account.email, subject: rendered.subject,
+        body: rendered.body,
+        html: brandedEmailHtml('Verify your email', rendered.body,
+          base ? `${base}/eyeofhorus-logo.png` : '') },
       { level: 0, rule: 'email verification' });
     if (!result.ok) {
       await removeEphemeral(VERIFY_TOKEN_STORE, token, 1000).catch(() => {});
@@ -3608,8 +3652,9 @@ async function startServer() {
     ensureDirectoryUser(account, 'r2');
     const token = await issueToken(account);
     setSessionCookie(req, res, token);
-    const verification = await sendEmailVerification(req, account)
-      .catch(() => ({ sent: false, configured: false }));
+    // Phase 62: first admin is verified at creation; no
+    // verification email is fired for the console owner.
+    const verification = { sent: false, configured: true, alreadyVerified: true };
     res.status(201).json({ token, emailVerification: verification, user: { email: account.email, name: account.name, uid: account.id, role: account.role, emailVerified: false, mfaEnrollmentRequired: false } });
   });
 
@@ -3639,7 +3684,12 @@ async function startServer() {
         roleName: roles.find((r) => r.id === req.auth?.roleId)?.name || null,
         permissions: req.auth?.permissions || [],
         mfaEnabled: !!account.mfaEnabled, createdAt: account.createdAt,
+        recoveryCodesRemaining: await recoveryCodesRemaining(account.id),
         emailVerified: !!account.emailVerified,
+        emailVerification: {
+          verified: !!account.emailVerified,
+          smtpConfigured: !!((integrationsConfig.email as any)?.host || process.env.SMTP_HOST),
+        },
         mfaEnrollmentRequired: mfaEnrollmentRequired({ role: normalizeRole(account.role), mfaEnabled: !!account.mfaEnabled }),
         disabled: !!account.disabled },
       instances: assigned.map((id) => ({
@@ -3717,13 +3767,14 @@ async function startServer() {
     if (!(await consumeTotp(req.auth.uid, mfa.pendingSecret, String(req.body?.code || ''))))
       return res.status(401).json({ error: 'Invalid or already-used MFA code.' });
     await setMfaSecret(req.auth.uid, mfa.pendingSecret, true);
+    const recoveryCodes = await issueRecoveryCodes(req.auth.uid);
     audit(req, 'auth.mfa.enabled');
     const fresh = await findAuthUserById(req.auth.uid);
     const freshToken = fresh ? await issueToken(fresh) : undefined;
     if (freshToken) setSessionCookie(req, res, freshToken);
     res.json({ success: true, mfaEnabled: true, token: freshToken,
-      mfaEnrollmentRequired: false,
-      note: 'All other sessions were revoked.' });
+      mfaEnrollmentRequired: false, recoveryCodes,
+      note: 'All other sessions were revoked. Save the recovery codes now — they are shown once.' });
   });
   app.post('/api/auth/mfa/disable', async (req: any, res) => {
     const account = await verifyCredentials(req.auth.email, String(req.body?.password || ''));
@@ -3733,6 +3784,7 @@ async function startServer() {
         !(await consumeTotp(req.auth.uid, mfa.secret, String(req.body?.code || '')))))
       return res.status(401).json({ error: 'Invalid or already-used MFA code.' });
     await setMfaSecret(req.auth.uid, null, false);
+    await clearRecoveryCodes(req.auth.uid);
     audit(req, 'auth.mfa.disabled');
     const fresh = await findAuthUserById(req.auth.uid);
     const freshToken = fresh ? await issueToken(fresh) : undefined;
@@ -3740,6 +3792,19 @@ async function startServer() {
     res.json({ success: true, mfaEnabled: false, token: freshToken,
       mfaEnrollmentRequired: mfaEnrollmentRequired(fresh || undefined),
       note: 'All other sessions were revoked.' });
+  });
+
+  app.post('/api/auth/mfa/recovery-codes/regenerate', async (req: any, res) => {
+    const account = await verifyCredentials(req.auth.email, String(req.body?.password || ''));
+    if (!account) return res.status(401).json({ error: 'Password is incorrect.' });
+    const mfa = await getMfaState(req.auth.uid);
+    if (!mfa.enabled || !mfa.secret ||
+        !(await consumeTotp(req.auth.uid, mfa.secret, String(req.body?.code || ''))))
+      return res.status(401).json({ error: 'A current MFA code is required to regenerate recovery codes.' });
+    const recoveryCodes = await issueRecoveryCodes(req.auth.uid);
+    audit(req, 'auth.mfa.recovery-codes-regenerated');
+    return res.json({ success: true, recoveryCodes,
+      note: 'Old recovery codes no longer work. Save the new codes now — they are shown once.' });
   });
 
   app.post('/api/auth/logout', async (req: any, res) => {
@@ -5321,6 +5386,57 @@ async function startServer() {
   app.put('/api/integrations', (req, res) => {
     integrationsConfig = mergeIntegrations(integrationsConfig, req.body);
     res.json(sanitizeIntegrations(integrationsConfig));
+  });
+  // Phase 62 smart SMTP/IMAP discovery: known provider settings, or
+  // an MX-based suggestion for a custom domain. Suggestion only —
+  // nothing is saved; the operator confirms with a test send.
+  app.post('/api/integrations/email/discover', async (req: any, res) => {
+    const raw = String(req.body?.email || req.body?.domain || '').trim().toLowerCase();
+    const domain = (raw.includes('@') ? raw.split('@').pop() : raw)
+      .replace(/^https?:\/\//, '').split('/')[0].replace(/[^a-z0-9.-]/g, '');
+    if (!domain || !domain.includes('.'))
+      return res.status(400).json({ error: 'Enter an email address or domain, e.g. you@company.com.' });
+    const known = knownProvider(domain);
+    if (known) return res.json({ domain, suggestion: known, mx: [] });
+    let mx: string[] = [];
+    try {
+      mx = (await dns.promises.resolveMx(domain))
+        .sort((a, b) => a.priority - b.priority).map((r) => r.exchange);
+    } catch { mx = []; }
+    return res.json({ domain, suggestion: mxSuggestion(domain, mx), mx });
+  });
+  // Phase 62: real SMTP test send with the branded test template.
+  app.post('/api/integrations/email/test', async (req: any, res) => {
+    if (req.auth?.role !== 'admin' && req.auth?.masterAdmin !== true)
+      return res.status(403).json({ error: 'Forbidden: administrator role required' });
+    const emailCfg: any = integrationsConfig.email || {};
+    const to = String(req.body?.to || emailCfg.to || systemConfig.adminEmail || '').trim();
+    if (!to) return res.status(400).json({ error: 'Enter a test recipient address.' });
+    if (!(emailCfg.host || process.env.SMTP_HOST))
+      return res.status(400).json({ ok: false, configured: false,
+        error: 'SMTP is not configured yet. Discover or enter the host, Save, then test.' });
+    const rendered = renderTemplate(templateFor(emailCfg, 'test'), { email: to, link: '', token: '' });
+    const base = configuredPublicBaseUrl();
+    const result = await sendEmail(
+      { ...emailCfg, to, subject: rendered.subject, body: rendered.body,
+        html: brandedEmailHtml('SMTP test', rendered.body,
+          base ? `${base}/eyeofhorus-logo.png` : '') },
+      { level: 0, rule: 'smtp test' });
+    audit(req, 'smtp_test', `${to}: ${result.ok ? 'delivered' : result.error || 'failed'}`);
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  // Phase 62: master admin marks a user verified (audit-logged) for
+  // operators who cannot receive mail.
+  app.post('/api/users/:id/verify-email', async (req: any, res) => {
+    if (req.auth?.masterAdmin !== true)
+      return res.status(403).json({ error: 'Forbidden: master admin only.' });
+    const target = await findAuthUserById(req.params.id).catch(() => null)
+      || (await listAuthUsers()).find((a) =>
+        a.email === String(users.find((u) => u.id === req.params.id)?.email || '').toLowerCase());
+    if (!target) return res.status(404).json({ error: 'User not found' });
+    await markEmailVerified(target.id);
+    audit(req, 'email_verification_admin_marked', target.email);
+    return res.json({ success: true, email: target.email, emailVerified: true });
   });
   // Honest test-send: performs a real delivery and reports the result.
   const alertingTest = async (req: any, res: any) => {

@@ -52,7 +52,7 @@ export const BrandingView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-8 max-w-5xl mx-auto">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="Custom Branding & Whitelabel Settings" />
 
       <div className="p-5 bg-slate-50 dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-2xl flex items-center justify-between gap-4 shadow-xl">

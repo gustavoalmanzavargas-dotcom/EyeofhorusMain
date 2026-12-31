@@ -11,8 +11,8 @@ import { t } from '../../services/i18n';
 import { WorldAttackMap } from '../WorldAttackMap';
 import { DashboardData } from '../../types';
 
-// Phase 61 (v0.61.0): dashboard rebuilt to Gustavo's approved light
-// SOC mock (2026-12-30) — Apple HIG Liquid Glass, "SOC Overview"
+// Phase 62 (v0.62.0): title is "Dashboard" (Gustavo 2026-12-30,
+// approved Apple HIG Liquid Glass layout kept
 // header, one compact KPI row, aligned Events / Severity / Threat
 // Map cards (threat card compact, never dominating), Recent
 // Incidents + Top Attack Vectors below. Every number is real stored
@@ -104,21 +104,21 @@ const DashboardView: React.FC<DashboardViewProps> = ({ data, onRefresh, onNaviga
 
   return (
     <div className="mx-auto w-full max-w-[1380px] space-y-4 px-5 py-6 sm:px-7 md:px-9 md:py-7">
-      {/* SOC Overview header (approved mock) */}
+      {/* Dashboard header (approved mock) */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-[26px] font-extrabold tracking-[-0.022em] text-slate-900 dark:text-white md:text-[30px]">
-              {t('SOC Overview')}
+              {t('Dashboard')}
             </h1>
             {data && (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-300">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> {t('Live')}
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> {t('Stored telemetry')}
               </span>
             )}
           </div>
           <p className="mt-0.5 text-[13px] text-slate-500 dark:text-slate-400">
-            {t('Real-time security operations across your environment')}
+            {t('Your security at a glance — what needs attention first.')}
           </p>
         </div>
         <div className="flex items-center gap-2">

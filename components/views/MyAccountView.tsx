@@ -3,6 +3,7 @@ import { Server, CheckCircle, ShieldCheck, KeyRound, Clock, Building2 } from 'lu
 import { PageHeader, Card, LoadingState, EmptyState } from '../UI';
 import { t } from '../../services/i18n';
 import { api } from '../../services/api';
+import QRCode from 'qrcode';
 
 interface MyAccountViewProps {
   currentUser?: { email: string; name: string; uid?: string } | null;
@@ -24,6 +25,9 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
   const [mfaCode, setMfaCode] = useState('');
   const [mfaSecret, setMfaSecret] = useState<{ secret: string; otpauthUrl: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [savedCodes, setSavedCodes] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -36,6 +40,13 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
     }
   }, []);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!mfaSecret?.otpauthUrl) { setQrDataUrl(''); return; }
+    // QR is generated locally in the browser; the secret is never
+    // sent to a third-party QR service.
+    QRCode.toDataURL(mfaSecret.otpauthUrl, { width: 264, margin: 2 })
+      .then(setQrDataUrl).catch(() => setQrDataUrl(''));
+  }, [mfaSecret]);
 
   const name = account?.user?.name || currentUser?.name ||
     (currentUser?.email ? currentUser.email.split('@')[0] : t('No data yet'));
@@ -74,6 +85,7 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
 
   const confirmMfa = () => run(async () => {
     const r = await api.mfaConfirm(mfaCode);
+    if (Array.isArray(r?.recoveryCodes)) { setRecoveryCodes(r.recoveryCodes); setSavedCodes(false); }
     // Phase 57: fresh session arrives as the HttpOnly cookie.
     void r;
     setMfaSecret(null); setMfaPw(''); setMfaCode('');
@@ -81,7 +93,7 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
       // Restricted admin session lifts now; reload to refresh flags.
       setTimeout(() => window.location.reload(), 600);
     }
-    return t('MFA enabled. All other sessions were revoked.');
+    return t('MFA enabled. Save your recovery codes below — they are shown once.');
   });
 
   const disableMfa = () => run(async () => {
@@ -92,6 +104,13 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
     return t('MFA disabled. All other sessions were revoked.');
   });
 
+  const regenerateCodes = () => run(async () => {
+    const r = await api.mfaRegenerateRecoveryCodes(mfaPw, mfaCode);
+    if (Array.isArray(r?.recoveryCodes)) { setRecoveryCodes(r.recoveryCodes); setSavedCodes(false); }
+    setMfaPw(''); setMfaCode('');
+    return t('New recovery codes issued. Old codes no longer work — save these now.');
+  });
+
   const resendVerification = () => run(async () => {
     const r = await api.requestEmailVerification();
     // Server message is honest about SMTP not being configured.
@@ -100,7 +119,7 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
 
   if (!account && !loadError) {
     return (
-      <div className="p-8 space-y-8 max-w-6xl mx-auto">
+      <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
         <PageHeader title="My Account" />
         <Card className="border border-slate-200 dark:border-gray-800">
           <LoadingState label={t('Loading your account…')} />
@@ -110,7 +129,7 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
   }
 
   return (
-    <div className="p-8 space-y-8 max-w-6xl mx-auto">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="My Account" />
 
       {loadError && (
@@ -128,13 +147,18 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
           {t('Administrator two-factor authentication is required. Enroll an authenticator app below to unlock the full console.')}
         </div>
       )}
-      {account && !user.emailVerified && (
+      {account && !user.emailVerified && user.emailVerification?.smtpConfigured && (
         <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-semibold text-amber-800 dark:text-amber-200 flex flex-wrap items-center gap-3">
           <span>{t('Your email address is not verified yet.')}</span>
           <button className={ghostCls} disabled={busy} onClick={resendVerification}>
             {t('Send verification email')}
           </button>
         </div>
+      )}
+      {account && !user.emailVerified && !user.emailVerification?.smtpConfigured && (
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          {t('Email not verified — configure SMTP in Integrations > Email to send a verification email. This does not block sign-in.')}
+        </p>
       )}
       {account && user.emailVerified && (
         <div className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
@@ -258,14 +282,65 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
           </div>
           <div>
             <label className={labelCls}>{t('Authenticator code')}</label>
-            <input className={inputCls} inputMode="numeric" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="123456" />
+            <input className={inputCls} inputMode="numeric" autoComplete="one-time-code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="123456" />
           </div>
         </div>
+        <ol className="list-decimal space-y-1 pl-5 text-xs text-slate-600 dark:text-gray-300">
+          <li>{t('Enter your current password below, then Enroll authenticator.')}</li>
+          <li>{t('Scan the QR code with your authenticator app.')}</li>
+          <li>{t('Enter the 6-digit code from the app.')}</li>
+          <li>{t('Confirm and enable MFA.')}</li>
+          <li>{t('Save the recovery codes shown once after confirming.')}</li>
+        </ol>
         {mfaSecret && (
-          <div className="p-4 bg-slate-50 dark:bg-gray-950 rounded-2xl border border-slate-200 dark:border-gray-800 text-xs space-y-2">
-            <div>{t('Secret (enter in your authenticator app):')} <span className="font-mono font-bold break-all">{mfaSecret.secret}</span></div>
-            <div className="font-mono text-[11px] break-all text-slate-500">{mfaSecret.otpauthUrl}</div>
+          <div className="flex flex-col items-start gap-4 rounded-[20px] border border-[var(--eoh-hairline)] bg-white/70 p-5 dark:bg-white/[0.07] sm:flex-row">
+            {qrDataUrl
+              ? <img src={qrDataUrl} alt={t('Scan this QR code with your authenticator app')}
+                  width={220} height={220} className="rounded-2xl bg-white p-2" />
+              : <p className="text-xs text-slate-500">{t('QR unavailable — use the manual key.')}</p>}
+            <div className="space-y-2 text-xs">
+              <p className="font-bold text-slate-800 dark:text-slate-100">{t('Scan with your authenticator app')}</p>
+              <p className="text-slate-500 dark:text-slate-400">{t("Can't scan? Enter this manual key in the app:")}</p>
+              <p className="break-all font-mono text-sm font-bold tracking-wider">
+                {mfaSecret.secret.replace(/(.{4})/g, '$1 ').trim()}</p>
+              <button type="button" className={ghostCls}
+                onClick={() => navigator.clipboard?.writeText(mfaSecret.secret)}>
+                {t('Copy manual key')}</button>
+              <details>
+                <summary className="cursor-pointer font-semibold text-[#007aff]">{t("Can't scan? Show setup URL")}</summary>
+                <p className="mt-1 break-all font-mono text-[11px] text-slate-500">{mfaSecret.otpauthUrl}</p>
+              </details>
+            </div>
           </div>
+        )}
+        {recoveryCodes.length > 0 && (
+          <div className="space-y-3 rounded-[20px] border border-amber-200 bg-amber-50 p-5 dark:border-amber-800 dark:bg-amber-950/40">
+            <p className="text-sm font-bold text-amber-900 dark:text-amber-100">
+              {t('Save these recovery codes now — shown once. Each code works once if you lose your authenticator.')}</p>
+            <div className="grid grid-cols-2 gap-2 font-mono text-sm font-bold sm:grid-cols-5">
+              {recoveryCodes.map((c) => <span key={c} className="rounded-lg bg-white/80 px-2 py-1 text-center dark:bg-black/30">{c}</span>)}
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" className={ghostCls}
+                onClick={() => navigator.clipboard?.writeText(recoveryCodes.join('\n'))}>
+                {t('Copy codes')}</button>
+              <button type="button" className={ghostCls} onClick={() => {
+                const url = URL.createObjectURL(new Blob([recoveryCodes.join('\n')], { type: 'text/plain' }));
+                const a = document.createElement('a');
+                a.href = url; a.download = 'eyeofhorus-recovery-codes.txt'; a.click();
+                URL.revokeObjectURL(url);
+              }}>{t('Download .txt')}</button>
+              <label className="flex items-center gap-2 text-xs font-semibold">
+                <input type="checkbox" checked={savedCodes} onChange={(e) => setSavedCodes(e.target.checked)} />
+                {t('I saved these codes')}</label>
+              <button type="button" className={btnCls} disabled={!savedCodes}
+                onClick={() => setRecoveryCodes([])}>{t('Done')}</button>
+            </div>
+          </div>
+        )}
+        {user.mfaEnabled && typeof user.recoveryCodesRemaining === 'number' && (
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            {user.recoveryCodesRemaining} {t('recovery code(s) remaining.')}</p>
         )}
         <div className="flex flex-wrap gap-2">
           {!mfaSecret && (
@@ -278,6 +353,10 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({ currentUser }) => 
           )}
           {user.mfaEnabled && !mfaSecret && (
             <button className={ghostCls} disabled={busy || !mfaPw || !mfaCode} onClick={disableMfa}>{t('Disable MFA')}</button>
+          )}
+          {user.mfaEnabled && !mfaSecret && (
+            <button className={ghostCls} disabled={busy || !mfaPw || !mfaCode} onClick={regenerateCodes}>
+              {t('Regenerate recovery codes')}</button>
           )}
         </div>
       </Card>

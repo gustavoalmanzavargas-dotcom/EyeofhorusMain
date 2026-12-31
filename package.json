@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.61.0",
+  "version": "0.62.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -104,7 +104,9 @@
     "test:phase57-sentinel": "node scripts/phase57-sentinel-signatures-siem-e2e.mjs",
     "test:phase58": "node scripts/phase58-siem-signatures-sentinel-e2e.mjs",
     "test:phase59": "node scripts/phase59-ingest-integrity-sentinel-e2e.mjs",
-    "test:phase60": "node scripts/phase60-liquid-glass-logo-e2e.mjs"
+    "test:phase60": "node scripts/phase60-liquid-glass-logo-e2e.mjs",
+    "test:phase62": "node scripts/phase62-every-page-clear-smtp-qr-e2e.mjs",
+    "test:phase61": "node scripts/phase61-dashboard-approved-design-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",
@@ -120,6 +122,7 @@
     "lucide-react": "^0.563.0",
     "mysql2": "^3.27.0",
     "pg": "^8.23.1",
+    "qrcode": "^1.5.4",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "recharts": "^3.7.0",
@@ -131,6 +134,7 @@
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^22.14.0",
+    "@types/qrcode": "^1.5.5",
     "@vitejs/plugin-react": "^5.0.0",
     "autoprefixer": "^10.7.1",
     "esbuild": "^0.28.2",

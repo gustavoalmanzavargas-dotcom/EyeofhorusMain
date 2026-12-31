@@ -522,6 +522,13 @@ export const api = {
     }));
   },
 
+  async mfaRegenerateRecoveryCodes(password: string, code: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/auth/mfa/recovery-codes/regenerate`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
+      body: JSON.stringify({ password, code })
+    }));
+  },
+
   async getRoles(): Promise<Role[]> {
     return handleResponse<Role[]>(await authFetch(`${API_BASE}/roles`));
   },
@@ -684,6 +691,18 @@ export const api = {
     }));
   },
 
+  async discoverEmail(email: string) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/integrations/email/discover`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email })
+    }));
+  },
+  async testEmail(to: string) {
+    return handleResponse<any>(await authFetch(`${API_BASE}/integrations/email/test`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to })
+    }));
+  },
   async updateIntegrations(integrations: any) {
     return handleResponse<any>(await authFetch(`${API_BASE}/integrations`, {
       method: 'PUT',

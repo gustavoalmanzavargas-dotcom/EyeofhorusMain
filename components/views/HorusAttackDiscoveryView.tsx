@@ -84,7 +84,7 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS ATTACK DISCOVERY & ML SECURITY ANALYTICS">
         <div className="flex items-center gap-3">
           <button
@@ -350,7 +350,7 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
         /* MACHINE LEARNING ANOMALIES TAB */
         <div className="space-y-4">
           {mlAnomalies.length === 0 && (
-            <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent.</Card>
+            <Card className="!p-5 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — connect an agent.</Card>
           )}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {mlAnomalies.map((anom) => (

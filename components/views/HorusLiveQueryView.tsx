@@ -71,7 +71,7 @@ export const HorusLiveQueryView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS LIVE QUERY — Real-Time Fleet Osquery Interrogation Engine">
         <div className="flex items-center gap-3">
           <button
@@ -88,7 +88,7 @@ export const HorusLiveQueryView: React.FC = () => {
       {/* Query Packs Bar */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {queryPacks.length === 0 && (
-        <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic md:col-span-3">No data yet — no query packs returned by the server.</Card>
+        <Card className="!p-5 text-center text-xs text-slate-400 dark:text-gray-500 italic md:col-span-3">No data yet — no query packs returned by the server.</Card>
       )}
       {queryPacks.map((pack) => (
           <div

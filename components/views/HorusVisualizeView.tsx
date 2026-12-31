@@ -96,7 +96,7 @@ export const HorusVisualizeView: React.FC = () => {
   const barColors = ['bg-red-500', 'bg-amber-500', 'bg-indigo-500', 'bg-purple-500', 'bg-emerald-500'];
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS VISUALIZE & SOC DASHBOARD SUITE">
         <div className="flex items-center gap-3">
           <div className="flex items-center bg-slate-100 dark:bg-gray-900 p-1 rounded-xl border border-slate-200 dark:border-gray-800 text-xs font-bold">

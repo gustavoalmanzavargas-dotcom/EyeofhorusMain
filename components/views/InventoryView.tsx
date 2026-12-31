@@ -244,7 +244,7 @@ const InventoryView: React.FC<InventoryViewProps> = ({ agent, onBack }) => {
     }
 
     return (
-        <div className="p-8 space-y-6">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-2">
                 <div className="flex items-center space-x-3">
                     <BackButton onClick={onBack} />

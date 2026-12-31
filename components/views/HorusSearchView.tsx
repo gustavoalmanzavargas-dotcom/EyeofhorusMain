@@ -153,7 +153,7 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS SEARCH & ANALYTICS — Enterprise Distributed Security Query Engine">
         <div className="flex items-center gap-3">
           <button
