@@ -167,12 +167,17 @@ export function createFirstAdmin(input: {
   const run = async (): Promise<AuthUser | null> => {
     if ((await countAdmins()) > 0) return null;
     if (await findAuthUserByEmail(input.email)) return null;
+    // Phase 62: the first admin creates the console on their own
+    // server — that proves control. Starting them unverified with
+    // no SMTP configured made verification impossible and nagged
+    // forever (the verify-email loop).
     return createAuthUser({
       email: input.email,
       password: input.password,
       name: input.name || undefined,
       role: 'admin',
       instanceIds: ['default'],
+      emailVerified: true,
     });
   };
   const result = setupChain.then(run, run);
@@ -480,6 +485,7 @@ export async function seedAdminFromEnv(): Promise<AuthUser | null> {
     password,
     name: process.env.ADMIN_NAME || email.split('@')[0],
     role: 'admin',
+    emailVerified: true,
   });
   console.log(`[Eyeofhorus] Seeded admin account ${email} from ADMIN_EMAIL/ADMIN_PASSWORD.`);
   return admin;

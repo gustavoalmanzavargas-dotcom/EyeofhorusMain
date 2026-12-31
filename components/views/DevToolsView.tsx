@@ -40,7 +40,7 @@ export const DevToolsView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-8">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="Developer & Security Testing Suite" />
 
       {/* Log Evaluation Sandbox */}

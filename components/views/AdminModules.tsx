@@ -25,7 +25,7 @@ export const UsersView: React.FC<{ data: User[]; roles: Role[]; onRefresh?: () =
     const getRoleName = (roleId: string) => roles.find(r => r.id === roleId)?.name || 'No data yet';
 
     return (
-        <div className="p-8 space-y-6">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <PageHeader title="User Account Management">
                 <button onClick={() => setIsModalOpen(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
                     <UserPlus size={18} className="mr-2" />Add User
@@ -105,7 +105,7 @@ export const RolesView: React.FC<{ data: Role[]; policies: Policy[]; onRefresh?:
     };
 
     return (
-        <div className="p-8 space-y-6">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <PageHeader title="Role-Based Access Control (RBAC)">
                 <button onClick={() => { setEditingId(null); setCurrentRole({ name: '', description: '', policyIds: [] }); setIsModalOpen(true); }} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
                     <PlusCircle size={18} className="mr-2" />Add Role
@@ -188,7 +188,7 @@ export const PoliciesView: React.FC<{ data: Policy[]; roles?: Role[]; onRefresh?
     };
 
     return (
-        <div className="p-8 space-y-6">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <PageHeader title="Access Control Policies">
                 <button onClick={() => setIsModalOpen(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
                     <PlusCircle size={18} className="mr-2" />Add Policy

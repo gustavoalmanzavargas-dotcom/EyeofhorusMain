@@ -7,7 +7,7 @@ import {
   PanelLeftClose, PanelLeftOpen, Wrench, Network, Clock, ShieldAlert,
   Cpu, SlidersHorizontal, BarChart3, Database, Package, FileCheck,
   Target, CheckSquare, Zap, KeyRound, AlertTriangle, BookOpen, List,
-  Code2, Award, Layers, FileText, Download,
+  Code2, Award, Layers, Download,
 } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
 import { t, useLanguage } from '../services/i18n';
@@ -91,7 +91,6 @@ const MORE: { icon: React.ReactNode; text: string; viewId: string }[] = [
   { icon: <Layers size={15} />, text: 'Cyverax Suites & Services', viewId: 'suites' },
   { icon: <Shield size={15} />, text: 'Advanced Protection Additions', viewId: 'additions' },
   { icon: <Network size={15} />, text: 'Branding & Whitelabel', viewId: 'branding' },
-  { icon: <FileText size={15} />, text: 'System Config', viewId: 'configuration' },
   { icon: <Download size={15} />, text: 'API Keys', viewId: 'api' },
 ];
 

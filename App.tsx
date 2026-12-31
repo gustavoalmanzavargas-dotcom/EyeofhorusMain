@@ -350,7 +350,7 @@ export default function App() {
       case 'billing':
         return <BillingView />;
       case 'help':
-        return <HelpView onNavigate={setCurrentView} version="0.61.0" />;
+        return <HelpView onNavigate={setCurrentView} version="0.62.0" />;
       case 'branding':
         return <BrandingView />;
       case 'configuration':

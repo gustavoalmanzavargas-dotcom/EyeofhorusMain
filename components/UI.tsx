@@ -35,7 +35,7 @@ export const EmptyState: React.FC<{
 }> = ({ title, message, children }) => {
   useLanguage();
   return (
-    <div className="flex flex-col items-center justify-center gap-2 py-10 px-6 w-full text-center"
+    <div className="flex flex-col items-center justify-center gap-2 py-6 px-6 w-full text-center"
       role="status">
       <Info className="text-slate-400 dark:text-gray-500" size={28} aria-hidden="true" />
       <p className="text-sm font-bold text-slate-700 dark:text-gray-200">
@@ -60,15 +60,99 @@ export const ErrorDisplay: React.FC<{ message: string }> = ({ message }) => {
   );
 };
 
-export const PageHeader: React.FC<{ title: string; children?: React.ReactNode }> = ({ title, children }) => {
+
+// Phase 62: every page gets the sidebar's clear title + one plain
+// purpose line (approved Apple design), whatever legacy title the
+// view passes. No shouty jargon titles reach the screen.
+const PAGE_META: Record<string, [string, string]> = {
+  'Dashboard': ['Dashboard', 'Your security at a glance — what needs attention first.'],
+  'HORUS SOC — Analyst Incident Queues & Case Management': ['SOC', 'What needs attention first: severity 7+ needs Gustavo, severity 1–6 is handled by AI.'],
+  'HORUS SIEM': ['SIEM', 'Live log and event stream, sources and ingestion health. Nothing here is simulated.'],
+  'HORUS INCIDENT GRAPH — Cross-Domain Correlated Attack Graph': ['Incidents', 'Related alerts grouped into incidents so you see the whole attack.'],
+  'Cases': ['Cases', 'Analyst case work: owner, status and SLA.'],
+  'Security Events Log': ['Hunt', 'Search alerts and events to hunt for threats.'],
+  'HORUS AUTOMATE — SOAR Visual Playbook Engine': ['Automation', 'Playbooks that respond automatically when their trigger fires.'],
+  'Vulnerability Management & CVEs': ['Exposure', 'Known vulnerabilities and CVEs on your assets, worst first.'],
+  'Assets': ['Assets', 'Everything Horus knows about: devices, software and owners.'],
+  'Agents Management': ['Endpoints / Sentinel', 'Enrolled endpoints and Sentinel agent health. Enroll an endpoint to begin.'],
+  'Client Portal & SOC Operations': ['Clients', 'Client workspaces and their endpoints. Each client sees only its own.'],
+  'Web Threat Shield, DNS Filtering & Threat Intel Hash Database': ['Intelligence', 'Threat intelligence: feeds, blocklists and the web/DNS shield.'],
+  'Threat Map': ['Threat Map', 'Real verified threat feeds on a map.'],
+  'HORUS COMPLIANCE — Security Framework Audit Dashboard': ['Compliance', 'Framework readiness evidence — NOT ASSESSED until evidenced, never a certification.'],
+  'Enterprise Integrations': ['Integrations', 'Connect Horus to your suite apps, email and external tools.'],
+  'HORUS ORACLE — AI Security Assistant & Root Cause Summarizer': ['Oracle', 'Ask Horus AI about your security data. Horus-system only; ticketing is HorusSupport.'],
+  'Reports': ['Reports', 'Generate and download reports from real stored data.'],
+  'Billing': ['Billing', 'Per-endpoint plan, 2-month trial and invoices. No free tier, no 15-device lock in Horus.'],
+  'User Account Management': ['Users', 'People who can sign in, and their roles.'],
+  'System Configuration': ['Settings', 'Server and console configuration.'],
+  'Help': ['Help', 'Guides and support.'],
+  'HORUS SEARCH & ANALYTICS — Enterprise Distributed Security Query Engine': ['Horus Search & HQL', 'Search all stored security data with HQL.'],
+  'HORUS INVESTIGATION TIMELINE — Unified Chronological Threat Workspace': ['Investigation Timeline', 'Everything that happened, in time order, for one investigation.'],
+  'HORUS ATTACK DISCOVERY & ML SECURITY ANALYTICS': ['Attack Discovery & ML', 'Patterns the AI found across your alerts. Severity 1–6 AI, 7+ Gustavo.'],
+  'HORUS ENTITY ANALYTICS & UEBA — Behavioral Risk Scoring & Peer Group Baselines': ['Entity Analytics & UEBA', 'Risk scores for users and hosts versus their normal behaviour.'],
+  'HORUS LIVE QUERY — Real-Time Fleet Osquery Interrogation Engine': ['Live Query', 'Ask enrolled endpoints a question right now and see real answers.'],
+  'HORUS DETECTION ENGINE & DETECTION-AS-CODE (DAC)': ['Detections & Code', 'Detection rules as code: write, test and deploy them.'],
+  'ALERT SUPPRESSION, SECURITY EXCEPTIONS & INGESTION FILTERING': ['Suppression & Filters', 'What Horus intentionally does not alert on, and why.'],
+  'HORUS VISUALIZE & SOC DASHBOARD SUITE': ['Horus Visualize', 'Charts and dashboards built from your stored data.'],
+  'DATA MANAGEMENT, INGESTION HEALTH & RETENTION LIFECYCLE': ['Data Health & Schema', 'Is data arriving, is it healthy, and how long is it kept?'],
+  'CYVERAX SECURITY CONTENT PACKS & MARKETPLACE': ['Content Marketplace', 'Ready-made detection and compliance content packs.'],
+  'File Integrity Monitoring (FIM)': ['File Integrity (FIM)', 'Files that changed on enrolled endpoints.'],
+  'MITRE ATT&CK Framework Analysis': ['MITRE ATT&CK Matrix', 'Which attacker techniques your alerts map to.'],
+  'SCA - CIS Hardening & Security Configuration Assessment': ['SCA CIS Hardening', 'Configuration hardening checks against CIS benchmarks.'],
+  'Persistent Footholds & Ransomware Canary Traps': ['Footholds & Canaries', 'Persistence mechanisms and ransomware canary traps.'],
+  'Role-Based Access Control (RBAC)': ['Roles & RBAC', 'What each role is allowed to do.'],
+  'Access Control Policies': ['Access Policies', 'Who can reach what, under which conditions.'],
+  'Rules Management': ['Detection Rules', 'Rules that turn events into alerts.'],
+  'Log Decoders': ['Log Decoders', 'How raw logs are parsed into fields Horus understands.'],
+  'CDB Lists & IP Blacklist / Whitelist Firewall Management': ['CDB Lookup Lists', 'Allow and block lists used by detection rules.'],
+  'Developer & Security Testing Suite': ['Dev & Rule Tester', 'Test rules and simulate events before they go live. Nothing is stored.'],
+  'My Account': ['My Account', 'Your profile, password and two-factor authentication.'],
+  'Cyverax Suites & Services': ['Cyverax Suites & Services', 'Your Cyverax suite plan and services.'],
+  'Advanced Protection Additions': ['Advanced Protection Additions', 'Extra protections: canaries, identity and phishing defence.'],
+  'Custom Branding & Whitelabel Settings': ['Branding & Whitelabel', 'Your name, logo and colours on the console.'],
+  'API Credentials & Documentation': ['API Keys', 'Keys other systems use to talk to Horus. Keep them secret.'],
+};
+export const pageMeta = (title: string) => PAGE_META[title];
+
+export const PageHeader: React.FC<{
+  title: string; purpose?: string; children?: React.ReactNode;
+}> = ({ title, purpose, children }) => {
   useLanguage();
+  const meta = PAGE_META[title];
+  const clearTitle = meta ? meta[0] : title;
+  const clearPurpose = purpose || (meta ? meta[1] : '');
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
-      <h1 className="text-[26px] md:text-[30px] font-extrabold text-slate-900 dark:text-white tracking-[-0.022em]">{t(title)}</h1>
-      <div>{children}</div>
+    <div className="mb-1">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[26px] md:text-[30px] font-extrabold text-slate-900 dark:text-white tracking-[-0.022em]">{t(clearTitle)}</h1>
+        <div>{children}</div>
+      </div>
+      {clearPurpose && (
+        <p className="mt-0.5 max-w-3xl text-[13px] text-slate-500 dark:text-slate-400">{t(clearPurpose)}</p>
+      )}
     </div>
   );
 };
+
+export const PageShell: React.FC<{ children: React.ReactNode; className?: string }> =
+  ({ children, className = '' }) => (
+    <div className={`mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7 ${className}`}>{children}</div>
+  );
+
+export const KpiCard: React.FC<{
+  label: string; value: React.ReactNode; sub?: string; onClick?: () => void;
+}> = ({ label, value, sub, onClick }) => {
+  useLanguage();
+  const body = (<>
+    <p className="text-[11px] font-bold uppercase tracking-[0.07em] text-slate-500 dark:text-slate-400">{t(label)}</p>
+    <p className="mt-1 text-[28px] font-extrabold leading-none tracking-tight text-slate-900 dark:text-white">{value}</p>
+    {sub && <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">{t(sub)}</p>}
+  </>);
+  return onClick
+    ? <button type="button" onClick={onClick} className="eoh-glass-soft rounded-[20px] p-5 text-left transition-transform hover:scale-[1.01]">{body}</button>
+    : <div className="eoh-glass-soft rounded-[20px] p-5">{body}</div>;
+};
+
 
 export const Card: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className = '' }) => (
   <div className={`eoh-glass-soft text-slate-900 dark:text-gray-100 rounded-[20px] p-6 ${className}`}>

@@ -55,7 +55,7 @@ export const CYVERAX_NOVA_BRANDING = {
   product: 'Eyeofhorus',
   note: 'Eyeofhorus is the SOC/XDR/SIEM backbone of the Cyverax Nova stack ' +
     '(Horus Support, Nexus RMM, NovaMDM, Nexus CRM, NovaCloud, LightNas, ' +
-    'Nexus Workspace, Nova Engine) by Cyverax Solutions.',
+    'Nexus Workspace, Nova Engine, Nova Horizon) by Cyverax Solutions.',
 };
 
 export interface IntegrationsContext {
@@ -66,7 +66,7 @@ export interface IntegrationsContext {
 }
 
 type ConnectorKey = 'horusSupport' | 'nexusRmm' | 'lightnas' | 'novacloud'
-  | 'novaMdm' | 'nexusCrm' | 'nexusWorkspace' | 'novaEngine';
+  | 'novaMdm' | 'nexusCrm' | 'nexusWorkspace' | 'novaEngine' | 'novaHorizon';
 
 interface ConnectorConfig {
   enabled: boolean;
@@ -190,6 +190,17 @@ const CONNECTOR_META: Record<ConnectorKey, {
       'Nexus Workspace base URL (NEXUS_WORKSPACE_URL) and API key (NEXUS_WORKSPACE_API_KEY) once deployed (health/status connector; Workspace keeps its own engine)',
     ],
   },
+  novaHorizon: {
+    label: 'Nova Horizon',
+    envUrl: 'NOVA_HORIZON_URL', envKey: 'NOVA_HORIZON_API_KEY',
+    // Health/status only: Nova Horizon is the suite entrance (one
+    // login, app launcher) on NovaCloud; Horus reports its status
+    // and protects it. No write vocabulary is guessed here.
+    defaultPaths: { health: '/api/health', suite: '/api/suite/status' },
+    needsFromGustavo: [
+      'Nova Horizon base URL (NOVA_HORIZON_URL) and API key (NOVA_HORIZON_API_KEY) once deployed',
+    ],
+  },
   novaEngine: {
     label: 'Nova Engine',
     // In-process library, not a remote service: no URL/key exists.
@@ -221,6 +232,7 @@ const store = new KvStore<IntegrationsState>('cyveraxNova.integrations.v1', () =
     nexusCrm: defaultConfig('nexusCrm'),
     nexusWorkspace: defaultConfig('nexusWorkspace'),
     novaEngine: defaultConfig('novaEngine'),
+    novaHorizon: defaultConfig('novaHorizon'),
   },
   tickets: [], webhookEventIds: [], actionLog: [], deploymentLog: [],
   lastHealth: {}, healthHistory: {}, lastSync: {}, lightnasBackupPreset: null,
@@ -924,7 +936,7 @@ export function registerCyveraxNovaIntegrations(
   for (const key of Object.keys(CONNECTOR_META) as ConnectorKey[]) {
     const slug = { horusSupport: 'horus-support', nexusRmm: 'nexus-rmm',
       lightnas: 'lightnas', novacloud: 'novacloud', novaMdm: 'nova-mdm',
-      nexusCrm: 'nexus-crm', nexusWorkspace: 'nexus-workspace',
+      nexusCrm: 'nexus-crm', nexusWorkspace: 'nexus-workspace', novaHorizon: 'nova-horizon',
       novaEngine: 'nova-engine' }[key];
     app.get(`/api/integrations/${slug}/status`, asyncRoute(async (_req, res) => {
       res.json(connectorStatus(await loadState(), key));

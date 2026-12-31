@@ -38,7 +38,7 @@ export const HorusEntityAnalyticsView: React.FC = () => {
   });
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS ENTITY ANALYTICS & UEBA — Behavioral Risk Scoring & Peer Group Baselines">
         <div className="flex items-center gap-3">
           <div className="flex items-center bg-slate-100 dark:bg-gray-900 p-1 rounded-xl border border-slate-200 dark:border-gray-800 text-xs font-bold">

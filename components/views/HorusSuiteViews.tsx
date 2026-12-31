@@ -5,7 +5,7 @@ import {
   Clock, ArrowRight, UserCheck, Lock, ShieldAlert, Bot, Terminal, Send, Eye, FileText, CheckSquare, Layers,
   Plus, Trash2, RefreshCw, Filter, ShieldCheck, Download, Loader2
 } from 'lucide-react';
-import { PageHeader, Card, Modal } from '../UI';
+import { PageHeader, Card, Modal, KpiCard, EmptyState, LoadingState } from '../UI';
 import { Table } from '../Table';
 import { api } from '../../services/api';
 import { NeuralEnginePanel } from './NeuralEnginePanel';
@@ -92,7 +92,7 @@ export const HorusIncidentGraphView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS INCIDENT GRAPH — Cross-Domain Correlated Attack Graph">
         {alerts.length > 0 ? (
           <span className="text-xs font-mono font-bold text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950 px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-800/80">
@@ -252,190 +252,183 @@ export const HorusIncidentGraphView: React.FC = () => {
 };
 
 // =========================================================================
-// 2. HORUS SOC (INCIDENT QUEUES & CASE MANAGEMENT)
+// 2. SOC — clear queues (phase 62): severity 7+ needs Gustavo,
+// severity 1-6 is handled by AI, cases below. Real alerts + cases
+// only; errors are shown, never swallowed to the console.
 // =========================================================================
+const socSeverity = (a: any): number => {
+  const n = Number(a?.neuralSeverity ?? a?.severity ?? a?.level ?? 0);
+  return Number.isFinite(n) ? n : 0;
+};
 export const HorusSocQueueView: React.FC = () => {
   const [cases, setCases] = useState<any[]>([]);
+  const [alerts, setAlerts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [queue, setQueue] = useState<'gustavo' | 'ai' | 'cases' | 'all'>('gustavo');
   const [isModalOpen, setIsModalOpen] = useState(false);
-
   const [title, setTitle] = useState('');
   const [priority, setPriority] = useState('CRITICAL');
   const [owner, setOwner] = useState('');
   const [description, setDescription] = useState('');
 
-  const loadCases = async () => {
+  const load = async () => {
     setLoading(true);
-    try {
-      const data = await api.getCases();
-      setCases(Array.isArray(data) ? data : []);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
+    const [c, a] = await Promise.allSettled([api.getCases(), api.getSecurityEvents()]);
+    const failed: string[] = [];
+    if (c.status === 'fulfilled') setCases(Array.isArray(c.value) ? c.value : []);
+    else failed.push('cases');
+    if (a.status === 'fulfilled') setAlerts(Array.isArray(a.value) ? a.value : []);
+    else failed.push('alerts');
+    setError(failed.length ? `Could not load ${failed.join(' and ')}. Showing last good data.` : '');
+    setLoading(false);
   };
+  useEffect(() => { load(); }, []);
 
-  useEffect(() => {
-    loadCases();
-  }, []);
+  const openAlerts = alerts.filter((a) => !/closed|resolved/i.test(String(a.status || '')));
+  const gustavoQueue = openAlerts.filter((a) => socSeverity(a) >= 7)
+    .sort((x, y) => socSeverity(y) - socSeverity(x));
+  const aiQueue = openAlerts.filter((a) => socSeverity(a) >= 1 && socSeverity(a) <= 6)
+    .sort((x, y) => socSeverity(y) - socSeverity(x));
+  const openCases = cases.filter((c) => !/closed|resolved/i.test(String(c.status || '')));
+  const breached = cases.filter((c) => c.slaBreached || c.sla?.breached).length;
+  const shownAlerts = queue === 'gustavo' ? gustavoQueue : queue === 'ai' ? aiQueue : queue === 'all' ? openAlerts : [];
 
+  const act = async (fn: () => Promise<any>) => {
+    try { await fn(); await load(); }
+    catch (e: any) { setError(e?.message || 'Action failed.'); }
+  };
   const handleCreateCase = async (e: React.FormEvent) => {
     e.preventDefault();
-    try {
+    await act(async () => {
       await api.createCase({ title, priority, owner, description });
-      setIsModalOpen(false);
-      setTitle('');
-      setDescription('');
-      loadCases();
-    } catch (e) {
-      console.error(e);
-    }
+      setIsModalOpen(false); setTitle(''); setDescription('');
+    });
   };
 
-  const handleStatusChange = async (id: string, newStatus: string) => {
-    try {
-      await api.updateCase(id, { status: newStatus });
-      loadCases();
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  const handleDeleteCase = async (id: string) => {
-    try {
-      await api.deleteCase(id);
-      loadCases();
-    } catch (e) {
-      console.error(e);
-    }
-  };
+  const alertRows = (rows: any[], empty: string) => rows.length === 0 ? (
+    <EmptyState title={t('Nothing here right now')} message={t(empty)} />
+  ) : (
+    <div className="overflow-x-auto"><table className="w-full text-left text-[13px]">
+      <thead><tr className="border-b border-[var(--eoh-hairline)] text-[11px] uppercase tracking-[0.06em] text-slate-400">
+        <th className="py-2 pr-3">{t('Severity')}</th><th className="py-2 pr-3">{t('Alert')}</th>
+        <th className="py-2 pr-3">{t('Endpoint')}</th><th className="py-2 pr-3">{t('Status')}</th>
+        <th className="py-2">{t('Owner')}</th></tr></thead>
+      <tbody>{rows.slice(0, 50).map((a) => {
+        const sev = socSeverity(a);
+        return (<tr key={a.id} className="border-b border-[var(--eoh-hairline)] last:border-0">
+          <td className="py-2.5 pr-3"><span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${sev >= 7 ? 'bg-red-500/15 text-red-600 dark:text-red-300' : 'bg-[#007aff]/10 text-[#007aff] dark:text-sky-300'}`}>
+            {sev} · {sev >= 7 ? t('Gustavo') : t('AI')}</span></td>
+          <td className="max-w-[320px] truncate py-2.5 pr-3 font-semibold text-slate-800 dark:text-slate-100" title={a.description || a.rule}>{a.description || a.rule || '—'}</td>
+          <td className="py-2.5 pr-3 text-slate-500 dark:text-slate-400">{a.agentName || a.agent || '—'}</td>
+          <td className="py-2.5 pr-3 text-slate-500 dark:text-slate-400">{a.status || t('New')}</td>
+          <td className="py-2.5 text-slate-500 dark:text-slate-400">{a.assignee || a.acknowledgedBy || (sev >= 7 ? t('Needs Gustavo') : t('AI handling'))}</td>
+        </tr>);
+      })}</tbody></table></div>
+  );
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS SOC — Analyst Incident Queues & Case Management">
-        <button
-          onClick={() => setIsModalOpen(true)}
-          className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-2.5 px-4 rounded-xl flex items-center text-xs shadow-md shadow-indigo-600/30 transition-all hover:scale-[1.01]"
-        >
-          <Plus size={16} className="mr-1.5" /> Create Incident Case
-        </button>
+        <div className="flex gap-2">
+          <button type="button" onClick={load} className="eoh-glass-soft flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-bold text-slate-700 hover:text-[#007aff] dark:text-slate-200">
+            <RefreshCw size={13} /> {t('Refresh')}</button>
+          <button type="button" onClick={() => setIsModalOpen(true)}
+            className="flex items-center gap-1.5 rounded-full bg-indigo-600 px-4 py-2 text-xs font-bold text-white">
+            <Plus size={14} /> {t('New Case')}</button>
+        </div>
       </PageHeader>
-
-      <Table<any>
-        headers={['Case ID', 'Incident Title', 'Priority', 'SLA Target', 'Status', 'Assigned Analyst', 'Actions']}
-        data={cases}
-        renderRow={(c) => (
-          <tr key={c.id} className="border-b border-slate-100 dark:border-gray-800 hover:bg-slate-50 dark:hover:bg-gray-800/50 transition-colors">
-            <td className="p-3 font-mono text-xs font-bold text-indigo-600 dark:text-indigo-400">{c.id}</td>
-            <td className="p-3 text-xs font-bold text-slate-900 dark:text-white max-w-xs">{c.title}</td>
-            <td className="p-3">
-              <span className={`px-2.5 py-1 rounded-full text-[11px] font-black ${
-                c.priority === 'CRITICAL' 
-                  ? 'bg-red-600 text-white' 
-                  : c.priority === 'HIGH'
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'bg-slate-700 text-white'
-              }`}>
-                {c.priority}
-              </span>
-            </td>
-            <td className="p-3 text-xs font-mono font-bold text-amber-500 flex items-center">
-              <Clock size={12} className="mr-1" /> {c.slaTimer || 'No data yet'}
-            </td>
-            <td className="p-3">
-              <select
-                value={c.status}
-                onChange={(e) => handleStatusChange(c.id, e.target.value)}
-                className="bg-slate-100 dark:bg-gray-800 border border-slate-300 dark:border-gray-700 rounded-lg text-xs font-bold text-slate-800 dark:text-gray-200 px-2 py-1 focus:outline-none"
-              >
-                <option value="OPEN">{t('OPEN')}</option>
-                <option value="IN_PROGRESS">IN_PROGRESS</option>
-                <option value="RESOLVED">{t('RESOLVED')}</option>
-                <option value="CLOSED">{t('CLOSED')}</option>
-              </select>
-            </td>
-            <td className="p-3 text-xs font-bold text-slate-700 dark:text-gray-200">{c.owner}</td>
-            <td className="p-3 flex items-center space-x-2">
-              <button 
-                onClick={() => handleDeleteCase(c.id)}
-                className="p-1.5 hover:bg-red-100 dark:hover:bg-red-950/60 text-red-600 dark:text-red-400 rounded-lg transition-colors"
-                title="Delete Case"
-              >
-                <Trash2 size={14} />
-              </button>
-            </td>
-          </tr>
-        )}
-      />
-
+      {error && <Card className="!p-4 text-sm font-semibold text-red-600 dark:text-red-300">{error}</Card>}
+      {!loading && gustavoQueue.length === 0 && (
+        <p className="text-sm font-semibold text-emerald-600 dark:text-emerald-300">{t('Nothing needs Gustavo right now.')}</p>
+      )}
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <KpiCard label="Needs Gustavo (severity 7+)" value={loading ? '…' : gustavoQueue.length}
+          sub="Your decision queue" onClick={() => setQueue('gustavo')} />
+        <KpiCard label="AI handling (severity 1–6)" value={loading ? '…' : aiQueue.length}
+          sub="Handled by AI, audited" onClick={() => setQueue('ai')} />
+        <KpiCard label="Open cases" value={loading ? '…' : openCases.length}
+          sub="Analyst case work" onClick={() => setQueue('cases')} />
+        <KpiCard label="SLA breached" value={loading ? '…' : breached}
+          sub="Cases past their SLA" onClick={() => setQueue('cases')} />
+      </div>
+      <div className="eoh-segmented inline-flex flex-wrap gap-1" role="group" aria-label={t('SOC queue')}>
+        {([['gustavo', 'Needs Gustavo (7+)'], ['ai', 'AI handling (1–6)'], ['cases', 'Cases'], ['all', 'All alerts']] as const).map(([id, label]) => (
+          <button key={id} type="button" aria-pressed={queue === id} onClick={() => setQueue(id)}
+            className="px-3.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300">{t(label)}</button>
+        ))}
+      </div>
+      <Card>
+        {loading ? <LoadingState label={t('Loading SOC queues…')} />
+          : queue === 'cases' ? (cases.length === 0
+            ? <EmptyState title={t('No cases yet')} message={t('Create a case with New Case, or open one from a severity 7+ alert. Owner, status and SLA will show here.')} />
+            : <Table<any>
+                headers={['Case ID', 'Incident Title', 'Priority', 'SLA Target', 'Status', 'Assigned Analyst', 'Actions']}
+                data={cases}
+                renderRow={(c) => (
+                  <tr key={c.id} className="border-b border-[var(--eoh-hairline)] last:border-0">
+                    <td className="p-3 font-mono text-xs font-bold text-[#007aff]">{c.id}</td>
+                    <td className="p-3 text-xs font-bold text-slate-900 dark:text-white max-w-xs">{c.title}</td>
+                    <td className="p-3"><span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${c.priority === 'CRITICAL' ? 'bg-red-500/15 text-red-600 dark:text-red-300' : c.priority === 'HIGH' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-[#007aff]/10 text-[#007aff] dark:text-sky-300'}`}>{c.priority}</span></td>
+                    <td className="p-3 text-xs font-semibold text-slate-500 dark:text-slate-400">{c.slaTimer || t('No SLA set')}</td>
+                    <td className="p-3">
+                      <select value={c.status} aria-label={t('Case status')}
+                        onChange={(e) => act(() => api.updateCase(c.id, { status: e.target.value }))}
+                        className="rounded-lg border border-[var(--eoh-hairline)] bg-white/70 px-2 py-1 text-xs font-bold dark:bg-white/[0.07]">
+                        <option value="OPEN">{t('OPEN')}</option>
+                        <option value="IN_PROGRESS">IN_PROGRESS</option>
+                        <option value="RESOLVED">{t('RESOLVED')}</option>
+                        <option value="CLOSED">{t('CLOSED')}</option>
+                      </select></td>
+                    <td className="p-3 text-xs font-bold text-slate-700 dark:text-gray-200">{c.owner}</td>
+                    <td className="p-3">
+                      <button type="button" aria-label={t('Delete case')} title={t('Delete case')}
+                        onClick={() => { if (window.confirm(t('Delete this case?'))) act(() => api.deleteCase(c.id)); }}
+                        className="rounded-lg p-1.5 text-red-600 hover:bg-red-500/10"><Trash2 size={14} /></button>
+                    </td>
+                  </tr>)} />)
+          : alertRows(shownAlerts, queue === 'gustavo'
+              ? 'No severity 7+ alerts are waiting. When one arrives it lands here for Gustavo.'
+              : queue === 'ai'
+                ? 'No severity 1–6 alerts right now. The AI handles this band and every action is audited.'
+                : 'No open alerts. Connect an endpoint and real alerts will land here.')}
+      </Card>
       <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Create New SOC Security Incident Case">
         <form onSubmit={handleCreateCase} className="space-y-4">
           <div>
             <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Incident Title')}</label>
-            <input
-              type="text"
-              required
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
+            <input type="text" required value={title} onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g. LSASS Process Injection"
-              className="w-full bg-slate-50 dark:bg-gray-800 border border-slate-300 dark:border-gray-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
-            />
+              className="w-full rounded-xl border border-[var(--eoh-hairline)] bg-white/70 px-3.5 py-2 text-xs dark:bg-white/[0.07]" />
           </div>
-
           <div className="grid grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Priority Severity')}</label>
-              <select
-                value={priority}
-                onChange={(e) => setPriority(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-gray-800 border border-slate-300 dark:border-gray-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 font-bold"
-              >
+              <select value={priority} onChange={(e) => setPriority(e.target.value)}
+                className="w-full rounded-xl border border-[var(--eoh-hairline)] bg-white/70 px-3.5 py-2 text-xs font-bold dark:bg-white/[0.07]">
                 <option value="CRITICAL">{t('CRITICAL')}</option>
                 <option value="HIGH">{t('HIGH')}</option>
                 <option value="MEDIUM">{t('MEDIUM')}</option>
                 <option value="LOW">{t('LOW')}</option>
               </select>
             </div>
-
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Assigned Lead Analyst')}</label>
-              <input
-                type="text"
-                required
-                value={owner}
-                onChange={(e) => setOwner(e.target.value)}
+              <input type="text" required value={owner} onChange={(e) => setOwner(e.target.value)}
                 placeholder="e.g. Lead SOC Analyst"
-                className="w-full bg-slate-50 dark:bg-gray-800 border border-slate-300 dark:border-gray-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
-              />
+                className="w-full rounded-xl border border-[var(--eoh-hairline)] bg-white/70 px-3.5 py-2 text-xs dark:bg-white/[0.07]" />
             </div>
           </div>
-
           <div>
             <label className="block text-xs font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Incident Description & Evidence')}</label>
-            <textarea
-              rows={3}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
+            <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)}
               placeholder="Provide event details, compromised IP addresses, affected hostnames, or rule triggers..."
-              className="w-full bg-slate-50 dark:bg-gray-800 border border-slate-300 dark:border-gray-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
-            />
+              className="w-full rounded-xl border border-[var(--eoh-hairline)] bg-white/70 px-3.5 py-2 text-xs dark:bg-white/[0.07]" />
           </div>
-
-          <div className="flex justify-end space-x-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setIsModalOpen(false)}
-              className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-gray-400 hover:bg-slate-100 dark:hover:bg-gray-800"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-4 py-2 rounded-xl text-xs shadow-md shadow-indigo-600/30"
-            >
-              Open Case
-            </button>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => setIsModalOpen(false)}
+              className="eoh-glass-soft rounded-full px-4 py-2 text-xs font-bold">{t('Cancel')}</button>
+            <button type="submit" className="rounded-full bg-indigo-600 px-4 py-2 text-xs font-bold text-white">{t('Open Case')}</button>
           </div>
         </form>
       </Modal>
@@ -480,7 +473,7 @@ export const HorusAutomateView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS AUTOMATE — SOAR Visual Playbook Engine" />
 
       {lastExecutedMessage && (
@@ -493,7 +486,7 @@ export const HorusAutomateView: React.FC = () => {
         </div>
       )}
 
-      <div className="p-6 bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 shadow-xl space-y-6">
+      <div className="p-6 eoh-glass-soft rounded-[20px] space-y-6">
         <div className="flex items-center justify-between border-b border-slate-100 dark:border-gray-800 pb-4">
           <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center">
             <Play size={18} className="mr-2 text-indigo-500" /> Active SOAR Orchestration Playbooks
@@ -622,10 +615,10 @@ export const HorusOracleView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS ORACLE — AI Security Assistant & Root Cause Summarizer" />
 
-      <div className="bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 shadow-xl p-6 flex flex-col h-[560px]">
+      <div className="eoh-glass-soft rounded-[20px] p-6 flex flex-col h-[560px]">
         
         {/* Quick Suggestion Chips */}
         <div className="flex items-center gap-2 pb-4 overflow-x-auto border-b border-slate-100 dark:border-gray-800 shrink-0 custom-scrollbar">

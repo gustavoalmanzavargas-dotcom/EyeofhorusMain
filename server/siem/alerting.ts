@@ -380,7 +380,7 @@ export function encodeSubject(subject: string): string {
 }
 
 function buildEmailMessage(from: string, to: string, subject: string,
-  body: string, attachments: EmailAttachment[]): string {
+  body: string, attachments: EmailAttachment[], html = ''): string {
   const base64Lines = (buf: Buffer) =>
     buf.toString('base64').replace(/(.{76})/g, '$1\r\n');
   const headers = [
@@ -389,6 +389,22 @@ function buildEmailMessage(from: string, to: string, subject: string,
     `Message-ID: <${crypto.randomUUID()}@eyeofhorus>`,
     'MIME-Version: 1.0',
   ];
+  if (!attachments.length && html) {
+    // Phase 62 branded template: multipart/alternative, plain text
+    // first (every client can read it), branded HTML second.
+    const boundary = `eyeofhorus-alt-${crypto.randomUUID()}`;
+    return [...headers,
+      `Content-Type: multipart/alternative; boundary="${boundary}"`, '',
+      `--${boundary}`,
+      'Content-Type: text/plain; charset=utf-8',
+      'Content-Transfer-Encoding: base64', '',
+      base64Lines(Buffer.from(body, 'utf8')),
+      `--${boundary}`,
+      'Content-Type: text/html; charset=utf-8',
+      'Content-Transfer-Encoding: base64', '',
+      base64Lines(Buffer.from(html, 'utf8')),
+      `--${boundary}--`, ''].join('\r\n');
+  }
   if (!attachments.length) {
     // Base64 even without attachments: the body is UTF-8 (Spanish
     // summaries, accented names) and can contain lines past the SMTP
@@ -508,7 +524,7 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
           step = 8;
           // SMTP transparency: a line starting with '.' is dot-stuffed
           // so message content can never terminate DATA early.
-          const message = buildEmailMessage(from, to, subject, body, attachments)
+          const message = buildEmailMessage(from, to, subject, body, attachments, typeof cfg?.html === 'string' ? cfg.html : '')
             .replace(/^\./gm, '..');
           socket.write(`${message}\r\n.\r\n`);
         } else if (step === 8) {

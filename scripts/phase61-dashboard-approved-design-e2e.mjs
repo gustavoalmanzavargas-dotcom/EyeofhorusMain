@@ -23,8 +23,8 @@ const check = (name, cond, extra = '') => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const dash = read('components/views/DashboardView.tsx');
-check('approved SOC Overview dashboard layout',
-  dash.includes("t('SOC Overview')") && dash.includes("t('Create Incident')") &&
+check('approved Dashboard layout (title Dashboard)',
+  dash.includes("t('Dashboard')") && !dash.includes("t('SOC Overview')") && dash.includes("t('Create Incident')") &&
   dash.includes("label: 'Total Alerts'") && dash.includes("label: 'Critical Alerts'") &&
   dash.includes("label: 'Auth Failures'") && dash.includes("label: 'Endpoints Online'") &&
   dash.includes("t('Events Ingested')") && dash.includes("t('Alerts by Severity')") &&
@@ -65,10 +65,10 @@ check('exact locked B+C logo + compact login max 400px with margins',
   read('components/LoginView.tsx').includes('px-5') &&
   read('index.html').includes('favicon') &&
   read('public/manifest.webmanifest').includes('icon-512'));
-check('invariants: 2-month trial, paid per-endpoint, T&C, v0.61.0, no 15-lock',
+check('invariants: 2-month trial, paid per-endpoint, T&C, v0.62.0, no 15-lock',
   read('server/masterLicensing.ts').includes('TRIAL_MONTHS = 2') &&
   /legal remedies/i.test(read('TERMS.md')) &&
-  JSON.parse(read('package.json')).version === '0.61.0' &&
+  JSON.parse(read('package.json')).version === '0.62.0' &&
   !dash.includes('15-device'));
 
 const PORT = 3465, BASE = `http://127.0.0.1:${PORT}`;
@@ -122,7 +122,7 @@ try {
   if (asset) {
     const bundle = await (await fetch(`${BASE}/${asset}`)).text();
     check('served bundle has approved dashboard, old header gone',
-      bundle.includes('SOC Overview') && bundle.includes('Top Attack Vectors') &&
+      bundle.includes('Dashboard') && !bundle.includes('SOC Overview') && bundle.includes('Top Attack Vectors') &&
       !bundle.includes('HORUS COMMAND — Threat Hunting'));
   }
 } finally {

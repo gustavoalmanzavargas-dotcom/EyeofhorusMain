@@ -52,7 +52,7 @@ export const SecurityEventsView: React.FC<{ data: Alert[]; onRefresh?: () => voi
     });
 
     return (
-        <div className="p-8 space-y-6">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <PageHeader title="Security Events Log">
                 <button 
                     onClick={() => setIsCreateModalOpen(true)}
@@ -252,7 +252,7 @@ export const VulnerabilitiesView: React.FC<{ data: Vulnerability[]; onRefresh?: 
     const summary = queueData?.summary;
 
     return (
-        <div className="p-8 space-y-6">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <PageHeader title="Vulnerability Management & CVEs" />
             {patchMsg && <div className="text-sm text-slate-600 dark:text-gray-300">{patchMsg}</div>}
 
@@ -442,7 +442,7 @@ export const FimView: React.FC<{ data: FimEvent[]; onRefresh?: () => void }> = (
     };
 
     return (
-        <div className="p-8 space-y-6">
+        <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
             <PageHeader title="File Integrity Monitoring (FIM)">
                 <button onClick={() => setIsModalOpen(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full flex items-center shadow-lg transition-transform hover:scale-105">
                     <Plus size={18} className="mr-2" /> Log File Change
@@ -496,7 +496,7 @@ export const FimView: React.FC<{ data: FimEvent[]; onRefresh?: () => void }> = (
 export const MitreView: React.FC<{ data: MitreItem[] }> = ({ data }) => {
     const maxAlerts = Math.max(...data.map((item) => item.alerts || 0), 0);
     return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
         <PageHeader title="MITRE ATT&CK Framework Analysis" />
         <Table<MitreItem> 
             headers={['Tactic', 'Technique', 'Alert Volume']} 

@@ -57,7 +57,7 @@ export const HorusContentPacksView: React.FC = () => {
   const filteredPacks = packs.filter(p => filterCategory === 'all' || p.category === filterCategory);
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="CYVERAX SECURITY CONTENT PACKS & MARKETPLACE">
         <div className="flex items-center gap-3">
           <select
@@ -87,7 +87,7 @@ export const HorusContentPacksView: React.FC = () => {
       {/* Packs Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {filteredPacks.length === 0 && (
-          <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — no content packs returned by the server.</Card>
+          <Card className="!p-5 text-center text-xs text-slate-400 dark:text-gray-500 italic">No data yet — no content packs returned by the server.</Card>
         )}
         {filteredPacks.map((pack) => (
           <Card key={pack.id} className="p-6 space-y-4 flex flex-col justify-between">

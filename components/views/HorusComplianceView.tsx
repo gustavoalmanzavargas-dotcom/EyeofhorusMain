@@ -108,7 +108,7 @@ export const HorusComplianceView: React.FC = () => {
         : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800';
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="HORUS COMPLIANCE — Security Framework Audit Dashboard">
         <div className="flex items-center space-x-2">
           <button
@@ -167,7 +167,7 @@ export const HorusComplianceView: React.FC = () => {
           const s = scan?.summary?.[f.id] || f.summary;
           const assessed = !!s;
           return (
-            <div key={f.id} className="p-6 bg-white dark:bg-gray-900 rounded-2xl border border-slate-200 dark:border-gray-800 shadow-xl space-y-3 text-center">
+            <div key={f.id} className="p-6 eoh-glass-soft rounded-[20px] space-y-3 text-center">
               <span className="text-xs font-bold text-slate-500 dark:text-gray-400 uppercase tracking-wider block">{f.name}</span>
               <p className="text-4xl font-black text-emerald-500 dark:text-emerald-400">
                 {assessed ? (s.readinessPercent === null ? 'n/a' : `${s.readinessPercent}%`) : t('No data yet')}

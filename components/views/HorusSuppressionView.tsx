@@ -140,7 +140,7 @@ export const HorusSuppressionView: React.FC = () => {
   };
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="mx-auto w-full max-w-[1500px] space-y-5 p-5 md:p-7">
       <PageHeader title="ALERT SUPPRESSION, SECURITY EXCEPTIONS & INGESTION FILTERING">
         <div className="flex items-center gap-3">
           <div className="flex items-center bg-slate-100 dark:bg-gray-900 p-1 rounded-xl border border-slate-200 dark:border-gray-800 text-xs font-bold">
@@ -324,7 +324,7 @@ export const HorusSuppressionView: React.FC = () => {
             <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-2xl text-xs font-semibold text-red-800 dark:text-red-200">{filterError}</div>
           )}
           {filters.length === 0 && (
-            <Card className="p-8 text-center text-xs text-slate-400 dark:text-gray-500 italic">
+            <Card className="!p-5 text-center text-xs text-slate-400 dark:text-gray-500 italic">
               {t('No event filters yet. Add one in Simulating mode, preview what it would drop, then activate it.')}
             </Card>
           )}
