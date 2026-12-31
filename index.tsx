@@ -28,6 +28,14 @@ ensureConsoleConnected(() => {
 if (import.meta.env.PROD && !isNativeShell() && 'serviceWorker' in navigator &&
     window.isSecureContext) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    // Phase 63 cache-bust: ask for a fresh worker on every load and
+    // reload once when a new worker takes control, so an upgraded
+    // console never keeps showing the previous version's screens.
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloaded) return; reloaded = true; window.location.reload();
+    });
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+      .then((reg) => reg.update()).catch(() => undefined);
   });
 }

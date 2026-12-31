@@ -7863,10 +7863,18 @@ Return strictly a valid JSON object representing the HSC mapping.`;
           res.setHeader('Service-Worker-Allowed', '/');
         } else if (/\.(?:png|svg|ico)$/.test(filePath)) {
           res.setHeader('Cache-Control', 'public, max-age=86400');
+        } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          // Hashed bundles are immutable; a new build is a new name.
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else {
+          // Phase 63: the shell (index.html etc.) must revalidate on
+          // every load so upgrades show immediately, never stale UI.
+          res.setHeader('Cache-Control', 'no-cache');
         }
       },
     }));
     app.get('*all', (req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'), { dotfiles: 'allow' });
     });
   }
