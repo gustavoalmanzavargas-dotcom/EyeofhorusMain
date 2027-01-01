@@ -47,12 +47,12 @@ check('cache-bust: shell no-cache, hashed assets immutable, SW update+reload',
   read('server.ts').includes('immutable') &&
   read('index.tsx').includes("updateViaCache: 'none'") &&
   read('index.tsx').includes('controllerchange') &&
-  read('public/sw.js').includes('0.63.0'));
-check('version 0.63.0 everywhere current',
-  JSON.parse(read('package.json')).version === '0.63.0' &&
-  JSON.parse(read('mobile/package.json')).version === '0.63.0' &&
-  read('index.html').includes('v=0.63.0-bc') &&
-  read('App.tsx').includes('version="0.63.0"'));
+  read('public/sw.js').includes('0.64.0'));
+check('version 0.64.0 everywhere current',
+  JSON.parse(read('package.json')).version === '0.64.0' &&
+  JSON.parse(read('mobile/package.json')).version === '0.64.0' &&
+  read('index.html').includes('v=0.64.0-bc') &&
+  read('App.tsx').includes('version="0.64.0"'));
 // Every-button inventory: no empty/no-op click handlers in the console.
 const viewFiles = [
   ...fs.readdirSync(path.join(root, 'components/views')).filter((f) => f.endsWith('.tsx'))
@@ -114,9 +114,9 @@ try {
   check('console ready', ready, log.slice(-300));
   const homeRes = await fetch(BASE + '/');
   const home = await homeRes.text();
-  check('shell served no-cache with 0.63.0 icon bust',
+  check('shell served no-cache with 0.64.0 icon bust',
     (homeRes.headers.get('cache-control') || '').includes('no-cache') &&
-    home.includes('v=0.63.0-bc'), homeRes.headers.get('cache-control') || '');
+    home.includes('v=0.64.0-bc'), homeRes.headers.get('cache-control') || '');
   const asset = home.match(/assets\/[^"]+\.js/)?.[0];
   check('index references JS bundle', !!asset);
   if (asset) {
@@ -131,7 +131,7 @@ try {
       !bundle.includes('SOC Overview'));
   }
   const sw = await (await fetch(BASE + '/sw.js')).text();
-  check('service worker is the 0.63.0 cache', sw.includes('0.63.0'));
+  check('service worker is the 0.64.0 cache', sw.includes('0.64.0'));
 
   const loginRes = await req('POST', '/api/auth/login', null,
     { email: 'admin@example.com', password: 'AdminPass123!' });

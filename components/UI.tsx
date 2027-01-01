@@ -171,26 +171,52 @@ export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children }
   useLanguage();
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const previouslyFocused = useRef<Element | null>(null);
+  // Phase 64: callers pass inline onClose closures, so its identity
+  // changes on every render -- including every keystroke in a form
+  // inside the modal (Deploy New Security Agent). Depending on it
+  // re-ran the open effect per keystroke: cleanup restored focus to
+  // the opener, then the effect focused the close (x) button, so the
+  // next Space/Enter "clicked" close and typing appeared to close
+  // the modal. Keep the latest callback in a ref and run the open
+  // effect only when the modal actually opens/closes.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  // Backdrop close only when the press AND release both land on the
+  // backdrop itself; selecting text in an input and releasing
+  // outside must not close the modal mid-typing.
+  const backdropPress = useRef(false);
   useEffect(() => {
     if (!isOpen) return;
     previouslyFocused.current = document.activeElement;
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    // Focus the first field so typing works immediately; never steal
+    // focus again while the modal stays open.
+    const firstField = dialogRef.current?.querySelector<HTMLElement>(
+      'input:not([type="hidden"]), select, textarea');
+    (firstField || closeRef.current)?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseRef.current();
+    };
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('keydown', onKey);
       (previouslyFocused.current as HTMLElement | null)?.focus?.();
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
   if (!isOpen) return null;
   return (
-    <div className="fixed inset-0 bg-slate-900/35 dark:bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-4" onClick={onClose}>
-      <div role="dialog" aria-modal="true" aria-labelledby={titleId}
+    <div className="fixed inset-0 bg-slate-900/35 dark:bg-black/60 backdrop-blur-md z-50 flex items-center justify-center p-4"
+      onPointerDown={e => { backdropPress.current = e.target === e.currentTarget; }}
+      onClick={e => {
+        if (backdropPress.current && e.target === e.currentTarget) onCloseRef.current();
+        backdropPress.current = false;
+      }}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId}
         className="eoh-glass text-slate-900 dark:text-gray-100 rounded-[24px] w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100 dark:border-gray-800">
           <h2 id={titleId} className="text-lg font-bold text-slate-900 dark:text-white">{t(title)}</h2>
-          <button ref={closeRef} onClick={onClose} aria-label={t('Close')}
+          <button type="button" ref={closeRef} onClick={() => onCloseRef.current()} aria-label={t('Close')}
             className="text-slate-400 hover:text-slate-700 dark:text-gray-400 dark:hover:text-white text-2xl leading-none">&times;</button>
         </div>
         {children}
