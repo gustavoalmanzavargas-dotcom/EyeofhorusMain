@@ -27,15 +27,20 @@ const AgentCreationModal: React.FC<{
     const [isDeploying, setIsDeploying] = useState(false);
     const [createdAgent, setCreatedAgent] = useState<any | null>(null);
     const [copied, setCopied] = useState(false);
+    const [deployError, setDeployError] = useState('');
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        setDeployError('');
         setIsDeploying(true);
         try {
             const agent = await onDeploy({ name: agentName, os });
             setCreatedAgent(agent);
         } catch (error) {
-            console.error("Failed to deploy agent:", error);
+            // Phase 64: surface the refusal in the modal (e.g. no
+            // license/trial for the workspace) instead of failing
+            // silently with the modal just sitting there.
+            setDeployError(error instanceof Error ? error.message : t('Failed to register agent.'));
         } finally {
             setIsDeploying(false);
         }
@@ -46,6 +51,7 @@ const AgentCreationModal: React.FC<{
         setOs('Linux');
         setCreatedAgent(null);
         setCopied(false);
+        setDeployError('');
         onClose();
         if (onRefresh) onRefresh();
     };
@@ -152,7 +158,7 @@ const AgentCreationModal: React.FC<{
                     <div className="space-y-4">
                         <div>
                             <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Agent Name / Hostname')}</label>
-                            <input type="text" value={agentName} onChange={(e) => setAgentName(e.target.value)} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm font-medium" required placeholder={t('e.g. production-k8s-01')} />
+                            <input type="text" name="agentName" autoComplete="off" value={agentName} onChange={(e) => setAgentName(e.target.value)} className="w-full bg-slate-50 dark:bg-gray-700 border border-slate-200 dark:border-gray-600 rounded-xl px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm font-medium" required placeholder={t('e.g. production-k8s-01')} />
                         </div>
                         <div>
                             <label className="block text-sm font-bold text-slate-700 dark:text-gray-300 mb-1">{t('Operating System')}</label>
@@ -163,6 +169,11 @@ const AgentCreationModal: React.FC<{
                             </select>
                         </div>
                     </div>
+                    {deployError && (
+                        <div role="alert" className="mt-4 rounded-[14px] border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 dark:border-red-500/40 dark:bg-red-950/60 dark:text-red-300">
+                            {deployError}
+                        </div>
+                    )}
                     <div className="mt-6 flex justify-end space-x-3">
                         <button type="button" onClick={onClose} className="text-slate-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white px-4 py-2 text-sm font-medium">{t('Cancel')}</button>
                         <button type="submit" disabled={isDeploying} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-xl flex items-center disabled:bg-indigo-600/50 transition-all text-sm shadow-md">
