@@ -155,9 +155,19 @@ function inferCategory(text: string, given?: string): string {
 export function normalizeEvent(input: any, opts: { source: string; instanceId: string; remoteIp?: string }): any {
   const message = String(input.message || input.description || input.rawLog || input.raw || '');
   const extracted = extractFields(message);
-  const level = Number(input.level ?? input.severityLevel ?? severityToLevel(input.severity)) || 0;
+  // Phase 65: a nested HSC record (the AI log parser's output shape:
+  // event/host/user/process/source/destination/threat) must keep the
+  // fields it actually carries. Before this, event.severity,
+  // host.os/ip, user.domain, source.port and threat.* were silently
+  // dropped, so an ingested parsed record landed at level 0 with
+  // half its evidence missing.
+  const nestedSeverity = input.event?.severity;
+  const level = Math.max(0, Math.min(15, Number(
+    input.level ?? input.severityLevel ??
+    (typeof nestedSeverity === 'number' ? nestedSeverity
+      : severityToLevel(nestedSeverity ?? input.severity))) || 0));
   const inferred = inferMitre(`${message} ${input.rule || ''}`);
-  const tsRaw = input.timestamp || input.time;
+  const tsRaw = input.timestamp || input.time || input.event?.time;
   const ts = tsRaw && !isNaN(Date.parse(String(tsRaw).replace(' ', 'T')))
     ? new Date(String(tsRaw).replace(' ', 'T')).toISOString() : nowIso();
   const hostName = input.host?.name || input.host || input.agentName || input.hostname || '';
@@ -186,26 +196,27 @@ export function normalizeEvent(input: any, opts: { source: string; instanceId: s
     suppressed: false, decoderMatched: null as string | null, cdbMatches: [] as string[],
     event: {
       id, time: ts, category, action: input.action || input.event?.action || message.slice(0, 120),
-      outcome, dataset: input.dataset || `${opts.source}.events`, severity: level,
+      outcome, dataset: input.dataset || input.event?.dataset || `${opts.source}.events`, severity: level,
     },
     organization: { id: opts.instanceId },
-    host: hostName ? { id: String(input.agentId || hostName), name: hostName, os: input.os || '', ip: input.hostIp || input.ip || '' } : undefined,
-    user: userName ? { name: userName, domain: input.domain || '' } : undefined,
+    host: hostName ? { id: String(input.agentId || input.host?.id || hostName), name: hostName, os: input.os || input.host?.os || '', ip: input.hostIp || input.host?.ip || input.ip || '' } : undefined,
+    user: userName ? { name: userName, domain: input.domain || input.user?.domain || '' } : undefined,
     process: input.process?.name || input.processName
-      ? { name: input.process?.name || input.processName, command_line: input.commandLine || input.process?.command_line || '' } : undefined,
+      ? { name: input.process?.name || input.processName, command_line: input.commandLine || input.process?.command_line || '',
+          pid: Number(input.process?.pid) || undefined } : undefined,
     file: input.file?.path || input.filePath || input.file?.hash || input.hash || extracted.hash
       ? { name: input.file?.name || '', path: input.file?.path || input.filePath || '', hash: input.file?.hash || input.hash || extracted.hash || '' } : undefined,
     source_ip: srcip,
-    source: srcip ? { ip: srcip, port: Number(input.srcport || extracted.srcport) || undefined } : undefined,
+    source: srcip ? { ip: srcip, port: Number(input.srcport || input.source?.port || extracted.srcport) || undefined } : undefined,
     destination: (input.dstip || input.destination_ip || input.destination?.ip || extracted.dstip || input.destination?.domain || input.domainName)
       ? { ip: input.dstip || input.destination_ip || input.destination?.ip || extracted.dstip || '',
           port: Number(input.dstport || input.destination?.port) || undefined,
           domain: input.domainName || input.destination?.domain || '' } : undefined,
     dns: input.dnsQuestion ? { question: input.dnsQuestion } : undefined,
     threat: {
-      indicator: input.indicator || extracted.hash || srcip || '',
-      technique: input.technique || inferred.technique,
-      tactic: input.tactic || inferred.tactic,
+      indicator: input.indicator || input.threat?.indicator || extracted.hash || srcip || '',
+      technique: input.technique || input.threat?.technique || inferred.technique,
+      tactic: input.tactic || input.threat?.tactic || inferred.tactic,
     },
     risk: { score: Math.min(100, level * 7), severity: levelToSeverity(level) },
     fields: { ...(input.fields || {}), ...(input.data || {}) },

@@ -168,7 +168,6 @@ const ES: Record<string, string> = {
   'TOOLS & DEV': 'HERRAMIENTAS Y DESARROLLO',
   'Dev & Rule Tester': 'Desarrollo y prueba de reglas',
   'ADMIN & SETTINGS': 'ADMINISTRACIÓN Y CONFIGURACIÓN',
-  'My Account': 'Mi cuenta',
   'Cyverax Suites & Services': 'Suites y servicios Cyverax',
   'Advanced Protection Additions': 'Protección avanzada adicional',
   'Branding & Whitelabel': 'Marca y marca blanca',

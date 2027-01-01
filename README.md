@@ -89,6 +89,17 @@ tray, macOS menu bar/.icns, Linux launcher and Sentinel icons;
 docs/assets/social-preview.svg is the GitHub social-preview asset.
 See [docs/PHASE60.md](docs/PHASE60.md).
 
+**Phase 65 (v0.65.0):** AI-parsed record ingest fixed -- the
+Data Health & Schema "Ingest parsed record" button POSTed to a
+GET-only route and always failed with 404, storing nothing. It
+now runs the full ingest pipeline in the operator's instance
+scope with honest duplicate/filtered/suppressed answers, and
+the nested HSC fields the parser emits (severity, dataset,
+host, user domain, process, source port, MITRE threat) are
+preserved instead of silently dropped to level 0. B+C logo,
+complete sidebar, Dashboard title, compact login and 2FA QR
+unchanged. See [docs/PHASE65.md](docs/PHASE65.md).
+
 **Phase 64 (v0.64.0):** Deploy New Security Agent modal fixed --
 typing no longer closes it (the shared modal re-ran its focus
 effect on every keystroke and focused the close button, so
