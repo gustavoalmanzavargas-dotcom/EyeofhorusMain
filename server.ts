@@ -6247,19 +6247,17 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     res.json(evaluateHqlQuery(query, scoped(req, hscEvents)));
   });
 
-  app.get('/api/horus-search/events', (req: any, res) => {
-    const { search, category, severity, limit } = req.query;
+  // Phase 66: one shared filter for the Discover list and its CSV
+  // export, so the export can never drift from what the operator
+  // sees. Both stay inside the caller's instance scope.
+  const filterHscEvents = (req: any) => {
+    const { search, category, severity } = req.query;
     let list = scoped(req, hscEvents);
-
-    if (category) {
-      list = list.filter(e => e.event.category === category);
-    }
-    if (severity) {
-      list = list.filter(e => e.risk?.severity === severity);
-    }
+    if (category) list = list.filter(e => e.event.category === category);
+    if (severity) list = list.filter(e => e.risk?.severity === severity);
     if (search) {
       const q = String(search).toLowerCase();
-      list = list.filter(e => 
+      list = list.filter(e =>
         String(e.event.action || '').toLowerCase().includes(q) || String(e.message || '').toLowerCase().includes(q) ||
         (e.host?.name && e.host.name.toLowerCase().includes(q)) ||
         (e.user?.name && e.user.name.toLowerCase().includes(q)) ||
@@ -6267,8 +6265,66 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
         (e.threat?.technique && e.threat.technique.toLowerCase().includes(q))
       );
     }
-    const lim = Math.min(500, Math.max(1, limit ? parseInt(String(limit), 10) || 100 : 100));
-    res.json(list.slice(0, lim));
+    return list;
+  };
+
+  app.get('/api/horus-search/events', (req: any, res) => {
+    const list = filterHscEvents(req);
+    const lim = Math.min(500, Math.max(1,
+      req.query.limit ? parseInt(String(req.query.limit), 10) || 100 : 100));
+    const off = Math.min(100000, Math.max(0,
+      parseInt(String(req.query.offset || '0'), 10) || 0));
+    res.setHeader('x-total-count', String(list.length));
+    res.json(list.slice(off, off + lim));
+  });
+
+  // Phase 66: CSV export of the filtered Discover events (the view
+  // only had a JSON dump of whatever page was loaded). Scoped like
+  // the list, bounded, spreadsheet formula-injection safe: a cell
+  // starting with = + - @ or a control char is apostrophe-prefixed
+  // so an attacker-controlled log line cannot run as a formula.
+  app.get('/api/horus-search/events/export.csv', (req: any, res) => {
+    const list = filterHscEvents(req);
+    const lim = Math.min(5000, Math.max(1,
+      req.query.limit ? parseInt(String(req.query.limit), 10) || 5000 : 5000));
+    const cell = (v: any) => {
+      let s = v === undefined || v === null ? '' : String(v);
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return '"' + s.replace(/"/g, '""') + '"';
+    };
+    const cols: Array<[string, (e: any) => any]> = [
+      ['timestamp', e => e.timestamp || e.event?.time],
+      ['id', e => e.id],
+      ['category', e => e.event?.category],
+      ['action', e => e.event?.action],
+      ['outcome', e => e.event?.outcome],
+      ['dataset', e => e.event?.dataset],
+      ['severity_level', e => e.event?.severity ?? e.level],
+      ['risk_severity', e => e.risk?.severity],
+      ['risk_score', e => e.risk?.score],
+      ['host', e => e.host?.name],
+      ['host_ip', e => e.host?.ip],
+      ['user', e => e.user?.name],
+      ['user_domain', e => e.user?.domain],
+      ['process', e => e.process?.name],
+      ['process_pid', e => e.process?.pid],
+      ['source_ip', e => e.source?.ip || e.source_ip],
+      ['source_port', e => e.source?.port],
+      ['destination_ip', e => e.destination?.ip],
+      ['destination_port', e => e.destination?.port],
+      ['threat_indicator', e => e.threat?.indicator],
+      ['threat_technique', e => e.threat?.technique],
+      ['threat_tactic', e => e.threat?.tactic],
+      ['message', e => e.message],
+    ];
+    const rows = [cols.map(c => cell(c[0])).join(',')];
+    for (const e of list.slice(0, lim))
+      rows.push(cols.map(c => cell(c[1](e))).join(','));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition',
+      'attachment; filename="eyeofhorus-search-events.csv"');
+    res.setHeader('x-total-count', String(list.length));
+    res.send(rows.join('\r\n') + '\r\n');
   });
 
   // Phase 65: ingest one parsed HSC record (Data Health & Schema ->

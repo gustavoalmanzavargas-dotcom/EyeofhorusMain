@@ -1217,6 +1217,8 @@ const ES: Record<string, string> = {
   'Expiration': 'Vencimiento',
   'Expiration Date': 'Fecha de vencimiento',
   'Export JSON': 'Exportar JSON',
+  'Search events exported as CSV.': 'Eventos de búsqueda exportados como CSV.',
+  'CSV export failed.': 'La exportación CSV falló.',
   'Filter entities by username, domain, hostname, IP address...': 'Filtrar entidades por usuario, dominio, host, dirección IP...',
   'Filter rules by ID, description, category...': 'Filtrar reglas por ID, descripción, categoría...',
   'First Seen:': 'Visto por primera vez:',

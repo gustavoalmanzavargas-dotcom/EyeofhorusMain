@@ -132,6 +132,21 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
     downloadAnchor.remove();
   };
 
+  const handleExportCsv = async () => {
+    try {
+      await api.exportHscEventsCsv({
+        category: selectedCategory === 'all' ? undefined : selectedCategory,
+        severity: selectedSeverity === 'all' ? undefined : selectedSeverity,
+        search: discoverFilter || undefined,
+      });
+      setActionSuccess(t('Search events exported as CSV.'));
+      setTimeout(() => setActionSuccess(null), 4000);
+    } catch (e: any) {
+      setActionSuccess(e?.message || t('CSV export failed.'));
+      setTimeout(() => setActionSuccess(null), 4000);
+    }
+  };
+
   const handleAddToTimeline = async (evt: HscEvent) => {
     try {
       await api.addTimelineItem({
@@ -184,6 +199,13 @@ export const HorusSearchView: React.FC<HorusSearchViewProps> = ({ onPivotToTimel
           >
             <Download size={13} />
             <span>{t('Export JSON')}</span>
+          </button>
+          <button
+            onClick={handleExportCsv}
+            className="px-3.5 py-2 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-800 rounded-xl text-xs font-bold text-slate-700 dark:text-gray-300 hover:text-indigo-600 flex items-center gap-1.5 shadow-xs"
+          >
+            <Download size={13} />
+            <span>{t('Export CSV')}</span>
           </button>
         </div>
       </PageHeader>

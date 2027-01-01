@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.65.0",
+  "version": "0.66.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -109,7 +109,8 @@
     "test:phase61": "node scripts/phase61-dashboard-approved-design-e2e.mjs",
     "test:phase63": "node scripts/phase63-qr-login-title-every-button-siem-e2e.mjs",
     "test:phase64": "node scripts/phase64-modal-threatmap-e2e.mjs",
-    "test:phase65": "node scripts/phase65-parsed-ingest-e2e.mjs"
+    "test:phase65": "node scripts/phase65-parsed-ingest-e2e.mjs",
+    "test:phase66": "node scripts/phase66-search-csv-export-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",
