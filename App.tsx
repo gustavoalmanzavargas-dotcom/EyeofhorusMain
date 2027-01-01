@@ -40,6 +40,7 @@ import { HorusVisualizeView } from './components/views/HorusVisualizeView';
 import { HorusDataPlatformView } from './components/views/HorusDataPlatformView';
 import { HorusContentPacksView } from './components/views/HorusContentPacksView';
 
+import { LayoutDashboard, Shield, Radar, MonitorSmartphone, Menu } from 'lucide-react';
 import { api } from './services/api';
 import { t, useLanguage } from './services/i18n';
 import { fetchCurrentUser, logout } from './services/auth';
@@ -350,7 +351,7 @@ export default function App() {
       case 'billing':
         return <BillingView />;
       case 'help':
-        return <HelpView onNavigate={setCurrentView} version="0.66.0" />;
+        return <HelpView onNavigate={setCurrentView} version="0.67.0" />;
       case 'branding':
         return <BrandingView />;
       case 'configuration':
@@ -391,7 +392,7 @@ export default function App() {
         agentsOnline={(data.agents || []).filter((a: any) => /^(online|active)$/i.test(String(a.status || '').trim()) && !a.isolated).length}
         criticalAlerts={(data.securityEvents || []).filter((a: any) => Number(a.level) >= 12).length}
       />
-      <div className={`flex flex-col flex-1 min-w-0 transition-all duration-300 ease-in-out ml-[76px] ${sidebarOpen ? 'md:ml-64' : 'md:ml-[76px]'} h-full`}>
+      <div className={`flex flex-col flex-1 min-w-0 transition-all duration-300 ease-in-out ml-0 ${sidebarOpen ? 'md:ml-64' : 'md:ml-[76px]'} h-full`}>
         <Header
           onNavigate={(v, itemId) => {
             if (itemId) setFocusItem({ view: v, id: itemId, nonce: Date.now() });
@@ -402,7 +403,7 @@ export default function App() {
           themeMode={themeMode}
           onThemeChange={setThemeMode}
         />
-        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto overflow-x-hidden relative pb-[env(safe-area-inset-bottom)]">
+        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto overflow-x-hidden relative pb-[calc(4.75rem+env(safe-area-inset-bottom))] md:pb-[env(safe-area-inset-bottom)]">
           {currentUser.mfaEnrollmentRequired && currentView !== 'myAccount' && (
             <div role="alert" className="mx-5 mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-full border border-amber-200 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200 md:mx-9">
               <span>{t('Administrator two-factor authentication is required.')}</span>
@@ -414,6 +415,26 @@ export default function App() {
           )}
           {renderView()}
         </main>
+        {/* Phase 67 mobile bottom nav (<=768px only; desktop sidebar preserved) */}
+        <nav aria-label={t('Mobile')} className="eoh-mobile-nav fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 md:hidden">
+          {([
+            { view: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
+            { view: 'socQueue', label: 'SOC', Icon: Shield },
+            { view: 'horusSiem', label: 'SIEM', Icon: Radar },
+            { view: 'agents', label: 'Endpoints', Icon: MonitorSmartphone },
+          ] as const).map(({ view, label, Icon }) => (
+            <button key={view} type="button" aria-current={currentView === view ? 'page' : undefined}
+              onClick={() => { setCurrentView(view); setSidebarOpen(false); }}
+              className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${currentView === view ? 'text-[#007aff]' : 'text-slate-500 dark:text-slate-400'}`}>
+              <Icon size={20} aria-hidden="true" />{t(label)}
+            </button>
+          ))}
+          <button type="button" aria-expanded={sidebarOpen} aria-label={t('Menu')}
+            onClick={() => handleToggleSidebar(true)}
+            className="flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+            <Menu size={20} aria-hidden="true" />{t('Menu')}
+          </button>
+        </nav>
         <ToastViewport />
       </div>
     </div>
