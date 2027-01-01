@@ -171,7 +171,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     : (currentUser?.email ? currentUser.email.substring(0, 2).toUpperCase() : '—');
 
   return (
-    <div className={`eoh-glass fixed left-0 top-0 z-40 flex h-dvh flex-col select-none pt-[env(safe-area-inset-top)] transition-all duration-300 ease-in-out ${isOpen ? 'w-64' : 'w-[76px]'}`}
+    <div data-open={isOpen} aria-label={t('Primary navigation')} className={`eoh-sidebar eoh-glass fixed left-0 top-0 z-40 flex h-dvh flex-col select-none pt-[env(safe-area-inset-top)] transition-all duration-300 ease-in-out ${isOpen ? 'w-64' : 'w-[76px]'}`}
       style={{ borderLeft: 'none', borderTop: 'none', borderBottom: 'none' }}>
       <div className={`flex h-[68px] shrink-0 items-center ${isOpen ? 'justify-between px-4' : 'flex-col justify-center gap-1 px-2'}`}>
         <button type="button" onClick={() => setView('dashboard')}
