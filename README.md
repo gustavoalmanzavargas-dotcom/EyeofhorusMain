@@ -89,6 +89,18 @@ tray, macOS menu bar/.icns, Linux launcher and Sentinel icons;
 docs/assets/social-preview.svg is the GitHub social-preview asset.
 See [docs/PHASE60.md](docs/PHASE60.md).
 
+**Phase 67 (v0.67.0):** Oracle local-model catalog + automation
+builder -- Oracle basic always available; operator may download a
+pinned, SHA-256-verified GGUF model (Qwen3 4B/8B, Llama 3.2 3B,
+Mistral 7B, Gemma 3 4B, Phi-4 Mini, SmolLM3 3B) with license shown
+(Llama/Gemma need explicit acceptance) and run it on GPU when VRAM
+fits, else system RAM, else basic -- honest tier status, never
+faked. Bundled llama.cpp sidecar (localhost only). n8n-like
+automation builder in Automation: AI drafts from a plain-language
+ask, human dry-runs/publishes/enables, approval inbox (severity 7+
+always Gustavo/admin), Oracle agent tasks. Mobile approvals/status
+first. See [docs/PHASE67.md](docs/PHASE67.md).
+
 **Phase 66 (v0.66.0):** Horus Search CSV export -- Discover only
 had a JSON dump of the loaded page. The filtered SIEM events now
 export as server-side CSV through the same shared filter and

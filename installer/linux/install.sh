@@ -26,6 +26,14 @@
 #                       upgrade/repair; install its root certificate on
 #                       operator workstations for a warning-free browser
 #                       (docs/CA.md). Agents trust it automatically.
+#   --oracle-ai=MODE    Oracle AI: auto|basic|gpu|ram (default auto:
+#                       GPU if VRAM fits, else RAM, else basic)
+#   --oracle-model=ID   Catalog model (qwen3-4b default; also qwen3-8b,
+#                       llama-3.2-3b, mistral-7b, gemma-3-4b,
+#                       phi-4-mini, smollm3-3b)
+#   --oracle-download   Download the selected model on first boot
+#                       (pinned + SHA-256 verified; failure = basic)
+#   --oracle-accept-license=ID  Accept Llama/Gemma terms for that model
 #   --no-tls            Serve plain HTTP instead (e.g. behind your own
 #                       TLS reverse proxy). Remembered on upgrade.
 #   --regen-tls-cert    Re-issue the console TLS certificate from the
@@ -65,6 +73,10 @@ NO_BACKUP=0
 WANT_TLS=1
 TLS_EXPLICIT=0
 REGEN_TLS_CERT=0
+ORACLE_AI="${ORACLE_AI_MODE:-}"
+ORACLE_MODEL="${ORACLE_AI_MODEL:-}"
+ORACLE_DOWNLOAD=0
+ORACLE_ACCEPT_LICENSE=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -82,6 +94,12 @@ while [ $# -gt 0 ]; do
     --tls) WANT_TLS=1; TLS_EXPLICIT=1; shift ;;
     --no-tls) WANT_TLS=0; TLS_EXPLICIT=1; shift ;;
     --regen-tls-cert) REGEN_TLS_CERT=1; WANT_TLS=1; TLS_EXPLICIT=1; shift ;;
+    --oracle-ai=*) ORACLE_AI="${1#--oracle-ai=}"; shift ;;
+    --oracle-ai) ORACLE_AI="$2"; shift 2 ;;
+    --oracle-model=*) ORACLE_MODEL="${1#--oracle-model=}"; shift ;;
+    --oracle-model) ORACLE_MODEL="$2"; shift 2 ;;
+    --oracle-download) ORACLE_DOWNLOAD=1; shift ;;
+    --oracle-accept-license=*) ORACLE_ACCEPT_LICENSE="${1#--oracle-accept-license=}"; shift ;;
     --upgrade|--repair) shift ;;
     -h|--help) sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
@@ -551,6 +569,25 @@ EOF
   echo "Generated per-install DB password + JWT secret in $CONFIG_FILE (mode 600)"
 fi
 [ -n "$DB_PW" ] || DB_PW="$(gen_secret 24)"
+
+# --- Oracle AI (phase 67): basic always; local model optional --------------
+# Detection only here: the model itself downloads from the console
+# (pinned revision + SHA-256, license shown) or on first boot when
+# --oracle-download is given. Restricted-license models (Llama/Gemma)
+# additionally need --oracle-accept-license=<model-id>.
+case "$ORACLE_AI" in ''|auto|basic|gpu|ram) ;; *)
+  echo "Invalid --oracle-ai: $ORACLE_AI (auto|basic|gpu|ram)" >&2; exit 2 ;; esac
+mkdir -p "$DATA_DIR/oracle-models"
+config_set ORACLE_MODEL_DIR "$DATA_DIR/oracle-models"
+config_set ORACLE_LLAMA_DIR "$INSTALL_DIR/runtime/llama"
+[ -n "$ORACLE_AI" ] && config_set ORACLE_AI_MODE "$ORACLE_AI"
+[ -n "$ORACLE_MODEL" ] && config_set ORACLE_AI_MODEL "$ORACLE_MODEL"
+[ "$ORACLE_DOWNLOAD" = 1 ] && config_set ORACLE_AI_DOWNLOAD 1
+[ -n "$ORACLE_ACCEPT_LICENSE" ] && config_set ORACLE_AI_ACCEPT_LICENSE "$ORACLE_ACCEPT_LICENSE"
+_ram_gib=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo 2>/dev/null || echo '?')
+_gpu_line=$(nvidia-smi --query-gpu=name,memory.free --format=csv,noheader 2>/dev/null | head -1 || true)
+echo "Oracle AI: mode=${ORACLE_AI:-auto} model=${ORACLE_MODEL:-qwen3-4b} RAM=${_ram_gib}GiB GPU=${_gpu_line:-none detected}"
+echo "Oracle basic works immediately. Advanced local model: pick/download in Oracle view (license + checksum pinned), or re-run with --oracle-download."
 
 # --- Console TLS + own Certificate Authority (phase 33) ----------------------
 # The console generates its own internal CA (root + issuing) on first

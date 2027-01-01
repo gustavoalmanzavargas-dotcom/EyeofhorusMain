@@ -823,6 +823,70 @@ export const api = {
       `${API_BASE}/oracle/history/${encodeURIComponent(id)}`));
   },
 
+  // Phase 67: Oracle model catalog/tiers, automations, approvals, tasks.
+  async getOracleModels(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/models`));
+  },
+  async getOracleAiStatus(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/ai-status`));
+  },
+  async recheckOracleAi(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/ai-recheck`, { method: 'POST' }));
+  },
+  async setOracleAiConfig(mode: string, modelId: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/ai-config`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, modelId }) }));
+  },
+  async acceptOracleLicense(modelId: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/models/${modelId}/accept-license`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accepted: true }) }));
+  },
+  async downloadOracleModel(modelId: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/models/${modelId}/download`, { method: 'POST' }));
+  },
+  async getAutomations(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/automations`));
+  },
+  async getAutomationCatalog(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/automations/catalog`));
+  },
+  async aiDraftAutomation(ask: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/automations/ai-draft`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ask }) }));
+  },
+  async createAutomation(def: any, aiDrafted = false): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/automations`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ def, aiDrafted }) }));
+  },
+  async automationAction(id: string, action: string, body: any = {}): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/automations/${id}/${action}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body) }));
+  },
+  async getAutomationRuns(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/automations/runs`));
+  },
+  async getApprovals(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/approvals`));
+  },
+  async decideApproval(id: string, approved: boolean): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/approvals/${id}/decide`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved }) }));
+  },
+  async getOracleTasks(): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/tasks`));
+  },
+  async createOracleTask(goal: string): Promise<any> {
+    return handleResponse<any>(await authFetch(`${API_BASE}/oracle/tasks`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goal, lang: getLanguage() }) }));
+  },
+
   async getOracleSchedules(): Promise<any> {
     return handleResponse<any>(await authFetch(`${API_BASE}/oracle/schedules`));
   },

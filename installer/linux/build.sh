@@ -122,6 +122,23 @@ rm -f "$STAGE/runtime/postgres/lib/"*.a
 rm -rf "$STAGE/runtime/postgres/lib/pkgconfig" "$STAGE/runtime/postgres/include"
 "$STAGE/runtime/postgres/bin/postgres" --version
 
+echo "== llama.cpp b12805 runtime (Oracle local model sidecar) =="
+# CPU + Vulkan builds (Vulkan covers NVIDIA/AMD/Intel GPUs with a Vulkan
+# driver). Digests are the GitHub attestation digests for b12805.
+LLAMA_TAG="b12805"
+download_verified "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz" \
+  "llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz" \
+  "061607232572c2c2f1fbb566b36a378394b9b2cc230d4dff8abf88667652479a"
+download_verified "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-ubuntu-vulkan-x64.tar.gz" \
+  "llama-$LLAMA_TAG-bin-ubuntu-vulkan-x64.tar.gz" \
+  "115680e1d8037b9aded64606d4f577888e2099f3741319e10cb14eacc9ca2e42"
+mkdir -p "$STAGE/runtime/llama/cpu" "$STAGE/runtime/llama/vulkan"
+tar --no-same-owner -xzf "$CACHE/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz" -C "$STAGE/runtime/llama/cpu" --strip-components=1
+tar --no-same-owner -xzf "$CACHE/llama-$LLAMA_TAG-bin-ubuntu-vulkan-x64.tar.gz" -C "$STAGE/runtime/llama/vulkan" --strip-components=1
+# Keep only the server + its shared libraries (drop other tools).
+find "$STAGE/runtime/llama" -type f ! -name 'llama-server' ! -name '*.so*' ! -name 'LICENSE*' -delete
+ls "$STAGE/runtime/llama/cpu" "$STAGE/runtime/llama/vulkan"
+
 echo "== Installer scripts =="
 cp -R --preserve=mode,timestamps "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/uninstall.sh" "$SCRIPT_DIR/eyeofhorusctl.sh" "$STAGE/"
 cp --preserve=mode,timestamps "$SCRIPT_DIR/../gen-self-signed-cert.cjs" "$STAGE/gen-self-signed-cert.cjs"
@@ -131,6 +148,7 @@ cat > "$STAGE/VERSION" <<EOF
 eyeofhorus $VERSION (linux-x64)
 node $NODE_VERSION ($NODE_URL)
 postgresql 17.6 ($PG_URL)
+llama.cpp b12805 cpu+vulkan (Oracle sidecar)
 EOF
 
 normalize_modes "$STAGE_PARENT"
