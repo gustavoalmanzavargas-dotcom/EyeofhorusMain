@@ -843,13 +843,33 @@ export const api = {
     }));
   },
 
-  async getHscEvents(params?: { search?: string; category?: string; severity?: string; limit?: number }): Promise<any[]> {
+  async getHscEvents(params?: { search?: string; category?: string; severity?: string; limit?: number; offset?: number }): Promise<any[]> {
     const q = new URLSearchParams();
     if (params?.search) q.append('search', params.search);
     if (params?.category) q.append('category', params.category);
     if (params?.severity) q.append('severity', params.severity);
     if (params?.limit) q.append('limit', String(params.limit));
+    if (params?.offset) q.append('offset', String(params.offset));
     return handleResponse<any[]>(await authFetch(`${API_BASE}/horus-search/events?${q.toString()}`));
+  },
+
+  // Phase 66: server-side CSV of the same filtered Discover events.
+  async exportHscEventsCsv(params?: { search?: string; category?: string; severity?: string }): Promise<void> {
+    const q = new URLSearchParams();
+    if (params?.search) q.append('search', params.search);
+    if (params?.category) q.append('category', params.category);
+    if (params?.severity) q.append('severity', params.severity);
+    const res = await authFetch(`${API_BASE}/horus-search/events/export.csv?${q.toString()}`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(serverMessage(errText) || `Export failed (HTTP ${res.status}).`);
+    }
+    const blob = await res.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'eyeofhorus-search-events.csv';
+    a.click();
+    URL.revokeObjectURL(a.href);
   },
 
   async getSavedQueries(): Promise<any[]> {

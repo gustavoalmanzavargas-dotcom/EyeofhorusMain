@@ -89,6 +89,15 @@ tray, macOS menu bar/.icns, Linux launcher and Sentinel icons;
 docs/assets/social-preview.svg is the GitHub social-preview asset.
 See [docs/PHASE60.md](docs/PHASE60.md).
 
+**Phase 66 (v0.66.0):** Horus Search CSV export -- Discover only
+had a JSON dump of the loaded page. The filtered SIEM events now
+export as server-side CSV through the same shared filter and
+instance scope as the list (bounded, formula-injection safe), the
+events list gained offset pagination with an honest total count,
+and an Export CSV button sits beside Export JSON. B+C logo,
+complete sidebar, Dashboard title, compact login and 2FA QR
+unchanged. See [docs/PHASE66.md](docs/PHASE66.md).
+
 **Phase 65 (v0.65.0):** AI-parsed record ingest fixed -- the
 Data Health & Schema "Ingest parsed record" button POSTed to a
 GET-only route and always failed with 404, storing nothing. It
