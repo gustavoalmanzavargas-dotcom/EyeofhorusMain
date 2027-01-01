@@ -6271,6 +6271,64 @@ Do not claim integrations, scans, blocks, or containment that are not in the dat
     res.json(list.slice(0, lim));
   });
 
+  // Phase 65: ingest one parsed HSC record (Data Health & Schema ->
+  // AI Log Parser -> "Ingest parsed record"). The button POSTed here
+  // while only the GET above existed, so it always failed with 404
+  // and the parsed record was never stored -- a dead button. It now
+  // runs the full ingest pipeline (normalize -> decoders -> CDB ->
+  // filters -> suppression -> HSC store -> rules -> alerts) in the
+  // operator's own instance scope; viewer role is already read-only
+  // in the auth gate, and a client admin can only land records in a
+  // workspace they belong to (createInstanceId confines the target).
+  app.post('/api/horus-search/events', async (req: any, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        !Object.keys(body).length)
+      return res.status(400).json({
+        error: 'A non-empty HSC record object is required; nothing was ingested.' });
+    let bytes = 0;
+    try { bytes = Buffer.byteLength(JSON.stringify(body)); }
+    catch {
+      return res.status(400).json({
+        error: 'Record is not serializable JSON; nothing was ingested.' });
+    }
+    if (bytes > 256 * 1024)
+      return res.status(413).json({
+        error: 'Record exceeds the 256 KiB per-event cap; nothing was ingested.' });
+    const alertsBefore = securityAlerts.length;
+    const casesBefore = cases.length;
+    const result = ingestEvent(sanitizeValue(body, 0), {
+      source: 'ai-log-parser',
+      instanceId: createInstanceId(req, body?.instanceId),
+      remoteIp: req.ip, explicitAlert: true,
+    });
+    const newAlerts = securityAlerts.slice(0,
+      Math.max(0, securityAlerts.length - alertsBefore));
+    const newAlertIds = new Set(newAlerts.map((a: any) => a.id));
+    const dedupedAlerts = [...new Map(result.alerts
+      .filter((a: any) => a && !newAlertIds.has(a.id))
+      .map((a: any) => [a.id, a])).values()];
+    const newCases = cases.slice(0,
+      Math.max(0, cases.length - casesBefore));
+    await saveIngestIncremental({ newAlerts, dedupedAlerts, newCases })
+      .catch((e) => console.error('[Eyeofhorus] Ingest persistence failed:', e));
+    if (result.duplicate)
+      return res.status(200).json({ duplicate: true, ingested: false,
+        event: result.event, alerts: [],
+        message: 'That record was already ingested; nothing was duplicated.' });
+    if (result.filtered)
+      return res.status(202).json({ filtered: true, ingested: false,
+        event: result.event, filteredBy: result.filteredBy,
+        message: 'An active event filter dropped this record; it was not stored.' });
+    if (result.suppressed)
+      return res.status(202).json({ suppressed: true, ingested: true,
+        reason: result.suppressionReason, event: result.event, alerts: [],
+        message: 'Parsed record stored in the HSC dataset (suppressed from alerting).' });
+    return res.status(201).json({ ingested: true, event: result.event,
+      alerts: result.alerts,
+      message: 'Parsed record ingested into the HSC dataset.' });
+  });
+
   // Saved searches with sharing (phase 6): visibility private (owner
   // only) / shared (owner + sharedWith emails) / instance (everyone in
   // the instance). Legacy records without visibility stay

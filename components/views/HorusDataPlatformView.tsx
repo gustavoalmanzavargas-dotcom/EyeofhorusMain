@@ -46,11 +46,19 @@ export const HorusDataPlatformView: React.FC = () => {
         headers: { 'Content-Type': 'application/json', 'x-eoh-silent': '1' },
         body: JSON.stringify(parsedHscJson)
       });
-      if (res.ok) {
-        notify('success', 'Parsed record ingested into the HSC dataset.');
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ingested) {
+        notify('success', data.message ||
+          'Parsed record ingested into the HSC dataset.');
         setParsedHscJson(null);
+        loadData();
+      } else if (res.ok) {
+        // Duplicate / filtered: the server answered honestly and
+        // stored nothing new -- say exactly that, keep the record.
+        notify('error', data?.message ||
+          'The record was not stored. Copy it from the output above if you need it.');
       } else {
-        notify('error', `Ingest not available yet (HTTP ${res.status}): the parsed record was not stored. Copy it from the output above if you need it.`);
+        notify('error', `${data?.error || `Ingest failed (HTTP ${res.status})`}: the parsed record was not stored. Copy it from the output above if you need it.`);
       }
     } catch {
       notify('error', 'Ingest failed: could not reach the server. The parsed record was not stored.');
