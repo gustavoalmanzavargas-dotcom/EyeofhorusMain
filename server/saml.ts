@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { SAML } from '@node-saml/node-saml';
 import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, revokeSessions, updateAuthUser, verifyToken, setSessionCookie, sessionCookieToken, mfaEnrollmentRequired } from './auth';
 import type { OidcDeps } from './oidc';
+import { resolveSsoTenant } from './tenantClaim';
 import { getStateValue, setStateValue } from './db/stateStore';
 import {
   getEphemeral, putEphemeral, putEphemeralIfAbsent,
@@ -420,7 +421,15 @@ export function registerSaml(app: any, deps: OidcDeps): void {
       const inAdminGroup = cfg.adminGroups.length > 0 && groups.some((g) => cfg.adminGroups.includes(g));
       const displayName = attrValues(profile, cfg.nameAttribute ? [cfg.nameAttribute] : NAME_ATTRS)[0] || '';
 
+      const tenantAttr = (process.env.SAML_TENANT_ATTRIBUTE || 'horus_tenant').trim() || 'horus_tenant';
+      const tenantClaim = attrValues(profile, [tenantAttr, 'horus_tenant', 'tenant_id'])[0] || '';
       let row = await findAuthUserByEmail(email);
+      const existingIds = row ? await findAuthUserById(row.id).then(a => a?.instanceIds ?? []) : null;
+      const tenant = resolveSsoTenant({ claim: tenantClaim, existingInstanceIds: existingIds, tenantLookup: deps.tenantLookup });
+      if (!tenant.ok) {
+        deps.audit(req, 'auth.saml.tenant-refused', `${email}: ${tenant.error}`);
+        return fail(tenant.error!);
+      }
       if (!row) {
         if (!cfg.jitProvisioning) {
           return fail('No operator account exists for this SAML identity. Ask an administrator to create one first.');
@@ -430,7 +439,7 @@ export function registerSaml(app: any, deps: OidcDeps): void {
           password: crypto.randomBytes(48).toString('base64url'),
           name: (displayName || email.split('@')[0]).slice(0, 120),
           role: inAdminGroup ? 'admin' : 'operator',
-          instanceIds: ['default'],
+          instanceIds: tenant.instanceIds,
         });
         deps.ensureDirectoryUser(created, inAdminGroup ? 'r1' : 'r2');
         row = await findAuthUserByEmail(email);
@@ -458,13 +467,13 @@ export function registerSaml(app: any, deps: OidcDeps): void {
         user: {
           email: account.email, name: account.name, uid: account.id,
           role: deps.normalizeRole(account.role),
-          instanceIds: account.instanceIds || ['default'],
+          instanceIds: tenant.instanceIds, landingInstanceId: tenant.landingInstanceId,
           mfaEnabled: !!account.mfaEnabled,
           emailVerified: !!account.emailVerified,
           mfaEnrollmentRequired: mfaEnrollmentRequired({ role: deps.normalizeRole(account.role), mfaEnabled: !!account.mfaEnabled }),
         },
       }, 60_000);
-      deps.audit(req, 'auth.saml.login', `${email} via ${cfg.providerName}`);
+      deps.audit(req, 'auth.saml.login', `${email} via ${cfg.providerName} tenant=${tenant.landingInstanceId}`);
       return res.redirect(302, `/?sso_code=${encodeURIComponent(exchangeCode)}`);
     } catch (e: any) {
       return fail(`SAML sign-in failed: ${String(e.message || e).slice(0, 200)}`);

@@ -11,6 +11,6 @@ ok(css.includes('grid-template-columns:minmax(0,1fr)!important'),'stacked cards 
 ok(css.includes('main .overflow-x-auto')&&css.includes('min-height:44px'),'tables scroll in card, 44px targets');
 ok(css.includes('[role="dialog"]'),'modal full-screen sheet mobile');
 for(const p of ['package.json','mobile/package.json','index.html','public/sw.js','public/manifest.webmanifest'])
-  ok(read(p).includes('0.67.0')&&!read(p).includes('0.66.0'),p+' v0.67.0 cache-bust');
+  ok(read(p).includes('0.68.0')&&!read(p).includes('0.66.0'),p+' v0.68.0 cache-bust');
 ok(side.includes('Endpoints / Sentinel')&&side.includes('Threat Map')&&side.includes('Oracle'),'complete sidebar preserved');
 console.log(fail?`${fail} FAIL`:'ALL PASS'); process.exit(fail?1:0);
