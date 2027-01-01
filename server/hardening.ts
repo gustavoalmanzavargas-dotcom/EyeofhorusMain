@@ -197,15 +197,35 @@ const DEFAULT_CSP = [
   "form-action 'self'",
   "frame-ancestors 'none'",
 ].join('; ');
+// Phase 68 Horizon embed: exact-origin allowlist only (no wildcards).
+// When configured, frame-ancestors names those origins + 'self' and
+// X-Frame-Options is dropped (it cannot express an allowlist).
+function embedOrigins(): string[] {
+  return (process.env.HORIZON_EMBED_ORIGINS || '').split(',')
+    .map((s) => s.trim()).filter(Boolean).filter((o) => {
+      if (o.includes('*')) return false;
+      try { const u = new URL(o); return u.origin === o &&
+        (u.protocol === 'https:' || (u.protocol === 'http:' &&
+          ['localhost', '127.0.0.1'].includes(u.hostname))); }
+      catch { return false; }
+    });
+}
+function csp(): string {
+  if (process.env.CONTENT_SECURITY_POLICY) return process.env.CONTENT_SECURITY_POLICY;
+  const origins = embedOrigins();
+  if (!origins.length) return DEFAULT_CSP;
+  return DEFAULT_CSP.replace("frame-ancestors 'none'",
+    `frame-ancestors 'self' ${origins.join(' ')}`);
+}
 
 function securityHeaders(req: Request, res: Response, next: NextFunction): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
+  if (!embedOrigins().length) res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
-  res.setHeader('Content-Security-Policy', process.env.CONTENT_SECURITY_POLICY || DEFAULT_CSP);
+  res.setHeader('Content-Security-Policy', csp());
   // HSTS only when the request actually arrived over HTTPS. req.secure
   // is true for direct TLS, and for X-Forwarded-Proto: https only when
   // Express trust proxy is configured (server/proxy.ts) -- a raw

@@ -8,6 +8,7 @@ import {
 } from './auth';
 import { hitPersistedBucket } from './ephemeralStore';
 import { readFileCappedSync } from './security';
+import { resolveSsoTenant, type TenantLookup } from './tenantClaim';
 
 // ---------------------------------------------------------------------------
 // LDAPS / Active Directory bind login (real LDAPv3 wire protocol).
@@ -92,6 +93,7 @@ export interface LdapDeps {
   normalizeRole: (role: string) => string;
   ensureDirectoryUser: (account: any, roleId: string) => void;
   audit: (req: any, action: string, detail?: any) => void;
+  tenantLookup?: TenantLookup;
 }
 
 interface LdapConfig {
@@ -117,6 +119,7 @@ interface LdapConfig {
   defaultRole: string;
   allowedDomains: string[];
   jitProvisioning: boolean;
+  tenantAttribute: string;
   tlsCa: string | null;
   tlsServername: string;
   tlsRejectUnauthorized: boolean;
@@ -196,6 +199,7 @@ function ldapConfig(): LdapConfig | null {
     defaultRole: ['admin', 'operator', 'viewer'].includes(defaultRoleRaw) ? defaultRoleRaw : 'operator',
     allowedDomains: commaList(process.env.LDAP_ALLOWED_DOMAINS),
     jitProvisioning: truthy(process.env.LDAP_JIT_PROVISIONING),
+    tenantAttribute: (process.env.LDAP_TENANT_ATTRIBUTE || 'horusTenant').trim() || 'horusTenant',
     tlsCa,
     tlsServername: (process.env.LDAP_TLS_SERVERNAME || '').trim(),
     tlsRejectUnauthorized,
@@ -550,6 +554,7 @@ interface DirectoryIdentity {
   email: string;
   name: string;
   groups: string[]; // lowercased DNs and cn names
+  tenant: string;
 }
 
 function groupKeys(values: string[]): string[] {
@@ -590,7 +595,7 @@ function identityFromEntry(cfg: LdapConfig, entry: LdapEntry, username: string, 
     else email = '';
   }
   const name = first(cfg.nameAttribute) || first('cn') || username.split('@')[0];
-  return { dn: entry.dn, email: email.toLowerCase(), name: name.slice(0, 120), groups };
+  return { dn: entry.dn, email: email.toLowerCase(), name: name.slice(0, 120), groups, tenant: first(cfg.tenantAttribute) };
 }
 
 /**
@@ -601,7 +606,7 @@ function identityFromEntry(cfg: LdapConfig, entry: LdapEntry, username: string, 
 async function authenticate(cfg: LdapConfig, username: string, password: string): Promise<DirectoryIdentity | null> {
   const conn = await LdapConnection.connect(cfg);
   try {
-    const attrs = [cfg.emailAttribute, 'userPrincipalName', cfg.nameAttribute, 'cn', cfg.groupAttribute];
+    const attrs = [cfg.emailAttribute, 'userPrincipalName', cfg.nameAttribute, 'cn', cfg.groupAttribute, cfg.tenantAttribute];
     if (cfg.bindDn) {
       // Search-then-bind with the service account.
       await conn.bind(cfg.bindDn, cfg.bindPassword);
@@ -644,7 +649,7 @@ async function authenticate(cfg: LdapConfig, username: string, password: string)
     const email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(username)
       ? username.toLowerCase()
       : cfg.emailDomain ? `${username.split('@')[0].toLowerCase()}@${cfg.emailDomain}` : '';
-    return { dn: bindName, email, name: username.split('@')[0], groups };
+    return { dn: bindName, email, name: username.split('@')[0], groups, tenant: '' };
   } finally {
     conn.close();
   }
@@ -767,6 +772,12 @@ export function registerLdap(app: any, deps: LdapDeps): void {
 
     const role = mappedRole(cfg, identity.groups);
     let row = await findAuthUserByEmail(email);
+    const existingIds = row ? await findAuthUserById(row.id).then(a => a?.instanceIds ?? []) : null;
+    const tenant = resolveSsoTenant({ claim: identity.tenant, existingInstanceIds: existingIds, tenantLookup: deps.tenantLookup });
+    if (!tenant.ok) {
+      deps.audit(req, 'auth.ldap.tenant-refused', `${email}: ${tenant.error}`);
+      return res.status(403).json({ error: tenant.error });
+    }
     if (!row) {
       if (!cfg.jitProvisioning) {
         deps.audit(req, 'auth.ldap.no-local-account', email);
@@ -780,7 +791,7 @@ export function registerLdap(app: any, deps: LdapDeps): void {
         password: crypto.randomBytes(48).toString('base64url'),
         name: identity.name,
         role: jitRole,
-        instanceIds: ['default'],
+        instanceIds: tenant.instanceIds,
       });
       deps.ensureDirectoryUser(created, roleToRoleId(jitRole));
       deps.audit(req, 'auth.ldap.jit-provisioned', `${email} role=${jitRole}`);
@@ -819,7 +830,7 @@ export function registerLdap(app: any, deps: LdapDeps): void {
       user: {
         email: account.email, name: account.name, uid: account.id,
         role: deps.normalizeRole(account.role),
-        instanceIds: account.instanceIds || ['default'],
+        instanceIds: tenant.instanceIds, landingInstanceId: tenant.landingInstanceId,
         mfaEnabled: mfa.enabled,
         emailVerified: !!account.emailVerified,
         mfaEnrollmentRequired: mfaEnrollmentRequired({ role: deps.normalizeRole(account.role), mfaEnabled: mfa.enabled }),

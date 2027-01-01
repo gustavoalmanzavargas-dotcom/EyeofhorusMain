@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { createAuthUser, findAuthUserByEmail, findAuthUserById, issueToken, updateAuthUser, setSessionCookie, markEmailVerified, mfaEnrollmentRequired } from './auth';
 import { putEphemeral, takeEphemeral } from './ephemeralStore';
 import { readJsonCapped } from './security';
+import { resolveSsoTenant, type TenantLookup } from './tenantClaim';
 
 // ---------------------------------------------------------------------------
 // Generic OpenID Connect SSO login (authorization code flow + PKCE).
@@ -51,6 +52,7 @@ export interface OidcDeps {
   normalizeRole: (role: string) => string;
   ensureDirectoryUser: (account: any, roleId: string) => void;
   audit: (req: any, action: string, detail?: any) => void;
+  tenantLookup?: TenantLookup;
 }
 
 interface OidcConfig {
@@ -263,7 +265,16 @@ export function registerOidc(app: any, deps: OidcDeps): void {
         .map((g: any) => String(g).toLowerCase());
       const inAdminGroup = cfg.adminGroups.length > 0 && groups.some((g) => cfg.adminGroups.includes(g));
 
+      // Phase 68: signed tenant claim decides landing workspace.
+      const tenantClaimName = (process.env.OIDC_TENANT_CLAIM || 'horus_tenant').trim() || 'horus_tenant';
+      const tenantClaim = claims[tenantClaimName] ?? claims.horus_tenant ?? claims.tenant_id;
       let row = await findAuthUserByEmail(email);
+      const existingIds = row ? await findAuthUserById(row.id).then(a => a?.instanceIds ?? []) : null;
+      const tenant = resolveSsoTenant({ claim: tenantClaim, existingInstanceIds: existingIds, tenantLookup: deps.tenantLookup });
+      if (!tenant.ok) {
+        deps.audit(req, 'auth.oidc.tenant-refused', `${email}: ${tenant.error}`);
+        return fail(tenant.error!);
+      }
       if (!row) {
         if (!cfg.jitProvisioning) {
           return fail('No operator account exists for this SSO identity. Ask an administrator to create one first.');
@@ -275,7 +286,7 @@ export function registerOidc(app: any, deps: OidcDeps): void {
           password: crypto.randomBytes(48).toString('base64url'),
           name: String(claims.name || email.split('@')[0]).slice(0, 120),
           role: inAdminGroup ? 'admin' : 'operator',
-          instanceIds: ['default'],
+          instanceIds: tenant.instanceIds,
           // Phase 57: an IdP email_verified=true claim proves the
           // address (false is refused above); absent claim = unverified.
           emailVerified: claims.email_verified === true,
@@ -301,13 +312,13 @@ export function registerOidc(app: any, deps: OidcDeps): void {
         user: {
           email: account.email, name: account.name, uid: account.id,
           role: deps.normalizeRole(account.role),
-          instanceIds: account.instanceIds || ['default'],
+          instanceIds: tenant.instanceIds, landingInstanceId: tenant.landingInstanceId,
           mfaEnabled: !!account.mfaEnabled,
           emailVerified: !!account.emailVerified,
           mfaEnrollmentRequired: mfaEnrollmentRequired({ role: deps.normalizeRole(account.role), mfaEnabled: !!account.mfaEnabled }),
         },
       }, 60_000);
-      deps.audit(req, 'auth.oidc.login', `${email} via ${cfg.providerName}`);
+      deps.audit(req, 'auth.oidc.login', `${email} via ${cfg.providerName} tenant=${tenant.landingInstanceId}`);
       return res.redirect(302, `/?sso_code=${encodeURIComponent(exchangeCode)}`);
     } catch (e: any) {
       return fail(`SSO sign-in failed: ${e.message}`);
