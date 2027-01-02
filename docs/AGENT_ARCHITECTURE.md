@@ -1,4 +1,4 @@
-# EYE OF HORUS — AGENT ARCHITECTURE
+# CYVERAX HORUS SHIELD — AGENT ARCHITECTURE
 ### Horus Endpoint Agent Daemon (Windows, Linux, macOS)
 
 ---
@@ -27,7 +27,7 @@ Kernel Hooks         File & FIM            Network & DNS          Syslog / Event
                      mTLS Stream Encrypted
                                  │
                                  v
-                        Eye of Horus SIEM
+                        Cyverax Horus Shield SIEM
 ```
 
 ---

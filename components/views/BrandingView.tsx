@@ -132,7 +132,7 @@ export const BrandingView: React.FC = () => {
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {[
-                  { id: 'horus-bc', name: 'Eye of Horus (locked B+C)', desc: 'Exact approved falcon-eye shield — login, favicon, sidebar, PWA, tray and Sentinel' },
+                  { id: 'horus-bc', name: 'Cyverax Horus Shield (locked B+C)', desc: 'Exact approved falcon-eye shield — login, favicon, sidebar, PWA, tray and Sentinel' },
                   { id: 'custom-upload', name: 'Custom Enterprise SVG', desc: 'Upload or host custom organization mark' },
                 ].map((preset) => (
                   <button

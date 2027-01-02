@@ -1,5 +1,5 @@
 #!/bin/sh
-# Back up the Eyeofhorus PostgreSQL database (custom format, compressed).
+# Back up the Cyverax Horus Shield PostgreSQL database (custom format, compressed).
 #
 # Usage:
 #   DATABASE_URL=postgres://eyeofhorus:secret@db-host:5432/eyeofhorus \

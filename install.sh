@@ -1,5 +1,5 @@
 #!/bin/sh
-# Eyeofhorus one-click installer bootstrap (Linux x86_64).
+# Cyverax Horus Shield one-click installer bootstrap (Linux x86_64).
 #
 # Bare container/VM (Debian/Ubuntu, no curl yet -- the official one-liner):
 #   apt-get update && apt-get install -y curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
@@ -10,7 +10,7 @@
 # wget variant (bare Debian/Ubuntu):
 #   apt-get update && apt-get install -y wget ca-certificates && wget -qO- https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
 #
-# Downloads the latest published Eyeofhorus release tarball, verifies its
+# Downloads the latest published Cyverax Horus Shield release tarball, verifies its
 # SHA-256 against the release sidecar, and runs the bundled installer.
 # Everything needed to run (Node.js, PostgreSQL, the app) is inside that
 # tarball: no Docker, no preinstalled Node/PostgreSQL, no install token,
@@ -18,7 +18,7 @@
 # the first administrator account in the web UI.
 #
 # The console serves HTTPS on https://<lan-ip>:3000 with a certificate
-# issued by Eyeofhorus's own internal CA, generated at first boot
+# issued by Cyverax Horus Shield's own internal CA, generated at first boot
 # (browser warning until the root CA certificate is installed; agents
 # trust it automatically). First-run GUI setup works from LAN IPs.
 # Pass --no-tls to serve plain HTTP instead.
@@ -40,7 +40,7 @@ PORT="${EYEOFHORUS_PORT:-3000}"
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-say "Eyeofhorus is proprietary Cyverax software, licensed paid per endpoint"
+say "Cyverax Horus Shield is proprietary Cyverax software, licensed paid per endpoint"
 say "(2-month free trial where issued; no permanent free tier). Installing"
 say "or using it means you accept the Terms & Conditions and LICENSE"
 say "(TERMS.md / LICENSE; also shown at first-run setup in the console)."
@@ -53,7 +53,7 @@ say "stop now (Ctrl-C) and do not install or use the software."
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|amd64) ;;
-  *) die "Eyeofhorus console bundle is Linux x86_64 only; this machine is $ARCH. Use an x86_64 (AMD64) container/VM." ;;
+  *) die "Cyverax Horus Shield console bundle is Linux x86_64 only; this machine is $ARCH. Use an x86_64 (AMD64) container/VM." ;;
 esac
 
 # --- prerequisites: curl (or wget), tar, gzip, sha256sum -------------------
@@ -100,7 +100,7 @@ fetch_stdout() { # fetch_stdout URL
 # --- resolve version --------------------------------------------------------
 VERSION="${EYEOFHORUS_VERSION:-}"
 if [ -z "$VERSION" ]; then
-  say "Resolving latest Eyeofhorus release..."
+  say "Resolving latest Cyverax Horus Shield release..."
   TAG="$(fetch_stdout "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)" || TAG=""
   if [ -z "$TAG" ]; then
@@ -130,7 +130,7 @@ mkdir -p "$CACHE_DIR"
 WORK="$(mktemp -d "$CACHE_DIR/eyeofhorus-bootstrap.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
-say "Downloading Eyeofhorus $VERSION..."
+say "Downloading Cyverax Horus Shield $VERSION..."
 fetch "$BASE/$TARBALL" "$WORK/$TARBALL" || die "Download failed: $BASE/$TARBALL"
 fetch "$BASE/$TARBALL.sha256" "$WORK/$TARBALL.sha256" || die "Checksum download failed: $BASE/$TARBALL.sha256"
 
@@ -174,13 +174,13 @@ SCHEME="https"
 for arg in "$@"; do [ "$arg" = "--no-tls" ] && SCHEME="http"; done
 LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 say ""
-say "Eyeofhorus $VERSION installed."
+say "Cyverax Horus Shield $VERSION installed."
 if [ -n "$LAN_IP" ]; then
   say "Open:  $SCHEME://$LAN_IP:$PORT"
 fi
 say "Local: $SCHEME://localhost:$PORT"
 if [ "$SCHEME" = "https" ]; then
-  say "Certificate issued by your own Eyeofhorus CA: browsers warn until"
+  say "Certificate issued by your own Cyverax Horus Shield CA: browsers warn until"
   say "the root CA certificate is installed (System Configuration ->"
   say "Certificate Authority -> Download root CA certificate)."
   say "Agents deployed from the console trust it automatically."

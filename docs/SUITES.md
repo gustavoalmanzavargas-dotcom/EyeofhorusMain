@@ -1,6 +1,6 @@
 # Cyverax Suites — licensing, MDM, email archiving, Tier 3 backup, penetration testing
 
-Eyeofhorus is the backbone of Cyverax's high-end protection-as-a-service.
+Cyverax Horus Shield is the backbone of Cyverax's high-end protection-as-a-service.
 Console: **Admin & Settings → Cyverax Suites & Services**. APIs are under
 `/api/suites`, `/api/mdm`, `/api/archive`, `/api/backup`, `/api/pentest`
 (operator-authenticated; MDM device endpoints and the archive journaling

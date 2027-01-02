@@ -1,4 +1,4 @@
-// Eyeofhorus Certificate Authority (phase 33): Gustavo's own CA.
+// Cyverax Horus Shield Certificate Authority (phase 33): Gustavo's own CA.
 //
 // On first boot (or install) the console generates its own internal
 // certificate authority in the CA data directory
@@ -147,7 +147,7 @@ const ipBytes = (ip: string) => (ip.includes(':') ? ipv6Bytes(ip) : ipv4Bytes(ip
 
 function nameDer(cn: string): Buffer {
   return seq(
-    set(seq(oid(OID.organizationName), utf8('Eyeofhorus'))),
+    set(seq(oid(OID.organizationName), utf8('Cyverax Horus Shield'))),
     set(seq(oid(OID.commonName), utf8(cn.slice(0, 64)))),
   );
 }
@@ -358,8 +358,8 @@ export function ensureCa(): CaMaterial {
   if (!root) {
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' });
     const issued = issueCertificate({
-      subjectCn: 'Eyeofhorus Root CA', subjectPublicKey: publicKey,
-      issuerCn: 'Eyeofhorus Root CA', issuerPrivateKey: privateKey,
+      subjectCn: 'Cyverax Horus Shield Root CA', subjectPublicKey: publicKey,
+      issuerCn: 'Cyverax Horus Shield Root CA', issuerPrivateKey: privateKey,
       issuerPublicKey: publicKey, days: 3650, isCa: true, pathLen: 1,
       keyUsageByte: 0x06, keyUsageUnusedBits: 1, // keyCertSign + cRLSign
     });
@@ -367,10 +367,10 @@ export function ensureCa(): CaMaterial {
     writeFileAtomic(path.join(dir, FILES.rootKey),
       privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, 0o600);
     writeFileAtomic(path.join(dir, FILES.rootCert), certPem, 0o644);
-    recordIssued(dir, describeRecord('root', 'Eyeofhorus Root CA',
+    recordIssued(dir, describeRecord('root', 'Cyverax Horus Shield Root CA',
       issued.serialHex, issued.der, issued.notAfter));
     root = { certPem, key: privateKey };
-    console.log('[Eyeofhorus] Generated internal root CA ' +
+    console.log('[Cyverax Horus Shield] Generated internal root CA ' +
       `(SHA-256 fingerprint ${new crypto.X509Certificate(certPem).fingerprint256})`);
     // A fresh root invalidates any previous issuing CA.
     for (const f of [FILES.issuingCert, FILES.issuingKey]) {
@@ -389,8 +389,8 @@ export function ensureCa(): CaMaterial {
     const rootX = new crypto.X509Certificate(root.certPem);
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' });
     const issued = issueCertificate({
-      subjectCn: 'Eyeofhorus Issuing CA', subjectPublicKey: publicKey,
-      issuerCn: 'Eyeofhorus Root CA', issuerPrivateKey: root.key,
+      subjectCn: 'Cyverax Horus Shield Issuing CA', subjectPublicKey: publicKey,
+      issuerCn: 'Cyverax Horus Shield Root CA', issuerPrivateKey: root.key,
       issuerPublicKey: rootX.publicKey, days: 1825, isCa: true, pathLen: 0,
       keyUsageByte: 0x06, keyUsageUnusedBits: 1,
     });
@@ -398,10 +398,10 @@ export function ensureCa(): CaMaterial {
     writeFileAtomic(path.join(dir, FILES.issuingKey),
       privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, 0o600);
     writeFileAtomic(path.join(dir, FILES.issuingCert), certPem, 0o644);
-    recordIssued(dir, describeRecord('issuing', 'Eyeofhorus Issuing CA',
+    recordIssued(dir, describeRecord('issuing', 'Cyverax Horus Shield Issuing CA',
       issued.serialHex, issued.der, issued.notAfter));
     issuing = { certPem, key: privateKey };
-    console.log('[Eyeofhorus] Generated issuing CA (signed by root CA)');
+    console.log('[Cyverax Horus Shield] Generated issuing CA (signed by root CA)');
   }
 
   material = {
@@ -417,8 +417,8 @@ function ensureCodesignCert(ca: CaMaterial): void {
   const issuingX = new crypto.X509Certificate(ca.issuingCertPem);
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const issued = issueCertificate({
-    subjectCn: 'Eyeofhorus Code Signing', subjectPublicKey: publicKey,
-    issuerCn: 'Eyeofhorus Issuing CA', issuerPrivateKey: ca.issuingKey,
+    subjectCn: 'Cyverax Horus Shield Code Signing', subjectPublicKey: publicKey,
+    issuerCn: 'Cyverax Horus Shield Issuing CA', issuerPrivateKey: ca.issuingKey,
     issuerPublicKey: issuingX.publicKey, days: 1095, isCa: false,
     keyUsageByte: 0x80, keyUsageUnusedBits: 7, // digitalSignature
     extKeyUsage: [OID.codeSigning],
@@ -427,7 +427,7 @@ function ensureCodesignCert(ca: CaMaterial): void {
     privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, 0o600);
   writeFileAtomic(path.join(ca.dir, FILES.codesignCert),
     toPem('CERTIFICATE', issued.der), 0o644);
-  recordIssued(ca.dir, describeRecord('codesign', 'Eyeofhorus Code Signing',
+  recordIssued(ca.dir, describeRecord('codesign', 'Cyverax Horus Shield Code Signing',
     issued.serialHex, issued.der, issued.notAfter));
 }
 
@@ -500,7 +500,7 @@ export function issueServerCert(): { fingerprint256: string; expiresAt: string; 
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const issued = issueCertificate({
     subjectCn: cn, subjectPublicKey: publicKey,
-    issuerCn: 'Eyeofhorus Issuing CA', issuerPrivateKey: ca.issuingKey,
+    issuerCn: 'Cyverax Horus Shield Issuing CA', issuerPrivateKey: ca.issuingKey,
     issuerPublicKey: issuingX.publicKey, days: 397, isCa: false,
     keyUsageByte: 0xa0, keyUsageUnusedBits: 5, // digitalSignature + keyEncipherment
     extKeyUsage: [OID.serverAuth], dnsNames, ipAddrs,
@@ -515,7 +515,7 @@ export function issueServerCert(): { fingerprint256: string; expiresAt: string; 
     fingerprint256: new crypto.X509Certificate(leafPem).fingerprint256,
     expiresAt: issued.notAfter.toISOString(), dnsNames, ipAddrs,
   };
-  console.log(`[Eyeofhorus] Issued console TLS certificate from internal CA ` +
+  console.log(`[Cyverax Horus Shield] Issued console TLS certificate from internal CA ` +
     `(SAN dns=${dnsNames.join(',')} ip=${ipAddrs.join(',')}, expires ${info.expiresAt})`);
   if (onServerCertRenewed) { try { onServerCertRenewed(); } catch { /* boot path */ } }
   return info;
@@ -588,7 +588,7 @@ export function issueAgentCert(agentId: string, agentName: string): AgentCertBun
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const issued = issueCertificate({
     subjectCn: agentId, subjectPublicKey: publicKey,
-    issuerCn: 'Eyeofhorus Issuing CA', issuerPrivateKey: ca.issuingKey,
+    issuerCn: 'Cyverax Horus Shield Issuing CA', issuerPrivateKey: ca.issuingKey,
     issuerPublicKey: issuingX.publicKey, days: 825, isCa: false,
     keyUsageByte: 0x80, keyUsageUnusedBits: 7, // digitalSignature
     extKeyUsage: [OID.clientAuth],
@@ -670,7 +670,7 @@ export function verifyClientCert(req: any): ClientCertVerdict {
   const issuingX = new crypto.X509Certificate(ca.issuingCertPem);
   const rootX = new crypto.X509Certificate(ca.rootCertPem);
   if (leaf.issuer !== issuingX.subject || !leaf.verify(issuingX.publicKey)) {
-    return fail('client certificate was not issued by the Eyeofhorus CA');
+    return fail('client certificate was not issued by the Cyverax Horus Shield CA');
   }
   if (!issuingX.verify(rootX.publicKey)) return fail('issuing CA chain is broken');
 

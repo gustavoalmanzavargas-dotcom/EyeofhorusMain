@@ -125,7 +125,7 @@ export function ensureConsoleConnected(onReady: () => void): void {
     <div style="min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#020617;color:#e2e8f0;font-family:system-ui,sans-serif;padding:24px;box-sizing:border-box">
       <form id="horus-connect" style="width:100%;max-width:360px">
         <img src="/icons/icon.svg" alt="" width="64" height="64" style="display:block;margin:0 auto 16px">
-        <h1 style="font-size:20px;text-align:center;margin:0 0 8px">Eye of Horus</h1>
+        <h1 style="font-size:20px;text-align:center;margin:0 0 8px">Cyverax Horus Shield</h1>
         <p style="font-size:14px;color:#94a3b8;text-align:center;margin:0 0 20px">
           Enter your Horus console address to connect this app to it.
         </p>

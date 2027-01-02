@@ -1,4 +1,4 @@
-# Install the Eyeofhorus root CA certificate into the Windows
+# Install the Cyverax Horus Shield root CA certificate into the Windows
 # Local Machine Trusted Root store, so browsers/tools trust the
 # console's CA-issued TLS certificate without warnings. Download
 # the root first from the console: System Configuration ->
@@ -30,4 +30,4 @@ try {
     & certutil.exe -addstore -f Root $CertPath
     if ($LASTEXITCODE -ne 0) { throw "certutil failed to install the root CA." }
 }
-Write-Host "Eyeofhorus root CA installed in Local Machine Trusted Root. Restart the browser to pick it up."
+Write-Host "Cyverax Horus Shield root CA installed in Local Machine Trusted Root. Restart the browser to pick it up."

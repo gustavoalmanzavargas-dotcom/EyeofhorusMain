@@ -52,7 +52,7 @@ function watermark() {
   return `v${version}${sha ? `-${sha}` : ''}`;
 }
 const WM = watermark();
-const BANNER = `/*! Eyeofhorus ${WM} | Copyright (c) 2026 Cyverax. All rights reserved. ` +
+const BANNER = `/*! Cyverax Horus Shield ${WM} | Copyright (c) 2026 Cyverax. All rights reserved. ` +
   'Proprietary software; see LICENSE. Unauthorized copying, modification, ' +
   'redistribution, or circumvention of license enforcement is prohibited. */';
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
@@ -84,7 +84,7 @@ async function minifyAgentFile(file) {
 
 function bannerFile(file) {
   const src = fs.readFileSync(file, 'utf8');
-  if (src.includes(`Eyeofhorus ${WM}`)) return;
+  if (src.includes(`Cyverax Horus Shield ${WM}`)) return;
   fs.writeFileSync(file, `${BANNER}\n${src}`);
 }
 
@@ -131,7 +131,7 @@ if (mode === 'app') {
       sha256(fs.readFileSync(f));
   }
   const manifest = {
-    product: 'Eyeofhorus', version, watermark: WM,
+    product: 'Cyverax Horus Shield', version, watermark: WM,
     generatedAt: new Date().toISOString(),
     notice: 'Proprietary software. Integrity manifest for tamper evidence; ' +
       'a modified bundle is treated as unlicensed. See LICENSE.',
@@ -167,7 +167,7 @@ if (mode === 'app') {
   // before executing (mismatch = JS fallback, never execute tampered).
   for (const f of walk(path.join(stage, 'native'))) record(stage, f);
   const manifest = {
-    product: 'Eyeofhorus Agent', version, watermark: WM,
+    product: 'Cyverax Horus Shield Agent', version, watermark: WM,
     generatedAt: new Date().toISOString(),
     notice: 'Proprietary software; see LICENSE.',
     files,

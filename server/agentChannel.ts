@@ -757,7 +757,7 @@ function installerSh(): string {
   const embeddedCert = pin?.certPem || '';
   const caIssued = pin?.caIssued ? '1' : '';
   return `#!/usr/bin/env bash
-# Eye of Horus agent installer for Linux & macOS.
+# Cyverax Horus Shield agent installer for Linux & macOS.
 # Installs the real endpoint daemon (enroll + heartbeat + inventory +
 # command channel + AV scanner + tamper lock) as a service:
 #   Linux: systemd unit eyeofhorus-agent (root) or user prefix + nohup
@@ -983,7 +983,7 @@ Environment=$v=$val"; fi
 Environment=NODE_USE_ENV_PROXY=1"; fi
   cat > /etc/systemd/system/eyeofhorus-agent.service <<EOF
 [Unit]
-Description=Eyeofhorus endpoint agent (tamper-locked; uninstall from web console)
+Description=Cyverax Horus Shield endpoint agent (tamper-locked; uninstall from web console)
 After=network-online.target
 Wants=network-online.target
 [Service]
@@ -1025,7 +1025,7 @@ else
   nohup "$NODE_BIN" "$INSTALL_DIR/eyeofhorus-agent.mjs" run --config "$CONFIG_DIR/config.json" >> "$CONFIG_DIR/agent.log" 2>&1 &
   echo "[✓] Agent daemon started in background (pid $!); no service manager available in this environment"
 fi
-echo "[✓] Eyeofhorus agent installed. Status UI: http://127.0.0.1:8917"
+echo "[✓] Cyverax Horus Shield agent installed. Status UI: http://127.0.0.1:8917"
 echo "    Uninstall only from the web console (tamper lock)."
 `;
 }
@@ -1034,7 +1034,7 @@ echo "    Uninstall only from the web console (tamper lock)."
 // stay one-line delegations; everything new is registered here.
 // ---------------------------------------------------------------------------
 export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
-  const sweeper = setInterval(() => { try { sweepOfflineAgents(ctx); } catch (e) { console.error('[Eyeofhorus] offline sweeper:', e); } }, 15000);
+  const sweeper = setInterval(() => { try { sweepOfflineAgents(ctx); } catch (e) { console.error('[Cyverax Horus Shield] offline sweeper:', e); } }, 15000);
   sweeper.unref?.();
   sweepOfflineAgents(ctx);
 
@@ -1215,7 +1215,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
       agent.certSerial = mtls.serial;
       agent.certExpiresAt = mtls.expiresAt;
     } catch (e: any) {
-      console.error('[Eyeofhorus] agent cert issuance failed:', e.message);
+      console.error('[Cyverax Horus Shield] agent cert issuance failed:', e.message);
     }
     if (machineId) clearMachineTombstones(String(machineId));
     ctx.saveState();
@@ -1731,7 +1731,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     // Side effects from real agent results.
     if (cmd.status === 'completed' && ctx.onCommandResult &&
         ['sca_scan', 'dns_block', 'dns_unblock'].includes(cmd.type)) {
-      try { ctx.onCommandResult(agent, cmd); } catch (e) { console.error('[Eyeofhorus] sca/dns result hook:', e); }
+      try { ctx.onCommandResult(agent, cmd); } catch (e) { console.error('[Cyverax Horus Shield] sca/dns result hook:', e); }
     }
     if (cmd.status === 'completed') {
       if (cmd.type === 'scan') applyScanResult(ctx, agent, cmd.result);
@@ -1836,7 +1836,7 @@ export function registerAgentRoutes(app: any, ctx: AgentChannelContext) {
     else if (req.body?.kind === 'persistence' && req.body.persistence)
       persistenceResult = ingestPersistence(ctx, agent, sanitizeValue(req.body.persistence, 0));
     else if ((req.body?.kind === 'sca' || req.body?.kind === 'dns') && ctx.onAgentTelemetry) {
-      try { ctx.onAgentTelemetry(agent, req.body); } catch (e) { console.error('[Eyeofhorus] sca/dns telemetry hook:', e); }
+      try { ctx.onAgentTelemetry(agent, req.body); } catch (e) { console.error('[Cyverax Horus Shield] sca/dns telemetry hook:', e); }
     }
     else applyTelemetry(agent, sanitizeValue(req.body || {}, 0));
     agent.lastSeen = nowIso();

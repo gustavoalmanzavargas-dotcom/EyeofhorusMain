@@ -230,7 +230,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
   let issued = false;
   for (let i = 0; i < 60 && !issued; i++) {
     issued = fs.existsSync(missingCert) &&
-      /CN=Eyeofhorus Issuing CA/.test(
+      /CN=Cyverax Horus Shield Issuing CA/.test(
         new crypto.X509Certificate(fs.readFileSync(missingCert, 'utf8')).issuer);
     if (!issued) await new Promise((r) => setTimeout(r, 500));
   }

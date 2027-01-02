@@ -226,7 +226,7 @@ export async function startSyslog(
   await stopSyslog();
   activeAllowlist = syslogAllowlist();
   if (activeAllowlist.invalid.length)
-    console.warn(`[Eyeofhorus] SYSLOG_ALLOW_IPS has invalid entries (ignored, fail-closed): ${activeAllowlist.invalid.join(', ')}`);
+    console.warn(`[Cyverax Horus Shield] SYSLOG_ALLOW_IPS has invalid entries (ignored, fail-closed): ${activeAllowlist.invalid.join(', ')}`);
   status = {
     port, requestedPort: port, fallback: false,
     udp: 'stopped', tcp: 'stopped', received: status.received, dropped: status.dropped || 0,
@@ -246,7 +246,7 @@ export async function startSyslog(
       ? Number(process.env.SYSLOG_FALLBACK_PORT) : port + 5000;
     if (fallbackPort >= 1024 && fallbackPort <= 65535 && fallbackPort !== port) {
       console.warn(
-        `[Eyeofhorus] Syslog port ${port} refused (EACCES: privileged port, ` +
+        `[Cyverax Horus Shield] Syslog port ${port} refused (EACCES: privileged port, ` +
         `service user lacks CAP_NET_BIND_SERVICE); falling back to ${fallbackPort}. ` +
         `Point senders at ${fallbackPort}, or grant the capability ` +
         `(systemd AmbientCapabilities / setcap) and restart to use ${port}.`);
@@ -257,7 +257,7 @@ export async function startSyslog(
           `Requested syslog port ${port} was refused (EACCES, privileged port); ` +
           `listening on fallback port ${fallbackPort} instead. Grant ` +
           `CAP_NET_BIND_SERVICE or point senders at ${fallbackPort}.`;
-        console.log(`[Eyeofhorus] Syslog listener on ${fallbackPort} (fallback for ${port}, udp=${status.udp} tcp=${status.tcp})`);
+        console.log(`[Cyverax Horus Shield] Syslog listener on ${fallbackPort} (fallback for ${port}, udp=${status.udp} tcp=${status.tcp})`);
         return syslogStatus();
       }
     }
@@ -265,7 +265,7 @@ export async function startSyslog(
   if (errors.length) status.error = errors.join('; ');
   else delete status.error;
   if (status.udp === 'listening' || status.tcp === 'listening')
-    console.log(`[Eyeofhorus] Syslog listener on ${status.port} (udp=${status.udp} tcp=${status.tcp})`);
-  else console.warn(`[Eyeofhorus] Syslog listener failed on ${status.port}: ${status.error}`);
+    console.log(`[Cyverax Horus Shield] Syslog listener on ${status.port} (udp=${status.udp} tcp=${status.tcp})`);
+  else console.warn(`[Cyverax Horus Shield] Syslog listener failed on ${status.port}: ${status.error}`);
   return syslogStatus();
 }

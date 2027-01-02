@@ -131,7 +131,7 @@ print("   plist ok: com.eyeofhorus.agent (bundled Node)")
 PY
   cat > "$STAGE/scripts/postinstall" <<'EOF'
 #!/bin/bash
-# Eyeofhorus agent .pkg postinstall. If a config was pre-seeded at
+# Cyverax Horus Shield agent .pkg postinstall. If a config was pre-seeded at
 # /Library/Application Support/EyeOfHorusAgent/config.json (server+key),
 # enroll and load the launchd daemon. Otherwise leave the daemon
 # unloaded and tell the operator to run the console Deploy Agent command
@@ -146,9 +146,9 @@ if [ -f "$CONFIG" ]; then
   "$NODE" /opt/eyeofhorus-agent/eyeofhorus-agent.mjs enroll --config "$CONFIG" || exit 1
   launchctl bootout system/com.eyeofhorus.agent >/dev/null 2>&1 || true
   launchctl bootstrap system /Library/LaunchDaemons/com.eyeofhorus.agent.plist
-  echo "Eyeofhorus agent enrolled; launchd daemon com.eyeofhorus.agent loaded."
+  echo "Cyverax Horus Shield agent enrolled; launchd daemon com.eyeofhorus.agent loaded."
 else
-  echo "Eyeofhorus agent installed but NOT enrolled (no config found)."
+  echo "Cyverax Horus Shield agent installed but NOT enrolled (no config found)."
   echo "Run the console Deploy Agent command, or write $CONFIG"
   echo "with {\"server\":...,\"key\":...} and re-run this installer."
 fi

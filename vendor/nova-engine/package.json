@@ -1,5 +1,5 @@
 {
-  "description": "Nova Engine \u2014 shared core pipeline/cache/scheduler/resilience/smart primitives for Cyverax Nova apps (Eyeofhorus, NexusRMM, LightNas, ReForge, NovaCloud, CRM, MDM, HorusSupport). Not for Nexus Workspace/NovaNexus.",
+  "description": "Nova Engine \u2014 shared core pipeline/cache/scheduler/resilience/smart primitives for Cyverax Nova apps (Cyverax Horus Shield, NexusRMM, LightNas, ReForge, NovaCloud, CRM, MDM, HorusSupport). Not for Nexus Workspace/NovaNexus.",
   "devDependencies": {
     "@types/node": "^26.6.12",
     "typescript": "^5.0.0"

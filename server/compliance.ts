@@ -7,7 +7,7 @@
 // Evidence rules: every check runs a real collector (host files/commands,
 // console state, auth DB, agent-reported inventory). PASS/FAIL only with
 // evidence; otherwise NOT ASSESSED with the reason. Remediation executes a
-// real change only where safely automatable inside Eyeofhorus/this host,
+// real change only where safely automatable inside Cyverax Horus Shield/this host,
 // then re-runs the check to verify. Everything else is labelled manual.
 // AI guidance uses Gemini only when GEMINI_API_KEY is set; otherwise the
 // deterministic catalog guidance is returned and labelled as such.
@@ -301,10 +301,10 @@ async function runChecks(ctx: ComplianceContext, instanceId = 'default'): Promis
       : fail(`${admins} active admin(s) of ${auth.rows.length} account(s) — privilege is not least-privilege.`));
   }
 
-  const publicSignup = /^(1|true|yes)$/i.test(process.env.ALLOW_PUBLIC_SIGNUP || '');
-  r.set('public-signup', publicSignup
-    ? fail('ALLOW_PUBLIC_SIGNUP is enabled: anyone can self-register an operator account.')
-    : pass(`Public sign-up disabled${process.env.ALLOWED_USER_EMAILS ? ' (allowlist configured)' : ''}; accounts are admin-provisioned.`));
+  // Phase 69: self-registration is closed in code (invite-only);
+  // no environment flag reopens it.
+  r.set('public-signup',
+    pass(`Public sign-up disabled (invite-only${process.env.ALLOWED_USER_EMAILS ? ', allowlist configured' : ''}); accounts are admin-provisioned.`));
 
   const ttl = authTokenTtlHours(); // phase 51: clamped effective TTL
   r.set('session-security', process.env.JWT_SECRET || process.env.AUTH_SECRET
@@ -1206,7 +1206,7 @@ export function registerComplianceRoutes(app: any, ctx: ComplianceContext) {
     const stale = stalePassChecks(scan, now);
     const files: Array<{ name: string; data: string }> = [
       { name: 'README.txt', data:
-        `Eyeofhorus compliance evidence bundle\nGenerated: ${new Date().toISOString()}\n` +
+        `Cyverax Horus Shield compliance evidence bundle\nGenerated: ${new Date().toISOString()}\n` +
         `Scan: ${scan.id} finished ${scan.finishedAt} on ${scan.host?.hostname || 'unknown host'}\n` +
         `Instance: ${recInstance(scan)}  Content hash: ${scan.contentHash || '(legacy scan, unhashed)'}\n` +
         `Frameworks: ${scan.frameworks.join(', ')}\n` +

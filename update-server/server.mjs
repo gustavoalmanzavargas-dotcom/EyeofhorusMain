@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Eyeofhorus update server — the SEPARATE update-framework system
+// Cyverax Horus Shield update server — the SEPARATE update-framework system
 // (Gustavo, 2026-12-17): agents poll this server, not the console, for
 // signed agent updates. Zero dependencies, Node >= 18.
 //
@@ -530,7 +530,7 @@ const strList = (v) => (Array.isArray(v) ? v : String(v || '').split(','))
 // from the real admin API — no placeholder/fake rows.
 const ADMIN_UI = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Eyeofhorus Update Server</title>
+<title>Cyverax Horus Shield Update Server</title>
 <style>body{font-family:system-ui,sans-serif;max-width:960px;margin:32px auto;padding:0 16px}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 8px;text-align:left}
 button{margin-right:6px}pre{background:#111;color:#eee;padding:12px;overflow:auto}</style></head>
@@ -540,11 +540,11 @@ button{margin-right:6px}pre{background:#111;color:#eee;padding:12px;overflow:aut
 <button id="t-load" onclick="load()"></button></p>
 <div id="out"></div>
 <script>
-const S={en:{title:'Eyeofhorus Update Server',token:'Admin token',load:'Load releases',
+const S={en:{title:'Cyverax Horus Shield Update Server',token:'Admin token',load:'Load releases',
  rel:'Releases',none:'No releases published yet.',chan:'Channel',ver:'Version',status:'Status',
  rollout:'Rollout %',health:'Reports / failures',halt:'Halt',resume:'Resume',setPct:'Set %',
  err:'Error',agents:'Agents seen',current:'current'},
- es:{title:'Servidor de actualizaciones Eyeofhorus',token:'Token de administrador',
+ es:{title:'Servidor de actualizaciones Cyverax Horus Shield',token:'Token de administrador',
  load:'Cargar versiones',rel:'Versiones',none:'Aún no hay versiones publicadas.',
  chan:'Canal',ver:'Versión',status:'Estado',rollout:'Despliegue %',
  health:'Informes / fallos',halt:'Detener',resume:'Reanudar',setPct:'Fijar %',

@@ -22,7 +22,7 @@ icon leaves the agent daemon running.
 
 Uses AyatanaAppIndicator3/AppIndicator3 when available, else
 Gtk.StatusIcon. If PyGObject is missing entirely this exits quietly
-and the Eyeofhorus Agent Status launcher (Horus icon) still opens
+and the Cyverax Horus Shield Agent Status launcher (Horus icon) still opens
 the status page. Started at login via the autostart .desktop entry
 installed with the agent packages.
 

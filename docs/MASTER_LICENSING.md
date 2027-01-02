@@ -73,7 +73,7 @@ failure-based brute-force lockouts on login (per IP+email and per IP)
 and on agent/MDM enrollment + installer credential guessing, tight
 buckets on session/command surfaces (login, MFA, change-password,
 SSO/LDAP login, command dispatch, live-query, agent unlock verify —
-Eyeofhorus has no SSH terminal), honest `429` + `Retry-After`, and
+Cyverax Horus Shield has no SSH terminal), honest `429` + `Retry-After`, and
 audit-log entries for lockouts (`server/hardening.ts`).
 
 ## 2-month free trial (phase 48)

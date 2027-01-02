@@ -32,7 +32,7 @@
 //     fetch (200 and 304), auth failures, and rate limiting. Token
 //     values are never logged or audited.
 //
-// Honesty: this is still export-only. Eyeofhorus serves a signed file;
+// Honesty: this is still export-only. Cyverax Horus Shield serves a signed file;
 // the firewall/host that polls it applies it. Nothing here pushes rules
 // to a perimeter device or claims a block was enforced there.
 import crypto from 'crypto';

@@ -1,4 +1,4 @@
-// Eyeofhorus agent menu-bar app (macOS, JavaScript for Automation).
+// Cyverax Horus Shield agent menu-bar app (macOS, JavaScript for Automation).
 //
 // The Horus logo sits in the menu bar with a status dot on the logo:
 // green = Protected, amber = Attention, red = Offline (agent status

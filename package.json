@@ -1,7 +1,7 @@
 {
   "name": "eye-of-horus",
   "private": true,
-  "version": "0.68.0",
+  "version": "0.69.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && tsx server.ts",
@@ -113,7 +113,8 @@
     "test:phase66": "node scripts/phase66-search-csv-export-e2e.mjs",
     "test:phase67": "node scripts/phase67-mobile-e2e.mjs",
     "test:phase68": "node scripts/phase68-oracle-automation-e2e.mjs",
-    "test:phase68-jit-horizon": "node scripts/phase68-jit-horizon-e2e.mjs"
+    "test:phase68-jit-horizon": "node scripts/phase68-jit-horizon-e2e.mjs",
+    "test:phase69": "node scripts/phase69-horus-shield-login-e2e.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.17.0",

@@ -76,7 +76,9 @@ export default function App() {
   const [themeMode, setThemeMode] = useState<'dark' | 'light' | 'auto'>(() => {
     // Phase 61: first run follows the system (approved light mock
     // on light systems); the operator's saved choice still wins.
-    return (localStorage.getItem('eoh_theme_mode') as 'dark' | 'light' | 'auto') || 'auto';
+    const stored = localStorage.getItem('eoh_theme_mode');
+    return stored === 'dark' || stored === 'light' || stored === 'auto'
+      ? stored : 'auto';
   });
 
   // Session is established only by the server (see fetchCurrentUser below).
@@ -177,7 +179,7 @@ export default function App() {
       setErrorMsg(null);
     } catch (err: any) {
       console.error('Error fetching backend data:', err);
-      setErrorMsg('Failed to load telemetry data from Eye of Horus server.');
+      setErrorMsg('Failed to load telemetry data from Cyverax Horus Shield server.');
     } finally {
       setIsLoading(false);
     }
@@ -351,7 +353,7 @@ export default function App() {
       case 'billing':
         return <BillingView />;
       case 'help':
-        return <HelpView onNavigate={setCurrentView} version="0.68.0" />;
+        return <HelpView onNavigate={setCurrentView} version="0.69.0" />;
       case 'branding':
         return <BrandingView />;
       case 'configuration':

@@ -1,4 +1,4 @@
-// Self-hosted ML primitives for the Eyeofhorus neural engine.
+// Self-hosted ML primitives for the Cyverax Horus Shield neural engine.
 // No external ML dependency: a small multilayer perceptron (the "neural"
 // model), an isolation forest for behavioral anomaly detection, and honest
 // holdout metrics. Everything is deterministic for a given seed so a model

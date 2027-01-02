@@ -1,5 +1,5 @@
 #!/bin/bash
-# Eyeofhorus uninstaller for macOS. Stops launchd services, removes the
+# Cyverax Horus Shield uninstaller for macOS. Stops launchd services, removes the
 # install, and either keeps or deletes data + config.
 #
 #   sudo ./uninstall.sh                  # prompt: keep or remove data?
@@ -33,7 +33,7 @@ for cand in "$PREFIX" "$SCRIPT_DIR" "/Library/Eyeofhorus"; do
     break
   fi
 done
-[ -n "$INSTALL_DIR" ] || { echo "No Eyeofhorus install found (try --prefix DIR)." >&2; exit 1; }
+[ -n "$INSTALL_DIR" ] || { echo "No Cyverax Horus Shield install found (try --prefix DIR)." >&2; exit 1; }
 
 # If we are running from inside the install dir, re-exec from a temp copy so
 # deleting the install cannot truncate this script mid-run.
@@ -67,7 +67,7 @@ if [ -z "$DATA_CHOICE" ]; then
   fi
 fi
 
-echo "Uninstalling Eyeofhorus from $INSTALL_DIR (data: $DATA_CHOICE)"
+echo "Uninstalling Cyverax Horus Shield from $INSTALL_DIR (data: $DATA_CHOICE)"
 if [ "$ASSUME_YES" != "1" ] && [ -t 0 ]; then
   printf "Continue? [y/N] "
   read -r ans || true

@@ -258,7 +258,7 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
   const timer = setInterval(() => {
     runSlaEscalations(ctx, 'sla-automation', undefined,
       { skipIfBusy: true }).catch((e) =>
-      console.warn('[Eyeofhorus] SLA escalation sweep failed:', e?.message || e));
+      console.warn('[Cyverax Horus Shield] SLA escalation sweep failed:', e?.message || e));
   }, intervalMs);
   timer.unref?.();
 
@@ -438,10 +438,10 @@ export function registerClientSocRoutes(app: Express, ctx: ClientSocContext): vo
     const emailCfg = ctx.getIntegrationsConfig()?.email || {};
     invite.delivery = await sendEmail({
       ...emailCfg, to: email,
-      subject: 'You are invited to Eyeofhorus',
-      body: `You have been invited to the Eyeofhorus console for client instance "${instanceId}" ` +
+      subject: 'You are invited to Cyverax Horus Shield',
+      body: `You have been invited to the Cyverax Horus Shield console for client instance "${instanceId}" ` +
         `with role "${role}".\n\nAccept the invitation and set your password:\n` +
-        `${base ? base + acceptPath : acceptPath + ' (open this path on your Eyeofhorus console)'}\n\n` +
+        `${base ? base + acceptPath : acceptPath + ' (open this path on your Cyverax Horus Shield console)'}\n\n` +
         `The invitation expires at ${invite.expiresAt}.`,
     }, { level: 0, rule: 'Client invite' });
     await store.mutate((s) => { s.invites.unshift(invite); });

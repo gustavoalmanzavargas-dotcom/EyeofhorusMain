@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Pure-Node self-signed TLS certificate generator for the Eyeofhorus
+// Pure-Node self-signed TLS certificate generator for the Cyverax Horus Shield
 // one-click installers. No openssl dependency: uses only the bundled
 // Node.js runtime (crypto key generation + hand-rolled DER encoding +
 // RSA signing), so it works offline on Linux, macOS and Windows.
@@ -163,7 +163,7 @@ function buildCertificate({ publicKey, privateKey, dnsNames, ipAddrs, days }) {
   const sigAlg = seq(oid(OID.sha256WithRSAEncryption), nullDer());
   const cn = (dnsNames.find((d) => d !== 'localhost') || 'localhost').slice(0, 64);
   const name = seq(
-    set(seq(oid(OID.organizationName), utf8('Eyeofhorus'))),
+    set(seq(oid(OID.organizationName), utf8('Cyverax Horus Shield'))),
     set(seq(oid(OID.commonName), utf8(cn))),
   );
   const now = Date.now();

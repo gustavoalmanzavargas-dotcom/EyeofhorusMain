@@ -30,7 +30,7 @@ interface SidebarProps {
 // Threat Map, Compliance, Integrations, Oracle, Reports, Billing,
 // Users, Settings, Help — every item a real window on real data.
 // Logo appears once, top-left, exact asset unchanged; the only
-// collapse control sits next to the Eye of Horus name. Secondary
+// collapse control sits next to the Cyverax Horus Shield name. Secondary
 // tools stay reachable under "More tools" so nothing was removed.
 const PRIMARY: { section: string; items: { icon: React.ReactNode; text: string; viewId: string; badge?: 'critical' | 'agents' }[] }[] = [
   { section: 'Overview', items: [
@@ -175,7 +175,7 @@ const Sidebar: React.FC<SidebarProps> = ({
       style={{ borderLeft: 'none', borderTop: 'none', borderBottom: 'none' }}>
       <div className={`flex h-[68px] shrink-0 items-center ${isOpen ? 'justify-between px-4' : 'flex-col justify-center gap-1 px-2'}`}>
         <button type="button" onClick={() => setView('dashboard')}
-          aria-label={t('Eye of Horus — Dashboard')} className="flex min-w-0 items-center overflow-hidden">
+          aria-label={t('Cyverax Horus Shield — Dashboard')} className="flex min-w-0 items-center overflow-hidden">
           <HorusLogo size={38} showText={isOpen} />
         </button>
         <button type="button" onClick={() => setIsOpen(!isOpen)}

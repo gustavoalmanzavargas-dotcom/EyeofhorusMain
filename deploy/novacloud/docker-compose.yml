@@ -1,4 +1,4 @@
-# Eyeofhorus on NovaCloud (Cyverax Solutions / Cyverax Nova stack).
+# Cyverax Horus Shield on NovaCloud (Cyverax Solutions / Cyverax Nova stack).
 # NovaCloud provisions the instance on rented bare metal (OVHcloud first);
 # this compose stack is what runs inside that instance.
 # Run from the repository root so the app build context resolves:

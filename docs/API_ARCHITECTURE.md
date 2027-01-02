@@ -1,4 +1,4 @@
-# EYE OF HORUS — API ARCHITECTURE
+# CYVERAX HORUS SHIELD — API ARCHITECTURE
 ### RESTful API & Ingestion Webhook Specification
 
 ---

@@ -1,6 +1,6 @@
 {
   "appId": "com.cyverax.eyeofhorus",
-  "appName": "Eye of Horus",
+  "appName": "Cyverax Horus Shield",
   "webDir": "../dist",
   "server": {
     "androidScheme": "https",

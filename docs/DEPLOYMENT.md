@@ -1,6 +1,6 @@
 # Deployment modes — Horus outside your network
 
-Eyeofhorus works the same on a LAN, on your own domain, behind any
+Cyverax Horus Shield works the same on a LAN, on your own domain, behind any
 reverse proxy, through a Cloudflare Tunnel, or on any VPS/cloud
 provider. There are no LAN-only assumptions: agents poll the console
 over HTTPS (no websockets to proxy), generated links use

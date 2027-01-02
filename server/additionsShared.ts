@@ -51,7 +51,7 @@ export const store = new KvStore<AdditionsState>('additions_v1', () => ({
   identity: { connectors: [], events: [], users: {}, privilegedRequests: [],
     memberships: [], revocations: [] },
   vulnScans: [], patchJobs: [],
-  darkweb: { config: { apiKey: '', baseUrl: 'https://haveibeenpwned.com/api/v3', userAgent: 'Eyeofhorus' }, domains: [], checks: [] },
+  darkweb: { config: { apiKey: '', baseUrl: 'https://haveibeenpwned.com/api/v3', userAgent: 'Cyverax Horus Shield' }, domains: [], checks: [] },
   phishing: { templates: [], campaigns: [], training: [], completions: [] },
   shadow: { scans: [], assets: [], saas: [] },
   reports: { schedules: [], generated: [] },

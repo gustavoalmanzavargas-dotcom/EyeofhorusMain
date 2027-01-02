@@ -1,6 +1,6 @@
-# Eyeofhorus Certificate Authority (your own CA)
+# Cyverax Horus Shield Certificate Authority (your own CA)
 
-Phase 33 (v0.33.0). Eyeofhorus now runs **its own internal
+Phase 33 (v0.33.0). Cyverax Horus Shield now runs **its own internal
 Certificate Authority**. No more self-signed console certificate:
 the console, the agents, and code signing all get certificates
 issued by your CA, created automatically on first install/boot.
@@ -88,7 +88,7 @@ EYEOFHORUS_CA_DIR=/etc/eyeofhorus/ca node scripts/sign-code.mjs eyeofhorus-agent
 - Windows binaries: Authenticode via `osslsigncode` (Linux/macOS)
   or `signtool` (Windows SDK), SHA-256, with the issuing + root
   chain embedded.
-- macOS: `codesign` with the `Eyeofhorus Code Signing` identity
+- macOS: `codesign` with the `Cyverax Horus Shield Code Signing` identity
   (import `codesign-cert.pem` + key into the keychain first, or set
   `EYEOFHORUS_CODESIGN_IDENTITY`).
 - No signing tool available: the script prints `UNSIGNED` and

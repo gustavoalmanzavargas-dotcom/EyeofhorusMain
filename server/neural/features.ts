@@ -180,7 +180,7 @@ export interface EventContext {
 }
 
 /** Features for any alert/event/ticket-shaped record (uniform across
- *  Eyeofhorus alerts, Horus Support tickets and other Cyverax Nova apps). */
+ *  Cyverax Horus Shield alerts, Horus Support tickets and other Cyverax Nova apps). */
 export function extractEventFeatures(input: any, ctx: EventContext = {}): {
   vector: number[]; named: Record<string, number>; signals: string[];
 } {

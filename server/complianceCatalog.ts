@@ -132,8 +132,8 @@ export const CHECKS: CheckDef[] = [
   {
     id: 'public-signup', title: 'Public self-registration disabled', category: 'Identity & Access', severity: 'high',
     description: 'Operator accounts are provisioned by an administrator/allowlist, not open public sign-up.',
-    guidance: 'Keep ALLOW_PUBLIC_SIGNUP unset/false and provision operators via the allowlist or create-admin. Open registration on a security console is an account-takeover foothold.',
-    remediation: manual('Disable public sign-up', 'This is an environment setting (ALLOW_PUBLIC_SIGNUP) applied at deploy time; unset it and restart the service.'),
+    guidance: 'Self-registration is closed in code (invite-only since phase 69); provision operators via invite, the allowlist, or create-admin. Open registration on a security console is an account-takeover foothold.',
+    remediation: manual('Disable public sign-up', 'Public sign-up is disabled in code (invite-only); no environment setting reopens it. Provision accounts by invite instead.'),
     mappings: { soc2: ['CC6.1', 'CC6.2'], iso27001: ['A.5.16', 'A.5.18'], hipaa: ['164.308(a)(3)', '164.312(a)(1)'], 'pci-dss': ['Req 8.1', 'Req 8.2'], 'nist-csf': ['PR.AA-01'], 'nist-800-53': ['AC-2', 'IA-4'], gdpr: ['Art. 32(1)(b)'], cmmc: ['IA.L2-3.5.1'], cis: ['5.1', '6.1'] },
   },
   {

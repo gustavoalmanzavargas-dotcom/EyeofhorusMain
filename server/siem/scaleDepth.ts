@@ -3,8 +3,8 @@
 // cold-storage archival to S3-compatible storage, and saved-search
 // sharing rules.
 //
-// Honesty rules (same as the rest of Eyeofhorus):
-//  * Firewall export is EXPORT-ONLY. Eyeofhorus has no live pfSense /
+// Honesty rules (same as the rest of Cyverax Horus Shield):
+//  * Firewall export is EXPORT-ONLY. Cyverax Horus Shield has no live pfSense /
 //    OPNsense / iptables / nftables control channel; it renders a file an
 //    operator (or the firewall's own URL-table / alias scheduler) loads.
 //    Nothing here claims a block was enforced on a perimeter device.
@@ -94,7 +94,7 @@ export interface BlocklistExport {
 }
 
 const EXPORT_NOTE =
-  'Export-only: Eyeofhorus does not push rules to a perimeter firewall. ' +
+  'Export-only: Cyverax Horus Shield does not push rules to a perimeter firewall. ' +
   'Load this file with the firewall\'s own alias/URL-table scheduler or apply the script on the host; ' +
   'enforcement happens there, not in Eyeofhorus.';
 
@@ -184,7 +184,7 @@ export function buildFirewallBlocklist(
   const nets4 = nets.filter((n) => n.family === 4).map((n) => n.value);
   const nets6 = nets.filter((n) => n.family === 6).map((n) => n.value);
   const header = [
-    `Eyeofhorus perimeter blocklist (${format})`,
+    `Cyverax Horus Shield perimeter blocklist (${format})`,
     `Generated: ${generatedAt}${opts.instanceId ? `  Instance: ${opts.instanceId}` : ''}`,
     `Entries: ${nets.length} IP/CIDR indicators from the IOC store + instance blacklist`,
     EXPORT_NOTE,

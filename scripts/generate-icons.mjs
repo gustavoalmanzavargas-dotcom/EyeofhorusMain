@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Phase 60: generate every Eye of Horus icon from the LOCKED B+C
+// Phase 60: generate every Cyverax Horus Shield icon from the LOCKED B+C
 // logo Gustavo approved 2026-12-30 (bold falcon-eye shield, cyan ->
 // blue -> violet). The exact extracted master lives in
 // assets/eyeofhorus-logo.png.b64 (512x512, transparent; base64
@@ -236,7 +236,7 @@ console.log(`icons: public/favicon.ico (${faviconIco.length} bytes)`);
 
 // Exact SVG wrappers embedding the locked raster (no redraw).
 const dataUri = `data:image/png;base64,${masterPng.toString('base64')}`;
-const logoSvg = (pad, bg) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Eye of Horus">${bg ? `<rect width="512" height="512" rx="112" fill="#071528"/>` : ''}<image href="${dataUri}" x="${pad}" y="${pad}" width="${512 - pad * 2}" height="${512 - pad * 2}"/></svg>\n`;
+const logoSvg = (pad, bg) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Cyverax Horus Shield">${bg ? `<rect width="512" height="512" rx="112" fill="#071528"/>` : ''}<image href="${dataUri}" x="${pad}" y="${pad}" width="${512 - pad * 2}" height="${512 - pad * 2}"/></svg>\n`;
 fs.writeFileSync(path.join(root, 'public', 'favicon.svg'), logoSvg(20, true));
 fs.writeFileSync(path.join(iconsDir, 'icon.svg'), logoSvg(20, true));
 fs.writeFileSync(path.join(iconsDir, 'maskable.svg'), logoSvg(72, true));
@@ -245,7 +245,7 @@ fs.mkdirSync(docsAssets, { recursive: true });
 fs.writeFileSync(path.join(docsAssets, 'eyeofhorus-logo.svg'), logoSvg(0, false));
 // GitHub social preview (1280x640) as committed SVG; upload the PNG
 // render in Settings -> Social preview (GitHub has no API for it).
-const social = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" role="img" aria-label="Eye of Horus">
+const social = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" role="img" aria-label="Cyverax Horus Shield">
 <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
 <stop offset="0" stop-color="#0a1c38"/><stop offset="0.55" stop-color="#050d1d"/><stop offset="1" stop-color="#04101f"/>
 </linearGradient><linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
@@ -253,7 +253,7 @@ const social = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" r
 </linearGradient></defs>
 <rect width="1280" height="640" fill="url(#bg)"/>
 <image href="${dataUri}" x="90" y="110" width="420" height="420"/>
-<text x="570" y="290" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="84" font-weight="700" fill="#ffffff">Eye of Horus</text>
+<text x="570" y="290" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="700" fill="#ffffff">Cyverax Horus Shield</text>
 <text x="574" y="350" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="30" letter-spacing="6" fill="#7dd3fc">SOC · XDR · SIEM</text>
 <rect x="574" y="385" width="420" height="4" rx="2" fill="url(#line)"/>
 <text x="574" y="445" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" fill="#cbd5e1">Cyverax security operations console</text>

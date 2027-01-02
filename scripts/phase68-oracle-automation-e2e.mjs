@@ -62,12 +62,12 @@ check('mobile UI: approvals first, touch targets, model catalog, AI draft',
   panel.includes('Approvals waiting') && panel.includes('min-h-[40px]') &&
   panel.includes('I accept the') && panel.includes('Create automation with AI') &&
   panel.includes('Use best fit'));
-check('version 0.68.0 everywhere current',
-  JSON.parse(read('package.json')).version === '0.68.0' &&
-  JSON.parse(read('mobile/package.json')).version === '0.68.0' &&
-  read('index.html').includes('v=0.68.0-bc') &&
-  read('App.tsx').includes('version="0.68.0"') &&
-  read('public/sw.js').includes('0.68.0'));
+check('version 0.69.0 everywhere current',
+  JSON.parse(read('package.json')).version === '0.69.0' &&
+  JSON.parse(read('mobile/package.json')).version === '0.69.0' &&
+  read('index.html').includes('v=0.69.0-bc') &&
+  read('App.tsx').includes('version="0.69.0"') &&
+  read('public/sw.js').includes('0.69.0'));
 const sidebar = read('components/Sidebar.tsx');
 check('complete sidebar unchanged',
   ['Dashboard', 'SOC', 'SIEM', 'Incidents', 'Cases', 'Hunt', 'Automation',

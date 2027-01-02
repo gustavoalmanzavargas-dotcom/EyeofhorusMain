@@ -19,7 +19,7 @@ tray, a clean, easy desktop endpoint app.
   state, generated from the logo geometry by
   `scripts/generate-icons.mjs` — no binary blobs in git, every build
   and agent packaging script regenerates them.
-- Hover tooltip: `Eye of Horus - Protected/Attention/Offline - <device>`.
+- Hover tooltip: `Cyverax Horus Shield - Protected/Attention/Offline - <device>`.
 - Left click opens a clean status popover: logo header, big
   Protected/Attention/Offline, device, OS, agent version, last
   heartbeat, last scan, signatures updated, real alerts list, and

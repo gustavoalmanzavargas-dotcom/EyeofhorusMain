@@ -1,4 +1,4 @@
-# Eyeofhorus endpoint agent
+# Cyverax Horus Shield endpoint agent
 
 Real cross-platform daemon (`agent/eyeofhorus-agent.mjs`, Node ≥ 18, zero
 dependencies) with a console command channel, AV scanner, and tamper lock.

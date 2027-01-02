@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Eyeofhorus load harness (workstream E: scale/load).
+// Cyverax Horus Shield load harness (workstream E: scale/load).
 //
-// Drives a RUNNING Eyeofhorus server through its real public API and
+// Drives a RUNNING Cyverax Horus Shield server through its real public API and
 // reports honest latency/throughput numbers (p50/p95/p99, errors) for:
 //   1. single-event SIEM ingest (POST /api/security-events, API key)
 //   2. batch ingest (POST /api/ingest/events, --batch events/request)

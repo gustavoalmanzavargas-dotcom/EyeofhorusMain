@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Eyeofhorus one-click installer for Linux (x86_64).
+# Cyverax Horus Shield one-click installer for Linux (x86_64).
 #
 # Everything is bundled in this tarball: Node.js runtime, PostgreSQL server
 # binaries, the built app and its production dependencies. No prerequisites
@@ -20,7 +20,7 @@
 #   --no-systemd        Do not install systemd units (system mode)
 #   --no-backup         Skip the pre-upgrade data backup (not recommended)
 #   --tls               Serve the console over HTTPS with a certificate
-#                       issued by Eyeofhorus's own internal CA (DEFAULT;
+#                       issued by Cyverax Horus Shield's own internal CA (DEFAULT;
 #                       https://<lan-ip>:<port>). The CA is generated on
 #                       first boot in <config>/ca and persists across
 #                       upgrade/repair; install its root certificate on
@@ -206,9 +206,9 @@ SCHEME="http"; [ "$WANT_TLS" = "1" ] && SCHEME="https"
 LAN_IP="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' | head -n 1 || true)"
 
 if [ "$EXISTING" = "1" ]; then
-  echo "Upgrading/repairing existing Eyeofhorus install ($MODE mode)${OLD_VERSION:+: $OLD_VERSION}${NEW_VERSION:+ -> $NEW_VERSION}"
+  echo "Upgrading/repairing existing Cyverax Horus Shield install ($MODE mode)${OLD_VERSION:+: $OLD_VERSION}${NEW_VERSION:+ -> $NEW_VERSION}"
 else
-  echo "Installing Eyeofhorus ($MODE mode)${NEW_VERSION:+: $NEW_VERSION}"
+  echo "Installing Cyverax Horus Shield ($MODE mode)${NEW_VERSION:+: $NEW_VERSION}"
 fi
 echo "  install : $INSTALL_DIR"
 echo "  data    : $DATA_DIR"
@@ -613,7 +613,7 @@ if [ "$WANT_TLS" = "1" ]; then
   fi
   config_set EYEOFHORUS_TLS_CERT "$CONFIG_DIR/tls/cert.pem"
   config_set EYEOFHORUS_TLS_KEY "$CONFIG_DIR/tls/key.pem"
-  echo "Console HTTPS enabled: certificate issued by the Eyeofhorus internal CA"
+  echo "Console HTTPS enabled: certificate issued by the Cyverax Horus Shield internal CA"
   echo "  CA directory: $CONFIG_DIR/ca (generated on first boot if absent)"
 else
   # Plain HTTP by operator choice: drop TLS env (CA + cert files are
@@ -695,10 +695,10 @@ repair_pg_conf() {
   _conf="$PGDATA/postgresql.conf"
   [ -f "$_conf" ] || : > "$_conf"
   grep -v -E '^(port|listen_addresses|unix_socket_directories)[[:space:]]*=' "$_conf" \
-    | grep -v '^# --- Eyeofhorus bundled PostgreSQL' > "$_conf.tmp.$$" || true
+    | grep -v '^# --- Cyverax Horus Shield bundled PostgreSQL' > "$_conf.tmp.$$" || true
   cat >> "$_conf.tmp.$$" <<EOF
 
-# --- Eyeofhorus bundled PostgreSQL (localhost only) ---
+# --- Cyverax Horus Shield bundled PostgreSQL (localhost only) ---
 port = $PG_PORT
 listen_addresses = '127.0.0.1'
 unix_socket_directories = '$RUN_DIR'
@@ -743,7 +743,7 @@ fi
 if [ "$USE_SYSTEMD" = "1" ]; then
   cat > /etc/systemd/system/eyeofhorus-postgres.service <<EOF
 [Unit]
-Description=Eyeofhorus bundled PostgreSQL
+Description=Cyverax Horus Shield bundled PostgreSQL
 After=network.target
 
 [Service]
@@ -762,7 +762,7 @@ WantedBy=multi-user.target
 EOF
   cat > /etc/systemd/system/eyeofhorus.service <<EOF
 [Unit]
-Description=Eyeofhorus console
+Description=Cyverax Horus Shield console
 After=network.target eyeofhorus-postgres.service
 Requires=eyeofhorus-postgres.service
 
@@ -860,7 +860,7 @@ setup_required() { # prints true/false/unknown
 
 print_done() {
   echo
-  echo "Eyeofhorus is installed${1:- and running}."
+  echo "Cyverax Horus Shield is installed${1:- and running}."
   if [ -n "$LAN_IP" ]; then
     echo "  Web UI : $SCHEME://$LAN_IP:$APP_PORT"
     echo "           $SCHEME://localhost:$APP_PORT"
@@ -875,7 +875,7 @@ print_done() {
         console.log(c.fingerprint256);
       } catch { console.log(""); }
     ' "$CONFIG_DIR/ca/root-ca.pem" 2>/dev/null || true)"
-    echo "  Note   : HTTPS certificate issued by your own Eyeofhorus CA."
+    echo "  Note   : HTTPS certificate issued by your own Cyverax Horus Shield CA."
     echo "           Browsers warn until the root CA certificate is"
     echo "           installed (System Configuration -> Certificate"
     echo "           Authority -> Download root CA certificate)."

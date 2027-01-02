@@ -444,7 +444,7 @@ async function auditTrialExpiriesOnce(): Promise<void> {
     s.audit = s.audit.slice(-500);
   });
   await sendDueTrialNotices().catch((e) =>
-    console.error('[Eyeofhorus] trial notice sweep failed:', e?.message || e));
+    console.error('[Cyverax Horus Shield] trial notice sweep failed:', e?.message || e));
 }
 
 // ---------------------------------------------------------------------------
@@ -466,26 +466,26 @@ function trialNoticeEmail(t: LicenseRecord, thresholdDays: number):
   const name = t.clientName || t.instanceId;
   if (thresholdDays === 0) {
     return {
-      subject: `[Eyeofhorus] Free trial ended ${date} - ${name} / Prueba gratuita finalizada`,
+      subject: `[Cyverax Horus Shield] Free trial ended ${date} - ${name} / Prueba gratuita finalizada`,
       body: [
-        `The Eyeofhorus free trial for ${name} ended on ${date}.`,
+        `The Cyverax Horus Shield free trial for ${name} ended on ${date}.`,
         `The service has stopped (enrollment, agent reporting and client console access are blocked) and there is no free tier. Workspace, endpoints (${t.deviceLimit} trial endpoint(s)) and data are preserved.`,
         'To resume service, contact the master administrator to convert this trial to a paid per-endpoint license in the same workspace.',
         '',
-        `La prueba gratuita de Eyeofhorus para ${name} finalizó el ${date}.`,
+        `La prueba gratuita de Cyverax Horus Shield para ${name} finalizó el ${date}.`,
         'El servicio se detuvo (registro, informes de agentes y acceso del cliente a la consola están bloqueados) y no hay nivel gratuito. El espacio de trabajo, los endpoints y los datos se conservan.',
         'Para reanudar el servicio, contacte al administrador principal para convertir esta prueba en una licencia paga por endpoint en el mismo espacio de trabajo.',
       ].join('\r\n'),
     };
   }
   return {
-    subject: `[Eyeofhorus] Free trial ends in ${thresholdDays} day(s) (${date}) - ${name} / La prueba gratuita termina pronto`,
+    subject: `[Cyverax Horus Shield] Free trial ends in ${thresholdDays} day(s) (${date}) - ${name} / La prueba gratuita termina pronto`,
     body: [
-      `The Eyeofhorus free trial for ${name} ends on ${date} (${thresholdDays} day(s) remaining, ${t.deviceLimit} endpoint(s) included).`,
+      `The Cyverax Horus Shield free trial for ${name} ends on ${date} (${thresholdDays} day(s) remaining, ${t.deviceLimit} endpoint(s) included).`,
       `After ${date} the service stops unless the trial is converted to a paid per-endpoint license. Workspace, endpoints and data are preserved either way.`,
       'To convert, contact the master administrator before the trial ends so service continues without interruption.',
       '',
-      `La prueba gratuita de Eyeofhorus para ${name} termina el ${date} (quedan ${thresholdDays} día(s), ${t.deviceLimit} endpoint(s) incluidos).`,
+      `La prueba gratuita de Cyverax Horus Shield para ${name} termina el ${date} (quedan ${thresholdDays} día(s), ${t.deviceLimit} endpoint(s) incluidos).`,
       `Después del ${date} el servicio se detiene a menos que la prueba se convierta en una licencia paga por endpoint. El espacio de trabajo, los endpoints y los datos se conservan en cualquier caso.`,
       'Para convertirla, contacte al administrador principal antes de que termine la prueba para que el servicio continúe sin interrupción.',
     ].join('\r\n'),
@@ -867,7 +867,7 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
   // Warm the cache (binding-token sync verify, auto-isolate policy) and
   // persist generated signing keys so issued tokens survive restarts.
   store.load().then(() => store.save()).then(() => auditTrialExpiries()).catch((e) =>
-    console.error('[Eyeofhorus] master licensing store init failed:', e));
+    console.error('[Cyverax Horus Shield] master licensing store init failed:', e));
   const trialSweep = setInterval(() => { auditTrialExpiries().catch(() => {}); }, 3600_000);
   if (typeof (trialSweep as any).unref === 'function') (trialSweep as any).unref();
   // --- Keys + offline validation ---
@@ -1384,7 +1384,7 @@ export function registerMasterRoutes(app: Express, ctx: MasterContext): void {
     res.setHeader('Content-Disposition', 'attachment; filename="eyeofhorus-agent-install.sh"');
     res.send([
       '#!/usr/bin/env bash',
-      '# Eyeofhorus agent installer (pre-bound to your client + license).',
+      '# Cyverax Horus Shield agent installer (pre-bound to your client + license).',
       '# Auto-enrolls this host into the right tenant.',
       'set -e',
       `export EOH_SERVER="${base}"`,

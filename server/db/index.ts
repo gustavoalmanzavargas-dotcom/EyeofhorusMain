@@ -79,7 +79,7 @@ export async function initDb(): Promise<Knex> {
   const instance = getDb();
   await instance.raw('select 1');
   await instance.migrate.latest({ migrationSource });
-  console.log(`[Eyeofhorus] Database ready: ${cfg.description}`);
+  console.log(`[Cyverax Horus Shield] Database ready: ${cfg.description}`);
   return instance;
 }
 

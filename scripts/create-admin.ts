@@ -1,4 +1,4 @@
-// Create (or with --reset-password, reset) an Eyeofhorus admin account in
+// Create (or with --reset-password, reset) an Cyverax Horus Shield admin account in
 // the configured database (DATABASE_URL / DB_* env, SQLite by default).
 //
 //   npm run create-admin -- --email you@example.com --password '...' --name 'Your Name'

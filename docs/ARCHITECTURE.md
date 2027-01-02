@@ -1,4 +1,4 @@
-# EYE OF HORUS — SYSTEM ARCHITECTURE
+# CYVERAX HORUS SHIELD — SYSTEM ARCHITECTURE
 ### Unified Cybersecurity Operations & Protection Platform
 **Owned & Developed by Cyverax Solutions**
 
@@ -6,7 +6,7 @@
 
 ## 1. EXECUTIVE OVERVIEW
 
-Eye of Horus is a next-generation unified cybersecurity platform designed to converge traditionally siloed security technologies into **ONE platform, ONE console, ONE security data model, ONE incident engine, ONE API, and ONE agent**.
+Cyverax Horus Shield is a next-generation unified cybersecurity platform designed to converge traditionally siloed security technologies into **ONE platform, ONE console, ONE security data model, ONE incident engine, ONE API, and ONE agent**.
 
 The platform provides end-to-end coverage across the complete security lifecycle:
 ```

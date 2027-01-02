@@ -294,7 +294,7 @@ export const CdbListsView: React.FC<{ data: CdbList[]; onRefresh: () => void }> 
             </span>
           </div>
           <p className="text-xs text-slate-600 dark:text-gray-300 font-medium">
-            {t('IP addresses listed here are stored on the server blacklist. Export them with threat-intel IOCs as a pfSense/OPNsense alias, iptables/ipset script, or nftables set; the firewall applies the file — Eyeofhorus does not push rules to a perimeter device.')}
+            {t('IP addresses listed here are stored on the server blacklist. Export them with threat-intel IOCs as a pfSense/OPNsense alias, iptables/ipset script, or nftables set; the firewall applies the file — Cyverax Horus Shield does not push rules to a perimeter device.')}
           </p>
           <div className="flex gap-2">
             <select value={blocklistFormat} onChange={(e) => setBlocklistFormat(e.target.value)}

@@ -200,7 +200,7 @@ try {
   const oracleMail = smtp.messages.find((m) => /Eyeofhorus Oracle/.test(m)) || '';
   check('oracle email subject RFC2047-encoded, headers ASCII',
     /^[\x00-\x7F]*$/.test(oracleMail.split('\n\n')[0])
-    && decodeSubject(oracleMail).startsWith('[Eyeofhorus Oracle]'),
+    && decodeSubject(oracleMail).startsWith('[Cyverax Horus Shield Oracle]'),
     decodeSubject(oracleMail));
   const bodyB64 = oracleMail.split('\n\n').slice(1).join('\n\n').replace(/\s+/g, '');
   const decodedBody = Buffer.from(bodyB64, 'base64').toString('utf8');

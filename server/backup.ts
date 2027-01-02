@@ -15,7 +15,7 @@ import { privateOutboundAllowed, readBytesCapped, readFileCappedSync, safeFetch 
 // ---------------------------------------------------------------------------
 // Tier 3 backup: scheduled, encrypted, retention-tiered, restore-tested.
 //
-// A backup is a logical dump of the whole Eyeofhorus database (documents,
+// A backup is a logical dump of the whole Cyverax Horus Shield database (documents,
 // app_state, auth_users -- agents, alerts, cases, suite/MDM/archive state,
 // operator accounts), gzipped and encrypted with AES-256-GCM. Targets: a
 // local directory and/or any S3-compatible bucket (SigV4 signed PUT/GET/
@@ -166,7 +166,7 @@ function encryptBackup(plaintext: Buffer, key: Buffer): Buffer {
 
 function decryptBackup(file: Buffer, key: Buffer): Buffer {
   if (!file.subarray(0, MAGIC.length).equals(MAGIC)) {
-    throw new Error('Not an Eyeofhorus backup file (bad header).');
+    throw new Error('Not an Cyverax Horus Shield backup file (bad header).');
   }
   const iv = file.subarray(MAGIC.length, MAGIC.length + 12);
   const tag = file.subarray(MAGIC.length + 12, MAGIC.length + 28);
@@ -772,7 +772,7 @@ function startScheduler(): void {
           await drillBackupRecord(latest, 'scheduled');
       }
     } catch (e) {
-      console.error('[Eyeofhorus] Scheduled backup/drill failed:', e);
+      console.error('[Cyverax Horus Shield] Scheduled backup/drill failed:', e);
     } finally { schedulerTickRunning = false; }
   }, tickMs);
   timer.unref?.();

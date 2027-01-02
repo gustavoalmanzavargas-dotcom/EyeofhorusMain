@@ -46,7 +46,7 @@ export class AuthError extends Error {
 }
 
 export const NETWORK_ERROR_MESSAGE =
-  'Could not reach the Eye of Horus server. Check that this console is ' +
+  'Could not reach the Cyverax Horus Shield server. Check that this console is ' +
   'still reachable at this address (network, VPN, or Cloudflare Tunnel), ' +
   'then try again.';
 
@@ -74,7 +74,7 @@ async function authRequest(path: string, body?: Record<string, any>): Promise<an
         (data === null
           ? `The server returned an unexpected response (HTTP ${res.status}). ` +
             'If a proxy or Cloudflare Tunnel fronts this console, check that it ' +
-            'is forwarding to the running Eye of Horus service, then try again.'
+            'is forwarding to the running Cyverax Horus Shield service, then try again.'
           : 'Authentication failed. Please check your credentials and try again.'));
     err.mfaRequired = !!data?.mfaRequired;
     err.status = res.status;
@@ -139,11 +139,9 @@ export async function confirmEmailVerification(token: string): Promise<{ message
   return authRequest('/api/auth/email-verification/confirm', { token });
 }
 
-export async function register(email: string, password: string, name?: string): Promise<OperatorUser> {
-  const data = await authRequest('/api/auth/register', { email, password, name });
-  storeSession(data.user);
-  return data.user;
-}
+// Phase 69: no public self-registration client. Accounts are created
+// by first-admin setup or by accepting an administrator's invite;
+// POST /api/auth/register refuses everyone server-side (invite-only).
 
 /** Accept a client invite: creates the invited login and signs in. */
 export async function acceptInvite(token: string, password: string, name?: string): Promise<OperatorUser> {

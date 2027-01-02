@@ -1,4 +1,4 @@
-# EYE OF HORUS — COMMON SECURITY DATA MODEL
+# CYVERAX HORUS SHIELD — COMMON SECURITY DATA MODEL
 ### Normalized Entity Schema & Event Format
 
 ---

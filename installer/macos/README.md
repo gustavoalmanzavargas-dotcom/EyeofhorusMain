@@ -1,4 +1,4 @@
-# Eyeofhorus — macOS one-click installer
+# Cyverax Horus Shield — macOS one-click installer
 
 Self-contained bundles for Apple Silicon and Intel. Everything is inside —
 no prerequisites and no downloads at install time:
@@ -7,7 +7,7 @@ no prerequisites and no downloads at install time:
 - **PostgreSQL 17.6** server binaries (zonky embedded-postgres binaries from
   Maven Central, SHA-256 verified at build time) — **always installed with
   the app**, localhost-only (127.0.0.1:55432)
-- The built Eyeofhorus app + production dependencies (PostgreSQL driver only)
+- The built Cyverax Horus Shield app + production dependencies (PostgreSQL driver only)
 
 > **Honest verification status:** these bundles are built and inspected
 > (Mach-O architecture, plist validity, contents, checksums) on Linux.

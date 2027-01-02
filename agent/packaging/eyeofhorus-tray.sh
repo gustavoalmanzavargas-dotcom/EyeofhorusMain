@@ -1,5 +1,5 @@
 #!/bin/bash
-# Eyeofhorus agent menu-bar app launcher (macOS LaunchAgent, user
+# Cyverax Horus Shield agent menu-bar app launcher (macOS LaunchAgent, user
 # session, starts at login). Runs the Horus-logo menu-bar app
 # (eyeofhorus-menubar.js via osascript/JXA: logo always in the menu
 # bar, green/amber/red status dot, real device state, Scan now /
@@ -27,17 +27,17 @@ while true; do
   ALERT=""
   if printf '%s' "$STATUS" | grep -q '"isolated": true'; then
     ALERT="isolated"
-    MSG="This host is isolated by the Eyeofhorus console."
+    MSG="This host is isolated by the Cyverax Horus Shield console."
   elif printf '%s' "$STATUS" | grep -q '"stale": true'; then
     ALERT="stale"
     MSG="Antivirus signatures are stale or missing."
   elif [ -z "$STATUS" ]; then
     ALERT="offline"
-    MSG="Eyeofhorus agent status service is unreachable."
+    MSG="Cyverax Horus Shield agent status service is unreachable."
   fi
   if [ -n "$ALERT" ] && [ "$ALERT" != "$LAST" ] && [ "$LAST" != "init" ] \
      && command -v osascript >/dev/null 2>&1; then
-    osascript -e "display notification \"$MSG\" with title \"Eye of Horus\"" >/dev/null 2>&1 || true
+    osascript -e "display notification \"$MSG\" with title \"Cyverax Horus Shield\"" >/dev/null 2>&1 || true
   fi
   LAST="$ALERT"
   sleep 60

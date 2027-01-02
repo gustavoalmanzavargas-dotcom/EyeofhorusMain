@@ -1,6 +1,6 @@
 # Cyverax operations runbooks
 
-How Eyeofhorus (Horus) is deployed and how Cyverax suites are
+How Cyverax Horus Shield (Horus) is deployed and how Cyverax suites are
 delivered and operated. These are operator documents; where a
 capability is connection-ready or limited, the runbook says so —
 keep them that way when reality changes.

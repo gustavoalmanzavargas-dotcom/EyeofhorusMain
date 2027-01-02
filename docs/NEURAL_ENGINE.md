@@ -1,10 +1,10 @@
-# Eyeofhorus Neural Engine + AI White-Noise Triage
+# Cyverax Horus Shield Neural Engine + AI White-Noise Triage
 
-Self-hosted ML inside Eyeofhorus (`server/neural/`). No external ML
+Self-hosted ML inside Cyverax Horus Shield (`server/neural/`). No external ML
 service, no new runtime dependency, works fully offline and without a
 Gemini key. Gemini is optional enrichment only and is always labelled.
 
-## Severity policy (uniform across Eyeofhorus, Horus Support ticketing and
+## Severity policy (uniform across Cyverax Horus Shield, Horus Support ticketing and
 all Cyverax Nova software)
 
 Every alert / event / ticket is scored **severity 1–10**:

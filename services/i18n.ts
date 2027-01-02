@@ -26,15 +26,75 @@ export type Language = 'en' | 'es';
 const STORAGE_KEY = 'eoh_language';
 const listeners = new Set<() => void>();
 
-function readStored(): Language {
+// Phase 69: language auto-detect, no selector on the login screen.
+// A stored manual choice (eoh_language, set from the in-app header)
+// still wins. Otherwise the browser's preferred locales decide:
+// navigator.languages / navigator.language, then the Intl locale and
+// its region (es-*, *-MX/ES/... -> es; en-* -> en), with the Intl
+// time zone as a last tiebreak. Only EN/ES translations exist today,
+// so any other locale honestly falls back to English.
+const SPANISH_REGIONS = new Set([
+  'ES', 'MX', 'AR', 'CO', 'CL', 'PE', 'VE', 'EC', 'GT', 'CU', 'BO',
+  'DO', 'HN', 'PY', 'SV', 'NI', 'CR', 'PA', 'UY', 'PR', 'GQ',
+]);
+const SPANISH_TIMEZONES = [
+  'Europe/Madrid', 'Atlantic/Canary', 'America/Mexico_City',
+  'America/Monterrey', 'America/Tijuana', 'America/Bogota',
+  'America/Lima', 'America/Santiago', 'America/Argentina',
+  'America/Caracas', 'America/Guayaquil', 'America/Guatemala',
+  'America/Havana', 'America/La_Paz', 'America/Santo_Domingo',
+  'America/Tegucigalpa', 'America/Asuncion', 'America/El_Salvador',
+  'America/Managua', 'America/Costa_Rica', 'America/Panama',
+  'America/Montevideo', 'America/Puerto_Rico',
+];
+
+export function detectLanguageFromLocales(
+  locales: readonly string[], timeZone = '',
+): Language {
+  for (const raw of locales) {
+    const tag = String(raw || '').trim().replace(/_/g, '-');
+    if (!tag) continue;
+    const [lang, region] = tag.split('-');
+    const primary = (lang || '').toLowerCase();
+    if (primary === 'es') return 'es';
+    if (primary === 'en') return 'en';
+    if (region && SPANISH_REGIONS.has(region.toUpperCase())) return 'es';
+  }
+  if (SPANISH_TIMEZONES.some((tz) => timeZone === tz || timeZone.startsWith(tz + '/')))
+    return 'es';
+  return 'en';
+}
+
+function detectLanguage(): Language {
   try {
-    return localStorage.getItem(STORAGE_KEY) === 'es' ? 'es' : 'en';
+    const locales: string[] = [
+      ...(navigator.languages || []),
+      navigator.language || '',
+    ];
+    let timeZone = '';
+    try {
+      const opts = Intl.DateTimeFormat().resolvedOptions();
+      if (opts.locale) locales.push(opts.locale);
+      timeZone = opts.timeZone || '';
+    } catch { /* Intl unavailable: navigator locales still decide */ }
+    return detectLanguageFromLocales(locales, timeZone);
   } catch {
     return 'en';
   }
 }
 
+function readStored(): Language {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (stored === 'es' || stored === 'en') return stored;
+  } catch {
+    // Storage unavailable: fall through to auto-detect.
+  }
+  return detectLanguage();
+}
+
 let current: Language = readStored();
+try { document.documentElement.lang = current; } catch { /* non-browser */ }
 
 export function getLanguage(): Language {
   return current;
@@ -62,6 +122,10 @@ export function useLanguage(): Language {
 }
 
 const ES: Record<string, string> = {
+  // Phase 69 rename (product name itself is not translated)
+  'Cyverax Horus Shield — Dashboard': 'Cyverax Horus Shield — Panel',
+  'Please read and accept the Cyverax Horus Shield Terms & Conditions and license to finish setup.': 'Lea y acepte los Términos y Condiciones y la licencia de Cyverax Horus Shield para terminar la configuración.',
+  'I have read and accept the Cyverax Horus Shield Terms & Conditions and proprietary license (paid per endpoint; 2-month free trial where issued).': 'He leído y acepto los Términos y Condiciones y la licencia propietaria de Cyverax Horus Shield (pago por endpoint; prueba gratuita de 2 meses donde se emita).',
   // Sidebar navigation
   // Phase 62 clear titles/purposes
   'Dashboard': 'Panel',
@@ -1162,7 +1226,7 @@ const ES: Record<string, string> = {
   'Critical Alerts (Lvl 12+)': 'Alertas críticas (nivel 12+)',
   'Critical Severity': 'Severidad crítica',
   'Current Rate': 'Tasa actual',
-  'Cyverax Eye of Horus': 'Cyverax Eye of Horus',
+  'Cyverax Horus Shield': 'Cyverax Horus Shield',
   'DECODER MATCHED:': 'DECODIFICADOR COINCIDENTE:',
   'DNS Queries': 'Consultas DNS',
   'DNS Resolution': 'Resolución DNS',
@@ -1592,7 +1656,7 @@ const ES: Record<string, string> = {
   'No rule references this tactic.': 'Ninguna regla hace referencia a esta táctica.',
   'Observed on alerts only': 'Observada solo en alertas',
   'alerts': 'alertas',
-  'IP addresses listed here are stored on the server blacklist. Export them with threat-intel IOCs as a pfSense/OPNsense alias, iptables/ipset script, or nftables set; the firewall applies the file — Eyeofhorus does not push rules to a perimeter device.': 'Las direcciones IP enumeradas aquí se guardan en la lista negra del servidor. Expórtelas con los IOC de inteligencia de amenazas como alias de pfSense/OPNsense, script de iptables/ipset o conjunto de nftables; el cortafuegos aplica el archivo: Eyeofhorus no envía reglas a un dispositivo perimetral.',
+  'IP addresses listed here are stored on the server blacklist. Export them with threat-intel IOCs as a pfSense/OPNsense alias, iptables/ipset script, or nftables set; the firewall applies the file — Cyverax Horus Shield does not push rules to a perimeter device.': 'Las direcciones IP enumeradas aquí se guardan en la lista negra del servidor. Expórtelas con los IOC de inteligencia de amenazas como alias de pfSense/OPNsense, script de iptables/ipset o conjunto de nftables; el cortafuegos aplica el archivo: Cyverax Horus Shield no envía reglas a un dispositivo perimetral.',
   'Plain IP/CIDR list': 'Lista simple de IP/CIDR',
   'Export blocklist': 'Exportar lista de bloqueo',
   'Signed firewall feed (auto-poll)': 'Feed firmado para cortafuegos (consulta automática)',

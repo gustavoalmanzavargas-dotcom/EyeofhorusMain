@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the self-contained Eyeofhorus macOS bundles:
+# Build the self-contained Cyverax Horus Shield macOS bundles:
 #   eyeofhorus-<version>-macos-arm64.tar.gz   (Apple Silicon)
 #   eyeofhorus-<version>-macos-x64.tar.gz     (Intel)
 # containing the Node.js runtime, PostgreSQL server binaries (always

@@ -76,7 +76,7 @@ for (const f of [...tsxFiles(path.join(root, 'components')), path.join(root, 'Ap
 check('every <button> has onClick or submit type (no dead buttons)',
   deadButtons.length === 0, deadButtons.slice(0, 3).join(' | '));
 const sidebar = read('components/Sidebar.tsx');
-check('only ONE sidebar collapse control (top, next to Eye of Horus)',
+check('only ONE sidebar collapse control (top, next to Cyverax Horus Shield)',
   (sidebar.match(/setIsOpen\(!isOpen\)/g) || []).length === 1 &&
   sidebar.includes('Collapse Sidebar'));
 const licensing = read('server/masterLicensing.ts');

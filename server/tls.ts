@@ -89,7 +89,7 @@ export function loadTlsConfig(): TlsConfig | null {
 }
 
 /** Pin material for agent deploy scripts (phase 33): when the console
- *  cert is issued by the internal Eyeofhorus CA, embed the ROOT CA
+ *  cert is issued by the internal Cyverax Horus Shield CA, embed the ROOT CA
  *  certificate + root pin so agents verify the full chain
  *  (leaf -> issuing -> root) and the pinned root, with no manual
  *  trust step and no global TLS bypass. Legacy self-signed consoles
@@ -131,7 +131,7 @@ export function agentTlsPin(): {
   }
   try {
     const leaf = new crypto.X509Certificate(config.certPem);
-    if (!/CN=Eyeofhorus Issuing CA/.test(leaf.issuer)) return null;
+    if (!/CN=Cyverax Horus Shield Issuing CA/.test(leaf.issuer)) return null;
     const root = rootCaInfo();
     const leafSpki = leaf.publicKey.export({ type: 'spki', format: 'der' });
     return {

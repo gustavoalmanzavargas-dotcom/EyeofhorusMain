@@ -3,7 +3,7 @@
 // Gustavo direction 2026-12-21: ONE unified "Nova Engine" for all his
 // apps and future apps -- except Nexus Workspace/NovaNexus, which
 // keeps its own engine and is not touched. The shared engine lives in
-// its own repo/package, versioned; Eyeofhorus and NexusRMM integrate
+// its own repo/package, versioned; Cyverax Horus Shield and NexusRMM integrate
 // first (with benchmarks), then LightNas, ReForge, NovaCloud, CRM,
 // MDM, Horus Support, etc.
 //

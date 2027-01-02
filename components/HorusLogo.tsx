@@ -9,7 +9,7 @@ interface HorusLogoProps {
   variant?: 'default' | 'badge' | 'minimal';
 }
 
-// Phase 60: the LOCKED B+C Eye of Horus logo Gustavo approved
+// Phase 60: the LOCKED B+C Cyverax Horus Shield logo Gustavo approved
 // 2026-12-30 — exact extracted asset, never redrawn. Served from
 // /eyeofhorus-logo.png (generated at build from
 // assets/eyeofhorus-logo.png.b64 by scripts/generate-icons.mjs,
@@ -25,12 +25,12 @@ export const HorusLogo: React.FC<HorusLogoProps> = ({
   const orgName = branding.orgName.trim();
   const src = branding.logoPreset === 'custom-upload' && branding.customLogoUrl.trim()
     ? branding.customLogoUrl.trim()
-    : '/eyeofhorus-logo.png?v=0.68.0-bc';
+    : '/eyeofhorus-logo.png?v=0.69.0-bc';
   return (
     <div className={`inline-flex items-center gap-2.5 select-none ${className}`} id="brand-logo-container">
       <img
         src={src}
-        alt={orgName || 'Eye of Horus'}
+        alt={orgName || 'Cyverax Horus Shield'}
         width={size}
         height={size}
         style={{ width: size, height: size, minWidth: size, minHeight: size }}
@@ -40,7 +40,7 @@ export const HorusLogo: React.FC<HorusLogoProps> = ({
       {showText && (
         <div className="flex min-w-0 flex-col select-none">
           <span className="truncate text-[17px] font-bold tracking-[-0.02em] text-slate-900 dark:text-white">
-            {orgName || 'Eye of Horus'}
+            {orgName || 'Cyverax Horus Shield'}
           </span>
           {!branding.hidePoweredBy && (
             <span className="text-[9px] font-bold uppercase tracking-[0.28em] text-slate-400 dark:text-slate-500">

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Multi-agent simulation + sustained SIEM ingest harness (phase 4D).
 //
-// Drives a RUNNING Eyeofhorus server through its real public API:
+// Drives a RUNNING Cyverax Horus Shield server through its real public API:
 //   1. enrolls N simulated agents with the enrollment key (real per-agent
 //      keys are issued by the server and used for every later call),
 //   2. heartbeat rounds: all agents heartbeat concurrently (bounded),

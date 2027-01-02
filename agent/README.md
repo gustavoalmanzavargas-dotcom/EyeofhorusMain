@@ -1,4 +1,4 @@
-# Eyeofhorus endpoint agent
+# Cyverax Horus Shield endpoint agent
 
 Zero-dependency Node.js daemon: `eyeofhorus-agent.mjs`. **Self-contained
 packages bundle their own pinned Node.js runtime** (24.22.1, SHA-256

@@ -147,7 +147,7 @@ perimeter enforcement is claimed — blocking happens via SOAR
   Whitelisted and (by default) private/reserved/documentation addresses
   are excluded; non-IP indicators are counted in `X-Blocklist-Skipped`,
   never silently dropped. Viewer role cannot export. **Export-only:**
-  Eyeofhorus has no live firewall control channel — the firewall's own
+  Cyverax Horus Shield has no live firewall control channel — the firewall's own
   alias scheduler or the operator applies the file.
 - Signed auto-pollable feed (phase 7A, `server/blocklistFeed.ts`,
   `docs/BLOCKLIST_FEED.md`): `GET /api/perimeter/blocklist/feed[/:format]`

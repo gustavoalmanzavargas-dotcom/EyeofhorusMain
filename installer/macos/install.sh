@@ -1,5 +1,5 @@
 #!/bin/bash
-# Eyeofhorus one-click installer for macOS (Apple Silicon arm64 / Intel x64).
+# Cyverax Horus Shield one-click installer for macOS (Apple Silicon arm64 / Intel x64).
 #
 # Everything is bundled: Node.js runtime, PostgreSQL server binaries
 # (always installed with the app, localhost-only), the built app and its
@@ -180,7 +180,7 @@ fi
 SCHEME="http"; [ "$WANT_TLS" = "1" ] && SCHEME="https"
 LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
 
-echo "Installing Eyeofhorus ($MODE mode, macos-$BUNDLE_ARCH)"
+echo "Installing Cyverax Horus Shield ($MODE mode, macos-$BUNDLE_ARCH)"
 echo "  install : $INSTALL_DIR"
 echo "  data    : $DATA_DIR"
 echo "  config  : $CONFIG_FILE"
@@ -202,13 +202,13 @@ if [ "$MODE" = "system" ] && ! id "$SERVICE_USER" >/dev/null 2>&1; then
   done
   dscl . -create "/Groups/$SERVICE_USER"
   dscl . -create "/Groups/$SERVICE_USER" PrimaryGroupID "$NEW_GID"
-  dscl . -create "/Groups/$SERVICE_USER" RealName "Eyeofhorus"
+  dscl . -create "/Groups/$SERVICE_USER" RealName "Cyverax Horus Shield"
   dscl . -create "/Users/$SERVICE_USER"
   dscl . -create "/Users/$SERVICE_USER" UniqueID "$NEW_UID"
   dscl . -create "/Users/$SERVICE_USER" PrimaryGroupID "$NEW_GID"
   dscl . -create "/Users/$SERVICE_USER" UserShell /usr/bin/false
   dscl . -create "/Users/$SERVICE_USER" NFSHomeDirectory "$DATA_DIR"
-  dscl . -create "/Users/$SERVICE_USER" RealName "Eyeofhorus"
+  dscl . -create "/Users/$SERVICE_USER" RealName "Cyverax Horus Shield"
   dscl . -create "/Users/$SERVICE_USER" IsHidden 1
   echo "Created service user $SERVICE_USER (uid $NEW_UID)"
 fi
@@ -285,7 +285,7 @@ fi
 # secrets out of the (world-readable) launchd plist.
 cat > "$INSTALL_DIR/bin/run-console.sh" <<EOF
 #!/bin/bash
-# Eyeofhorus console launcher (launchd/direct). Config holds secrets.
+# Cyverax Horus Shield console launcher (launchd/direct). Config holds secrets.
 # Unset any inherited admin-seed variables first: the installed console is
 # never seeded from the caller's environment. An operator who deliberately
 # puts ADMIN_* in the config file still gets them via the source below.
@@ -428,7 +428,7 @@ if [ "$WANT_TLS" = "1" ]; then
   fi
   config_set EYEOFHORUS_TLS_CERT "$CONFIG_DIR/tls/cert.pem"
   config_set EYEOFHORUS_TLS_KEY "$CONFIG_DIR/tls/key.pem"
-  echo "Console HTTPS enabled: certificate issued by the Eyeofhorus internal CA ($CONFIG_DIR/ca)"
+  echo "Console HTTPS enabled: certificate issued by the Cyverax Horus Shield internal CA ($CONFIG_DIR/ca)"
 else
   if [ -f "$CONFIG_FILE" ] && grep -q '^EYEOFHORUS_TLS_' "$CONFIG_FILE"; then
     grep -v '^EYEOFHORUS_TLS_' "$CONFIG_FILE" > "$CONFIG_FILE.tmp.$$" || true
@@ -461,10 +461,10 @@ repair_pg_conf() {
   _conf="$PGDATA/postgresql.conf"
   [ -f "$_conf" ] || : > "$_conf"
   grep -v -E '^(port|listen_addresses|unix_socket_directories)[[:space:]]*=' "$_conf" \
-    | grep -v '^# --- Eyeofhorus bundled PostgreSQL' > "$_conf.tmp.$$" || true
+    | grep -v '^# --- Cyverax Horus Shield bundled PostgreSQL' > "$_conf.tmp.$$" || true
   cat >> "$_conf.tmp.$$" <<EOF
 
-# --- Eyeofhorus bundled PostgreSQL (localhost only) ---
+# --- Cyverax Horus Shield bundled PostgreSQL (localhost only) ---
 port = $PG_PORT
 listen_addresses = '127.0.0.1'
 unix_socket_directories = '$RUN_DIR'
@@ -662,7 +662,7 @@ fi
 "$INSTALL_DIR/bin/eyeofhorusctl" start
 
 echo
-echo "Eyeofhorus is installed and running."
+echo "Cyverax Horus Shield is installed and running."
 if [ -n "$LAN_IP" ]; then
   echo "  Web UI : $SCHEME://$LAN_IP:$APP_PORT"
   echo "           $SCHEME://localhost:$APP_PORT"
@@ -678,5 +678,5 @@ print_next_steps
 echo "  Control: $INSTALL_DIR/bin/eyeofhorusctl {start|stop|restart|status|health|logs|backup|restore|doctor}"
 echo "  Remove : $INSTALL_DIR/uninstall.sh"
 if [ "$USE_LAUNCHD" = "none" ]; then
-  echo "  Note   : no launchd service; Eyeofhorus will not auto-start on boot."
+  echo "  Note   : no launchd service; Cyverax Horus Shield will not auto-start on boot."
 fi
