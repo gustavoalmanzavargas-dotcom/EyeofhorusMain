@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the self-contained Eyeofhorus Linux bundle:
+# Build the self-contained Cyverax Horus Shield Linux bundle:
 #   eyeofhorus-<version>-linux-x64.tar.gz
 # containing the Node.js runtime, PostgreSQL server binaries, the built app
 # and its production dependencies, plus install.sh/uninstall.sh.

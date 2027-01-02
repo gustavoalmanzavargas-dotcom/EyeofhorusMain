@@ -1,6 +1,6 @@
 # Cloudflare Tunnel support
 
-Eye of Horus can be reached through a [Cloudflare
+Cyverax Horus Shield can be reached through a [Cloudflare
 Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
 (`cloudflared`) so the console gets a public hostname with a real
 certificate — no inbound ports opened, and the PWA/service worker
@@ -48,7 +48,7 @@ extra is required if a future surface adds one. Long-lived agent
 polling and large uploads follow normal Cloudflare proxy limits;
 agent enrollment/heartbeat traffic is small JSON.
 
-## 2. Tell Eye of Horus it is behind the tunnel
+## 2. Tell Cyverax Horus Shield it is behind the tunnel
 
 Add to the console environment (`/etc/eyeofhorus/eyeofhorus.env`
 for a system install, `<prefix>/etc/eyeofhorus.env` for a prefix

@@ -1,4 +1,4 @@
-# Eyeofhorus — Linux one-click installer
+# Cyverax Horus Shield — Linux one-click installer
 
 A single self-contained tarball. Everything is bundled inside — no
 prerequisites and no downloads at install time:
@@ -7,7 +7,7 @@ prerequisites and no downloads at install time:
 - **PostgreSQL 17.6** server binaries (zonky embedded-postgres binaries from
   Maven Central, SHA-256 verified at build time) — always installed with the
   app, localhost-only
-- The built Eyeofhorus app + production dependencies (PostgreSQL driver only)
+- The built Cyverax Horus Shield app + production dependencies (PostgreSQL driver only)
 
 Requires Linux x86_64 with glibc (any mainstream distro from the last several
 years). No Node, PostgreSQL, Docker, or network access needed on the target.

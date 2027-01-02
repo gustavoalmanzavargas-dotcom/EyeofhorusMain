@@ -1,5 +1,5 @@
 #!/bin/bash
-# Eyeofhorus .pkg preinstall: stop a previous install before the payload
+# Cyverax Horus Shield .pkg preinstall: stop a previous install before the payload
 # replaces program files. Data/config are never touched here.
 set -u
 if [ -x /Library/Eyeofhorus/bin/eyeofhorusctl ] && [ -f /Library/Eyeofhorus/.install.conf ]; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Eyeofhorus uninstaller. Stops services, removes the install, and either
+# Cyverax Horus Shield uninstaller. Stops services, removes the install, and either
 # keeps or deletes data + config.
 #
 #   ./uninstall.sh                  # prompt: keep or remove data?
@@ -34,7 +34,7 @@ for cand in "$PREFIX" "$SCRIPT_DIR" "/opt/eyeofhorus"; do
     break
   fi
 done
-[ -n "$INSTALL_DIR" ] || { echo "No Eyeofhorus install found (try --prefix DIR)."; exit 1; }
+[ -n "$INSTALL_DIR" ] || { echo "No Cyverax Horus Shield install found (try --prefix DIR)."; exit 1; }
 
 # Re-exec from a temp copy so deleting the install cannot truncate this script.
 if [ "$SCRIPT_DIR" = "$INSTALL_DIR" ] && [ -z "${EYEOFHORUS_UNINSTALL_REEXEC:-}" ]; then
@@ -75,7 +75,7 @@ if [ -z "$DATA_CHOICE" ]; then
   fi
 fi
 
-echo "Uninstalling Eyeofhorus from $INSTALL_DIR (data: $DATA_CHOICE)"
+echo "Uninstalling Cyverax Horus Shield from $INSTALL_DIR (data: $DATA_CHOICE)"
 if [ "$ASSUME_YES" != "1" ] && [ -t 0 ]; then
   printf "Continue? [y/N] "
   read -r ans || true
@@ -169,7 +169,7 @@ _left=0
 if [ -f "$RUN_DIR/app.pid" ] && pid_is_app "$(cat "$RUN_DIR/app.pid" 2>/dev/null)"; then _left=1; fi
 if [ "$DATA_CHOICE" = "remove" ] && [ -e "$INSTALL_DIR" ]; then _left=1; fi
 if [ "$_left" = "1" ]; then
-  echo "Warning: some Eyeofhorus files/processes may remain; check $INSTALL_DIR" >&2
+  echo "Warning: some Cyverax Horus Shield files/processes may remain; check $INSTALL_DIR" >&2
   exit 1
 fi
 echo "Done."

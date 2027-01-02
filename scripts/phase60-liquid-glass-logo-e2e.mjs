@@ -45,7 +45,7 @@ check('locked B+C logo master + exact generation, no redraw',
   fs.existsSync(path.join(root, 'assets/eyeofhorus-logo.png.b64')) &&
   read('scripts/generate-icons.mjs').includes('LOCKED B+C') &&
   read('components/HorusLogo.tsx').includes('/eyeofhorus-logo.png') &&
-  read('docs/assets/social-preview.svg').includes('Eye of Horus'));
+  read('docs/assets/social-preview.svg').includes('Cyverax Horus Shield'));
 check('new windows on real APIs, no fake rows',
   read('components/views/GlassViews.tsx').includes('/api/additions/reports') &&
   read('components/views/GlassViews.tsx').includes('/api/billing/status') &&

@@ -2,7 +2,7 @@
 //
 // Pure decoders for the audit-log shapes real IdPs actually emit, so the
 // webhook/syslog/poll paths stop depending on callers pre-normalizing into
-// Eyeofhorus' own event shape:
+// Cyverax Horus Shield' own event shape:
 //   - Microsoft 365 unified audit log (Office 365 Management Activity API
 //     records: Operation/UserId/Parameters) -- inbox rules, mailbox
 //     forwarding, transport rules, consent, role/group changes, logins.

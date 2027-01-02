@@ -1,4 +1,4 @@
-// Eyeofhorus neural engine: self-hosted ML for behavioral anomaly
+// Cyverax Horus Shield neural engine: self-hosted ML for behavioral anomaly
 // detection, malware classification beyond signatures, severity 1-10
 // scoring and AI white-noise triage.
 //
@@ -1571,7 +1571,7 @@ export function neuralStatus() {
   const geminiConfigured = !!process.env.GEMINI_API_KEY;
   return {
     enabled: neuralEnabled(),
-    engine: 'Eyeofhorus neural engine (self-hosted; MLP + isolation forest; no external ML service)',
+    engine: 'Cyverax Horus Shield neural engine (self-hosted; MLP + isolation forest; no external ML service)',
     severityPolicy: '1-6 AI handles autonomously (auto-triage/dedupe/suppress-with-audit/safe auto-remediation); 7+ escalates to Gustavo with full context',
     autoRemediate: autoRemediateEnabled(),
     escalationWebhookConfigured: !!escalationWebhookUrl(),

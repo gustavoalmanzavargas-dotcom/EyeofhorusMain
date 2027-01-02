@@ -1,4 +1,4 @@
-// horus-scan: native scan sidecar for the Eyeofhorus endpoint agent.
+// horus-scan: native scan sidecar for the Cyverax Horus Shield endpoint agent.
 //
 // Why a sidecar process (never FFI into Node): the agent stays a single
 // zero-dependency .mjs; this binary is optional. If it is missing, the

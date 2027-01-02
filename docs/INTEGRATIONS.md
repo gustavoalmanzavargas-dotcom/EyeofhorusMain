@@ -1,6 +1,6 @@
 # Cyverax Nova integrations — the full suite (8 apps)
 
-**Cyverax Solutions** builds the **Cyverax Nova** stack. **Eyeofhorus
+**Cyverax Solutions** builds the **Cyverax Nova** stack. **Cyverax Horus Shield
 (Horus)** is its SOC/XDR/SIEM backbone; this document covers how Horus
 connects to the other Cyverax Nova products. Implementation:
 `server/integrations.ts` plus the console **Integrations → Cyverax

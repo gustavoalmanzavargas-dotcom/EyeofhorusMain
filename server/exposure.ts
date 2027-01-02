@@ -713,7 +713,7 @@ export function registerExposureRoutes(app: any, ctx: ExposureContext) {
   const timer = setInterval(() => {
     runExposureSlaCheck(ctx, 'exposure-sla-automation', undefined,
       { skipIfBusy: true }).catch((e) =>
-      console.warn('[Eyeofhorus] Exposure SLA sweep failed:', e?.message || e));
+      console.warn('[Cyverax Horus Shield] Exposure SLA sweep failed:', e?.message || e));
   }, intervalMs);
   timer.unref?.();
 

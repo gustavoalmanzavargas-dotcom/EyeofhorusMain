@@ -1,4 +1,4 @@
-# Phase 33 (v0.33.0): Eyeofhorus has its own Certificate Authority
+# Phase 33 (v0.33.0): Cyverax Horus Shield has its own Certificate Authority
 
 Gustavo's direction (2026-12-23): "I want my own cert authority" /
 "Create the certs also apps have their own certification issue".

@@ -400,7 +400,7 @@ Provide an executive breach briefing and concrete 4-step remediation plan.`);
 const GraphCorePanel: React.FC<any> = ({ status, msg, pathFrom, pathTo, setPathFrom, setPathTo, pathResult, onRebuild, onPath, onRefresh }) => (
   <div className="space-y-4">
     <Card className="p-6 space-y-3">
-      <h3 className="text-sm font-black text-slate-900 dark:text-white">Eye of Horus Graph Core</h3>
+      <h3 className="text-sm font-black text-slate-900 dark:text-white">Cyverax Horus Shield Graph Core</h3>
       <p className="text-xs text-slate-500 dark:text-gray-400">
         Attack paths, identity, and assets as a graph, built only from stored console records
         (agents, alerts, cases, entities). Standalone on-prem, NovaCloud-provisioned, or hybrid

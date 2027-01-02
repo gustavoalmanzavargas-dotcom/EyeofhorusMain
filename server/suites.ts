@@ -8,7 +8,7 @@ import {
 // ---------------------------------------------------------------------------
 // Cyverax suites & licensing.
 //
-// Eyeofhorus is the backbone of Cyverax's high-end protection-as-a-service.
+// Cyverax Horus Shield is the backbone of Cyverax's high-end protection-as-a-service.
 // Two suites (Gustavo, 2026-12-17):
 //   Business   -- 10 endpoints included, $2,500/mo, $75/mo per extra endpoint
 //   Enterprise -- 50 endpoints included, $4,500/mo, $55/mo per extra endpoint

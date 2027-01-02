@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Eyeofhorus first-run / upgrade setup, invoked by the NSIS installer
+  Cyverax Horus Shield first-run / upgrade setup, invoked by the NSIS installer
   (elevated). Idempotent: re-running keeps existing data and secrets.
 
-  - Creates %ProgramData%\Eyeofhorus\{config,data\postgres,logs} with ACLs
+  - Creates %ProgramData%\Cyverax Horus Shield\{config,data\postgres,logs} with ACLs
     restricted to Administrators, SYSTEM and the service account.
   - Generates per-install DB password + JWT secret (first run only) into
     config\eyeofhorus.env.
@@ -36,7 +36,7 @@
 [CmdletBinding()]
 param(
   [string]$InstallDir = (Split-Path -Parent $PSScriptRoot),
-  [string]$DataRoot   = (Join-Path $env:ProgramData 'Eyeofhorus'),
+  [string]$DataRoot   = (Join-Path $env:ProgramData 'Cyverax Horus Shield'),
   [int]$AppPort = 3000,
   [int]$PgPort  = 55432,
   [switch]$NoTls,
@@ -46,7 +46,7 @@ $ErrorActionPreference = 'Stop'
 
 $ServiceUser  = 'EyeofhorusSvc'
 $PgService    = 'EyeofhorusPostgres'
-$AppService   = 'Eyeofhorus'
+$AppService   = 'Cyverax Horus Shield'
 $ConfigDir    = Join-Path $DataRoot 'config'
 $ConfigFile   = Join-Path $ConfigDir 'eyeofhorus.env'
 $PgData       = Join-Path $DataRoot 'data\postgres'
@@ -108,7 +108,7 @@ function Grant-LogOnAsService([string]$Account) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-namespace Eyeofhorus {
+namespace Cyverax Horus Shield {
   public static class Lsa {
     [StructLayout(LayoutKind.Sequential)]
     struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
@@ -230,7 +230,7 @@ try {
     }
   }
   if ($AppPort -eq $PgPort) { throw '-AppPort and -PgPort must differ.' }
-  Log "Eyeofhorus setup: install=$InstallDir data=$DataRoot appPort=$AppPort pgPort=$PgPort"
+  Log "Cyverax Horus Shield setup: install=$InstallDir data=$DataRoot appPort=$AppPort pgPort=$PgPort"
 
   # --- Service account -------------------------------------------------------
   # Password is reset on every install run and only ever handed to the SCM
@@ -240,13 +240,13 @@ try {
   $secure = ConvertTo-SecureString $svcPassword -AsPlainText -Force
   if ($existing) {
     Set-LocalUser -Name $ServiceUser -Password $secure -PasswordNeverExpires $true `
-      -UserMayChangePassword $false -Description 'Eyeofhorus service account'
+      -UserMayChangePassword $false -Description 'Cyverax Horus Shield service account'
     Enable-LocalUser -Name $ServiceUser
     Log "Reset password for existing service account $ServiceUser"
   } else {
     New-LocalUser -Name $ServiceUser -Password $secure -PasswordNeverExpires `
       -UserMayNotChangePassword -AccountNeverExpires `
-      -Description 'Eyeofhorus service account' | Out-Null
+      -Description 'Cyverax Horus Shield service account' | Out-Null
     Log "Created service account $ServiceUser"
   }
   # Hide from the sign-in screen.
@@ -341,7 +341,7 @@ try {
     Set-ConfigValue 'EYEOFHORUS_TLS_KEY' $TlsKeyFile
     Remove-ConfigValue 'EYEOFHORUS_TLS_PIN'
     Remove-ConfigValue 'EYEOFHORUS_TLS_DISABLED'
-    Log "Console HTTPS enabled: certificate issued by the Eyeofhorus internal CA ($CaDir)"
+    Log "Console HTTPS enabled: certificate issued by the Cyverax Horus Shield internal CA ($CaDir)"
   } else {
     $script:Scheme = 'http'
     Remove-ConfigValue 'EYEOFHORUS_TLS_CERT'
@@ -374,7 +374,7 @@ try {
     }
     $conf = @"
 
-# --- Eyeofhorus bundled PostgreSQL (localhost only) ---
+# --- Cyverax Horus Shield bundled PostgreSQL (localhost only) ---
 port = $PgPort
 listen_addresses = '127.0.0.1'
 logging_collector = on
@@ -386,7 +386,7 @@ log_rotation_size = 10MB
 "@
     Add-Content -LiteralPath (Join-Path $PgData 'postgresql.conf') -Value $conf -Encoding ASCII
     Set-Content -LiteralPath (Join-Path $PgData 'pg_hba.conf') -Encoding ASCII -Value @(
-      '# Eyeofhorus bundled PostgreSQL: localhost only, password auth over TCP.'
+      '# Cyverax Horus Shield bundled PostgreSQL: localhost only, password auth over TCP.'
       'host    all             all             127.0.0.1/32            scram-sha-256'
       'host    all             all             ::1/128                 scram-sha-256'
     )
@@ -399,11 +399,11 @@ log_rotation_size = 10MB
     if (Test-Path -LiteralPath $pgConf) {
       $keptConf = @(Get-Content -LiteralPath $pgConf | Where-Object {
         $_ -notmatch '^(port|listen_addresses)\s*=' -and
-        $_ -notmatch '^# --- Eyeofhorus bundled PostgreSQL'
+        $_ -notmatch '^# --- Cyverax Horus Shield bundled PostgreSQL'
       })
       Set-Content -LiteralPath $pgConf -Encoding ASCII -Value ($keptConf + @(
         ''
-        '# --- Eyeofhorus bundled PostgreSQL (localhost only) ---'
+        '# --- Cyverax Horus Shield bundled PostgreSQL (localhost only) ---'
         "port = $PgPort"
         "listen_addresses = '127.0.0.1'"
       ))
@@ -434,7 +434,7 @@ log_rotation_size = 10MB
   Invoke-Native (Join-Path $PgBin 'pg_ctl.exe') @(
     'register', '-N', $PgService, '-D', $PgData, '-S', 'auto',
     '-U', "$env:COMPUTERNAME\$ServiceUser", '-P', $svcPassword) | Out-Null
-  & sc.exe description $PgService 'Eyeofhorus bundled PostgreSQL (127.0.0.1 only)' | Out-Null
+  & sc.exe description $PgService 'Cyverax Horus Shield bundled PostgreSQL (127.0.0.1 only)' | Out-Null
   & sc.exe failure $PgService reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
   Log "Registered service $PgService (auto-start)"
 
@@ -443,8 +443,8 @@ log_rotation_size = 10MB
   $xml = @"
 <service>
   <id>$AppService</id>
-  <name>Eyeofhorus</name>
-  <description>Eyeofhorus console ($script:Scheme`://localhost:$AppPort)</description>
+  <name>Cyverax Horus Shield</name>
+  <description>Cyverax Horus Shield console ($script:Scheme`://localhost:$AppPort)</description>
   <executable>$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe</executable>
   <arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$InstallDir\scripts\run-app.ps1"</arguments>
   <workingdirectory>$InstallDir\app</workingdirectory>
@@ -484,9 +484,9 @@ log_rotation_size = 10MB
   Log "Starting $AppService"
   Start-Service -Name $AppService
   if (-not (Wait-Health 120)) {
-    throw "Eyeofhorus did not become healthy on $script:Scheme`://127.0.0.1:$AppPort/api/health within 120s; see $LogDir\app.log"
+    throw "Cyverax Horus Shield did not become healthy on $script:Scheme`://127.0.0.1:$AppPort/api/health within 120s; see $LogDir\app.log"
   }
-  Log 'Eyeofhorus is healthy'
+  Log 'Cyverax Horus Shield is healthy'
 
   $setupRequired = Get-SetupRequired
   $lanIp = $null
@@ -512,6 +512,6 @@ log_rotation_size = 10MB
   exit 0
 } catch {
   Log "ERROR: $($_.Exception.Message)"
-  Write-Host "Eyeofhorus setup failed: $($_.Exception.Message)" -ForegroundColor Red
+  Write-Host "Cyverax Horus Shield setup failed: $($_.Exception.Message)" -ForegroundColor Red
   exit 1
 }

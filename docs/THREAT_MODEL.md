@@ -1,11 +1,11 @@
-# EYE OF HORUS — THREAT MODEL
+# CYVERAX HORUS SHIELD — THREAT MODEL
 ### STRIDE Analysis & Defensive Controls
 
 ---
 
 ## 1. THREAT SURFACE ANALYSIS
 
-As a central cybersecurity platform with active response capabilities, Eye of Horus is a high-value target for sophisticated threat actors.
+As a central cybersecurity platform with active response capabilities, Cyverax Horus Shield is a high-value target for sophisticated threat actors.
 
 | Threat Category | Potential Attack Vector | Defensive Controls Implemented |
 |---|---|---|

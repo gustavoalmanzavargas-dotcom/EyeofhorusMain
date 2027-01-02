@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the self-contained Eyeofhorus Windows installer:
+# Build the self-contained Cyverax Horus Shield Windows installer:
 #   eyeofhorus-<version>-windows-x64-setup.exe   (single NSIS installer)
 # bundling the Node.js runtime, PostgreSQL server binaries, a service
 # wrapper (WinSW), the built app and its production dependencies.

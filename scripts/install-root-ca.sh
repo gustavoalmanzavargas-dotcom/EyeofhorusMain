@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the Eyeofhorus root CA certificate into this machine's
+# Install the Cyverax Horus Shield root CA certificate into this machine's
 # trust store, so browsers/tools trust the console's CA-issued TLS
 # certificate without warnings. Download the root first from the
 # console: System Configuration -> Certificate Authority ->
@@ -35,13 +35,13 @@ case "$(uname -s)" in
       echo "No supported trust store found (update-ca-certificates / update-ca-trust / trust)." >&2
       exit 1
     fi
-    echo "Eyeofhorus root CA installed. Restart the browser to pick it up."
+    echo "Cyverax Horus Shield root CA installed. Restart the browser to pick it up."
     ;;
   Darwin)
     # System keychain, trusted for SSL. Prompts for admin password.
     sudo security add-trusted-cert -d -r trustRoot \
       -k /Library/Keychains/System.keychain "$CERT"
-    echo "Eyeofhorus root CA installed in the System keychain."
+    echo "Cyverax Horus Shield root CA installed in the System keychain."
     ;;
   *)
     echo "Unsupported OS. Windows: scripts/install-root-ca.ps1" >&2

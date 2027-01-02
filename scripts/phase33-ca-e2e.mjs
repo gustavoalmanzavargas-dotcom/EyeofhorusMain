@@ -218,7 +218,7 @@ spawnSync('node', ['installer/gen-self-signed-cert.cjs',
 const hbWrong = await hb({
   cert: fs.readFileSync(wrongCert, 'utf8'), key: fs.readFileSync(wrongKey, 'utf8') });
 check('heartbeat with wrong-CA cert rejected',
-  hbWrong.status === 401 && /not issued by the Eyeofhorus CA/.test(hbWrong.json?.error || ''),
+  hbWrong.status === 401 && /not issued by the Cyverax Horus Shield CA/.test(hbWrong.json?.error || ''),
   `${hbWrong.status} ${hbWrong.json?.error}`);
 // Expired: openssl-issued cert signed by the real issuing CA with the
 // registered serial + CN, but an expired validity window.
@@ -227,7 +227,7 @@ if (spawnSync('which', ['openssl']).status === 0) {
   const expKey = path.join(tmp, 'expired-key.pem');
   const expCert = path.join(tmp, 'expired-cert.pem');
   spawnSync('openssl', ['req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
-    '-nodes', '-keyout', expKey, '-out', csr, '-subj', `/O=Eyeofhorus/CN=${agent.json.id}`],
+    '-nodes', '-keyout', expKey, '-out', csr, '-subj', `/O=Cyverax Horus Shield/CN=${agent.json.id}`],
     { encoding: 'utf8' });
   // openssl ca (x509 -req has no date options on OpenSSL 3.0) with
   // the registered serial, signed by the real issuing CA, expired.
@@ -353,8 +353,8 @@ await stop(srv);
     new crypto.X509Certificate(fs.readFileSync(`${legacyCert}.pre-ca`, 'utf8'))
       .fingerprint256 === legacyFp);
   const migrated = new crypto.X509Certificate(fs.readFileSync(legacyCert, 'utf8'));
-  check('migrated leaf issued by Eyeofhorus Issuing CA',
-    /CN=Eyeofhorus Issuing CA/.test(migrated.issuer), migrated.issuer);
+  check('migrated leaf issued by Cyverax Horus Shield Issuing CA',
+    /CN=Cyverax Horus Shield Issuing CA/.test(migrated.issuer), migrated.issuer);
   await stop(srv2);
 }
 

@@ -1,11 +1,11 @@
 # Signed firewall blocklist feed (phase 7A)
 
-Eyeofhorus serves its current IP/CIDR blocklist — threat-feed IOCs plus
+Cyverax Horus Shield serves its current IP/CIDR blocklist — threat-feed IOCs plus
 the per-instance IP blacklist — as a **signed, auto-pollable feed** that
 a pfSense/OPNsense URL-table alias scheduler, or a cron job on a Linux
 host, can fetch without an operator session.
 
-This is still **export-only**: Eyeofhorus serves a signed file; the
+This is still **export-only**: Cyverax Horus Shield serves a signed file; the
 firewall/host that polls it applies it. Nothing pushes rules to a
 perimeter device, and no block is claimed enforced until the polling
 device loads the file.
@@ -46,7 +46,7 @@ Formats: `pfsense`, `opnsense`, `iptables` (ipset script), `nftables`,
 - `x-feed-token: eoh_feed_...`,
 - `?token=eoh_feed_...` — for pfSense/OPNsense URL tables, which
   cannot set headers. **HTTPS only**: a query token over plain HTTP is
-  visible on the wire and in proxy logs. (Eyeofhorus's own request log
+  visible on the wire and in proxy logs. (Cyverax Horus Shield's own request log
   never records query strings, and audit entries never contain tokens.)
 
 ### pfSense / OPNsense

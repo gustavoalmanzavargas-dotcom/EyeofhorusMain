@@ -50,7 +50,7 @@ used; otherwise the scan degrades honestly to console-host + inventory.
 
 ## One-click remediation
 
-Automated only where safely fixable inside Eyeofhorus/this host, always
+Automated only where safely fixable inside Cyverax Horus Shield/this host, always
 behind an approval confirm and audit-logged, then re-verified by
 re-running the check: password policy (≥14), log retention (365d),
 system identity, stale API-key revocation, sensitive-file permissions,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Eyeofhorus upgrade test (workstream E: upgrade path).
+# Cyverax Horus Shield upgrade test (workstream E: upgrade path).
 #
 # Boots the OLD build on a fresh SQLite database, seeds real data through
 # the API (operator login, marker case, SIEM event via API key, agent

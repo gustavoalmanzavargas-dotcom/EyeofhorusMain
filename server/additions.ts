@@ -498,7 +498,7 @@ export async function ingestIdentityEvent(raw: any, source: string, instanceId =
           // proven otherwise.
           if ((prev.revokedFingerprints || []).includes(ev.sessionFingerprint))
             alert('Revoked Session Reuse', 14,
-              `A revoked session for "${ev.user}" was presented again from IP ${ev.ip || 'unknown'}. The session was revoked in Eyeofhorus; treat as token replay and force re-authentication.`,
+              `A revoked session for "${ev.user}" was presented again from IP ${ev.ip || 'unknown'}. The session was revoked in Cyverax Horus Shield; treat as token replay and force re-authentication.`,
               'T1550.001 Application Access Token');
           // Cross-user reuse: same session fingerprint under another
           // tracked identity in this tenant.
@@ -1682,7 +1682,7 @@ function registerDarkweb(app: any) {
     const check: any = { id: uid('dwc'), instanceId: createInstanceAdd(req, req.body?.instanceId), target: email || domain, kind: email ? 'email' : 'domain', at: nowIso(), by: req.auth?.email || '' };
     try {
       const r = await safeFetch(url, {
-        headers: { 'hibp-api-key': key, 'User-Agent': s.darkweb.config.userAgent || 'Eyeofhorus' },
+        headers: { 'hibp-api-key': key, 'User-Agent': s.darkweb.config.userAgent || 'Cyverax Horus Shield' },
         signal: AbortSignal.timeout(20000),
       });
       if (r.status === 404) Object.assign(check, { status: 'clean', breaches: [] });

@@ -58,7 +58,7 @@ eyeofhorus-agent $VERSION (linux-$NODE_ARCH, self-contained: bundled Node $EOH_N
 EOF
 cat > "$STAGE/lib/systemd/system/eyeofhorus-agent.service" <<'EOF'
 [Unit]
-Description=Eyeofhorus endpoint agent (tamper-locked; uninstall from web console)
+Description=Cyverax Horus Shield endpoint agent (tamper-locked; uninstall from web console)
 After=network-online.target
 [Service]
 ExecStart=/opt/eyeofhorus-agent/runtime/node/bin/node /opt/eyeofhorus-agent/eyeofhorus-agent.mjs run --config /etc/eyeofhorus-agent/config.json
@@ -76,8 +76,8 @@ Priority: optional
 Architecture: $ARCH
 Recommends: clamav, clamav-freshclam, yara
 Maintainer: Cyverax
-Description: Eyeofhorus endpoint agent (XDR/AV, tamper-locked, self-contained)
- Enrolls with the Eyeofhorus console, heartbeats, ships inventory and
+Description: Cyverax Horus Shield endpoint agent (XDR/AV, tamper-locked, self-contained)
+ Enrolls with the Cyverax Horus Shield console, heartbeats, ships inventory and
  telemetry, executes console commands, scans with ClamAV/hash-IOC/YARA.
  Bundles its own Node.js runtime; no Node installation required.
  Local uninstall is refused without a console-issued unlock token.
@@ -87,7 +87,7 @@ cat > "$STAGE/DEBIAN/prerm" <<'EOF'
 # Tamper lock: package removal requires a console unlock token.
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   if [ -f /etc/eyeofhorus-agent/config.json ] && [ ! -f /etc/eyeofhorus-agent/.unlock-verified ]; then
-    echo "Eyeofhorus agent is tamper-locked: uninstall from the web console, or redeem a console unlock token first (docs/AGENT.md). Removal refused." >&2
+    echo "Cyverax Horus Shield agent is tamper-locked: uninstall from the web console, or redeem a console unlock token first (docs/AGENT.md). Removal refused." >&2
     # Report the attempt if the daemon is reachable via its CLI.
     /opt/eyeofhorus-agent/runtime/node/bin/node /opt/eyeofhorus-agent/eyeofhorus-agent.mjs stop --config /etc/eyeofhorus-agent/config.json >/dev/null 2>&1 || true
     exit 1

@@ -44,4 +44,4 @@ export function totpCounter(secret: string, code: string): number | null {
   return null;
 }
 export const otpauthUrl = (secret: string, email: string) =>
-  `otpauth://totp/Eyeofhorus:${encodeURIComponent(email)}?secret=${secret}&issuer=Eyeofhorus&digits=6&period=30`;
+  `otpauth://totp/Eyeofhorus:${encodeURIComponent(email)}?secret=${secret}&issuer=Cyverax Horus Shield&digits=6&period=30`;

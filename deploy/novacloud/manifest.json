@@ -2,7 +2,7 @@
   "name": "eyeofhorus-on-novacloud",
   "company": "Cyverax Solutions",
   "stack": "Cyverax Nova",
-  "description": "Eyeofhorus (Horus) instance deployed through NovaCloud on rented bare metal (OVHcloud first). NovaCloud provisions the instance; the compose stack in this directory is what runs inside it.",
+  "description": "Cyverax Horus Shield (Horus) instance deployed through NovaCloud on rented bare metal (OVHcloud first). NovaCloud provisions the instance; the compose stack in this directory is what runs inside it.",
   "target": { "platform": "novacloud", "host": "ovh-bare-metal", "os": "linux-x64" },
   "services": [
     {

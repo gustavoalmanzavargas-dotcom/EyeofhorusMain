@@ -1,4 +1,4 @@
-# Eyeofhorus: production-style app + PostgreSQL, plus dev/test databases.
+# Cyverax Horus Shield: production-style app + PostgreSQL, plus dev/test databases.
 #
 # Full stack (app + PostgreSQL, the recommended deployment):
 #   JWT_SECRET="$(openssl rand -base64 48)" \

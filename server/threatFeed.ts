@@ -1141,9 +1141,9 @@ export function buildStixBundle(iocs: Ioc[], opts: { minConfidence?: number } = 
   const now = nowIso();
   const objects: any[] = [{
     type: 'identity', spec_version: '2.1', id: stixId('identity', 'eyeofhorus'),
-    created: now, modified: now, name: 'Eyeofhorus Threat Feed',
+    created: now, modified: now, name: 'Cyverax Horus Shield Threat Feed',
     identity_class: 'system',
-    description: 'IOCs aggregated by this Eyeofhorus instance from public feeds and operator imports; see each indicator external_references for its source.',
+    description: 'IOCs aggregated by this Cyverax Horus Shield instance from public feeds and operator imports; see each indicator external_references for its source.',
   }];
   let skipped = 0;
   for (const ioc of iocs) {

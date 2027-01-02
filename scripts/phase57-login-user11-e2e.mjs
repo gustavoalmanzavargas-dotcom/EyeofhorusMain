@@ -10,8 +10,9 @@
 //  - show/hide password toggle + shared loading/empty partials (static)
 //  - two-user concurrency: parallel logins/profile edits, one user's
 //    password change revoking only their other session, single-use
-//    token races (verification + reset) with exactly one winner, and
-//    a duplicate-registration race
+//    token races (verification + reset) with exactly one winner;
+//    phase 69: public registration refused (invite-only), account
+//    created by accepting an administrator invite
 // Run: npm run build && node scripts/phase57-login-user11-e2e.mjs
 import { spawn } from 'child_process';
 import crypto from 'crypto';
@@ -122,9 +123,11 @@ try {
 
   const verifyReq = await req(A.base, 'POST', '/api/auth/email-verification/request',
     { jar: adminJar, body: {} });
-  check('no-SMTP verification is honest (not configured, nothing sent)',
-    verifyReq.status === 200 && verifyReq.json.configured === false &&
-    verifyReq.json.sent === false && /not configured/i.test(verifyReq.json.message),
+  // Phase 62: the console owner's email is verified at creation, so
+  // no verification email is needed or sent for the first admin.
+  check('first-admin verification honest (already verified, nothing sent)',
+    verifyReq.status === 200 && verifyReq.json.emailVerified === true &&
+    verifyReq.json.sent === false && /already verified/i.test(verifyReq.json.message),
     JSON.stringify(verifyReq.json));
 
   // Enroll TOTP through the restricted session, then full access.
@@ -205,11 +208,19 @@ try {
 
 // --- server B: real SMTP sink, verification + token races ------------------
 const mail = [];
-// Bodies are base64 MIME (UTF-8 safe); decode before token extraction.
+// Bodies are base64 MIME (UTF-8 safe), multipart since branded HTML
+// mail landed; decode each base64 part before token extraction.
 const mailText = (m) => {
-  const body = String(m || '').split(/\n\n/).slice(1).join('\n');
-  try { return Buffer.from(body.replace(/[^A-Za-z0-9+/=]/g, ''), 'base64').toString('utf8'); }
-  catch { return String(m || ''); }
+  const raw = String(m || '');
+  const noBounds = raw.split(/\r?\n/).filter((l) => !l.startsWith('--')).join('\n');
+  const decoded = noBounds.split(/\r?\n\r?\n/).map((part) => {
+    const b64 = part.replace(/[^A-Za-z0-9+/=]/g, '');
+    if (b64.length < 40 || b64.length % 4 !== 0) return '';
+    try { return Buffer.from(b64, 'base64').toString('utf8'); } catch { return ''; }
+  }).join('\n');
+  const headers = raw.replace(/=\?UTF-8\?B\?([A-Za-z0-9+/=]+)\?=/gi,
+    (_, b64) => { try { return Buffer.from(b64, 'base64').toString('utf8'); } catch { return ''; } });
+  return raw + '\n' + headers + '\n' + decoded;
 };
 const smtp = net.createServer((socket) => {
   let dataMode = false, buf = '', current = '';
@@ -241,19 +252,38 @@ const smtpPort = smtp.address().port;
 
 const B = await boot(3458, {
   ADMIN_EMAIL: 'root@example.com', ADMIN_PASSWORD: 'RootPass123!',
-  REQUIRE_ADMIN_2FA: 'false', ALLOW_PUBLIC_SIGNUP: 'true',
+  REQUIRE_ADMIN_2FA: 'false', ALLOW_PUBLIC_SIGNUP: 'true', // phase 69: ignored, invite-only
   SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtpPort),
   PUBLIC_URL: 'http://127.0.0.1:3458',
 });
 try {
   const jarC = jar();
+  // Phase 69: public self-registration is closed even with the old
+  // ALLOW_PUBLIC_SIGNUP flag set; Carol joins by administrator invite.
   const reg = await req(B.base, 'POST', '/api/auth/register',
-    { jar: jarC, body: { email: 'carol@example.com', password: 'CarolPass123!', name: 'Carol' } });
-  check('register sets cookie + reports verification sent via SMTP',
-    reg.status === 201 && /eoh_session=/.test(reg.setCookie) &&
-    reg.json.emailVerification?.sent === true &&
-    reg.json.user.emailVerified === false, JSON.stringify(reg.json));
-  const verifyMail = mail.find((m) => /Verify your email/.test(m));
+    { body: { email: 'carol@example.com', password: 'CarolPass123!', name: 'Carol' } });
+  check('public register refused invite-only (flag ignored)',
+    reg.status === 403 && reg.json.code === 'invite_only', JSON.stringify(reg.json));
+  const rootLogin = await req(B.base, 'POST', '/api/auth/login',
+    { body: { email: 'root@example.com', password: 'RootPass123!' } });
+  const invite = await req(B.base, 'POST', '/api/client/invites',
+    { bearer: rootLogin.json.token,
+      body: { email: 'carol@example.com', name: 'Carol', role: 'operator' } });
+  check('admin invite created for Carol',
+    invite.status === 201 && !!invite.json.inviteToken, JSON.stringify(invite.json).slice(0, 200));
+  const accept = await req(B.base, 'POST', '/api/client/invites/accept',
+    { jar: jarC, body: { token: invite.json.inviteToken, password: 'CarolPass123!', name: 'Carol' } });
+  check('invite accept sets cookie, email unverified',
+    accept.status === 201 && /eoh_session=/.test(accept.setCookie) &&
+    accept.json.user.emailVerified === false, JSON.stringify(accept.json));
+  mail.length = 0;
+  const verifyReq = await req(B.base, 'POST', '/api/auth/email-verification/request',
+    { jar: jarC, body: {} });
+  check('verification email sent via SMTP on request',
+    verifyReq.json.sent === true, JSON.stringify(verifyReq.json));
+  for (let i = 0; i < 40 && !mail.some((m) => /Verify your email/.test(m)); i++)
+    await new Promise((r) => setTimeout(r, 250));
+  const verifyMail = mail.find((m) => /Verify your email/.test(mailText(m)));
   const verifyToken = /verify_token=([A-Za-z0-9_-]+)/.exec(mailText(verifyMail))?.[1];
   check('verification email delivered with a token link', !!verifyToken,
     mail.length ? mail[0].slice(0, 200) : 'no mail captured');
@@ -275,13 +305,16 @@ try {
     (await req(B.base, 'POST', '/api/auth/email-verification/confirm',
       { body: { token: verifyToken } })).status === 400);
 
-  // Duplicate-registration race: one account, no 500s.
+  // Concurrent public registration: both refused, no account, no 500s.
   const [r1, r2] = await Promise.all([
     req(B.base, 'POST', '/api/auth/register', { body: { email: 'dave@example.com', password: 'DavePass123!' } }),
     req(B.base, 'POST', '/api/auth/register', { body: { email: 'dave@example.com', password: 'DavePass123!' } }),
   ]);
-  check('concurrent duplicate registration: one 201, one clean 409',
-    [r1.status, r2.status].sort().join(',') === '201,409', `${r1.status},${r2.status}`);
+  check('concurrent public registration: both refused 403 invite-only',
+    r1.status === 403 && r2.status === 403, `${r1.status},${r2.status}`);
+  check('refused registration created no account',
+    (await req(B.base, 'POST', '/api/auth/login',
+      { body: { identifier: 'dave@example.com', password: 'DavePass123!' } })).status === 401);
 
   // Password-reset token race: exactly one new password wins.
   mail.length = 0;
@@ -289,11 +322,12 @@ try {
     { body: { identifier: 'carol@example.com' } });
   let resetToken = null;
   for (let i = 0; i < 40 && !resetToken; i++) {
-    const m = mail.find((x) => /Password reset/.test(x));
+    const m = mail.find((x) => /Password reset/.test(mailText(x)));
     resetToken = /reset_token=([A-Za-z0-9_-]+)/.exec(mailText(m))?.[1] || null;
     if (!resetToken) await new Promise((r) => setTimeout(r, 250));
   }
-  check('reset email delivered', !!resetToken);
+  check('reset email delivered', !!resetToken,
+    `mail=${mail.length} subjects=${mail.map((x) => (x.match(/^Subject:.*$/m) || ['?'])[0]).join(' | ')}`);
   const [p1, p2] = await Promise.all([
     req(B.base, 'POST', '/api/auth/password-reset/confirm',
       { body: { token: resetToken, newPassword: 'CarolWinner1!' } }),

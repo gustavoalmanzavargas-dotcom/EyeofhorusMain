@@ -37,7 +37,7 @@ destination (email/webhook) before live collection.
 ## Multi-instance federation (master -> child)
 
 A master instance aggregates **aggregate-only** summaries from child
-Eyeofhorus instances (agents/alerts/cases/compliance readiness/suite
+Cyverax Horus Shield instances (agents/alerts/cases/compliance readiness/suite
 usage). No tenant records leave a child.
 
 1. On the child (admin): `PUT /api/federation/identity`
@@ -137,4 +137,4 @@ primary DB and whether `DATABASE_REPLICA_URL` is configured;
 lag). Writes always go to the primary. The response includes the
 phase-16C `readiness` failover verdict (see HA.md): an honest readiness
 assessment only — `automaticFailover` is always `false`, because
-Eyeofhorus has no built-in automatic failover.
+Cyverax Horus Shield has no built-in automatic failover.

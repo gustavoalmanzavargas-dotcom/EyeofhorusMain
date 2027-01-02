@@ -162,7 +162,7 @@ fs.copyFileSync(path.join(repo, 'agent/eyeofhorus-agent.mjs'),
   path.join(stage, 'eyeofhorus-agent.mjs'));
 fs.copyFileSync(bin, path.join(stage, 'native', 'horus-scan'));
 fs.writeFileSync(path.join(stage, 'INTEGRITY.json'), JSON.stringify({
-  product: 'Eyeofhorus Agent', version: 'test',
+  product: 'Cyverax Horus Shield Agent', version: 'test',
   files: { 'native/horus-scan': '0'.repeat(64) },
 }));
 const tamperState = fs.mkdtempSync(path.join(work, 'tamper-state-'));

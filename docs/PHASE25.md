@@ -27,7 +27,7 @@ no fallback.
   unresolved identifiers lock out identically.
 - **Friendly errors, never raw**: network failures and non-JSON
   proxy responses surface an actionable message ("Could not reach
-  the Eye of Horus server… check network/VPN/Cloudflare Tunnel"),
+  the Cyverax Horus Shield server… check network/VPN/Cloudflare Tunnel"),
   with a 20 s request timeout. The shipped bundle contains no
   "Failed to fetch" string (asserted in the phase-25 E2E).
 - **MFA code step** in the sign-in form when the server answers

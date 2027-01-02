@@ -1,22 +1,22 @@
-<p align="center"><img src="docs/assets/eyeofhorus-logo.svg" alt="Eye of Horus" width="180" /></p>
+<p align="center"><img src="docs/assets/eyeofhorus-logo.svg" alt="Cyverax Horus Shield" width="180" /></p>
 
-<h1 align="center">Eye of Horus</h1>
+<h1 align="center">Cyverax Horus Shield</h1>
 <p align="center"><strong>SOC · XDR · SIEM</strong> — Cyverax security operations console</p>
 
 
-Proprietary software — active development. Eyeofhorus is not open source. Development/evaluation access does not grant production-use rights. A valid Eyeofhorus license is required for authorized production, commercial, or continued licensed use. See LICENSE and TERMS.md (Terms & Conditions, also shown in the console and accepted at first-run setup).
+Proprietary software — active development. Cyverax Horus Shield is not open source. Development/evaluation access does not grant production-use rights. A valid Cyverax Horus Shield license is required for authorized production, commercial, or continued licensed use. See LICENSE and TERMS.md (Terms & Conditions, also shown in the console and accepted at first-run setup).
 
-Eyeofhorus is a self-hosted cloud-console application. A fresh installation starts with an empty inventory backed by **PostgreSQL** (Microsoft SQL Server, MySQL/MariaDB, and SQLite are also supported); it does not load demonstration infrastructure. There is no Firebase or other cloud dependency — authentication and all data live in your own database.
+Cyverax Horus Shield is a self-hosted cloud-console application. A fresh installation starts with an empty inventory backed by **PostgreSQL** (Microsoft SQL Server, MySQL/MariaDB, and SQLite are also supported); it does not load demonstration infrastructure. There is no Firebase or other cloud dependency — authentication and all data live in your own database.
 
 ## Licensing
 
-Eyeofhorus is privately developed proprietary software. Source availability in this repository does **not** grant permission to copy, redistribute, modify, sublicense, resell, host for third parties, or deploy the software outside expressly authorized development/evaluation use.
+Cyverax Horus Shield is privately developed proprietary software. Source availability in this repository does **not** grant permission to copy, redistribute, modify, sublicense, resell, host for third parties, or deploy the software outside expressly authorized development/evaluation use.
 
 The current builds are for authorized development and testing. Production, commercial, enterprise, hosted-service, redistribution, and other operational use require a valid license or separate written authorization from the software owner.
 
 ## 🛡️ Core Capabilities
 
-> **Honest status (2026-12-17):** Eyeofhorus is under active build-out
+> **Honest status (2026-12-17):** Cyverax Horus Shield is under active build-out
 > toward a SOC + XDR + SIEM + advanced-protection platform. The
 > console, auth, databases, installers, branding, cases, SIEM
 > ingestion/correlation, alerting senders, RBAC enforcement,
@@ -75,7 +75,7 @@ Cloudflare Tunnel, or any provider: see
 before/after benchmarks).
 
 **Phase 60 (v0.60.0):** Apple HIG Liquid Glass redesign (Gustavo
-approved 2026-12-30) + locked B+C Eye of Horus logo -- complete
+approved 2026-12-30) + locked B+C Cyverax Horus Shield logo -- complete
 sidebar (Dashboard, SOC, SIEM, Incidents, Cases, Hunt, Automation,
 Exposure, Assets, Endpoints/Sentinel, Clients, Intelligence,
 Threat Map, Compliance, Integrations, Oracle, Reports, Billing,
@@ -88,6 +88,20 @@ never redrawn) now drives sidebar, login, favicon, PWA, Windows
 tray, macOS menu bar/.icns, Linux launcher and Sentinel icons;
 docs/assets/social-preview.svg is the GitHub social-preview asset.
 See [docs/PHASE60.md](docs/PHASE60.md).
+
+**Phase 69 (v0.69.0):** Cyverax Horus Shield rename + invite-only
+login -- public name is Cyverax Horus Shield everywhere (UI, login,
+sidebar, title/meta, PWA, README, installer/Sentinel labels) with the
+exact approved B+C logo unchanged and Horus Sentinel keeping its
+name; internal ids (repo, package, asset filenames, `eoh_*` keys,
+`/api` paths) stay stable. Public registration is removed: no
+Register tab and `POST /api/auth/register` refuses everyone
+(invite-only; first-admin setup or an administrator invite creates
+accounts). Compact login card, theme auto-detect from
+`prefers-color-scheme` (manual Dark/Light/System toggle kept, stored
+choice wins), language auto-detect from browser/Intl locale with no
+language tab on login (EN/ES today, other locales fall back to
+English). See [docs/PHASE69.md](docs/PHASE69.md).
 
 **Phase 68 (v0.68.0):** Oracle local-model catalog + automation
 builder -- Oracle basic always available; operator may download a
@@ -487,7 +501,7 @@ it, `SYSLOG_ALLOW_ALL=1` explicit opt-out). See
 the explanation overlay is removed; console health probes trust the
 own-CA root. Design otherwise unchanged.
 
-**Phase 33 (v0.33.0):** Eyeofhorus has **its own Certificate
+**Phase 33 (v0.33.0):** Cyverax Horus Shield has **its own Certificate
 Authority**. On first install/boot the console generates an internal
 root CA (ECDSA P-384, 10 years) + issuing intermediate (P-384,
 5 years) in `<config>/ca` (keys mode 600, never exposed by API/UI)
@@ -561,15 +575,15 @@ storing nothing and moving no counters. See
 
 ### One-click installers (v0.64.0)
 
-The fastest way to run Eyeofhorus: download an installer from the
+The fastest way to run Cyverax Horus Shield: download an installer from the
 [v0.64.0 GitHub Release](https://github.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/releases/tag/v0.64.0).
 Each installer is fully self-contained — **PostgreSQL is always bundled
 and installed with the app**, along with the Node.js runtime, so there
 are no prerequisites and nothing is downloaded at install time. The
 installer generates per-install database and session secrets, installs
-Eyeofhorus as a service, and finishes at the web UI over **HTTPS**:
+Cyverax Horus Shield as a service, and finishes at the web UI over **HTTPS**:
 `https://<lan-ip>:3000` (also `https://localhost:3000`; app port
-**3000**). The certificate is issued by Eyeofhorus's own internal CA,
+**3000**). The certificate is issued by Cyverax Horus Shield's own internal CA,
 generated on the host at first boot, so your browser will warn until
 you install the root CA certificate (System Configuration →
 Certificate Authority → Download root CA certificate; the installer
@@ -590,13 +604,13 @@ reachable from the network.
 **Windows** — download `eyeofhorus-0.64.0-windows-x64-setup.exe` and
 double-click it. Approve the administrator prompt and finish the wizard,
 then create the first admin in the web UI (above); program files go to
-`%ProgramFiles%\Eyeofhorus`, data and configuration to
-`%ProgramData%\Eyeofhorus`, and Eyeofhorus runs as Windows services
+`%ProgramFiles%\Cyverax Horus Shield`, data and configuration to
+`%ProgramData%\Cyverax Horus Shield`, and Cyverax Horus Shield runs as Windows services
 that start on boot, with a Start Menu shortcut to the web UI. Control
 the services from the Windows Services console. To uninstall, use
-**Settings → Apps → Eyeofhorus** (or the uninstaller in the Start Menu
+**Settings → Apps → Cyverax Horus Shield** (or the uninstaller in the Start Menu
 folder) and choose whether to keep or remove the data in
-`%ProgramData%\Eyeofhorus`. Control it with
+`%ProgramData%\Cyverax Horus Shield`. Control it with
 `scripts\eyeofhorusctl.ps1 status|health|restart|logs|backup|restore|doctor`
 in the install folder.
 
@@ -608,7 +622,7 @@ internal CA (browser warning until the root CA is installed);
 first-run GUI setup works from LAN IPs:
 
 Bare Debian/Ubuntu container/VM with no curl yet (the official
-one-liner — installs curl first, then Eyeofhorus):
+one-liner — installs curl first, then Cyverax Horus Shield):
 
 ```bash
 apt-get update && apt-get install -y curl ca-certificates && curl -fsSL https://raw.githubusercontent.com/gustavoalmanzavargas-dotcom/EyeofhorusMain/main/install.sh | sh
@@ -745,8 +759,9 @@ ADMIN_EMAIL=you@example.com ADMIN_PASSWORD='choose-a-strong-password' npm run de
 npm run create-admin -- --email you@example.com --password 'choose-a-strong-password'
 ```
 
-Public sign-up is **off by default**. Registration opens only with
-`ALLOW_PUBLIC_SIGNUP=true`, or for emails listed in `ALLOWED_USER_EMAILS`.
+Public sign-up is **closed (invite-only)**. Accounts are created by
+first-admin setup or by accepting an administrator's invite;
+`POST /api/auth/register` refuses everyone.
 Set `JWT_SECRET` explicitly in production -- it is required there (in development one is generated and
 stored in the database).
 
@@ -756,8 +771,8 @@ Production mode (`NODE_ENV=production`) validates its configuration at
 boot and **refuses to start** with a clear error if `JWT_SECRET` (minimum
 32 characters) or an explicit database (`DATABASE_URL`, or `DB_CLIENT` +
 `DB_*`) is missing -- it will not silently fall back to the zero-setup
-SQLite file or a database-stored signing secret. Public sign-up stays off
-unless `ALLOW_PUBLIC_SIGNUP=true`.
+SQLite file or a database-stored signing secret. Public sign-up is
+closed (invite-only) in every mode.
 
 #### Option A: Docker Compose with PostgreSQL (recommended)
 
@@ -972,7 +987,7 @@ Scale/load numbers, the load harness, scheduled reporting
 | `DATABASE_URL` | **yes** (or `DB_CLIENT`+`DB_*`) | PostgreSQL/SQL Server/MySQL/SQLite connection |
 | `DB_SSL`, `DB_SSL_REJECT_UNAUTHORIZED`, `DB_TRUST_SERVER_CERTIFICATE`, `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` | no | Database TLS options |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` | first boot (or `create-admin` CLI, or the web first-run setup screen) | Seed the first admin |
-| `ALLOW_PUBLIC_SIGNUP`, `ALLOWED_USER_EMAILS`, `ALLOWED_USER_UIDS` | no | Registration gate / operator allowlist |
+| `ALLOWED_USER_EMAILS`, `ALLOWED_USER_UIDS` | no | Operator allowlist (sign-up is invite-only) |
 | `AUTH_TOKEN_TTL_HOURS` | no (12) | Session lifetime, clamped 1–168h (invalid → 12) |
 | `API_KEY_MAX_PER_INSTANCE` | no (50) | Retained API keys per workspace cap (409 past it) |
 | `AGENT_ENROLLMENT_KEY` | no | Shared agent enrollment key |

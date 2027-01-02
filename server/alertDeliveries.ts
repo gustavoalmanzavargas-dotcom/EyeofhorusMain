@@ -102,7 +102,7 @@ export function summarySnapshot(summary: any): Record<string, any> {
   return {
     id: r.id ?? null,
     kind: String(r.kind || 'summary').slice(0, 80),
-    title: String(r.title || 'Eyeofhorus Oracle summary').slice(0, 300),
+    title: String(r.title || 'Cyverax Horus Shield Oracle summary').slice(0, 300),
     text: text.slice(0, 50000),
     ...(text.length > 50000 ? { textTruncated: true } : {}),
     generatedAt: r.generatedAt || null,

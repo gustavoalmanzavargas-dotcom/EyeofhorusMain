@@ -201,7 +201,7 @@ let summaryId = null, pdDeadId = null, jiraDeadId = null;
     && pdHit.json.routing_key === PD_KEY
     && pdHit.json.event_action === 'trigger'
     && pdHit.json.dedup_key === `eyeofhorus-oracle-${summaryId}`
-    && /\[Eyeofhorus Oracle\] Daily SOC briefing/.test(pdHit.json.payload.summary)
+    && /\[Cyverax Horus Shield Oracle\] Daily SOC briefing/.test(pdHit.json.payload.summary)
     && pdHit.json.payload.source === 'eyeofhorus-oracle'
     && ['critical', 'error'].includes(pdHit.json.payload.severity)
     && pdHit.json.payload.custom_details.type === 'oracle-summary'
@@ -216,7 +216,7 @@ let summaryId = null, pdDeadId = null, jiraDeadId = null;
     && jiraHit.authorization === `Basic ${JIRA_AUTH}`
     && jiraHit.json.fields.project.key === 'SOC'
     && jiraHit.json.fields.issuetype.name === 'Task'
-    && /\[Eyeofhorus Oracle\] Daily SOC briefing/.test(jiraHit.json.fields.summary)
+    && /\[Cyverax Horus Shield Oracle\] Daily SOC briefing/.test(jiraHit.json.fields.summary)
     && jiraHit.json.fields.description.type === 'doc'
     && adfText(jiraHit.json.fields.description).includes('[alert:'),
     JSON.stringify(jiraHit?.json).slice(0, 400));

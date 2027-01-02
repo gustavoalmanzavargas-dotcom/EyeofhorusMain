@@ -1,4 +1,4 @@
-; Eyeofhorus agent Windows installer (NSIS), self-contained: bundles the
+; Cyverax Horus Shield agent Windows installer (NSIS), self-contained: bundles the
 ; Node.js runtime (runtime\node\node.exe), so no Node is needed on target.
 ; Built/inspected on Linux with makensis; NOT live-tested on real Windows
 ; and unsigned (SmartScreen expected until a code-signing certificate).
@@ -21,7 +21,7 @@ Unicode True
 !ifndef OUTFILE
   !define OUTFILE "eyeofhorus-agent-${VERSION}-windows-x64-setup.exe"
 !endif
-Name "Horus Sentinel (Eyeofhorus Agent) ${VERSION}"
+Name "Horus Sentinel (Cyverax Horus Shield Agent) ${VERSION}"
 ; Installer/uninstaller carry the Horus logo, same as the tray.
 Icon "${STAGE_DIR}\icons\eyeofhorus.ico"
 UninstallIcon "${STAGE_DIR}\icons\eyeofhorus.ico"
@@ -98,7 +98,7 @@ Section "Agent"
     ; Service via WinSW wrapper (node.exe alone cannot talk to SCM).
     CreateDirectory "$R1\EyeOfHorusAgent\logs"
     FileOpen $R2 "$INSTDIR\EyeOfHorusAgentService.xml" w
-    FileWrite $R2 "<service>$\r$\n<id>EyeOfHorusAgent</id>$\r$\n<name>Eyeofhorus Endpoint Agent</name>$\r$\n<executable>$INSTDIR\runtime\node\node.exe</executable>$\r$\n<arguments>$\"$INSTDIR\eyeofhorus-agent.mjs$\" run --config $\"$R1\EyeOfHorusAgent\config.json$\"</arguments>$\r$\n<workingdirectory>$INSTDIR</workingdirectory>$\r$\n<startmode>Automatic</startmode>$\r$\n<onfailure action=$\"restart$\" delay=$\"5 sec$\"/>$\r$\n<logpath>$R1\EyeOfHorusAgent\logs</logpath>$\r$\n</service>$\r$\n"
+    FileWrite $R2 "<service>$\r$\n<id>EyeOfHorusAgent</id>$\r$\n<name>Cyverax Horus Shield Endpoint Agent</name>$\r$\n<executable>$INSTDIR\runtime\node\node.exe</executable>$\r$\n<arguments>$\"$INSTDIR\eyeofhorus-agent.mjs$\" run --config $\"$R1\EyeOfHorusAgent\config.json$\"</arguments>$\r$\n<workingdirectory>$INSTDIR</workingdirectory>$\r$\n<startmode>Automatic</startmode>$\r$\n<onfailure action=$\"restart$\" delay=$\"5 sec$\"/>$\r$\n<logpath>$R1\EyeOfHorusAgent\logs</logpath>$\r$\n</service>$\r$\n"
     FileClose $R2
     nsExec::ExecToLog '"$INSTDIR\EyeOfHorusAgentService.exe" stop'
     nsExec::ExecToLog '"$INSTDIR\EyeOfHorusAgentService.exe" uninstall'

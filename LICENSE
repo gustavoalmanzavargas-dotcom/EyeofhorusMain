@@ -1,8 +1,8 @@
-CYVERAX Eyeofhorus PROPRIETARY SOFTWARE LICENSE
+CYVERAX Cyverax Horus Shield PROPRIETARY SOFTWARE LICENSE
 
 Copyright (c) 2026 Cyverax. All rights reserved.
 
-IMPORTANT: Eyeofhorus ("Software") is proprietary, privately developed software.
+IMPORTANT: Cyverax Horus Shield ("Software") is proprietary, privately developed software.
 It is NOT open-source software and no open-source license is granted.
 
 1. Ownership
@@ -24,7 +24,7 @@ authorized by the Software owner. Such access is temporary, revocable, and does
 not create a production-use license.
 
 4. License Required for Use
-A valid Eyeofhorus license is required for authorized deployment, operation,
+A valid Cyverax Horus Shield license is required for authorized deployment, operation,
 production use, commercial use, or continued use when licensing is enabled or
 otherwise required by the Software owner. License scope, duration, edition,
 features, instance limits, support rights, and fees may be defined separately
@@ -45,7 +45,7 @@ permit the restriction, you may not:
 6. Third-Party Components
 The Software may include third-party packages or components. Those components
 remain subject to their respective licenses. Their inclusion does not convert
-Eyeofhorus itself into open-source software.
+Cyverax Horus Shield itself into open-source software.
 
 7. No Warranty
 DEVELOPMENT AND EVALUATION BUILDS ARE PROVIDED "AS IS" AND "AS AVAILABLE,"
@@ -86,7 +86,7 @@ legal remedies to protect its software, licenses, and rights. Nothing in
 this license limits any right or remedy available under applicable law.
 
 13. Terms & Conditions; Acceptance
-The Eyeofhorus Terms & Conditions (TERMS.md; also shown in the console
+The Cyverax Horus Shield Terms & Conditions (TERMS.md; also shown in the console
 and at first-run setup) supplement this license. Installing, accessing,
 or using the Software, creating the first administrator account,
 accepting a trial, or using a license means you accept these terms. If

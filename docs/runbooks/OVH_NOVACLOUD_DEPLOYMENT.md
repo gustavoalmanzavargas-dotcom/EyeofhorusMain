@@ -2,7 +2,7 @@
 
 Owner: Cyverax operations (Gustavo until a second operator is named).
 Scope: renting a bare-metal host, putting NovaCloud on it, and running
-Eyeofhorus (Horus) instances on top — the master instance first, then
+Cyverax Horus Shield (Horus) instances on top — the master instance first, then
 client instances. Companion files: `deploy/novacloud/README.md`
 (stack + manifest), `docs/INTEGRATIONS.md` (connector status),
 `docs/MASTER_LICENSING.md` (licenses/agent distribution).

@@ -1,4 +1,4 @@
-# Eyeofhorus Terms & Conditions
+# Cyverax Horus Shield Terms & Conditions
 
 Version: 2026-12-28
 
@@ -10,7 +10,7 @@ legal advice.
 
 ## 1. Proprietary software
 
-Eyeofhorus is proprietary software of Cyverax. It is not open source. All rights are reserved. Access to, possession of, or visibility of the software or its source code does not grant any right to copy, modify, redistribute, sublicense, sell, lease, host for third parties, or create derivative works, except as expressly authorized in writing by Cyverax or in a valid license.
+Cyverax Horus Shield is proprietary software of Cyverax. It is not open source. All rights are reserved. Access to, possession of, or visibility of the software or its source code does not grant any right to copy, modify, redistribute, sublicense, sell, lease, host for third parties, or create derivative works, except as expressly authorized in writing by Cyverax or in a valid license.
 
 ## 2. License required; paid per endpoint
 
@@ -30,7 +30,7 @@ Abuse or misuse of licenses or products, breach of these Terms, or unauthorized 
 
 ## 6. Acceptance
 
-Installing, accessing, or using Eyeofhorus, creating the first administrator account, accepting a trial, or using a license means you accept these Terms and the LICENSE. If you do not agree, do not install or use the software.
+Installing, accessing, or using Cyverax Horus Shield, creating the first administrator account, accepting a trial, or using a license means you accept these Terms and the LICENSE. If you do not agree, do not install or use the software.
 
 ## 7. No warranty; liability
 

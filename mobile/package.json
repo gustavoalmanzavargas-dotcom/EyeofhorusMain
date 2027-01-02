@@ -1,8 +1,8 @@
 {
   "name": "eyeofhorus-mobile",
   "private": true,
-  "version": "0.68.0",
-  "description": "Android/iOS shells for Eye of Horus: the same mobile web-app build (../dist) with native functionality on top. Desktop is separate (endpoint agent + tray).",
+  "version": "0.69.0",
+  "description": "Android/iOS shells for Cyverax Horus Shield: the same mobile web-app build (../dist) with native functionality on top. Desktop is separate (endpoint agent + tray).",
   "scripts": {
     "sync": "cap sync",
     "add:android": "cap add android",

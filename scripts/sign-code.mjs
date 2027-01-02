@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Code-signing pipeline for Eyeofhorus release artifacts, using the
+// Code-signing pipeline for Cyverax Horus Shield release artifacts, using the
 // code-signing certificate issued by the console's own CA (phase 33).
 //
 //   EYEOFHORUS_CA_DIR=<config>/ca node scripts/sign-code.mjs <file> [...]
@@ -54,7 +54,7 @@ for (const file of files) {
     const chain = [chainFile, rootFile].filter((f) => fs.existsSync(f));
     const args = ['sign', '-certs', certFile, '-key', keyFile,
       ...chain.flatMap((c) => ['-certs', c]),
-      '-h', 'sha256', '-n', 'Eyeofhorus', '-in', file, '-out', out];
+      '-h', 'sha256', '-n', 'Cyverax Horus Shield', '-in', file, '-out', out];
     const r = spawnSync('osslsigncode', args, SPAWN_OPTS);
     if (r.status !== 0) {
       fs.rmSync(out, { force: true });
@@ -96,7 +96,7 @@ for (const file of files) {
     console.log(`SIGNED (Authenticode, own CA): ${file}`);
     signed++;
   } else if (process.platform === 'darwin' && which('codesign')) {
-    const identity = process.env.EYEOFHORUS_CODESIGN_IDENTITY || 'Eyeofhorus Code Signing';
+    const identity = process.env.EYEOFHORUS_CODESIGN_IDENTITY || 'Cyverax Horus Shield Code Signing';
     const r = spawnSync('codesign', ['--force', '--sign', identity,
       '--timestamp=none', file], SPAWN_OPTS);
     if (r.status !== 0) {
@@ -113,5 +113,5 @@ for (const file of files) {
     process.exit(3);
   }
 }
-console.log(`Signed ${signed} artifact(s) with the Eyeofhorus CA code-signing certificate.`);
+console.log(`Signed ${signed} artifact(s) with the Cyverax Horus Shield CA code-signing certificate.`);
 console.log('Note: internal trust only -- SmartScreen/Gatekeeper public trust still needs paid OV/EV + Apple Developer ID.');

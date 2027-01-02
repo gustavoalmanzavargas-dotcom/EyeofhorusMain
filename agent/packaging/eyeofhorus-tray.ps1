@@ -210,7 +210,7 @@ $navTitle.AutoSize = $true
 $nav.Controls.Add($navTitle)
 
 $navSub = New-Object System.Windows.Forms.Label
-$navSub.Text = "Eye of Horus endpoint protection"
+$navSub.Text = "Cyverax Horus Shield endpoint protection"
 $navSub.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
 $navSub.ForeColor = $script:pal.Muted
 $navSub.Location = New-Object System.Drawing.Point(18, 118)
@@ -376,7 +376,7 @@ function Start-Scan {
     try {
         Invoke-RestMethod -Method Post -Uri "$script:base/api/scan" -TimeoutSec 10 -Headers @{'X-Eyeofhorus-Status'='1'} | Out-Null
         Show-Balloon "Horus Sentinel" "Scan started; results go to the console." ([System.Windows.Forms.ToolTipIcon]::Info)
-        [System.Windows.Forms.MessageBox]::Show("Scan started. Results are reported to the Eye of Horus console.", "Horus Sentinel") | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("Scan started. Results are reported to the Cyverax Horus Shield console.", "Horus Sentinel") | Out-Null
     } catch {
         [System.Windows.Forms.MessageBox]::Show("Agent status service unreachable; the scan was not started.", "Horus Sentinel") | Out-Null
     }
@@ -400,7 +400,7 @@ function Set-AgentSetting([string]$key, [bool]$value, $checkBox) {
     if ($script:applyingSetting) { return }
     if (-not $value) {
         $answer = [System.Windows.Forms.MessageBox]::Show(
-            "Turn OFF $key protection on this device? The Eye of Horus console will see this change.",
+            "Turn OFF $key protection on this device? The Cyverax Horus Shield console will see this change.",
             "Horus Sentinel", [System.Windows.Forms.MessageBoxButtons]::YesNo,
             [System.Windows.Forms.MessageBoxIcon]::Warning)
         if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
@@ -434,7 +434,7 @@ $btnRefresh.add_Click({ Update-Status })
 $btnSigUpdate.add_Click({ Start-SignatureUpdate })
 $btnTerms.add_Click({
     [System.Windows.Forms.MessageBox]::Show(
-        "Horus Sentinel is proprietary Cyverax software, licensed per endpoint. Abusing the license or misusing the product can bring legal repercussions; Cyverax will use all available legal remedies. Full terms are shown in the Eye of Horus console at sign-in.",
+        "Horus Sentinel is proprietary Cyverax software, licensed per endpoint. Abusing the license or misusing the product can bring legal repercussions; Cyverax will use all available legal remedies. Full terms are shown in the Cyverax Horus Shield console at sign-in.",
         "Horus Sentinel - Terms and license") | Out-Null
 })
 $chkAutostart.add_CheckedChanged({ Set-Autostart $chkAutostart.Checked })
@@ -500,7 +500,7 @@ function Update-Ui {
     $scanDetail.Text =
         "Last scan: $lastScan`r`n`r`n" +
         "Scan now runs a full scan with the agent's engines (ClamAV, YARA, hash IOCs). " +
-        "Detections are reported to the Eye of Horus console and appear under Alerts."
+        "Detections are reported to the Cyverax Horus Shield console and appear under Alerts."
     $updating = if ($s.sentinel.signaturesUpdating) { "`r`nSignature update is running now..." } else { "" }
     $sigDetail.Text =
         "Signatures: $sigState`r`n" +
@@ -517,7 +517,7 @@ function Update-Ui {
         $alertsDetail.ForeColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
     }
     $aboutDetail.Text =
-        "Horus Sentinel - Eye of Horus endpoint protection`r`n" +
+        "Horus Sentinel - Cyverax Horus Shield endpoint protection`r`n" +
         "Agent version: $($s.version)`r`n" +
         "Device: $($s.hostname) ($($s.os))`r`n" +
         "Console: $($s.consoleUrl)`r`n" +

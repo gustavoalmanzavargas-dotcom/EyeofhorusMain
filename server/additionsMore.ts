@@ -121,7 +121,7 @@ function registerPhishing(app: any) {
       const link = `${baseUrl}/api/phishing/track/${t.token}/click`;
       const pixel = `${baseUrl}/api/phishing/track/${t.token}/open.gif`;
       const body = tpl.body.replaceAll('{{link}}', link).replaceAll('{{name}}', t.name || t.email) +
-        `\n\n[Eyeofhorus security-awareness simulation. Report suspicious mail: ${baseUrl}/api/phishing/track/${t.token}/report]`;
+        `\n\n[Cyverax Horus Shield security-awareness simulation. Report suspicious mail: ${baseUrl}/api/phishing/track/${t.token}/report]`;
       const r = await sendEmail(smtpCfg(t.email, tpl.subject, body), { level: 0, rule: tpl.subject });
       if (r.ok) { t.sentAt = nowIso(); t.sendError = null; sent++; }
       else { t.sendError = r.error || 'send failed'; failed++; if (!r.configured) notConfigured = true; }
@@ -192,13 +192,13 @@ function registerPhishing(app: any) {
     res.send(`<!doctype html><html><head><title>Security awareness</title></head>
 <body style="font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px">
 <h1>This was a phishing simulation</h1>
-<p>The link you clicked was part of an authorized Eyeofhorus security-awareness
+<p>The link you clicked was part of an authorized Cyverax Horus Shield security-awareness
 exercise${hit.campaign.client ? ` for ${esc(hit.campaign.client)}` : ''}. No credentials
 were collected and nothing was installed.</p>
 <p><strong>What to look for next time:</strong> unexpected urgency, sender address
 mismatches, links that do not match the claimed destination, and requests to
 sign in or pay outside normal process. When in doubt, report it instead of clicking.</p>
-${training ? `<h2>Training: ${esc(training.title)}</h2><div>${esc(training.content).replace(/\n/g, '<br>')}</div>` : '<p>Your administrator can assign a training module from the Eyeofhorus console.</p>'}
+${training ? `<h2>Training: ${esc(training.title)}</h2><div>${esc(training.content).replace(/\n/g, '<br>')}</div>` : '<p>Your administrator can assign a training module from the Cyverax Horus Shield console.</p>'}
 </body></html>`);
   });
   app.all('/api/phishing/track/:token/report', async (req: any, res: any) => {
@@ -266,7 +266,7 @@ function registerShadow(app: any) {
       scans: scopedAdd(req, s.shadow.scans).slice(0, 50),
       assets: scopedAdd(req, s.shadow.assets).slice(0, 500),
       saas: scopedAdd(req, s.shadow.saas).slice(0, 200),
-      limits: 'TCP connect scan from the Eyeofhorus server only, authorized scope required, capped at 512 hosts / 32 ports. It finds hosts reachable from the server -- it is not a full internal-network sweep unless the server sits on that network (or an agent-side scan is added). SaaS discovery needs DNS/proxy logs you supply.',
+      limits: 'TCP connect scan from the Cyverax Horus Shield server only, authorized scope required, capped at 512 hosts / 32 ports. It finds hosts reachable from the server -- it is not a full internal-network sweep unless the server sits on that network (or an agent-side scan is added). SaaS discovery needs DNS/proxy logs you supply.',
     });
   });
   app.post('/api/additions/shadow/scan', async (req: any, res: any) => {
@@ -519,7 +519,7 @@ export async function generateReport(opts: {
   const md = [
     `# Security Value Report — ${data.client}`,
     ...(branding.orgName ? [`Prepared by ${branding.orgName}`] : []),
-    ``, `Period: ${data.periodFrom.slice(0, 10)} to ${data.periodTo.slice(0, 10)} (last ${days} days) · Generated ${data.generatedAt} · Source: Eyeofhorus live data (no estimates)`,
+    ``, `Period: ${data.periodFrom.slice(0, 10)} to ${data.periodTo.slice(0, 10)} (last ${days} days) · Generated ${data.generatedAt} · Source: Cyverax Horus Shield live data (no estimates)`,
     ``, `## Endpoints (current state)`, `- Managed endpoints: ${data.endpoints.total} (${data.endpoints.onlineNow} online now, ${data.endpoints.isolated} isolated, ${stale24h} not seen in 24h)`,
     ``, `## Detections`, `- Total alerts: ${data.detections.total} (${data.detections.critical} critical, ${data.detections.malware} malware/ransomware, ${data.detections.identity} identity)`,
     `- Ransomware canary events: ${data.canaryEvents}`,
@@ -1016,7 +1016,7 @@ function registerReports(app: any) {
         const fresh = (await store.load()).reports.schedules.find((x) => x.id === sched.id) || sched;
         if (scheduleDue(fresh, now)) await runSchedule(fresh, 'scheduler');
       }
-    } catch (e) { console.error('[Eyeofhorus] report scheduler:', e); }
+    } catch (e) { console.error('[Cyverax Horus Shield] report scheduler:', e); }
     finally { tickRunning = false; }
   };
   const timer = setInterval(tick, 3600000); timer.unref?.();

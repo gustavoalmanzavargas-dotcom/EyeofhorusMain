@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Eyeofhorus control script (installed as <install>/bin/eyeofhorusctl).
+# Cyverax Horus Shield control script (installed as <install>/bin/eyeofhorusctl).
 # Starts/stops the bundled PostgreSQL + app (systemd when the installer set
 # that up, otherwise directly), and provides status/health/logs/backup/
 # restore/upgrade/doctor. Everything runs offline with bundled runtimes.
@@ -25,7 +25,7 @@ if [ -f "$SCRIPT_DIR/../.install.conf" ]; then
 elif [ -f "$SCRIPT_DIR/.install.conf" ]; then
   INSTALL_DIR="$SCRIPT_DIR"
 else
-  echo "eyeofhorusctl: cannot find .install.conf (is Eyeofhorus installed?)" >&2
+  echo "eyeofhorusctl: cannot find .install.conf (is Cyverax Horus Shield installed?)" >&2
   exit 1
 fi
 # shellcheck disable=SC1091
@@ -195,10 +195,10 @@ start_direct() {
     as_service_user "$PG_BIN/pg_ctl" -D "$PGDATA" -l "$PG_LOG" -w -t 60 start || return 1
   fi
   if app_running; then
-    echo "Eyeofhorus app already running (pid $(app_pid))."
+    echo "Cyverax Horus Shield app already running (pid $(app_pid))."
   else
     rm -f "$APP_PID_FILE"
-    echo "Starting Eyeofhorus app on port $APP_PORT ..."
+    echo "Starting Cyverax Horus Shield app on port $APP_PORT ..."
     # Unset any inherited admin-seed variables first: the installed console
     # is never seeded from the caller's shell. An operator who deliberately
     # puts ADMIN_* in the config file still gets them via the source below.
@@ -221,13 +221,13 @@ start_direct() {
     fi
   fi
   if wait_for_app; then
-    echo "Eyeofhorus is up: $SCHEME://localhost:$APP_PORT"
+    echo "Cyverax Horus Shield is up: $SCHEME://localhost:$APP_PORT"
     if [ "$(setup_state)" = "true" ]; then
       echo "No administrator exists yet: open the web UI and create the first"
       echo "account there now. Do not expose the console publicly before setup."
     fi
   else
-    echo "Eyeofhorus did not become healthy in 60s. Last log lines:" >&2
+    echo "Cyverax Horus Shield did not become healthy in 60s. Last log lines:" >&2
     tail -n 30 "$APP_LOG" >&2 2>/dev/null || true
     return 1
   fi
@@ -236,7 +236,7 @@ start_direct() {
 stop_direct() {
   if app_running; then
     local pid; pid="$(app_pid)"
-    echo "Stopping Eyeofhorus app (pid $pid) ..."
+    echo "Stopping Cyverax Horus Shield app (pid $pid) ..."
     kill "$pid" 2>/dev/null || true
     local i
     for i in $(seq 1 15); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
@@ -255,13 +255,13 @@ do_start() {
   if use_systemd; then
     systemctl start eyeofhorus-postgres.service eyeofhorus.service || return 1
     if wait_for_app; then
-      echo "Eyeofhorus is up: $SCHEME://localhost:$APP_PORT"
+      echo "Cyverax Horus Shield is up: $SCHEME://localhost:$APP_PORT"
       if [ "$(setup_state)" = "true" ]; then
         echo "No administrator exists yet: open the web UI and create the first"
         echo "account there now. Do not expose the console publicly before setup."
       fi
     else
-      echo "Eyeofhorus did not become healthy in 60s." >&2
+      echo "Cyverax Horus Shield did not become healthy in 60s." >&2
       return 1
     fi
   else

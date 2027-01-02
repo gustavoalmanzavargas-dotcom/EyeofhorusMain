@@ -1,4 +1,4 @@
-// Neural engine HTTP API. Uniform triage surface usable by Eyeofhorus
+// Neural engine HTTP API. Uniform triage surface usable by Cyverax Horus Shield
 // itself, Horus Support ticketing and every other Cyverax Nova app:
 // POST /api/neural/triage with any alert/ticket/event-shaped record
 // returns severity 1-10; 1-6 is auto-handled by the AI, 7+ escalates to

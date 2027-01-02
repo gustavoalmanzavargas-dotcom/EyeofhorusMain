@@ -1,6 +1,6 @@
 # High availability & read replicas
 
-Eyeofhorus is a stateless console apart from its database and the `data/`
+Cyverax Horus Shield is a stateless console apart from its database and the `data/`
 directory (backups, compliance docs). HA therefore means: a replicated
 database, two or more console replicas behind a load balancer, and backups
 that are restore-tested. This document is guidance + configuration; it does
@@ -24,7 +24,7 @@ not by itself make a deployment highly available.
   last recorded backup, and federation child health. The external
   failover manager / load balancer check is always `unknown` — the
   process cannot detect Patroni/repmgr/cloud HA, so their presence is
-  never assumed. `automaticFailover` is always `false`: Eyeofhorus has
+  never assumed. `automaticFailover` is always `false`: Cyverax Horus Shield has
   no built-in automatic failover, primary election, consensus, or
   split-brain protection, and the verdict never claims otherwise. The
   best possible outcome is ready for **manual** failover. Estimated data
@@ -42,9 +42,9 @@ not by itself make a deployment highly available.
    and `primary_conninfo`). Set `DATABASE_REPLICA_URL=postgres://...` on
    the console so `ha-status?probe=1` can verify it. Monitor replay lag;
    alert above your RPO (e.g. 60 s).
-3. **Failover manager** — external to Eyeofhorus: Patroni, repmgr, or a
+3. **Failover manager** — external to Cyverax Horus Shield: Patroni, repmgr, or a
    cloud managed HA offering (RDS Multi-AZ, Cloud SQL HA, Azure Flexible
-   Server HA). Eyeofhorus does not elect primaries; point its primary
+   Server HA). Cyverax Horus Shield does not elect primaries; point its primary
    connection string at the manager's virtual endpoint.
 4. **Console replicas**: run 2+ instances behind a TLS-terminating load
    balancer. Every replica must share the same primary DB and the same

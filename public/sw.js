@@ -1,4 +1,4 @@
-// Eye of Horus service worker (phase 25, PWA installability).
+// Cyverax Horus Shield service worker (phase 25, PWA installability).
 //
 // Deliberately conservative for a security console:
 //  - /api/* is NEVER cached or intercepted (live data, sessions).
@@ -8,7 +8,7 @@
 //  - Only static shell assets (icons, manifest, favicon, hashed
 //    JS/CSS bundles) are cached, in a versioned cache that is
 //    cleaned up on activation.
-const CACHE = 'eyeofhorus-shell-v2-bc-logo-0.68.0';
+const CACHE = 'eyeofhorus-shell-v2-bc-logo-0.69.0';
 const PRECACHE = [
   '/manifest.webmanifest',
   '/eyeofhorus-logo.png',

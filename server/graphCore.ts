@@ -1,4 +1,4 @@
-// Phase 56: Eye of Horus graph database core.
+// Phase 56: Cyverax Horus Shield graph database core.
 //
 // A real, bounded, tenant-scoped property graph for attack paths,
 // identity, and assets -- built only from records the console actually

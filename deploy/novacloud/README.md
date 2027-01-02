@@ -1,8 +1,8 @@
-# Deploying Eyeofhorus on NovaCloud (Cyverax Solutions — Cyverax Nova stack)
+# Deploying Cyverax Horus Shield on NovaCloud (Cyverax Solutions — Cyverax Nova stack)
 
 Deployment plan (Gustavo, 2026-12-17): rent bare-metal servers (OVHcloud
 first, cheap) → install **NovaCloud** (Cyverax's cloud platform) on them →
-use NovaCloud to provision/run full **Eyeofhorus (Horus)** instances.
+use NovaCloud to provision/run full **Cyverax Horus Shield (Horus)** instances.
 No Cyverax-owned data center yet; rent until revenue justifies one.
 
 Honest status: the NovaCloud provisioning API is **connection-ready, not
@@ -17,7 +17,7 @@ NovaCloud API URL/key and confirms the provisioning payload spec
   env, networking, backup). Also served at
   `GET /api/integrations/novacloud/deploy-manifest`.
 - `docker-compose.yml` — the stack NovaCloud runs inside an instance:
-  Eyeofhorus app + PostgreSQL 16, healthchecks, named volumes, no
+  Cyverax Horus Shield app + PostgreSQL 16, healthchecks, named volumes, no
   committed secrets (every secret is an environment variable).
 
 Validate both any time with:

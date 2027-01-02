@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Eyeofhorus update-server admin CLI (zero dependencies, Node >= 18).
+// Cyverax Horus Shield update-server admin CLI (zero dependencies, Node >= 18).
 //
 //   cli.mjs keygen [--out-dir DIR]            Ed25519 keypair (private 0600)
 //   cli.mjs publish --file agent.mjs --version 1.1.0 [--channel stable]

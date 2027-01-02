@@ -862,7 +862,7 @@ function enqueuePersist(): Promise<void> {
       persistMetrics.writeErrors++;
       // Baseline was not advanced, so the next persist retries the diff
       // against the last durably-written state.
-      console.error('[Eyeofhorus] Failed to persist state to database:', e);
+      console.error('[Cyverax Horus Shield] Failed to persist state to database:', e);
     }
   });
   return writeQueue;
@@ -870,7 +870,7 @@ function enqueuePersist(): Promise<void> {
 
 export function persistState(snapshot: StateSnapshot): Promise<void> {
   if (restorePendingRestart) {
-    console.warn('[Eyeofhorus] Persist skipped: backup restore pending restart.');
+    console.warn('[Cyverax Horus Shield] Persist skipped: backup restore pending restart.');
     return Promise.resolve();
   }
   if (pendingSnapshot || pendingPartial || pendingUpserts.size)
@@ -886,7 +886,7 @@ export function persistState(snapshot: StateSnapshot): Promise<void> {
  *  persist, exactly as it would behind the coalesced scheduled save. */
 export function persistPartialState(partial: PartialSnapshot): Promise<void> {
   if (restorePendingRestart) {
-    console.warn('[Eyeofhorus] Persist skipped: backup restore pending restart.');
+    console.warn('[Cyverax Horus Shield] Persist skipped: backup restore pending restart.');
     return Promise.resolve();
   }
   if (pendingSnapshot || pendingPartial || pendingUpserts.size)
@@ -912,7 +912,7 @@ export async function loadState(): Promise<StateSnapshot | null> {
     try {
       (collections[row.collection] ||= []).push(JSON.parse(row.data));
     } catch {
-      console.warn(`[Eyeofhorus] Skipping unparseable stored record ${row.collection}/${row.id}`);
+      console.warn(`[Cyverax Horus Shield] Skipping unparseable stored record ${row.collection}/${row.id}`);
     }
   }
   const kv: Record<string, any> = {};
@@ -920,7 +920,7 @@ export async function loadState(): Promise<StateSnapshot | null> {
     try {
       kv[row.key] = JSON.parse(row.value);
     } catch {
-      console.warn(`[Eyeofhorus] Skipping unparseable stored state value ${row.key}`);
+      console.warn(`[Cyverax Horus Shield] Skipping unparseable stored state value ${row.key}`);
     }
   }
   return { collections, kv };
@@ -939,7 +939,7 @@ export async function getStateValue<T = any>(key: string): Promise<T | null> {
 
 export async function setStateValue(key: string, value: any): Promise<void> {
   if (restorePendingRestart) {
-    console.warn(`[Eyeofhorus] State write skipped (${key}): backup restore pending restart.`);
+    console.warn(`[Cyverax Horus Shield] State write skipped (${key}): backup restore pending restart.`);
     return;
   }
   const db = getDb();

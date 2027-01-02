@@ -1,11 +1,11 @@
-# EYE OF HORUS — SECURITY ARCHITECTURE
+# CYVERAX HORUS SHIELD — SECURITY ARCHITECTURE
 ### Cyverax Solutions Platform Defense & Hardening Specification
 
 ---
 
 ## 1. IDENTITY & ACCESS CONTROL (RBAC & ABAC)
 
-Eye of Horus implements strict Role-Based and Attribute-Based Access Control:
+Cyverax Horus Shield implements strict Role-Based and Attribute-Based Access Control:
 
 * **Global Administrator (Cyverax Super Admin)**: System-wide operations.
 * **MSSP / Partner Admin**: Multi-tenant client management.

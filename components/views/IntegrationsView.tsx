@@ -275,7 +275,7 @@ const EmailPanel: React.FC<{
           sub={config.host ? `${config.host}:${config.port || 587}` : 'Verification and reset emails cannot send yet'} />
         <KpiCard label="From" value={config.from || config.username || '—'} sub="Sender address" />
         <KpiCard label="Templates" value={EMAIL_TEMPLATES.length} sub="Verify · Reset · Alert · Test" />
-        <KpiCard label="Branding" value="B+C" sub="Eye of Horus logo header" />
+        <KpiCard label="Branding" value="B+C" sub="Cyverax Horus Shield logo header" />
       </div>
       {msg && <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-xs font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">{msg}</div>}
       {err && <div className="rounded-2xl border border-red-200 bg-red-50 p-4 text-xs font-semibold text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">{err}</div>}
@@ -352,7 +352,7 @@ const EmailPanel: React.FC<{
       <Card>
         <h2 className="text-[15px] font-bold text-slate-900 dark:text-white">{t('Branded email templates')}</h2>
         <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-          {t('Every email carries the B+C Eye of Horus header. Placeholders: {{link}} {{token}} {{email}}. Plain text is always sent too.')}
+          {t('Every email carries the B+C Cyverax Horus Shield header. Placeholders: {{link}} {{token}} {{email}}. Plain text is always sent too.')}
         </p>
         <div className="eoh-segmented mt-3 inline-flex flex-wrap gap-1" role="group" aria-label={t('Email template')}>
           {EMAIL_TEMPLATES.map((id) => (
@@ -374,9 +374,9 @@ const EmailPanel: React.FC<{
           </div>
           <div aria-label={t('Template preview')} className="overflow-hidden rounded-[20px] border border-[var(--eoh-hairline)] bg-white text-left shadow-sm">
             <div className="flex items-center gap-3 bg-gradient-to-r from-[#071a33] via-[#0a3a6b] to-[#007aff] px-5 py-4 text-white">
-              <img src="/eyeofhorus-logo.png" alt="Eye of Horus" width={40} height={40} className="rounded-xl" />
+              <img src="/eyeofhorus-logo.png" alt="Cyverax Horus Shield" width={40} height={40} className="rounded-xl" />
               <div>
-                <p className="text-base font-extrabold leading-tight">Eye of Horus</p>
+                <p className="text-base font-extrabold leading-tight">Cyverax Horus Shield</p>
                 <p className="text-[11px] opacity-85">Cyverax Nova security console</p>
               </div>
             </div>
@@ -384,11 +384,11 @@ const EmailPanel: React.FC<{
               <p className="text-sm font-bold text-slate-900">{current.subject || '—'}</p>
               {previewBody.split('\n').filter(Boolean).map((line, i) => (
                 /^https?:\/\//.test(line.trim())
-                  ? <p key={i}><span className="inline-block rounded-full bg-gradient-to-r from-[#007aff] to-[#00a6ff] px-4 py-2 text-xs font-bold text-white">Open Eyeofhorus</span></p>
+                  ? <p key={i}><span className="inline-block rounded-full bg-gradient-to-r from-[#007aff] to-[#00a6ff] px-4 py-2 text-xs font-bold text-white">Open Cyverax Horus Shield</span></p>
                   : <p key={i} className="text-[13px] leading-relaxed text-slate-700">{line}</p>
               ))}
               <p className="pt-2 text-[11px] text-slate-400">
-                Sent by your Eyeofhorus console. Severity 1–6 is handled by AI; severity 7+ escalates to Gustavo.
+                Sent by your Cyverax Horus Shield console. Severity 1–6 is handled by AI; severity 7+ escalates to Gustavo.
               </p>
             </div>
           </div>
@@ -608,7 +608,7 @@ export const IntegrationsView: React.FC = () => {
                 <Network className="text-indigo-600 dark:text-indigo-400" size={20} />
                 LDAP / LDAPS Active Directory Configuration
               </h2>
-              <p className="text-xs text-slate-500 dark:text-gray-400">Connect Eye of Horus to enterprise Active Directory or OpenLDAP for user authentication and role mapping over TLS/SSL.</p>
+              <p className="text-xs text-slate-500 dark:text-gray-400">Connect Cyverax Horus Shield to enterprise Active Directory or OpenLDAP for user authentication and role mapping over TLS/SSL.</p>
             </div>
             <label className="relative inline-flex items-center cursor-pointer">
               <input 
@@ -1052,7 +1052,7 @@ export const IntegrationsView: React.FC = () => {
               <Cpu className="text-indigo-400" size={20} />
               Cloud Security Connectors (AWS CloudTrail / Google Cloud Audit)
             </h2>
-            <p className="text-xs text-gray-400">Ingest cloud control plane audit events directly into Eye of Horus detection rules engine.</p>
+            <p className="text-xs text-gray-400">Ingest cloud control plane audit events directly into Cyverax Horus Shield detection rules engine.</p>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

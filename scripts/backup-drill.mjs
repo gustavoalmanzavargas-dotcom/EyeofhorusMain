@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Eyeofhorus backup/restore drill (workstream E: backup drills).
+// Cyverax Horus Shield backup/restore drill (workstream E: backup drills).
 //
 // Proves, against a RUNNING throwaway instance, that Tier 3 backup +
 // restore actually round-trips operator data -- not just that a file was

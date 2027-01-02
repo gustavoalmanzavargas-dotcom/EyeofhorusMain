@@ -10,7 +10,7 @@ import { NOVA_ENGINE_PIN, NOVA_ADAPTER_VERSION } from './nova/adapter';
 
 // ---------------------------------------------------------------------------
 // Cyverax Nova integrations (Workstream C): connection-ready surfaces for
-// the other Cyverax Solutions products Eyeofhorus (Horus) works with:
+// the other Cyverax Solutions products Cyverax Horus Shield (Horus) works with:
 //
 //   - Horus Support  — customer support tickets created inside Horus,
 //                      synced to Horus Support over its API, status synced
@@ -52,8 +52,8 @@ import { NOVA_ENGINE_PIN, NOVA_ADAPTER_VERSION } from './nova/adapter';
 export const CYVERAX_NOVA_BRANDING = {
   company: 'Cyverax Solutions',
   stack: 'Cyverax Nova',
-  product: 'Eyeofhorus',
-  note: 'Eyeofhorus is the SOC/XDR/SIEM backbone of the Cyverax Nova stack ' +
+  product: 'Cyverax Horus Shield',
+  note: 'Cyverax Horus Shield is the SOC/XDR/SIEM backbone of the Cyverax Nova stack ' +
     '(Horus Support, Nexus RMM, NovaMDM, Nexus CRM, NovaCloud, LightNas, ' +
     'Nexus Workspace, Nova Engine, Nova Horizon) by Cyverax Solutions.',
 };
@@ -786,7 +786,7 @@ function startTicketQueueTimer(): void {
     5000, Number(process.env.INTEGRATIONS_SYNC_INTERVAL_MS) || 30_000);
   const timer = setInterval(() => {
     processTicketQueue(false, { skipIfBusy: true }).catch((e) =>
-      console.error('[Eyeofhorus] Horus Support ticket sync failed:', e));
+      console.error('[Cyverax Horus Shield] Horus Support ticket sync failed:', e));
   }, intervalMs);
   timer.unref?.();
 }
@@ -797,7 +797,7 @@ export const NOVACLOUD_DEPLOY_MANIFEST = {
   name: 'eyeofhorus-on-novacloud',
   company: CYVERAX_NOVA_BRANDING.company,
   stack: CYVERAX_NOVA_BRANDING.stack,
-  description: 'Eyeofhorus (Horus) instance deployed through NovaCloud on ' +
+  description: 'Cyverax Horus Shield (Horus) instance deployed through NovaCloud on ' +
     'rented bare metal (OVHcloud first). NovaCloud provisions the instance; ' +
     'the compose stack below is what runs inside it.',
   target: { platform: 'novacloud', host: 'ovh-bare-metal', os: 'linux-x64' },

@@ -216,8 +216,8 @@ const enroll = (req, n) => req('POST', '/api/agents/enroll', {
   const protectedServer = fs.readFileSync(path.join(appDir, 'dist', 'server.cjs'), 'utf8');
   const protectedAgent = fs.readFileSync(path.join(appDir, 'agent', 'eyeofhorus-agent.mjs'), 'utf8');
   check('protect: watermark banner in server + agent',
-    protectedServer.includes(`Eyeofhorus ${manifest.watermark}`) &&
-    protectedAgent.includes(`Eyeofhorus ${manifest.watermark}`), manifest.watermark);
+    protectedServer.includes(`Cyverax Horus Shield ${manifest.watermark}`) &&
+    protectedAgent.includes(`Cyverax Horus Shield ${manifest.watermark}`), manifest.watermark);
   check('protect: agent minified (far fewer lines than source)',
     protectedAgent.split('\n').length < 500,
     String(protectedAgent.split('\n').length));

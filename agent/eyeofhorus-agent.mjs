@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Eyeofhorus endpoint agent daemon (cross-platform, zero dependencies, Node >= 18).
+// Cyverax Horus Shield endpoint agent daemon (cross-platform, zero dependencies, Node >= 18).
 //
 // What it really does:
 //   - enrolls with the console (registration key), auto-promoting the host
@@ -2317,7 +2317,7 @@ function persistenceScore(entry) {
       if (ageDays < 7) add(10, `target modified ${ageDays.toFixed(1)} day(s) ago`);
     } catch { /* raced */ }
   }
-  if (/eyeofhorus/.test(low)) { score = Math.min(score, 5); reasons.push('Eyeofhorus agent itself'); }
+  if (/eyeofhorus/.test(low)) { score = Math.min(score, 5); reasons.push('Cyverax Horus Shield agent itself'); }
   score = Math.max(0, Math.min(100, score));
   return { threatScore: score, reasons,
     status: score >= 50 ? 'Suspicious' : 'Audited' };
@@ -2455,7 +2455,7 @@ async function footholdQuarantine(cfg, p = {}) {
   const exe = String(p.executablePath || parseCommandExe(command));
   if (!location && !exe) throw new Error('foothold location or executablePath required');
   if (/eyeofhorus/i.test(`${location} ${exe} ${command}`))
-    throw new Error('refusing to quarantine the Eyeofhorus agent itself');
+    throw new Error('refusing to quarantine the Cyverax Horus Shield agent itself');
   const notes = [];
   let disabled = false;
   let backup = null;
@@ -3322,7 +3322,7 @@ async function scaScan(cfg) {
   const finishedAt = new Date().toISOString();
   const result = {
     scanId: `sca-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-    benchmark: 'CIS-style (Eyeofhorus agent checks)',
+    benchmark: 'CIS-style (Cyverax Horus Shield agent checks)',
     targetOS: osPretty(), platform: process.platform, hostname: os.hostname(),
     startedAt, finishedAt, checks,
     passCount: checks.filter((c) => c.result === 'PASSED').length,
@@ -3729,7 +3729,7 @@ async function canaryDeploy(cfg, params = {}) {
     try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { errors.push(`${dir}: ${e.message}`); continue; }
     for (const name of ['.eyeofhorus-canary-accounts.docx', '.eyeofhorus-canary-payroll.xlsx']) {
       const file = path.join(dir, name);
-      const content = `Eyeofhorus ransomware canary. Do not modify or delete.\n` +
+      const content = `Cyverax Horus Shield ransomware canary. Do not modify or delete.\n` +
         `Planted ${new Date().toISOString()} on ${os.hostname()}\n${crypto.randomBytes(512).toString('hex')}\n`;
       try {
         fs.writeFileSync(file, content, { mode: 0o600 });
@@ -4450,7 +4450,7 @@ async function preventionAction(cfg, params = {}) {
   const dryRun = params.dryRun !== false;
   const reason = String(params.reason || 'prevention action').slice(0, 300);
   if (!Number.isInteger(pid) || pid <= 1) throw new Error('pid (integer > 1) is required');
-  if (pid === process.pid) throw new Error('refusing to act on the Eyeofhorus agent itself');
+  if (pid === process.pid) throw new Error('refusing to act on the Cyverax Horus Shield agent itself');
   const procs = await snapshotProcesses();
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const target = byPid.get(pid);
@@ -4460,7 +4460,7 @@ async function preventionAction(cfg, params = {}) {
   if (params.expectedStartKey && target.startKey &&
       String(params.expectedStartKey) !== String(target.startKey))
     throw new Error(`pid ${pid} was reused (start identity changed); refusing to act`);
-  if (isAgentProcess(target)) throw new Error('refusing to act on the Eyeofhorus agent itself');
+  if (isAgentProcess(target)) throw new Error('refusing to act on the Cyverax Horus Shield agent itself');
   // Never kill an ancestor of the agent (would take the agent down).
   let anc = byPid.get(process.pid);
   const ancestors = new Set();
@@ -6228,7 +6228,7 @@ function desktopStatus(cfg) {
   const t = telemetry(cfg);
   const alerts = [];
   if (!cfg.agentId) alerts.push({ level: 'attention', message: 'Not enrolled with a console yet.' });
-  if (t.protection.isolated) alerts.push({ level: 'critical', message: 'This host is isolated by the Eyeofhorus console.' });
+  if (t.protection.isolated) alerts.push({ level: 'critical', message: 'This host is isolated by the Cyverax Horus Shield console.' });
   if (t.signatures.stale) alerts.push({ level: 'attention', message: 'Antivirus signatures are stale or missing.' });
   if (!t.signatures.clamav.installed) alerts.push({ level: 'attention', message: 'ClamAV is not installed on this device.' });
   if (t.lastScan?.detections > 0) alerts.push({ level: 'critical', message: `Last scan found ${t.lastScan.detections} detection(s).` });
@@ -7090,7 +7090,7 @@ async function main() {
       return;
     case 'stop':
       await reportTamper(cfg, 'stop-attempt', 'local "stop" command refused by tamper lock');
-      console.error('Refused: the Eyeofhorus agent is tamper-locked. Stop/uninstall it from the web console, or use a console-issued unlock token. This attempt was reported.');
+      console.error('Refused: the Cyverax Horus Shield agent is tamper-locked. Stop/uninstall it from the web console, or use a console-issued unlock token. This attempt was reported.');
       process.exit(3);
       return;
     case 'uninstall': {

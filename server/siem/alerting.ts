@@ -199,7 +199,7 @@ async function postJsonInner(channel: string, url: string, body: any, headers: a
 }
 
 export const alertText = (a: any) =>
-  `[Eyeofhorus] Level ${a.level} ${a.rule || 'Alert'} — ${a.description || ''}` +
+  `[Cyverax Horus Shield] Level ${a.level} ${a.rule || 'Alert'} — ${a.description || ''}` +
   `${a.agentName ? ` (host: ${a.agentName})` : ''}${a.technique ? ` [${a.technique}]` : ''}`;
 
 export function sendWebhook(url: string, alert: any) {
@@ -213,8 +213,8 @@ export function sendSlack(url: string, alert: any) {
 export function sendTeams(url: string, alert: any) {
   return postJson('teams', url, {
     '@type': 'MessageCard', '@context': 'https://schema.org/extensions',
-    summary: alert.rule || 'Eyeofhorus alert', themeColor: Number(alert.level) >= 12 ? 'FF0000' : 'FFA500',
-    title: `Eyeofhorus: ${alert.rule || 'Alert'} (level ${alert.level})`, text: alertText(alert),
+    summary: alert.rule || 'Cyverax Horus Shield alert', themeColor: Number(alert.level) >= 12 ? 'FF0000' : 'FFA500',
+    title: `Cyverax Horus Shield: ${alert.rule || 'Alert'} (level ${alert.level})`, text: alertText(alert),
   }, {}, { redact: urlSecrets(url) });
 }
 /** PagerDuty Events API v2 enqueue endpoint. Env override exists for
@@ -279,7 +279,7 @@ async function postJiraIssue(cfg: any, summaryLine: string,
 
 export async function sendJira(cfg: any, alert: any): Promise<DeliveryResult> {
   return postJiraIssue(cfg,
-    `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`,
+    `[Cyverax Horus Shield L${alert.level}] ${alert.rule || 'Security alert'}`,
     alertText(alert));
 }
 
@@ -301,7 +301,7 @@ export function summaryPagerDutySeverity(summary: any): string {
 
 export function sendPagerDutySummary(routingKey: string, summary: any) {
   if (!routingKey) return Promise.resolve({ channel: 'pagerduty', ok: false, configured: false, error: 'PagerDuty routing key is not configured' } as DeliveryResult);
-  const title = String(summary?.title || 'Eyeofhorus Oracle summary').slice(0, 300);
+  const title = String(summary?.title || 'Cyverax Horus Shield Oracle summary').slice(0, 300);
   const text = String(summary?.text || '');
   const es = summary?.lang === 'es';
   const capped = text.slice(0, 10000);
@@ -311,7 +311,7 @@ export function sendPagerDutySummary(routingKey: string, summary: any) {
     // at PagerDuty instead of paging twice for one briefing.
     dedup_key: `eyeofhorus-oracle-${summary?.id || 'summary'}`,
     payload: {
-      summary: `[Eyeofhorus Oracle] ${title}`.slice(0, 1024),
+      summary: `[Cyverax Horus Shield Oracle] ${title}`.slice(0, 1024),
       source: 'eyeofhorus-oracle',
       severity: summaryPagerDutySeverity(summary),
       custom_details: {
@@ -330,11 +330,11 @@ export function sendPagerDutySummary(routingKey: string, summary: any) {
 }
 
 export async function sendJiraSummary(cfg: any, summary: any): Promise<DeliveryResult> {
-  const title = String(summary?.title || 'Eyeofhorus Oracle summary').slice(0, 300);
+  const title = String(summary?.title || 'Cyverax Horus Shield Oracle summary').slice(0, 300);
   const text = String(summary?.text || '');
   const es = summary?.lang === 'es';
   const capped = text.slice(0, 30000);
-  return postJiraIssue(cfg, `[Eyeofhorus Oracle] ${title}`,
+  return postJiraIssue(cfg, `[Cyverax Horus Shield Oracle] ${title}`,
     capped + (text.length > capped.length
       ? (es ? `\n… (truncado para Jira; resumen completo ${summary?.id || ''} en el historial del Oráculo)`
         : `\n… (truncated for Jira; full summary ${summary?.id || ''} in Oracle history)`)
@@ -458,7 +458,7 @@ export function sendEmail(cfg: any, alert: any): Promise<DeliveryResult> {
   const secure = cfg?.secure === true || port === 465;
   const username = cfg?.username || process.env.SMTP_USER || '';
   const password = cfg?.password || process.env.SMTP_PASSWORD || '';
-  const subject = cfg?.subject || `[Eyeofhorus L${alert.level}] ${alert.rule || 'Security alert'}`;
+  const subject = cfg?.subject || `[Cyverax Horus Shield L${alert.level}] ${alert.rule || 'Security alert'}`;
   const body = cfg?.body || `${alertText(alert)}\r\n\r\n${JSON.stringify(alert, null, 2)}`;
   const attachments: EmailAttachment[] = (Array.isArray(cfg?.attachments)
     ? cfg.attachments : [])
@@ -587,7 +587,7 @@ export async function recordResults(kind: 'alert' | 'test', alert: any,
         result.deadLetter = record.status === 'dead_letter';
       }
     } catch (e: any) {
-      console.error('[Eyeofhorus] delivery history record failed:', e?.message || e);
+      console.error('[Cyverax Horus Shield] delivery history record failed:', e?.message || e);
     }
     result.statusLabel = statusLabelOf(result);
   }
@@ -617,7 +617,7 @@ export async function dispatchAlert(alert: any, systemConfig: any, integrations:
 
 export async function testChannel(channel: string, systemConfig: any, integrations: any,
   instanceId?: string): Promise<DeliveryResult> {
-  const alert = { id: 'test', level: 12, rule: 'Eyeofhorus test alert',
+  const alert = { id: 'test', level: 12, rule: 'Cyverax Horus Shield test alert',
     description: 'Test delivery requested from the console. This is a test, not a real incident.',
     agentName: '', technique: '', timestamp: new Date().toISOString(),
     instanceId: instanceId || 'default' };
@@ -771,7 +771,7 @@ export async function sendSummaryToChannel(channel: string, summary: any,
   if (!st.configured)
     return { channel, ok: false, configured: false, statusLabel: 'not_configured',
       error: `Not delivered: ${st.detail}` };
-  const title = String(summary?.title || 'Eyeofhorus Oracle summary').slice(0, 300);
+  const title = String(summary?.title || 'Cyverax Horus Shield Oracle summary').slice(0, 300);
   // A redrive re-sends the stored snapshot; if that snapshot was capped
   // when recorded, say so in the delivered text instead of silently
   // sending a truncated briefing as if it were whole.
@@ -789,7 +789,7 @@ export async function sendSummaryToChannel(channel: string, summary: any,
   }, {}, { redact: urlSecrets(systemConfig.webhookUrl) });
   if (channel === 'email') return sendEmail({
     ...(integrations?.email || {}), adminEmail: systemConfig.adminEmail,
-    subject: `[Eyeofhorus Oracle] ${title}`, body: text,
+    subject: `[Cyverax Horus Shield Oracle] ${title}`, body: text,
   }, { level: 0, rule: title });
   if (channel === 'slack') return postJson('slack', integrations.chat.slackWebhook, {
     text: `*${title}*\n${text.slice(0, 3500)}` +
@@ -800,7 +800,7 @@ export async function sendSummaryToChannel(channel: string, summary: any,
   if (channel === 'jira') return sendJiraSummary(integrations.jira || {}, summary);
   return postJson('teams', integrations.chat.teamsWebhook, {
     '@type': 'MessageCard', '@context': 'https://schema.org/extensions',
-    summary: title, themeColor: '4F46E5', title: `Eyeofhorus Oracle: ${title}`,
+    summary: title, themeColor: '4F46E5', title: `Cyverax Horus Shield Oracle: ${title}`,
     text: text.slice(0, 3500) +
       (text.length > 3500 ? `\n\u2026 (truncated for Teams; full summary ${summary.id || ''} in Oracle history)` : ''),
   }, {}, { redact: urlSecrets(integrations.chat.teamsWebhook) });
@@ -827,7 +827,7 @@ export async function dispatchSummary(summary: any, channels: string[],
         result.deadLetter = record.status === 'dead_letter';
       }
     } catch (e: any) {
-      console.error('[Eyeofhorus] Oracle delivery history record failed:', e?.message || e);
+      console.error('[Cyverax Horus Shield] Oracle delivery history record failed:', e?.message || e);
     }
     result.statusLabel = statusLabelOf(result);
   }

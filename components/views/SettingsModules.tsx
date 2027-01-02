@@ -356,7 +356,7 @@ export const ApiView: React.FC = () => {
           <h3 className="text-base font-bold text-slate-900 dark:text-white">{t('Transmitting Log Events via REST API')}</h3>
         </div>
 
-        <p className="text-xs text-slate-500 dark:text-gray-400">Send custom security events directly into the Eye of Horus pipeline using standard cURL requests. Authentication is required — use an operator session token (or an ingestion API key where the server accepts one):</p>
+        <p className="text-xs text-slate-500 dark:text-gray-400">Send custom security events directly into the Cyverax Horus Shield pipeline using standard cURL requests. Authentication is required — use an operator session token (or an ingestion API key where the server accepts one):</p>
 
         <div className="bg-slate-900 p-4 rounded-xl font-mono text-xs text-emerald-400 border border-slate-800 overflow-x-auto shadow-inner">
           {`curl -X POST "${window.location.origin}/api/security-events" \\

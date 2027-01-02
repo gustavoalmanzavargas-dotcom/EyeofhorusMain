@@ -1,5 +1,5 @@
 #!/bin/bash
-# Eyeofhorus .pkg postinstall: program files are already in
+# Cyverax Horus Shield .pkg postinstall: program files are already in
 # /Library/Eyeofhorus (payload). Set up the service user, bundled
 # PostgreSQL cluster, generated secrets and launchd daemons, then start
 # everything. The installer does NOT create or seed an admin account:

@@ -76,7 +76,7 @@ check('audit syslog lines all start with PRI',
   syslog.text.slice(0, 400));
 const cef = await req('GET', '/api/audit-log/export?format=cef&limit=100');
 check('audit CEF carries real version 0.39.0, no forged line',
-  cef.status === 200 && cef.text.includes('CEF:0|Cyverax|Eyeofhorus|0.39.0|') &&
+  cef.status === 200 && cef.text.includes('CEF:0|Cyverax|Cyverax Horus Shield|0.39.0|') &&
   !cef.text.split('\n').some((l) => l.startsWith('<13>')),
   cef.text.slice(0, 300));
 

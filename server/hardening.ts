@@ -124,8 +124,8 @@ export function validateProductionEnv(): void {
 
   if (boolEnv('ALLOW_PUBLIC_SIGNUP')) {
     warnings.push(
-      'ALLOW_PUBLIC_SIGNUP=true: anyone who can reach this server can create an operator ' +
-        'account. Turn it off unless public registration is intended.'
+      'ALLOW_PUBLIC_SIGNUP is set but ignored: public self-registration is closed ' +
+        '(invite-only since phase 69). Remove it to avoid confusion.'
     );
   }
   if ((process.env.CORS_ORIGINS || '').split(',').map((o) => o.trim()).includes('*')) {
@@ -170,7 +170,7 @@ export function validateProductionEnv(): void {
   log('info', 'Production configuration validated', {
     database: hasDatabaseUrl ? 'DATABASE_URL' : `DB_CLIENT=${process.env.DB_CLIENT}`,
     adminSeed: adminEmail ? 'ADMIN_EMAIL/ADMIN_PASSWORD' : 'existing account / create-admin CLI',
-    publicSignup: boolEnv('ALLOW_PUBLIC_SIGNUP'),
+    publicSignup: false, // invite-only since phase 69; env flag ignored
     trustProxy: process.env.TRUST_PROXY || (proxyConfig().cloudflareTunnel ? 'loopback (CLOUDFLARE_TUNNEL)' : 'false'),
   });
 }
@@ -271,7 +271,7 @@ function requestLogger(req: Request, res: Response, next: NextFunction): void {
 // behind one NAT address is not punished for successful enrollments
 // while credential guessing is throttled hard. Every 429 is logged and,
 // once server.ts registers the hook, written to the operator audit log.
-// Eyeofhorus has no SSH/remote-terminal surface; the equivalent session
+// Cyverax Horus Shield has no SSH/remote-terminal surface; the equivalent session
 // surfaces (login, MFA, change-password, SSO/LDAP login, agent unlock
 // verify, operator command dispatch, live-query execute) get the tight
 // buckets below. Phase 24 persists the tight auth/sso/command buckets
@@ -527,7 +527,7 @@ export function installHardening(app: Express): void {
     failureLockout({ windowMs, max: intEnv('RATE_LIMIT_ENROLL_FAIL_MAX', 20), scope: 'enrollment-failures' })
   );
   // Operator session/command surfaces (no SSH terminal exists in
-  // Eyeofhorus; these are the remote-action equivalents): command
+  // Cyverax Horus Shield; these are the remote-action equivalents): command
   // dispatch, live-query execution, agent unlock verification.
   const commandLimiter = rateLimit({
     windowMs, max: intEnv('RATE_LIMIT_COMMAND_MAX', 120), scope: 'command', persist: true,

@@ -2,9 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { Shield, Lock, Mail, User, ArrowRight, Loader2, AlertCircle, Sun, Moon, Monitor, Check, Eye, EyeOff } from 'lucide-react';
 import { HorusLogo } from './HorusLogo';
 import { TermsBlock } from './TermsBlock';
-import { login, register, acceptInvite, fetchOidcStatus, fetchSamlStatus, fetchLdapStatus, loginLdap, exchangeSsoCode, fetchSetupStatus, setupFirstAdmin, requestPasswordReset, confirmPasswordReset, confirmEmailVerification } from '../services/auth';
+import { login, acceptInvite, fetchOidcStatus, fetchSamlStatus, fetchLdapStatus, loginLdap, exchangeSsoCode, fetchSetupStatus, setupFirstAdmin, requestPasswordReset, confirmPasswordReset, confirmEmailVerification } from '../services/auth';
 import { useBranding, BRANDING_ACCENTS } from '../services/branding';
-import { t, useLanguage, setLanguage, Language } from '../services/i18n';
+import { t, useLanguage } from '../services/i18n';
 
 interface LoginViewProps {
   onLoginSuccess: (user: { email: string; name: string; uid?: string; emailVerified?: boolean; mfaEnrollmentRequired?: boolean }) => void;
@@ -12,12 +12,11 @@ interface LoginViewProps {
   onThemeChange?: (mode: 'dark' | 'light' | 'auto') => void;
 }
 
-export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode = 'dark', onThemeChange }) => {
+export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode = 'auto', onThemeChange }) => {
   const branding = useBranding();
-  const language = useLanguage();
+  useLanguage(); // re-render when auto-detected/manual language applies
   const accent = BRANDING_ACCENTS[branding.primaryColor] || BRANDING_ACCENTS.indigo;
   const orgName = branding.orgName.trim();
-  const [isSignUp, setIsSignUp] = useState(false);
   const [inviteToken, setInviteToken] = useState(() =>
     new URLSearchParams(window.location.search).get('invite') || '');
   const [isInvite, setIsInvite] = useState(() => !!inviteToken);
@@ -163,7 +162,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       return;
     }
     if (!isInvite && !operatorEmail) {
-      setError(setupRequired || isSignUp
+      setError(setupRequired
         ? t('Please enter your email address.')
         : t('Please enter your username or email address.'));
       return;
@@ -182,22 +181,20 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       return;
     }
     if (setupRequired && !termsAccepted) {
-      setError(t('Please read and accept the Eyeofhorus Terms & Conditions and license to finish setup.'));
+      setError(t('Please read and accept the Cyverax Horus Shield Terms & Conditions and license to finish setup.'));
       return;
     }
 
     setLoading(true);
     try {
-      // Sign-up only happens in Register mode; sign-in never creates an
-      // account. Registration is gated server-side (off by default).
+      // Phase 69: invite-only. Sign-in never creates an account;
+      // new logins come from first-admin setup or an invite.
       const user = setupRequired
         ? await setupFirstAdmin(operatorEmail, password, displayName.trim() || undefined, termsAccepted)
         : isInvite
         ? await acceptInvite(inviteToken.trim(), password, displayName.trim() || undefined)
-        : isSignUp
-          ? await register(operatorEmail, password, operatorName)
-          : ldapMode
-            ? await loginLdap(operatorEmail, password)
+        : ldapMode
+          ? await loginLdap(operatorEmail, password)
             : await login(operatorEmail, password, mfaRequired ? mfaCode.trim() : undefined);
       onLoginSuccess({
         email: user.email,
@@ -255,24 +252,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       <div className="absolute -top-40 -left-40 w-96 h-96 bg-sky-400/20 dark:bg-sky-500/15 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute -bottom-40 -right-40 w-96 h-96 bg-teal-300/20 rounded-full blur-3xl pointer-events-none" />
 
-      {/* Top Right Theme Selector */}
+      {/* Top Right Theme Selector (language auto-detects; no language tab on login) */}
       <div className="absolute top-5 right-5 sm:top-7 sm:right-8 z-20 flex flex-wrap justify-end items-center gap-2 max-w-[calc(100vw-2rem)]">
-        <div className="flex items-center eoh-glass rounded-full p-1" title={t('Language / Idioma')}>
-          {(['en', 'es'] as Language[]).map((lang) => (
-            <button
-              key={lang}
-              type="button"
-              onClick={() => setLanguage(lang)}
-              className={`px-2.5 py-1.5 rounded-xl text-xs font-black uppercase transition-all ${
-                language === lang
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'text-slate-600 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              {lang}
-            </button>
-          ))}
-        </div>
         <div className="flex items-center eoh-glass rounded-full p-1">
         {[
           { id: 'dark', label: 'Dark', icon: <Moon size={14} /> },
@@ -297,14 +278,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
       </div>
 
       {/* Main Container */}
-      <div className="eoh-glass mx-auto w-[calc(100vw-2rem)] max-w-[360px] rounded-[24px] p-5 sm:p-6 my-4 relative z-10 space-y-4">
+      <div className="eoh-glass mx-auto w-[calc(100vw-2.5rem)] max-w-[340px] rounded-[24px] p-5 my-4 relative z-10 space-y-3">
         
         {/* Corporate Header Logo */}
-        <div className="flex flex-col items-center text-center space-y-3">
-          <HorusLogo size={52} />
+        <div className="flex flex-col items-center text-center space-y-2">
+          <HorusLogo size={44} />
           <div className="space-y-1">
-            <h1 className="text-[24px] font-bold tracking-[-0.02em] text-slate-900 dark:text-white">
-              {orgName || 'Eye of Horus'}
+            <h1 className="text-[21px] leading-tight font-bold tracking-[-0.02em] text-slate-900 dark:text-white">
+              {orgName || 'Cyverax Horus Shield'}
             </h1>
             <div className="flex items-center justify-center gap-2">
               <span className="text-[10px] font-mono font-bold text-slate-500 dark:text-slate-400 tracking-[0.16em] uppercase">
@@ -336,17 +317,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         <div className="flex bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
           <button
             type="button"
-            onClick={() => { setIsSignUp(false); setIsInvite(false); setLdapMode(false); setError(null); }}
-            className={`flex-1 py-2 px-1 text-[11px] sm:text-xs font-bold rounded-lg transition-all ${!isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
+            onClick={() => { setIsInvite(false); setLdapMode(false); setError(null); }}
+            className={`flex-1 py-2 px-1 text-[11px] sm:text-xs font-bold rounded-lg transition-all ${!isInvite ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
           >
             {t('Operator Sign In')}
-          </button>
-          <button
-            type="button"
-            onClick={() => { setIsSignUp(true); setIsInvite(false); setLdapMode(false); setError(null); }}
-            className={`flex-1 py-2 px-1 text-[11px] sm:text-xs font-bold rounded-lg transition-all ${isSignUp ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}`}
-          >
-            {t('Register Account')}
           </button>
           <button
             type="button"
@@ -374,7 +348,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         )}
 
         {/* Auth Form */}
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-3">
           {verifyMode && (
             <>
               <div className="text-center space-y-1">
@@ -455,7 +429,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               </div>
             </>
           )}
-          {resetMode === 'none' && !verifyMode && (setupRequired || isSignUp || isInvite) && (
+          {resetMode === 'none' && !verifyMode && (setupRequired || isInvite) && (
             <div>
               <label htmlFor="login-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Full Name / Operator ID')}</label>
               <div className="relative">
@@ -489,17 +463,17 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           ) : (
           <div>
-            <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{ldapMode ? t('Directory Username or Email') : (setupRequired || isSignUp) ? t('Email Address') : t('Username or Email')}</label>
+            <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{ldapMode ? t('Directory Username or Email') : setupRequired ? t('Email Address') : t('Username or Email')}</label>
             <div className="relative">
               <Mail size={16} className="absolute left-3.5 top-3 text-slate-400 dark:text-slate-500" />
               <input
                 id="login-email"
-                type={(setupRequired || isSignUp) && !ldapMode ? 'email' : 'text'}
-                autoComplete={(setupRequired || isSignUp) && !ldapMode ? 'email' : 'username'}
+                type={setupRequired && !ldapMode ? 'email' : 'text'}
+                autoComplete={setupRequired && !ldapMode ? 'email' : 'username'}
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder={(setupRequired || isSignUp) && !ldapMode ? t('operator@company.com') : t('operator or operator@company.com')}
+                placeholder={setupRequired && !ldapMode ? t('operator@company.com') : t('operator or operator@company.com')}
                 className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-base sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
               />
             </div>
@@ -514,7 +488,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <input
                 id="login-password"
                 type={showPassword ? 'text' : 'password'}
-                autoComplete={(setupRequired || isSignUp || isInvite) ? 'new-password' : 'current-password'}
+                autoComplete={(setupRequired || isInvite) ? 'new-password' : 'current-password'}
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -525,7 +499,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
             </div>
           </div>
           )}
-          {resetMode === 'none' && !verifyMode && mfaRequired && !setupRequired && !isInvite && !isSignUp && (
+          {resetMode === 'none' && !verifyMode && mfaRequired && !setupRequired && !isInvite && (
             <div>
               <label htmlFor="login-mfa-code" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">{t('Authenticator Code')}</label>
               <div className="relative">
@@ -577,7 +551,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
                 <input type="checkbox" checked={termsAccepted}
                   onChange={(e) => setTermsAccepted(e.target.checked)}
                   className="mt-0.5" />
-                <span>{t('I have read and accept the Eyeofhorus Terms & Conditions and proprietary license (paid per endpoint; 2-month free trial where issued).')}</span>
+                <span>{t('I have read and accept the Cyverax Horus Shield Terms & Conditions and proprietary license (paid per endpoint; 2-month free trial where issued).')}</span>
               </label>
             </>
           )}
@@ -592,14 +566,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
               <Loader2 size={18} className="animate-spin" />
             ) : (
               <>
-                <span>{verifyMode ? t('Verify email') : resetMode === 'request' ? t('Send reset link') : resetMode === 'confirm' ? t('Set new password') : setupRequired ? t('Create Administrator & Sign In') : isInvite ? t('Accept Invite & Sign In') : isSignUp ? t('Create Operator Account') : ldapMode ? `${t('Sign in with')} ${ldap.providerName || 'LDAP'}` : t('Authenticate & Access Horus Console')}</span>
+                <span>{verifyMode ? t('Verify email') : resetMode === 'request' ? t('Send reset link') : resetMode === 'confirm' ? t('Set new password') : setupRequired ? t('Create Administrator & Sign In') : isInvite ? t('Accept Invite & Sign In') : ldapMode ? `${t('Sign in with')} ${ldap.providerName || 'LDAP'}` : t('Authenticate & Access Horus Console')}</span>
                 <ArrowRight size={16} className="ml-2" />
               </>
             )}
           </button>
         </form>
 
-        {resetMode === 'none' && !verifyMode && !setupRequired && !isSignUp && !isInvite && !ldapMode && (
+        {resetMode === 'none' && !verifyMode && !setupRequired && !isInvite && !ldapMode && (
           <button
             type="button"
             onClick={() => { setResetMode('request'); setError(null); setNotice(null); }}
@@ -660,7 +634,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
           </button>
         )}
 
-        {ldap.configured && !isInvite && !isSignUp && !setupRequired && resetMode === 'none' && !verifyMode && (
+        {ldap.configured && !isInvite && !setupRequired && resetMode === 'none' && !verifyMode && (
           <button
             type="button"
             disabled={loading}
@@ -678,7 +652,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, themeMode 
         {!branding.hidePoweredBy && (
           <div className="pt-2 text-center text-[11px] text-slate-500 flex items-center justify-center space-x-1">
             <Shield size={12} className="text-amber-500 dark:text-amber-400" />
-            <span>{t('Cyverax Eye of Horus')}</span>
+            <span>Cyverax Horus Shield</span>
           </div>
         )}
       </div>

@@ -25,7 +25,7 @@ export function installerPs1(): string {
   const embeddedPin = pin?.pinSha256 || '';
   const embeddedFingerprint = (pin?.fingerprint256 || '').replace(/:/g, '');
   const embeddedRootPem = pin?.caIssued ? pin.certPem : '';
-  return `# Eye of Horus agent installer for Windows.
+  return `# Cyverax Horus Shield agent installer for Windows.
 # Installs the real endpoint daemon as the EyeOfHorusAgent Windows service
 # (WinSW wrapper), enrolls it, and auto-configures ClamAV/YARA signatures.
 # Normally run for you by EyeofhorusAgentSetup.cmd (double-click); you do
@@ -283,8 +283,8 @@ if (-not (Test-Path $svcExe)) {
 $svcXml = @"
 <service>
   <id>EyeOfHorusAgent</id>
-  <name>Eyeofhorus Endpoint Agent</name>
-  <description>Eyeofhorus endpoint agent (enroll, heartbeat, AV, tamper lock). Uninstall only from the web console.</description>
+  <name>Cyverax Horus Shield Endpoint Agent</name>
+  <description>Cyverax Horus Shield endpoint agent (enroll, heartbeat, AV, tamper lock). Uninstall only from the web console.</description>
   <executable>$node</executable>
   <arguments>"$installDir\\eyeofhorus-agent.mjs" run --config "$configDir\\config.json"</arguments>
   <workingdirectory>$installDir</workingdirectory>
@@ -358,8 +358,8 @@ export function installerCmd(opts: {
   const ps1Hash = installerPs1Sha256();
   const lines = [
     '@echo off',
-    'title Eyeofhorus Agent Setup',
-    'rem Eyeofhorus agent installer - double-click, approve the admin prompt.',
+    'title Cyverax Horus Shield Agent Setup',
+    'rem Cyverax Horus Shield agent installer - double-click, approve the admin prompt.',
     'rem This file contains your enrollment key: delete it after install.',
     'net session >nul 2>&1',
     'if %errorlevel% neq 0 (',

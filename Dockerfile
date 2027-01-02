@@ -1,4 +1,4 @@
-# Eyeofhorus production image (multi-stage, non-root).
+# Cyverax Horus Shield production image (multi-stage, non-root).
 #
 #   docker build -t eyeofhorus .
 #   docker compose up -d --build        # app + PostgreSQL (see docker-compose.yml)

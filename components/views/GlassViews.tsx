@@ -398,7 +398,7 @@ export const HelpView: React.FC<{ onNavigate?: (view: string) => void; version?:
         body: 'Paid per-endpoint. Each client gets exactly one 2-month trial, then converts to paid. There is no free tier and no 15-device lock in Horus.',
         view: 'billing', cta: 'Open Billing' },
       { icon: <FileText size={20} />, title: 'Terms & Conditions',
-        body: 'The Eyeofhorus Terms & Conditions and license govern use of this console; abuse or misuse may bring legal repercussions under all available remedies.',
+        body: 'The Cyverax Horus Shield Terms & Conditions and license govern use of this console; abuse or misuse may bring legal repercussions under all available remedies.',
         view: 'myAccount', cta: 'My Account & terms' },
       { icon: <LifeBuoy size={20} />, title: 'Clients & support',
         body: 'Client workspaces, invites, reports and HorusSupport tickets live in Clients. Client admins manage only their own workspace and endpoints.',
@@ -429,7 +429,7 @@ export const HelpView: React.FC<{ onNavigate?: (view: string) => void; version?:
             <p><kbd className="rounded-md border border-[var(--eoh-hairline)] bg-white/70 px-1.5 py-0.5 font-mono text-xs dark:bg-white/10">⌘K</kbd>{' '}
               {t('Focus global search (CVEs, rules, IPs, agents).')}</p>
             <p>{t('Appearance — Dark, Light or System — is in the top toolbar and applies to every window.')}</p>
-            <p>{t('The sidebar collapse control sits next to the Eye of Horus name, top-left.')}
+            <p>{t('The sidebar collapse control sits next to the Cyverax Horus Shield name, top-left.')}
               {version ? ` ${t('Version')} ${version}.` : ''}</p>
           </div>
         </Card>

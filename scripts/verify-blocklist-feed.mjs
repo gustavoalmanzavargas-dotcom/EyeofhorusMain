@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Verify a signed Eyeofhorus blocklist feed response before applying it
+// Verify a signed Cyverax Horus Shield blocklist feed response before applying it
 // to a firewall/host. Zero dependencies (Node >= 18).
 //
 // Usage:

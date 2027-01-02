@@ -1,7 +1,7 @@
 # Runbook: operations & escalation (severity 1–6 AI / 7+ Gustavo)
 
 The operating model for Horus alerts, incidents, and support tickets
-across Eyeofhorus, Horus Support, and Cyverax Nova software.
+across Cyverax Horus Shield, Horus Support, and Cyverax Nova software.
 Implementation detail: `docs/NEURAL_ENGINE.md`. Delivery context:
 `docs/runbooks/CYVERAX_SUITE_DELIVERY.md`.
 

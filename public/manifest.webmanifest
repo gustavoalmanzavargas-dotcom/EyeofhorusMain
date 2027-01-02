@@ -11,39 +11,39 @@
         {
             "purpose": "any",
             "sizes": "192x192",
-            "src": "/icons/icon-192.png?v=0.68.0-bc",
+            "src": "/icons/icon-192.png?v=0.69.0-bc",
             "type": "image/png"
         },
         {
             "purpose": "any",
             "sizes": "512x512",
-            "src": "/icons/icon-512.png?v=0.68.0-bc",
+            "src": "/icons/icon-512.png?v=0.69.0-bc",
             "type": "image/png"
         },
         {
             "purpose": "maskable",
             "sizes": "512x512",
-            "src": "/icons/maskable-512.png?v=0.68.0-bc",
+            "src": "/icons/maskable-512.png?v=0.69.0-bc",
             "type": "image/png"
         },
         {
             "purpose": "any",
             "sizes": "any",
-            "src": "/icons/icon.svg?v=0.68.0-bc",
+            "src": "/icons/icon.svg?v=0.69.0-bc",
             "type": "image/svg+xml"
         },
         {
             "purpose": "maskable",
             "sizes": "any",
-            "src": "/icons/maskable.svg?v=0.68.0-bc",
+            "src": "/icons/maskable.svg?v=0.69.0-bc",
             "type": "image/svg+xml"
         }
     ],
     "id": "/",
-    "name": "Eye of Horus \u2014 Cyverax Security Console",
+    "name": "Cyverax Horus Shield \u2014 Security Console",
     "orientation": "any",
     "scope": "/",
-    "short_name": "Eye of Horus",
+    "short_name": "Horus Shield",
     "start_url": "/",
     "theme_color": "#020617"
 }

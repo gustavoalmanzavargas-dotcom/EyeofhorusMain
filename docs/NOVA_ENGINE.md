@@ -7,7 +7,7 @@ scheduler, resilience primitives, observability, and the learned
 white-noise policy. Gustavo's direction (2026-12-21): **one unified
 engine for all his apps and future apps** — except Nexus
 Workspace/NovaNexus, which keeps its own engine — living in its own
-repo/package, versioned, integrated into Eyeofhorus and NexusRMM
+repo/package, versioned, integrated into Cyverax Horus Shield and NexusRMM
 first with benchmarks, then LightNas, ReForge, NovaCloud, CRM, MDM,
 Horus Support, etc.
 
@@ -123,7 +123,7 @@ enrollment).
 
 ## Phase 27 (v0.28.0): shared-engine vendor pin + proprietary licensing
 
-Eyeofhorus vendor-pins `@cyverax/nova-engine@0.1.0` at exact commit
+Cyverax Horus Shield vendor-pins `@cyverax/nova-engine@0.1.0` at exact commit
 `b20758d544efd0ecce92a732ba0473755982579a` (Ceyeberkepp/NovaEngine has
 no tag/release, so this is a vendor-pin, not a registry pin) under
 `vendor/nova-engine/` with per-file SHA-256 hashes in `PIN.json`.
@@ -135,14 +135,14 @@ v0.1.0; that divergence is deliberate and documented, not a fork to
 grow. `/api/metrics` reports `enginePin`, `engineCommit`, and
 `engineSource`.
 
-Licensing (Gustavo, 2026-12-21): Nova Engine, Eyeofhorus, and
+Licensing (Gustavo, 2026-12-21): Nova Engine, Cyverax Horus Shield, and
 NexusRMM are proprietary, all rights reserved, not open source.
 Repositories staying public grants no license. The 15-device
 unlicensed lock, code protection, and rate limits are unchanged.
 
 ## Phase 29 (v0.29.1): Nova Engine v0.2.1 vendor pin
 
-Eyeofhorus vendor-pins `@cyverax/nova-engine@0.2.1` at exact commit
+Cyverax Horus Shield vendor-pins `@cyverax/nova-engine@0.2.1` at exact commit
 `118513c78254c791bcc30b3cf8202bf8012fe17f` (Ceyeberkepp/NovaEngine
 main), superseding the v0.1.0/b20758d pin from phase 27, under
 `vendor/nova-engine/` with per-file SHA-256 hashes in `PIN.json`

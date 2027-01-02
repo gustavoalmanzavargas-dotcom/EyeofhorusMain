@@ -146,7 +146,7 @@ function ldapConfig(): LdapConfig | null {
   if (!secure && !plaintextAllowed) return null; // no plaintext fallback
   if (!secure && !warnedPlaintext) {
     warnedPlaintext = true;
-    console.warn('[Eyeofhorus] WARNING: LDAP_ALLOW_PLAINTEXT=true and LDAP_URL uses ldap:// -- ' +
+    console.warn('[Cyverax Horus Shield] WARNING: LDAP_ALLOW_PLAINTEXT=true and LDAP_URL uses ldap:// -- ' +
       'directory bind passwords will cross the network UNENCRYPTED. Use ldaps:// in production.');
   }
   const bindDn = (process.env.LDAP_BIND_DN || '').trim();
@@ -171,7 +171,7 @@ function ldapConfig(): LdapConfig | null {
   const tlsRejectUnauthorized = !/^(false|0|no)$/i.test((process.env.LDAP_TLS_REJECT_UNAUTHORIZED || '').trim());
   if (secure && !tlsRejectUnauthorized && !warnedInsecureTls) {
     warnedInsecureTls = true;
-    console.warn('[Eyeofhorus] WARNING: LDAP_TLS_REJECT_UNAUTHORIZED=false -- the directory ' +
+    console.warn('[Cyverax Horus Shield] WARNING: LDAP_TLS_REJECT_UNAUTHORIZED=false -- the directory ' +
       'certificate will NOT be verified. Prefer LDAP_TLS_CA_FILE with your internal CA.');
   }
   let tlsCa: string | null = null;

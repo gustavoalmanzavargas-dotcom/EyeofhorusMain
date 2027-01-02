@@ -87,7 +87,7 @@ export function persistScaResult(ctx: ScaDnsPacksContext, agent: any, result: an
     hostname: result.hostname || agent.hostname || agent.name,
     instanceId: agent.instanceId || 'default',
     name: `CIS-style hardening assessment — ${agent.name}`,
-    benchmark: result.benchmark || 'CIS-style (Eyeofhorus agent checks)',
+    benchmark: result.benchmark || 'CIS-style (Cyverax Horus Shield agent checks)',
     targetOS: result.targetOS || agent.os || '',
     platform: result.platform || '',
     passCount, failCount, notAssessedCount,

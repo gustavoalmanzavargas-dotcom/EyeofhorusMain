@@ -100,7 +100,7 @@ export function verifyBundleIntegrity(force = false): IntegrityStatus {
             problems.push('server.cjs: watermark mismatch');
           content = text.slice(0, m.index) + '\n';
         }
-        if (!text.includes(`Eyeofhorus ${manifest.watermark}`))
+        if (!text.includes(`Cyverax Horus Shield ${manifest.watermark}`))
           problems.push('server.cjs: proprietary watermark banner missing');
       }
       if (sha256Hex(content) !== expected) problems.push(`${rel}: hash mismatch`);

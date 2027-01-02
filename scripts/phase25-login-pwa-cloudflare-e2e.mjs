@@ -191,7 +191,7 @@ const stop = async (srv) => { srv.kill('SIGTERM');
     const asset = (root.text.match(/\/assets\/[^"]+\.js/) || [])[0];
     const bundle = asset ? await req(PORT, 'GET', asset) : { text: '' };
     check('bundle carries friendly network error, never raw Failed to fetch',
-      bundle.text.includes('Could not reach the Eye of Horus server') &&
+      bundle.text.includes('Could not reach the Cyverax Horus Shield server') &&
       !bundle.text.includes('Failed to fetch'),
       asset || 'no asset found');
 

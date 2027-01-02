@@ -1,4 +1,4 @@
-// Loopback probe of the Eyeofhorus console for setup.ps1 /
+// Loopback probe of the Cyverax Horus Shield console for setup.ps1 /
 // eyeofhorusctl.ps1 (phase 23 HTTPS). Usage:
 //   node console-get.js <port> <http|https> <pin-or-empty> <cert-file> <path>
 // Prints the response body and exits 0 only on HTTP 200.

@@ -62,7 +62,7 @@ chmod 600 "$CONFIG_DIR/config.json"
 if [ "$(id -u)" = "0" ] && command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
   cat > /etc/systemd/system/eyeofhorus-agent.service <<EOF
 [Unit]
-Description=Eyeofhorus endpoint agent (tamper-locked; uninstall from web console)
+Description=Cyverax Horus Shield endpoint agent (tamper-locked; uninstall from web console)
 After=network-online.target
 [Service]
 ExecStart=$NODE_BIN $INSTALL_DIR/eyeofhorus-agent.mjs run --config $CONFIG_DIR/config.json

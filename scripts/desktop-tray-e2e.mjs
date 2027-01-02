@@ -83,7 +83,7 @@ for (const [name, needle] of [
   ['Protected/Attention/Offline', '"Protected"'],
   ['attention label', '"Attention"'],
   ['offline label', '"Offline"'],
-  ['popover logo header', 'EYE OF HORUS'],
+  ['popover logo header', 'CYVERAX HORUS SHIELD'],
   ['device + heartbeat + scan + version',
     'Last heartbeat:'],
   ['scan now real API', '/api/scan'],
@@ -92,7 +92,7 @@ for (const [name, needle] of [
   ['honest disabled states', '$alertsBtn.Enabled'],
   ['autostart HKCU self-heal', 'CurrentVersion\\Run'],
   ['single instance mutex', 'EyeOfHorusAgentTray'],
-  ['tooltip real state', 'Eye of Horus - $label'],
+  ['tooltip real state', 'Cyverax Horus Shield - $label'],
   ['no stop/uninstall menu', 'agent keeps running'],
 ]) check(name, ps1.includes(needle));
 check('generic shield only as missing-file fallback',

@@ -21,7 +21,7 @@ import { getStateValue, setStateValue } from './db/stateStore';
 // which is open only while zero admin accounts exist and closes
 // permanently once one does.
 // Public sign-up is OFF by default: registration is allowed only when
-// ALLOW_PUBLIC_SIGNUP=true or the email is on ALLOWED_USER_EMAILS.
+// invite-only since phase 69 (first-admin setup or an administrator invite).
 // ---------------------------------------------------------------------------
 
 export interface AuthUser {
@@ -295,7 +295,7 @@ async function authSecret(): Promise<string> {
   cachedSecret = crypto.randomBytes(48).toString('base64url');
   await setStateValue('authSecret', cachedSecret);
   console.warn(
-    '[Eyeofhorus] JWT_SECRET is not set; generated a signing secret and stored it in the database. ' +
+    '[Cyverax Horus Shield] JWT_SECRET is not set; generated a signing secret and stored it in the database. ' +
       'Set JWT_SECRET explicitly in production.'
   );
   return cachedSecret;
@@ -475,7 +475,7 @@ export async function seedAdminFromEnv(): Promise<AuthUser | null> {
   const password = process.env.ADMIN_PASSWORD || '';
   if (!email || !password) return null;
   if (passwordTooLong(password)) {
-    console.error(`[Eyeofhorus] ADMIN_PASSWORD exceeds ${MAX_PASSWORD_LENGTH} characters; refusing to seed the admin account. Shorten it and restart.`);
+    console.error(`[Cyverax Horus Shield] ADMIN_PASSWORD exceeds ${MAX_PASSWORD_LENGTH} characters; refusing to seed the admin account. Shorten it and restart.`);
     return null;
   }
   const existing = await findAuthUserByEmail(email);
@@ -487,7 +487,7 @@ export async function seedAdminFromEnv(): Promise<AuthUser | null> {
     role: 'admin',
     emailVerified: true,
   });
-  console.log(`[Eyeofhorus] Seeded admin account ${email} from ADMIN_EMAIL/ADMIN_PASSWORD.`);
+  console.log(`[Cyverax Horus Shield] Seeded admin account ${email} from ADMIN_EMAIL/ADMIN_PASSWORD.`);
   return admin;
 }
 

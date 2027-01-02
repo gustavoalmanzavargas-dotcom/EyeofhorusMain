@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Eyeofhorus control script for Windows (installed in scripts\).
+  Cyverax Horus Shield control script for Windows (installed in scripts\).
   Same commands as the Linux/macOS eyeofhorusctl where feasible:
 
     eyeofhorusctl.ps1 start|stop|restart
@@ -33,13 +33,13 @@ param(
   [switch]$Follow,
   [string]$InstallDir = (Split-Path -Parent $PSScriptRoot),
   [string]$DataRoot = $(if ($env:EYEOFHORUS_DATA_ROOT) { $env:EYEOFHORUS_DATA_ROOT }
-                        else { Join-Path $env:ProgramData 'Eyeofhorus' })
+                        else { Join-Path $env:ProgramData 'Cyverax Horus Shield' })
 )
 $ErrorActionPreference = 'Stop'
 
 $ServiceUser = 'EyeofhorusSvc'
 $PgService   = 'EyeofhorusPostgres'
-$AppService  = 'Eyeofhorus'
+$AppService  = 'Cyverax Horus Shield'
 $ConfigDir   = Join-Path $DataRoot 'config'
 $ConfigFile  = Join-Path $ConfigDir 'eyeofhorus.env'
 $PgData      = Join-Path $DataRoot 'data\postgres'
@@ -127,10 +127,10 @@ function Invoke-Start {
   (Get-Service -Name $PgService).WaitForStatus('Running', '00:01:00')
   Start-Service -Name $AppService
   if (-not (Wait-Health 120)) {
-    Write-Host "Eyeofhorus did not become healthy in 120s. See $AppLog" -ForegroundColor Red
+    Write-Host "Cyverax Horus Shield did not become healthy in 120s. See $AppLog" -ForegroundColor Red
     exit 1
   }
-  Write-Host "Eyeofhorus is up: $Scheme`://localhost:$AppPort"
+  Write-Host "Cyverax Horus Shield is up: $Scheme`://localhost:$AppPort"
   Show-SetupHint
 }
 function Invoke-Stop {
@@ -142,7 +142,7 @@ function Invoke-Stop {
       try { $svc.WaitForStatus('Stopped', '00:01:00') } catch { }
     }
   }
-  Write-Host 'Eyeofhorus services stopped.'
+  Write-Host 'Cyverax Horus Shield services stopped.'
 }
 function Test-WasRunning {
   return ((Get-ServiceState $PgService) -eq 'running') -or (Test-HttpOk '/api/health')

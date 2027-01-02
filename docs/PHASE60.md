@@ -14,7 +14,7 @@ Intelligence mocks and the merged B+C logo sheet.
   Automation, Exposure, Assets, Endpoints/Sentinel, Clients,
   Intelligence, Threat Map, Compliance, Integrations, Oracle,
   Reports, Billing, Users, Settings, Help — in that order, logo
-  once top-left, only collapse control next to the Eye of Horus
+  once top-left, only collapse control next to the Cyverax Horus Shield
   name, nav filter, real Sentinel fleet + user footer, real
   critical-alert/endpoint badges. Secondary tools under More tools.
 - **New real windows** (`components/views/GlassViews.tsx`): Cases

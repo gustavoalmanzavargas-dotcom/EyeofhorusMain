@@ -1,11 +1,11 @@
 #!/bin/sh
-# Restore an Eyeofhorus PostgreSQL backup made by backup-postgres.sh.
+# Restore an Cyverax Horus Shield PostgreSQL backup made by backup-postgres.sh.
 #
 # Usage:
 #   DATABASE_URL=postgres://eyeofhorus:secret@db-host:5432/eyeofhorus \
 #     ./scripts/restore-postgres.sh backups/eyeofhorus-YYYYMMDD-HHMMSS.dump [--yes]
 #
-# WARNING: this REPLACES the current Eyeofhorus tables in the target
+# WARNING: this REPLACES the current Cyverax Horus Shield tables in the target
 # database. Stop the app first (docker compose stop app), take a fresh
 # backup of the current state if it might matter, then restore and start
 # the app again. Migrations re-apply automatically on boot, so restoring
@@ -20,7 +20,7 @@ if [ -z "$DUMP_FILE" ] || [ ! -f "$DUMP_FILE" ]; then
 fi
 
 if [ "${2:-}" != "--yes" ]; then
-  printf 'This will replace the Eyeofhorus data in the target database with %s.\n' "$DUMP_FILE"
+  printf 'This will replace the Cyverax Horus Shield data in the target database with %s.\n' "$DUMP_FILE"
   printf 'Is the app stopped? Type "restore" to continue: '
   read -r answer
   if [ "$answer" != "restore" ]; then

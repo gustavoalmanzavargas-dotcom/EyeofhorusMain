@@ -49,7 +49,7 @@ const tcpSrv = net.createServer((sock) => {
 });
 await new Promise((r) => tcpSrv.listen(UDP, '127.0.0.1', r));
 
-// --- Two real Eyeofhorus servers ---------------------------------------------
+// --- Two real Cyverax Horus Shield servers ---------------------------------------------
 function boot(port, extraEnv) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `eoh-p6-${port}-`));
   const env = { ...process.env, NODE_ENV: 'production', PORT: String(port),
@@ -235,7 +235,7 @@ try {
 
   // Audit export + forwarding.
   const cef = await req(MASTER, 'GET', '/api/audit-log/export?format=cef&limit=50', mTok);
-  check('audit CEF export', cef.status === 200 && cef.text.includes('CEF:0|Cyverax|Eyeofhorus|'));
+  check('audit CEF export', cef.status === 200 && cef.text.includes('CEF:0|Cyverax|Cyverax Horus Shield|'));
   const syslog = await req(MASTER, 'GET', '/api/audit-log/export?format=syslog&limit=50', mTok);
   check('audit RFC5424 export', /<\d+>1 \S+ \S+ eyeofhorus/.test(syslog.text));
   check('audit export unauth 401',

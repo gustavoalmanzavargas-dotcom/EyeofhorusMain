@@ -1,4 +1,4 @@
-// Phase 62: branded Eye of Horus email templates (B+C logo header,
+// Phase 62: branded Cyverax Horus Shield email templates (B+C logo header,
 // Apple-style card) + smart SMTP/IMAP discovery suggestions.
 // Templates are operator-editable in Integrations > Email; the
 // defaults below are what ships. {{link}} / {{token}} / {{email}}
@@ -12,35 +12,35 @@ export interface EmailTemplate { subject: string; body: string }
 
 export const DEFAULT_EMAIL_TEMPLATES: Record<string, EmailTemplate> = {
   verify: {
-    subject: '[Eyeofhorus] Verify your email / Verifique su correo',
+    subject: '[Cyverax Horus Shield] Verify your email / Verifique su correo',
     body: [
-      'Verify the email address for your Eyeofhorus account.',
+      'Verify the email address for your Cyverax Horus Shield account.',
       'Open this link within 24 hours to verify {{email}}:',
       '{{link}}',
       'The link can be used once. If you did not create this account, ignore this email.',
     ].join('\n'),
   },
   reset: {
-    subject: '[Eyeofhorus] Password reset / Restablecer contraseña',
+    subject: '[Cyverax Horus Shield] Password reset / Restablecer contraseña',
     body: [
-      'A password reset was requested for your Eyeofhorus account.',
+      'A password reset was requested for your Cyverax Horus Shield account.',
       'Open this link within 1 hour to choose a new password:',
       '{{link}}',
       'The link can be used once. If you did not request this, ignore this email; your password is unchanged.',
     ].join('\n'),
   },
   alert: {
-    subject: '[Eyeofhorus] Security alert',
+    subject: '[Cyverax Horus Shield] Security alert',
     body: [
-      'Eyeofhorus raised a security alert.',
+      'Cyverax Horus Shield raised a security alert.',
       '{{link}}',
       'Open the SOC queue in the console: severity 7+ needs Gustavo, severity 1–6 is handled by AI.',
     ].join('\n'),
   },
   test: {
-    subject: '[Eyeofhorus] SMTP test — email is working',
+    subject: '[Cyverax Horus Shield] SMTP test — email is working',
     body: [
-      'This is a test email from your Eyeofhorus console.',
+      'This is a test email from your Cyverax Horus Shield console.',
       'SMTP is configured correctly. Verification, password-reset and alert emails will use this branded template.',
     ].join('\n'),
   },
@@ -70,23 +70,23 @@ export function brandedEmailHtml(title: string, bodyText: string, logoUrl = ''):
     const trimmed = line.trim();
     if (!trimmed) return '';
     if (/^https?:\/\//.test(trimmed)) {
-      return `<p style="margin:18px 0"><a href="${esc(trimmed)}" style="display:inline-block;background:linear-gradient(92deg,#007aff,#00a6ff);color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;padding:12px 22px;border-radius:999px">Open Eyeofhorus</a></p><p style="font-size:12px;color:#64748b;word-break:break-all">${esc(trimmed)}</p>`;
+      return `<p style="margin:18px 0"><a href="${esc(trimmed)}" style="display:inline-block;background:linear-gradient(92deg,#007aff,#00a6ff);color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;padding:12px 22px;border-radius:999px">Open Cyverax Horus Shield</a></p><p style="font-size:12px;color:#64748b;word-break:break-all">${esc(trimmed)}</p>`;
     }
     return `<p style="margin:0 0 12px;font-size:15px;line-height:1.55;color:#0f172a">${esc(trimmed)}</p>`;
   }).join('');
   const logo = logoUrl
-    ? `<img src="${esc(logoUrl)}" width="44" height="44" alt="Eye of Horus" style="border-radius:12px;vertical-align:middle;margin-right:12px">`
+    ? `<img src="${esc(logoUrl)}" width="44" height="44" alt="Cyverax Horus Shield" style="border-radius:12px;vertical-align:middle;margin-right:12px">`
     : '';
   return `<!doctype html><html><body style="margin:0;background:#eef4fb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <div style="max-width:560px;margin:32px auto;padding:0 16px">
 <div style="background:#ffffff;border-radius:24px;overflow:hidden;box-shadow:0 12px 40px rgba(15,40,80,.14)">
 <div style="background:linear-gradient(120deg,#071a33,#0a3a6b 55%,#007aff);padding:22px 28px;color:#ffffff">
-${logo}<span style="font-size:20px;font-weight:800;letter-spacing:-.02em;vertical-align:middle">Eye of Horus</span>
+${logo}<span style="font-size:20px;font-weight:800;letter-spacing:-.02em;vertical-align:middle">Cyverax Horus Shield</span>
 <div style="font-size:12px;opacity:.85;margin-top:4px">Cyverax Nova security console</div></div>
 <div style="padding:28px">
 <h1 style="margin:0 0 16px;font-size:20px;letter-spacing:-.02em;color:#0f172a">${esc(title)}</h1>
 ${paras}
-<p style="margin:22px 0 0;font-size:12px;color:#94a3b8">Sent by your Eyeofhorus console. Severity 1–6 is handled by AI; severity 7+ escalates to Gustavo.</p>
+<p style="margin:22px 0 0;font-size:12px;color:#94a3b8">Sent by your Cyverax Horus Shield console. Severity 1–6 is handled by AI; severity 7+ escalates to Gustavo.</p>
 </div></div></div></body></html>`;
 }
 

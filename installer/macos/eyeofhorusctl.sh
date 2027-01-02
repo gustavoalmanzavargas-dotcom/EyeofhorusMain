@@ -1,5 +1,5 @@
 #!/bin/bash
-# Eyeofhorus control script for macOS (installed as <install>/bin/eyeofhorusctl).
+# Cyverax Horus Shield control script for macOS (installed as <install>/bin/eyeofhorusctl).
 # Starts/stops the bundled PostgreSQL + app, via launchd when the installer
 # set that up, otherwise directly with the bundled runtimes, and provides
 # status/health/logs/backup/restore/upgrade/doctor (same commands as Linux).
@@ -27,7 +27,7 @@ if [ -f "$SCRIPT_DIR/../.install.conf" ]; then
 elif [ -f "$SCRIPT_DIR/.install.conf" ]; then
   INSTALL_DIR="$SCRIPT_DIR"
 else
-  echo "eyeofhorusctl: cannot find .install.conf (is Eyeofhorus installed?)" >&2
+  echo "eyeofhorusctl: cannot find .install.conf (is Cyverax Horus Shield installed?)" >&2
   exit 1
 fi
 # shellcheck disable=SC1091
@@ -249,15 +249,15 @@ start_postgres() {
 start_app() {
   if use_launchd; then
     if launchd_loaded "$APP_LABEL"; then
-      echo "Eyeofhorus app already loaded in launchd ($APP_LABEL)."
+      echo "Cyverax Horus Shield app already loaded in launchd ($APP_LABEL)."
     else
-      echo "Starting Eyeofhorus app on port $APP_PORT (launchd) ..."
+      echo "Starting Cyverax Horus Shield app on port $APP_PORT (launchd) ..."
       launchd_start "$APP_LABEL"
     fi
   elif app_running; then
-    echo "Eyeofhorus app already running (pid $(app_pid))."
+    echo "Cyverax Horus Shield app already running (pid $(app_pid))."
   else
-    echo "Starting Eyeofhorus app on port $APP_PORT ..."
+    echo "Starting Cyverax Horus Shield app on port $APP_PORT ..."
     mkdir -p "$RUN_DIR" "$LOG_DIR"
     if [ "$(id -u)" = "0" ] && [ -n "${SERVICE_USER:-}" ] && [ "$SERVICE_USER" != "root" ]; then
       /usr/bin/sudo -n -u "$SERVICE_USER" -- /bin/bash -c '
@@ -270,14 +270,14 @@ start_app() {
     fi
   fi
   if wait_for_app; then
-    echo "Eyeofhorus is up: $SCHEME://localhost:$APP_PORT"
+    echo "Cyverax Horus Shield is up: $SCHEME://localhost:$APP_PORT"
     if [ "$(setup_state)" = "true" ]; then
       echo "No administrator exists yet: open the web UI and create the first"
       echo "account there now. Do not expose the console publicly before setup:"
       echo "whoever opens an unconfigured console first can claim that account."
     fi
   else
-    echo "Eyeofhorus did not become healthy in 60s. Last log lines:" >&2
+    echo "Cyverax Horus Shield did not become healthy in 60s. Last log lines:" >&2
     tail -n 30 "$APP_LOG" >&2 2>/dev/null || true
     return 1
   fi
@@ -285,7 +285,7 @@ start_app() {
 
 stop_all() {
   if use_launchd; then
-    echo "Stopping Eyeofhorus launchd services ..."
+    echo "Stopping Cyverax Horus Shield launchd services ..."
     launchd_stop "$APP_LABEL"
     launchd_stop "$PG_LABEL"
     # launchd sends SIGTERM; give PostgreSQL a moment to shut down cleanly.
@@ -298,7 +298,7 @@ stop_all() {
   fi
   if app_running; then
     pid="$(app_pid)"
-    echo "Stopping Eyeofhorus app (pid $pid) ..."
+    echo "Stopping Cyverax Horus Shield app (pid $pid) ..."
     kill "$pid" 2>/dev/null || true
     i=1
     while [ "$i" -le 15 ]; do

@@ -1,6 +1,6 @@
-# Eyeofhorus Update Server
+# Cyverax Horus Shield Update Server
 
-The **separate** update-framework server for Eyeofhorus agents (by design it
+The **separate** update-framework server for Cyverax Horus Shield agents (by design it
 does not run inside the console instance). Agents poll this server for
 Ed25519-signed update manifests, verify the signature against the public key
 pinned via the console, verify the artifact SHA-256, then apply — keeping the
